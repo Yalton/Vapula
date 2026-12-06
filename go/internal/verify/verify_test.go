@@ -63,7 +63,7 @@ func TestVerifierLearnsTimeoutAndUsesStaticArcFastPath(t *testing.T) {
 
 	res := v.Verify(context.Background(), Candidate{
 		RunID:                  "v-1",
-		Repo:                   "org/hermes",
+		Repo:                   "org/sample",
 		WorkspaceDir:           repoDir,
 		VerifyCommand:          []string{"pytest", "-q"},
 		Requires:               "python",

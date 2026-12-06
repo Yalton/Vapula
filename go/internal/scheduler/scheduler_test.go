@@ -80,7 +80,7 @@ func TestOneFailingRepoNeverBlocksOthersAndClaimOnlyWhenSlotAndLockFree(t *testi
 	fb := &fakeBeadsSource{
 		errFor: map[string]error{"broken_db": errors.New("connection refused")},
 		ready: map[string][]adapters.SourceBead{
-			"hermes_db": {
+			"sample_db": {
 				{ID: "h-1", Title: "Register tables", Description: "Files: .arch/registry.yaml", Priority: 2, Labels: []string{"agent:local"}},
 				{ID: "h-2", Title: "Register env", Description: "Files: .arch/registry.yaml", Priority: 2, Labels: []string{"agent:local"}},
 			},
@@ -90,7 +90,7 @@ func TestOneFailingRepoNeverBlocksOthersAndClaimOnlyWhenSlotAndLockFree(t *testi
 	w := intake.Watcher{Beads: fb, Store: st}
 	rep := w.PollOnce(ctx, []intake.EnrolledRepo{
 		{Repo: "org/broken", Database: "broken_db"},
-		{Repo: "org/hermes", Database: "hermes_db", DefaultAgent: "local"},
+		{Repo: "org/sample", Database: "sample_db", DefaultAgent: "local"},
 		{Repo: "org/archived", Database: "arch_db", Archived: true},
 	})
 	if rep.Enqueued != 2 || rep.RepoErrors["org/broken"] == nil {
