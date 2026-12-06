@@ -15,6 +15,11 @@ import sys
 from fleet import beads, server_beads, view_registry
 from fleet.bead_work import bead_source, work_name
 
+# Launch failures after which a dispatch stops claiming. One bad bead must not
+# starve the queue, but when Docker or Gitea is down every launch fails, and
+# claiming the whole queue would alert on each bead and spend the scan's deadline.
+MAX_FAILED_LAUNCHES = 3
+
 
 def launch_failed(bead, why, failed):
     """Record a bead whose launch failed in *failed*, and say why where the owner looks.
@@ -27,10 +32,13 @@ def launch_failed(bead, why, failed):
     failed.append(bead["id"])
     print(f"  {work_name(metadata)}: launch failed ({why}); handed back after this scan's launches",
           file=sys.stderr)
-    if metadata.get("launch_failure") == why:
-        return
+    if metadata.get("launch_failure") != why:
+        _report(bead["id"], metadata, why)
+
+
+def _report(bead_id, metadata, why):
     try:
-        beads.set_metadata(bead["id"], launch_failure=why)
+        beads.set_metadata(bead_id, launch_failure=why)
         view_registry.record_alert(f"{work_name(metadata)}: launch failed: {why}")
         source = bead_source(metadata)
         if source:

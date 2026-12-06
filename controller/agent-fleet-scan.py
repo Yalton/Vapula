@@ -51,7 +51,7 @@ from fleet import try_it
 from fleet import ci_logs
 from fleet import agent_slots
 from fleet.bead_work import bead_source, work_name
-from fleet.launch_failures import hand_back_failed, launch_failed
+from fleet.launch_failures import MAX_FAILED_LAUNCHES, hand_back_failed, launch_failed
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
 from vapula.prompts import WORK_ORDER_MECHANISM
@@ -5531,7 +5531,7 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
     failed = []  # launches that failed stay claimed, so the claim skips them; handed back below (vap-hyrr)
 
     try:
-        while spawned < max_spawn:
+        while spawned < max_spawn and len(failed) < MAX_FAILED_LAUNCHES:
             pass_exclude, pattern = passes[claim_pass]
             if pattern:
                 bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=pass_exclude, label_pattern=pattern)

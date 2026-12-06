@@ -12019,6 +12019,24 @@ class PinnedDispatchTests(unittest.TestCase):
         self.assertEqual(reopened, ["fleet-1"])  # handed back once, after the launches
         self.assertIn("ReadTimeout", alert.call_args.args[0])
 
+    def test_a_dispatch_stops_after_a_few_failed_launches(self):
+        """Docker or Gitea down fails every launch: stop claiming rather than fail the whole queue."""
+        queue = [self.numbered("local", n) for n in range(1, 8)]
+        reopened = []
+        with patch.object(scan.beads, "ready_claim", side_effect=[*queue, *[None] * 5]) as claim, \
+                patch.object(scan.beads, "reopen", side_effect=reopened.append), \
+                patch.object(scan.beads, "set_metadata"), patch.object(scan.server_beads, "note"), \
+                patch.object(scan.view_registry, "record_alert"), \
+                patch.object(scan, "gitea", return_value={"number": 1, "title": "t", "body": ""}), \
+                patch.object(scan, "project_settings", return_value={"integration_branch": "integration"}), \
+                patch.object(scan, "spawn", side_effect=OSError("docker run failed")), \
+                patch.object(scan.agent_slots, "running", return_value=Counter()), \
+                patch("sys.stderr"), patch("builtins.print"):
+            self.assertEqual(scan.dispatch("token", "bot", max_spawn=12, dry_run=False, used=self.FREE), 0)
+        limit = scan.MAX_FAILED_LAUNCHES
+        self.assertEqual(claim.call_count, limit)
+        self.assertEqual(reopened, [bead["id"] for bead in queue[:limit]])
+
     def test_a_failed_launch_is_handed_back_when_the_scan_times_out(self):
         reopened = []
         with patch.object(scan.beads, "ready_claim", side_effect=[self.bead("local"), scan.ScanTimeout()]), \
