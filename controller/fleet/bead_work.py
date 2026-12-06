@@ -37,6 +37,20 @@ _PULL_REF = re.compile(r"refs/pull/\d+/head")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
+def bead_source(metadata):
+    """(database, bead id) when this queue entry mirrors a repo bead, else None."""
+    if metadata.get("source_bead") and metadata.get("source_database"):
+        return metadata["source_database"], metadata["source_bead"]
+    return None
+
+
+def work_name(metadata):
+    source = bead_source(metadata)
+    if source:
+        return f"{metadata.get('repo')} {source[1]}"
+    return f"{metadata.get('repo')}#{metadata.get('issue')}"
+
+
 def external_ref(repo, bead_id):
     return f"bead-{repo}#{bead_id}"
 

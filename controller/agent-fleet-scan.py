@@ -50,6 +50,8 @@ from fleet import journey_walk
 from fleet import try_it
 from fleet import ci_logs
 from fleet import agent_slots
+from fleet.bead_work import bead_source, work_name
+from fleet.launch_failures import MAX_FAILED_LAUNCHES, hand_back_failed, launch_failed
 from vapula import capacity, publication_review, review, worker_events
 from vapula.gitea import Client as GiteaClient, WORKER_EVIDENCE_PENDING, RISK_PENDING
 from vapula.prompts import WORK_ORDER_MECHANISM
@@ -4696,29 +4698,6 @@ def conflict_repair_waits(bead, why):
         print(f"  {work_name(metadata)}: could not report the waiting repair ({exc})", file=sys.stderr)
 
 
-def launch_failed(bead, why):
-    """Hand back a bead whose launch failed, and say why where the owner looks.
-
-    A refusal that repeats every scan (no agent for the tier, a broken image)
-    would otherwise only reach the scan log: the reason goes to the view's
-    alerts and the source bead's notes once, until it changes.
-    """
-    metadata = bead.get("metadata") or {}
-    beads.reopen(bead["id"])
-    print(f"  {work_name(metadata)}: launch failed ({why}); bead reopened", file=sys.stderr)
-    if metadata.get("launch_failure") == why:
-        return
-    try:
-        beads.set_metadata(bead["id"], launch_failure=why)
-        view_registry.record_alert(f"{work_name(metadata)}: launch failed: {why}")
-        source = bead_source(metadata)
-        if source:
-            server_beads.note(source[0], source[1], f"Fleet could not start this bead: {why}. "
-                                                    "The fleet retries it each scan.")
-    except Exception as exc:  # noqa: BLE001 - the bead is reopened; the report is best effort
-        print(f"  {work_name(metadata)}: could not report the launch failure ({exc})", file=sys.stderr)
-
-
 def provider_busy(bead, why):
     """Hand back a bead whose provider's own worker cap filled first (launch.ProviderBusy).
 
@@ -5548,187 +5527,187 @@ def dispatch(token, bot, max_spawn, dry_run, used=None):
         print(f"  maintenance concurrency gate failed ({one_line(exc, token)}); "
               "holding maintenance this scan", file=sys.stderr)
 
-    claim_pass = 0
-    spawned = 0
+    claim_pass = spawned = 0
+    failed = []  # launches that failed stay claimed, so the claim skips them; handed back below (vap-hyrr)
 
-    while spawned < max_spawn:
-        pass_exclude, pattern = passes[claim_pass]
-        if pattern:
-            bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=pass_exclude, label_pattern=pattern)
-        else:
-            bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
-        if not bead and claim_pass + 1 < len(passes):
-            claim_pass += 1
-            continue
-        if not bead:
-            # "spawned 0" reads the same whether the queue is empty or every
-            # ready bead is refused by the claim. Say which: a stale assignee
-            # makes `ready` list work that `ready --claim` will never hand out,
-            # and that looked exactly like an idle fleet for 35 minutes.
-            try:
-                for stuck in beads.ready(exclude_labels=exclude):
-                    print(f"  {stuck.get('external_ref') or stuck.get('id')}: ready but not "
-                          f"claimable (assignee {stuck.get('assignee') or 'none'})")
-            except Exception:  # noqa: BLE001 - a diagnostic must not break dispatch
-                pass
-            break
-        if not has_tier_label(bead):
-            # bd excludes by label only, and launch reads the tier from the
-            # label, so pin the resolved tier on the bead before deciding.
-            try:
-                resolved = resolved_tier_label(bead, token)
-                beads.set_labels(bead["id"], [*(bead.get("labels") or []), resolved])
-                bead["labels"] = [*(bead.get("labels") or []), resolved]
-            except Exception as exc:  # noqa: BLE001 - hand the claim back, retry next scan
-                beads.reopen(bead["id"])
-                print(f"  {work_name(bead['metadata'])}: could not resolve its tier ({exc}); "
-                      "bead reopened", file=sys.stderr)
-                break
-            if resolved in blocked:
-                beads.reopen(bead["id"])
-                print(f"  {work_name(bead['metadata'])}: unlabelled, resolves to {resolved}; left unclaimed")
+    try:
+        while spawned < max_spawn and len(failed) < MAX_FAILED_LAUNCHES:
+            pass_exclude, pattern = passes[claim_pass]
+            if pattern:
+                bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=pass_exclude, label_pattern=pattern)
+            else:
+                bead = beads.ready_claim(actor=FLEET_ACTOR, exclude_labels=exclude)
+            if not bead and claim_pass + 1 < len(passes):
+                claim_pass += 1
                 continue
-        try:
-            if not admit_maintenance_claim(bead, busy_maintenance):
-                continue
-        except ScanTimeout:
-            raise
-        except Exception as exc:  # noqa: BLE001 - never strand the claim
-            beads.reopen(bead["id"])
-            print(f"  {work_name(bead.get('metadata') or {})}: maintenance hold failed "
-                  f"({one_line(exc, token)}); bead reopened", file=sys.stderr)
-            break
-        metadata = bead.get("metadata") or {}
-        if pinned_agent_id(bead):
-            # The tier gates above know only the default ticket agents; a pin
-            # waits for its own agent and its own provider instead.
-            if wait_for_ticket_agent(bead, current_tier(bead)):
-                continue
-            if launch_tier(bead, current_tier(bead), used) is None:
-                # Usage ran out since the excludes were built. Handed back, then
-                # stop: the next claim would return this same bead.
-                beads.reopen(bead["id"])
-                print(f"  {work_name(metadata)}: pinned agent {pinned_agent_id(bead)} has no usage left; "
-                      "left unclaimed")
+            if not bead:
+                # "spawned 0" reads the same whether the queue is empty or every
+                # ready bead is refused by the claim. Say which: a stale assignee
+                # makes `ready` list work that `ready --claim` will never hand out,
+                # and that looked exactly like an idle fleet for 35 minutes.
+                try:
+                    for stuck in beads.ready(exclude_labels=exclude):
+                        print(f"  {stuck.get('external_ref') or stuck.get('id')}: ready but not "
+                              f"claimable (assignee {stuck.get('assignee') or 'none'})")
+                except Exception:  # noqa: BLE001 - a diagnostic must not break dispatch
+                    pass
                 break
-        agent = ticket_agent_for_tier(current_tier(bead), bead)
-        if slots.full(agent):  # filled since the excludes were built
-            slots.wait(bead, agent, agent_slots.limit_reason(agent), passes, claim_pass + 1)
-            continue
-        if needs_fork(bead):
-            launch_failed(bead, "the owner's fork is not created yet; the fleet retries "
-                                "it each scan")
-            break
-        repo, number = metadata["repo"], metadata.get("issue")
-        source = bead_source(metadata)
-        bead_id = source[1] if source else None
-        branch = work_branch(number, bead_id)
-        try:
-            issue = work_task(bead, token, bot=bot)
-        except AssessmentWithdrawn as exc:
-            beads.close(bead["id"])
-            print(f"  {work_name(metadata)}: assessment withdrawn ({exc}); bead closed")
-            continue
-        except IssueEdited as exc:
-            # Not a launch failure: the bead leaves dispatch until a trusted
-            # re-label, so the next ready bead may still launch this scan.
-            try:
-                hold_edited_issue(bead, str(exc), bot, token)
-            except Exception as hold_exc:  # noqa: BLE001 - never strand the claim
-                beads.reopen(bead["id"])
-                print(f"  {work_name(metadata)}: {exc}, and the hold failed "
-                      f"({one_line(hold_exc, token)}); bead reopened", file=sys.stderr)
-                break
-            continue
-        except ScanTimeout:
-            raise
-        except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
-            launch_failed(bead, one_line(exc, token))
-            break
-        try:
-            settings = project_settings(repo, token)
-            # Read before the worker starts: a policy that cannot be read is a
-            # launch failure, never a Python fix verified as Go.
-            ecosystem = (maintenance_ecosystem(repo, token)
-                         if maintenance.is_maintenance_issue(issue.get("body")) else "")
-            # Owner-reviewed work starts from, and is proposed to, the default branch.
-            needs_owner_review = (maintenance.is_maintenance_issue(issue.get("body"))
-                                  and (maintenance.target_from_issue(issue.get("body")) or {}).get("kind")
-                                  in OWNER_REVIEW_KINDS)
-            resume = checked_usage_resume(bead, token)
-            label = sync.base_label(issue)
-            base = ticket_base(metadata) if resume else label.removeprefix("base:")
-            if base or (label and not resume):
-                problem = ("a ticket cannot target its own work branch"
-                           if base == branch else ticket_branch_problem(repo, base, token))
-                if problem:
-                    beads.set_labels(bead["id"], stuck_labels(bead))
-                    set_phase(bead, PHASE_STUCK, stuck_reason=problem, publication_state="base-stuck")
+            if not has_tier_label(bead):
+                # bd excludes by label only, and launch reads the tier from the
+                # label, so pin the resolved tier on the bead before deciding.
+                try:
+                    resolved = resolved_tier_label(bead, token)
+                    beads.set_labels(bead["id"], [*(bead.get("labels") or []), resolved])
+                    bead["labels"] = [*(bead.get("labels") or []), resolved]
+                except Exception as exc:  # noqa: BLE001 - hand the claim back, retry next scan
                     beads.reopen(bead["id"])
-                    report_work(bead, f"Work could not start: {problem}. Fix the ticket's target "
-                                      f"and remove the `{STUCK_LABEL}` label from the bead to resume.", token)
+                    print(f"  {work_name(bead['metadata'])}: could not resolve its tier ({exc}); "
+                          "bead reopened", file=sys.stderr)
+                    break
+                if resolved in blocked:
+                    beads.reopen(bead["id"])
+                    print(f"  {work_name(bead['metadata'])}: unlabelled, resolves to {resolved}; left unclaimed")
                     continue
-                if not needs_owner_review:
-                    problem = ci_workflow_problem(repo, f"refs/heads/{base}", token)
+            try:
+                if not admit_maintenance_claim(bead, busy_maintenance):
+                    continue
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - never strand the claim
+                beads.reopen(bead["id"])
+                print(f"  {work_name(bead.get('metadata') or {})}: maintenance hold failed "
+                      f"({one_line(exc, token)}); bead reopened", file=sys.stderr)
+                break
+            metadata = bead.get("metadata") or {}
+            if pinned_agent_id(bead):
+                # The tier gates above know only the default ticket agents; a pin
+                # waits for its own agent and its own provider instead.
+                if wait_for_ticket_agent(bead, current_tier(bead)):
+                    continue
+                if launch_tier(bead, current_tier(bead), used) is None:
+                    # Usage ran out since the excludes were built. Handed back, then
+                    # stop: the next claim would return this same bead.
+                    beads.reopen(bead["id"])
+                    print(f"  {work_name(metadata)}: pinned agent {pinned_agent_id(bead)} has no usage left; "
+                          "left unclaimed")
+                    break
+            agent = ticket_agent_for_tier(current_tier(bead), bead)
+            if slots.full(agent):  # filled since the excludes were built
+                slots.wait(bead, agent, agent_slots.limit_reason(agent), passes, claim_pass + 1)
+                continue
+            if needs_fork(bead):
+                launch_failed(bead, "the owner's fork is not created yet; the fleet retries "
+                                    "it each scan", failed)
+                continue
+            repo, number = metadata["repo"], metadata.get("issue")
+            source = bead_source(metadata)
+            bead_id = source[1] if source else None
+            branch = work_branch(number, bead_id)
+            try:
+                issue = work_task(bead, token, bot=bot)
+            except AssessmentWithdrawn as exc:
+                beads.close(bead["id"])
+                print(f"  {work_name(metadata)}: assessment withdrawn ({exc}); bead closed")
+                continue
+            except IssueEdited as exc:
+                # Not a launch failure: the bead leaves dispatch until a trusted
+                # re-label, so the next ready bead may still launch this scan.
+                try:
+                    hold_edited_issue(bead, str(exc), bot, token)
+                except Exception as hold_exc:  # noqa: BLE001 - never strand the claim
+                    beads.reopen(bead["id"])
+                    print(f"  {work_name(metadata)}: {exc}, and the hold failed "
+                          f"({one_line(hold_exc, token)}); bead reopened", file=sys.stderr)
+                    break
+                continue
+            except ScanTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
+                launch_failed(bead, one_line(exc, token), failed)
+                continue
+            try:
+                settings = project_settings(repo, token)
+                # Read before the worker starts: a policy that cannot be read is a
+                # launch failure, never a Python fix verified as Go.
+                ecosystem = (maintenance_ecosystem(repo, token)
+                             if maintenance.is_maintenance_issue(issue.get("body")) else "")
+                # Owner-reviewed work starts from, and is proposed to, the default branch.
+                needs_owner_review = (maintenance.is_maintenance_issue(issue.get("body"))
+                                      and (maintenance.target_from_issue(issue.get("body")) or {}).get("kind")
+                                      in OWNER_REVIEW_KINDS)
+                resume = checked_usage_resume(bead, token)
+                label = sync.base_label(issue)
+                base = ticket_base(metadata) if resume else label.removeprefix("base:")
+                if base or (label and not resume):
+                    problem = ("a ticket cannot target its own work branch"
+                               if base == branch else ticket_branch_problem(repo, base, token))
                     if problem:
-                        mark_ci_wait_stuck(bead, token, problem)
+                        beads.set_labels(bead["id"], stuck_labels(bead))
+                        set_phase(bead, PHASE_STUCK, stuck_reason=problem, publication_state="base-stuck")
                         beads.reopen(bead["id"])
+                        report_work(bead, f"Work could not start: {problem}. Fix the ticket's target "
+                                          f"and remove the `{STUCK_LABEL}` label from the bead to resume.", token)
                         continue
-            destination = base or (gitea(f"/repos/{repo}", token)["default_branch"]
-                                   if needs_owner_review else settings["integration_branch"])
-            # Record the selection before starting the worker so recovery uses the same base.
-            base_fields = ({"ticket_base_ref": f"refs/heads/{base}" if base else ""}
-                           if base or ticket_base(metadata) else {})
-            beads.set_metadata(bead["id"], phase="preparing", attempt_kind="normal",
-                               candidate_workspace=work_workspace(repo, number, bead_id),
-                               candidate_branch=branch, publication_state="preparing", launch_failure="",
-                               **base_fields, **({"learned": ""} if source else {}))
-            worker, workspace, starting_sha = spawn(
-                repo, issue, bot, token, False, base=destination,
-                tier=current_tier(bead), used=used, bead=bead, resume=resume,
-                on_worker=lambda name, bead_id=bead["id"]: beads.set_metadata(
-                    bead_id, worker_container=name),
-                view={"repo": repo, "issue": number, "title": issue.get("title", ""),
-                      "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "normal"})
-        except ScanTimeout:
-            raise
-        except agent_slots.AgentAtLimit as exc:
-            slots.wait(bead, agent, one_line(exc, token), passes, claim_pass + 1)
-            continue
-        except launch.ProviderBusy as exc:
-            provider_busy(bead, one_line(exc, token))
-            break
-        except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
-            launch_failed(bead, one_line(exc, token))
-            # A reopened bead is immediately eligible again.  Retrying it in
-            # this loop would spin forever on a persistent launch failure;
-            # leave the durable retry to the next controller cycle.
-            break
-        beads.set_metadata(bead["id"], **isolation.metadata(worker, "conversation_id"),
-                           **launched_identity(worker),
-                           phase=PHASE_RUNNING,
-                           worker_tier=current_tier(bead),
-                           worker_base=destination,
-                           candidate_workspace=workspace,
-                           candidate_branch=branch,
-                           starting_sha=starting_sha,
-                           destination_branch=destination,
-                           issue_title=issue.get("title", ""),
-                           maintenance_issue=("yes" if maintenance.is_maintenance_issue(issue.get("body")) else ""),
-                           maintenance_target_kind=(maintenance.target_from_issue(issue.get("body")) or {}).get("kind", ""),
-                           maintenance_target_id=(maintenance.target_from_issue(issue.get("body")) or {}).get("id", ""),
-                           maintenance_target_component=(maintenance.target_from_issue(issue.get("body")) or {}).get("component", ""),
-                           maintenance_ecosystem=ecosystem,
-                           bug_report="yes" if bug_work(issue, bead) else "",
-                           attempt_kind="normal",
-                           publication_state="prepared",
-                           **(USAGE_WAIT_CLEARED if resume else {}))
-        set_phase(bead, PHASE_RUNNING, publication_state="running")
-        if busy_maintenance is not None and _is_maintenance_bead(bead):
-            busy_maintenance.add(repo)
-        spawned += 1
-        slots.took(agent)
-        print(f"  {work_name(metadata)}: claimed {bead['id']} and spawned {worker.conversation}")
+                    if not needs_owner_review:
+                        problem = ci_workflow_problem(repo, f"refs/heads/{base}", token)
+                        if problem:
+                            mark_ci_wait_stuck(bead, token, problem)
+                            beads.reopen(bead["id"])
+                            continue
+                destination = base or (gitea(f"/repos/{repo}", token)["default_branch"]
+                                       if needs_owner_review else settings["integration_branch"])
+                # Record the selection before starting the worker so recovery uses the same base.
+                base_fields = ({"ticket_base_ref": f"refs/heads/{base}" if base else ""}
+                               if base or ticket_base(metadata) else {})
+                beads.set_metadata(bead["id"], phase="preparing", attempt_kind="normal",
+                                   candidate_workspace=work_workspace(repo, number, bead_id),
+                                   candidate_branch=branch, publication_state="preparing", launch_failure="",
+                                   **base_fields, **({"learned": ""} if source else {}))
+                worker, workspace, starting_sha = spawn(
+                    repo, issue, bot, token, False, base=destination,
+                    tier=current_tier(bead), used=used, bead=bead, resume=resume,
+                    on_worker=lambda name, bead_id=bead["id"]: beads.set_metadata(
+                        bead_id, worker_container=name),
+                    view={"repo": repo, "issue": number, "title": issue.get("title", ""),
+                          "bead": bead["id"], "source_bead": source_bead_id(metadata), "attempt": "normal"})
+            except ScanTimeout:
+                raise
+            except agent_slots.AgentAtLimit as exc:
+                slots.wait(bead, agent, one_line(exc, token), passes, claim_pass + 1)
+                continue
+            except launch.ProviderBusy as exc:
+                provider_busy(bead, one_line(exc, token))
+                break
+            except Exception as exc:  # noqa: BLE001 - a claim must not outlive its launch
+                launch_failed(bead, one_line(exc, token), failed)
+                continue
+            beads.set_metadata(bead["id"], **isolation.metadata(worker, "conversation_id"),
+                               **launched_identity(worker),
+                               phase=PHASE_RUNNING,
+                               worker_tier=current_tier(bead),
+                               worker_base=destination,
+                               candidate_workspace=workspace,
+                               candidate_branch=branch,
+                               starting_sha=starting_sha,
+                               destination_branch=destination,
+                               issue_title=issue.get("title", ""),
+                               maintenance_issue=("yes" if maintenance.is_maintenance_issue(issue.get("body")) else ""),
+                               maintenance_target_kind=(maintenance.target_from_issue(issue.get("body")) or {}).get("kind", ""),
+                               maintenance_target_id=(maintenance.target_from_issue(issue.get("body")) or {}).get("id", ""),
+                               maintenance_target_component=(maintenance.target_from_issue(issue.get("body")) or {}).get("component", ""),
+                               maintenance_ecosystem=ecosystem,
+                               bug_report="yes" if bug_work(issue, bead) else "",
+                               attempt_kind="normal",
+                               publication_state="prepared",
+                               **(USAGE_WAIT_CLEARED if resume else {}))
+            set_phase(bead, PHASE_RUNNING, publication_state="running")
+            if busy_maintenance is not None and _is_maintenance_bead(bead):
+                busy_maintenance.add(repo)
+            spawned += 1
+            slots.took(agent)
+            print(f"  {work_name(metadata)}: claimed {bead['id']} and spawned {worker.conversation}")
+    finally:
+        hand_back_failed(failed)
     return spawned
 
 
@@ -7267,20 +7246,6 @@ def pull_issue_number(pull):
         return int(branch.group(1))
     found = closing or ISSUE_REF.search(pull.get("body") or "")
     return int(found.group(1)) if found else None
-
-
-def bead_source(metadata):
-    """(database, bead id) when this queue entry mirrors a repo bead, else None."""
-    if metadata.get("source_bead") and metadata.get("source_database"):
-        return metadata["source_database"], metadata["source_bead"]
-    return None
-
-
-def work_name(metadata):
-    source = bead_source(metadata)
-    if source:
-        return f"{metadata.get('repo')} {source[1]}"
-    return f"{metadata.get('repo')}#{metadata.get('issue')}"
 
 
 def work_label(metadata):
