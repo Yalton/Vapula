@@ -1,0 +1,75 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"vapula.dev/vapula/internal/broker"
+	"vapula.dev/vapula/internal/config"
+)
+
+func main() {
+	cfg, err := config.LoadFromOS()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vapula-broker config error: %v\n", err)
+		os.Exit(1)
+	}
+	if err := ensureBrokerDirs(cfg.BrokerHome); err != nil {
+		fmt.Fprintf(os.Stderr, "vapula-broker dir error: %v\n", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	grants := broker.NewGrantTable(filepath.Join(cfg.BrokerHome, "usage"), time.Now)
+	creds := broker.NewCredentialStore(filepath.Join(cfg.BrokerHome, "credentials"), nil, 2*time.Minute)
+
+	sockPath := filepath.Join(cfg.BrokerHome, "admin.sock")
+	if _, err := broker.ServeAdmin(ctx, sockPath, grants, creds); err != nil {
+		fmt.Fprintf(os.Stderr, "vapula-broker admin socket error: %v\n", err)
+		os.Exit(1)
+	}
+
+	handler, err := broker.NewProxyHandler(grants, creds, cfg.BrokerUpstream)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vapula-broker proxy error: %v\n", err)
+		os.Exit(1)
+	}
+	srv := &http.Server{
+		Addr:              cfg.BrokerListen,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	fmt.Printf("vapula-broker listening on %s, upstream %s\n", cfg.BrokerListen, cfg.BrokerUpstream)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		fmt.Fprintf(os.Stderr, "vapula-broker serve error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func ensureBrokerDirs(home string) error {
+	for _, sub := range []string{"", "credentials", "credentials/claude", "credentials/codex", "credentials/waygate", "usage"} {
+		dir := filepath.Join(home, sub)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
