@@ -73,6 +73,7 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("POST /login", s.handleLogin)
+	s.mux.HandleFunc("GET /avatars/{name}", s.handleAvatar)
 
 	s.mux.Handle("GET /api/contacts", s.requireAuth(http.HandlerFunc(s.handleContacts)))
 	s.mux.Handle("GET /api/settings", s.requireAuth(http.HandlerFunc(s.handleGetSettings)))
@@ -82,6 +83,10 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/alerts/dismiss", s.requireAuth(http.HandlerFunc(s.handleDismissAlerts)))
 	s.mux.Handle("GET /api/track-record", s.requireAuth(http.HandlerFunc(s.handleTrackRecord)))
 	s.mux.Handle("GET /api/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
+	s.mux.Handle("GET /api/operator-config", s.requireAuth(http.HandlerFunc(s.handleOperatorConfig)))
+	s.mux.Handle("GET /api/operator-install", s.requireAuth(http.HandlerFunc(s.handleOperatorInstall)))
+	s.mux.Handle("GET /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleOperatorCredentials)))
+	s.mux.Handle("GET /api/coordination/beads", s.requireAuth(http.HandlerFunc(s.handleCoordBeads)))
 
 	s.mux.Handle("GET /api/threads/{id}/events", s.requireAuth(http.HandlerFunc(s.handleThreadEvents)))
 	s.mux.Handle("GET /api/threads/{id}/stream", s.requireAuth(http.HandlerFunc(s.handleThreadStream)))

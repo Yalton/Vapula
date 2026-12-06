@@ -59,6 +59,27 @@ func (h *SSEHub) Publish(threadID string, payload any) {
 	h.mu.RUnlock()
 }
 
+func normalizeEventBody(eventID string, raw string) map[string]any {
+	var body map[string]any
+	_ = json.Unmarshal([]byte(raw), &body)
+	if body == nil {
+		body = map[string]any{}
+	}
+	if _, ok := body["id"]; !ok {
+		body["id"] = eventID
+	}
+	if kind, _ := body["kind"].(string); kind == "log" {
+		if txt, _ := body["text"].(string); txt != "" {
+			body["kind"] = "MessageEvent"
+			body["llm_message"] = map[string]any{
+				"role":    "assistant",
+				"content": []map[string]string{{"type": "text", "text": txt}},
+			}
+		}
+	}
+	return body
+}
+
 func (s *Server) handleThreadEvents(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
@@ -70,18 +91,17 @@ func (s *Server) handleThreadEvents(w http.ResponseWriter, r *http.Request) {
 	items := make([]map[string]any, 0, len(evs))
 	nextSeq := after
 	for _, ev := range evs {
-		var body map[string]any
-		_ = json.Unmarshal([]byte(ev.BodyJSON), &body)
-		if body == nil {
-			body = map[string]any{"id": ev.EventID}
+		role := ev.Role
+		if role == "worker" {
+			role = ""
 		}
 		items = append(items, map[string]any{
 			"seq":      ev.Seq,
 			"series":   ev.Series,
 			"bead_seq": ev.BeadSeq,
 			"piece_id": ev.PieceID,
-			"role":     ev.Role,
-			"event":    body,
+			"role":     role,
+			"event":    normalizeEventBody(ev.EventID, ev.BodyJSON),
 		})
 		if ev.Seq > nextSeq {
 			nextSeq = ev.Seq
@@ -107,22 +127,24 @@ func (s *Server) handleThreadStream(w http.ResponseWriter, r *http.Request) {
 	defer unsub()
 
 	if th, err := s.store.GetThread(r.Context(), id); err == nil && th != nil {
-		if raw, err := json.Marshal(map[string]any{"type": "thread", "thread": th}); err == nil {
+		if raw, err := json.Marshal(map[string]any{"type": "thread", "thread": s.threadToUI(*th)}); err == nil {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 		}
 	}
 	if evs, err := s.store.ListEventsAfter(r.Context(), id, after); err == nil {
 		for _, ev := range evs {
-			var body map[string]any
-			_ = json.Unmarshal([]byte(ev.BodyJSON), &body)
+			role := ev.Role
+			if role == "worker" {
+				role = ""
+			}
 			frame := map[string]any{
 				"type":     "event",
 				"seq":      ev.Seq,
 				"series":   ev.Series,
 				"bead_seq": ev.BeadSeq,
 				"piece_id": ev.PieceID,
-				"role":     ev.Role,
-				"event":    body,
+				"role":     role,
+				"event":    normalizeEventBody(ev.EventID, ev.BodyJSON),
 			}
 			if raw, err := json.Marshal(frame); err == nil {
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)

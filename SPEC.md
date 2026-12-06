@@ -11,14 +11,19 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 
 - `GET /healthz` — readiness probe verifying SQLite WAL store connectivity.
 - `POST /login` — operator password authentication issuing an `HttpOnly` session cookie.
+- `GET /avatars/{name}` — serve configured agent avatar images.
 - `GET /api/contacts` — list configured agents formatted as Web UI contacts.
-- `GET /api/settings` — read fleet settings (`version`, `agents`, `fleet`, `team`) and team limits.
+- `GET /api/settings` — read fleet settings (`version`, `agents`, `fleet`, `team`), team limits, and `engine_options`.
 - `PUT /api/settings` — optimistic-versioned update of fleet settings (`409` on stale version).
 - `DELETE /api/agents/{id}` — remove an agent entry from fleet settings (`204`).
 - `GET /api/alerts` — list active operator alerts.
 - `POST /api/alerts/dismiss` — dismiss one or all alerts.
 - `GET /api/track-record` — pull-request merge and unchanged-rate metrics.
 - `GET /api/models` — list available models for a configured provider.
+- `GET /api/operator-config` — read operator configuration summary for Settings UI.
+- `GET /api/operator-install` — read host install settings summary for Settings UI.
+- `GET /api/operator-credentials` — read credential configuration status for Settings UI.
+- `GET /api/coordination/beads` — list connected repository bead summaries.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.
 
@@ -32,8 +37,12 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 
 ## Direct Jobs, Teams, Projects, Compute & Maintenance Routes (`vap-f9m4.14`–`.17`)
 
+- `GET /api/contacts/{contact}/threads` — list direct and ticket threads for a contact.
 - `POST /api/contacts/{contact}/threads` — create a direct/goal job thread and enqueue a WorkItem.
+- `GET /api/threads` — list threads optionally filtered by `kind`.
 - `GET /api/threads/{id}` — inspect a direct, ticket, or team thread.
+- `DELETE /api/threads/{id}` — delete a finished thread and its stored events.
+- `POST /api/threads/{id}/stop` — stop a thread and mark it stopped.
 - `POST /api/v1/compute/lease` — select a warm compute-pool host and issue a signed v2 run ticket.
 - `POST /api/threads` — create a multi-agent team job thread and enqueue piece DAG items.
 - `GET /api/standing-teams` — list configured standing teams.

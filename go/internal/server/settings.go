@@ -161,6 +161,10 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 		if modes == nil {
 			modes = []string{}
 		}
+		avatar := a.Avatar
+		if avatar != "" && avatar[0] != '/' {
+			avatar = "/avatars/" + avatar
+		}
 		contacts = append(contacts, Contact{
 			ID:            a.ID,
 			Name:          a.Name,
@@ -168,7 +172,7 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 			Provider:      prov,
 			Modes:         modes,
 			Handle:        a.Handle,
-			Avatar:        a.Avatar,
+			Avatar:        avatar,
 			Engine:        a.Engine.Runtime,
 			EngineModel:   a.Engine.Model,
 			Archived:      a.Archived,
@@ -176,6 +180,33 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, contacts)
+}
+
+func (s *Server) defaultEngineOptions() map[string]any {
+	localModel := s.cfg.ModelID
+	if localModel == "" {
+		localModel = "local-deep"
+	}
+	return map[string]any{
+		"engines": []map[string]string{
+			{"value": "opencode:local", "runtime": "opencode", "provider": "local", "model_field": "model", "label": "OpenCode (local)"},
+			{"value": "claude-code:claude", "runtime": "claude-code", "provider": "claude", "model_field": "model", "label": "Claude Code"},
+			{"value": "opencode:codex", "runtime": "opencode", "provider": "codex", "model_field": "model", "label": "OpenCode (Codex)"},
+			{"value": "antigravity:antigravity", "runtime": "antigravity", "provider": "antigravity", "model_field": "model", "label": "Antigravity"},
+			{"value": "auto:frontier", "runtime": "auto", "provider": "frontier", "model_field": "models", "label": "Auto (frontier)"},
+		},
+		"default_models": map[string]string{
+			"local":       localModel,
+			"claude":      "frontier",
+			"codex":       "frontier",
+			"antigravity": "frontier",
+		},
+		"frontier_providers": []map[string]any{
+			{"id": "claude", "label": "Claude", "builtin": true, "required": false},
+			{"id": "codex", "label": "Codex", "builtin": true, "required": false},
+			{"id": "antigravity", "label": "Antigravity", "builtin": true, "required": false},
+		},
+	}
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +221,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		"limits": map[string]any{
 			"team": map[string]int{"repos": 5, "builders": 8, "max_parallel": 8, "instruction_length": 20000},
 		},
+		"engine_options": s.defaultEngineOptions(),
 	})
 }
 
@@ -263,4 +295,59 @@ func (s *Server) handleTrackRecord(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"models": []any{}, "error": ""})
+}
+
+func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
+	name := filepath.Base(r.PathValue("name"))
+	if name == "" || name == "." || name == ".." || s.cfg.UIDir == "" {
+		http.NotFound(w, r)
+		return
+	}
+	candidates := []string{
+		filepath.Join(filepath.Dir(s.cfg.UIDir), "avatars", name),
+		filepath.Join(s.cfg.UIDir, "avatars", name),
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			http.ServeFile(w, r, p)
+			return
+		}
+	}
+	http.NotFound(w, r)
+}
+
+func (s *Server) handleOperatorConfig(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config": map[string]any{
+			"repos": []string{}, "new_repo_org": "", "public_url": "",
+			"team": map[string]int{}, "mcp_origins": []string{}, "api_clients": []any{},
+			"coordination": map[string]any{"enabled": true, "heartbeat_seconds": 30, "lease_seconds": 120, "principals": []any{}},
+		},
+		"version": "1", "pending_restart": false, "api_clients": []string{},
+		"coordination_enabled": true, "password_configured": false,
+		"team_defaults": map[string]any{},
+	})
+}
+
+func (s *Server) handleOperatorInstall(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"values": map[string]string{
+			"VAPULA_FORGE_URL":      s.cfg.ForgeURL,
+			"VAPULA_MODEL_BASE_URL": s.cfg.ModelBaseURL,
+			"VAPULA_MODEL_ID":       s.cfg.ModelID,
+			"VAPULA_WORKER_IMAGE":   s.cfg.WorkerImage,
+		},
+		"version": "1", "pending_deploy": false, "fields": map[string]string{},
+	})
+}
+
+func (s *Server) handleOperatorCredentials(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"editable": false,
+		"gitea":    map[string]any{"forge": map[string]any{"configured": s.cfg.ForgeTokenFile != "", "version": nil}},
+	})
+}
+
+func (s *Server) handleCoordBeads(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"repositories": []any{}})
 }
