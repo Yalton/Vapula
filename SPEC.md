@@ -1,0 +1,18 @@
+# Vapula Go Core Interface Specification
+
+Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), compatible with `controller/vapula-ui/src/api.ts`.
+
+## Core & Settings Routes (`vap-f9m4.7`)
+
+- `GET /healthz` — readiness probe verifying SQLite WAL store connectivity.
+- `POST /login` — operator password authentication issuing an `HttpOnly` session cookie.
+- `GET /api/contacts` — list configured agents formatted as Web UI contacts.
+- `GET /api/settings` — read fleet settings (`version`, `agents`, `fleet`, `team`) and team limits.
+- `PUT /api/settings` — optimistic-versioned update of fleet settings (`409` on stale version).
+- `DELETE /api/agents/{id}` — remove an agent entry from fleet settings (`204`).
+- `GET /api/alerts` — list active operator alerts.
+- `POST /api/alerts/dismiss` — dismiss one or all alerts.
+- `GET /api/track-record` — pull-request merge and unchanged-rate metrics.
+- `GET /api/models` — list available models for a configured provider.
+- `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
+- `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.
