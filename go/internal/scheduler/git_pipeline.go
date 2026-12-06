@@ -19,15 +19,19 @@ import (
 // GitPipelineExecutor executes a WorkItem end-to-end:
 // clone -> branch -> container harness -> offline verify -> commit/push -> Forge PR.
 type GitPipelineExecutor struct {
-	ForgeURL    string
-	ForgeToken  string
-	WorkerImage string
-	Driver      harnesses.Driver
-	Verifier    verify.Verifier
-	Forge       adapters.Forge
-	Store       *store.Store
-	OnPublish   func(threadID string, payload any)
-	MaxRepairs  int
+	ForgeURL     string
+	ForgeToken   string
+	WorkerImage  string
+	DefaultModel string
+	CoordURL     string
+	BrokerURL    string
+	ResolveAgent func(agentID string) harnesses.AgentEngine
+	Driver       harnesses.Driver
+	Verifier     verify.Verifier
+	Forge        adapters.Forge
+	Store        *store.Store
+	OnPublish    func(threadID string, payload any)
+	MaxRepairs   int
 }
 
 // ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.
@@ -69,7 +73,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "git clone failed: " + out})
 	}
 
-	branch := "vapula/" + item.ExternalID
+	branch := "vapula/" + sanitizeName(item.ExternalID)
 	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
 		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "git checkout failed: " + out})
 	}
@@ -85,18 +89,34 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		maxRepairs = 2
 	}
 
+	eng := harnesses.AgentEngine{AgentID: item.AgentID, Name: item.AgentID, Runtime: "opencode", Provider: "local", Model: g.DefaultModel}
+	if g.ResolveAgent != nil && item.AgentID != "" {
+		if resolved := g.ResolveAgent(item.AgentID); resolved.Runtime != "" || resolved.Provider != "" {
+			eng = resolved
+		}
+	}
+	runtimeName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, g.BrokerURL != "")
+	stopPresence := g.startWorkerPresence(ctx, threadID, eng, runtimeName, provName, modelName, item)
+	defer stopPresence()
+
 	curPrompt := prompt
 	for attempt := 0; attempt <= maxRepairs; attempt++ {
 		g.recordPromptEvent(ctx, threadID, attempt, curPrompt)
 		hRes := g.Driver.Run(ctx, harnesses.RunSpec{
 			WorkerName:   "vapula-worker-" + sanitizeName(item.ExternalID),
-			Runtime:      "opencode",
+			Runtime:      runtimeName,
+			Model:        modelName,
 			Image:        image,
 			WorkspaceDir: repoDir,
 			Prompt:       curPrompt,
-			Env:          map[string]string{"VAPULA_THREAD_ID": threadID},
-			IdleTimeout:  15 * time.Minute,
-			MaxRuntime:   30 * time.Minute,
+			BrokerURL:    g.BrokerURL,
+			Env: map[string]string{
+				"VAPULA_THREAD_ID": threadID,
+				"VAPULA_AGENT_ID":  eng.Name,
+				"VAPULA_COORD_URL": g.CoordURL,
+			},
+			IdleTimeout: 15 * time.Minute,
+			MaxRuntime:  30 * time.Minute,
 		}, func(ev harnesses.Event) {
 			g.recordWorkerEvent(ctx, threadID, attempt, ev)
 		})
@@ -178,6 +198,47 @@ func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, o
 func (g GitPipelineExecutor) updateThread(ctx context.Context, threadID, state, reason string, prNum int, prURL string) {
 	if g.Store != nil && threadID != "" {
 		_ = g.Store.UpdateThreadResult(ctx, threadID, state, reason, prNum, prURL)
+	}
+}
+
+func (g GitPipelineExecutor) startWorkerPresence(ctx context.Context, threadID string, eng harnesses.AgentEngine, runtimeName, provName, modelName string, item *store.WorkItem) func() {
+	if g.Store == nil || threadID == "" {
+		return func() {}
+	}
+	sessID := "worker-" + threadID
+	principal := eng.Name
+	if principal == "" {
+		principal = item.AgentID
+	}
+	if principal == "" {
+		principal = "worker"
+	}
+	upsert := func(status string, ttl time.Duration) {
+		now := time.Now()
+		_ = g.Store.UpsertCoordSession(context.Background(), store.CoordSession{
+			ID: sessID, PrincipalID: principal, InstanceID: sessID, Generation: 1,
+			TokenHash: sessID, Runtime: runtimeName, ModelProvider: provName, ModelID: modelName,
+			Repo: item.Repo, Status: status, BeadID: item.ExternalID,
+			StartedAt: now.Unix(), LastHeartbeatAt: now.Unix(), ExpiresAt: now.Add(ttl).Unix(),
+		})
+	}
+	upsert("working", 2*time.Minute)
+	hbCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-t.C:
+				upsert("working", 2*time.Minute)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		upsert("idle", -1*time.Second)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/projects"
 )
 
@@ -183,4 +184,26 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, ps *proje
 		}
 	}
 	writeError(w, r, http.StatusNotFound, "project not found", "id", nil)
+}
+
+// EnrolledProjectRepos returns active project repos for the direct intake.Watcher loop.
+func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
+	ps := &projectStore{path: filepath.Join(s.cfg.StateDir, "projects.json")}
+	all := ps.load()
+	out := make([]intake.EnrolledRepo, 0, len(all))
+	for _, pr := range all {
+		if pr.State != "active" || pr.Repo == "" {
+			continue
+		}
+		agent := pr.Agent
+		if agent == "" {
+			agent = "local"
+		}
+		out = append(out, intake.EnrolledRepo{
+			Repo:         pr.Repo,
+			Database:     pr.Database,
+			DefaultAgent: agent,
+		})
+	}
+	return out
 }

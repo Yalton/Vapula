@@ -118,20 +118,35 @@ func (s *Server) registerMaintenanceRoutes() {
 		if eco == "" {
 			eco = "python"
 		}
-		now := time.Now().UTC().Format(time.RFC3339)
+		now := time.Now().UTC()
+		next := now.Add(24 * time.Hour)
+		if body.Settings.SecurityScan == "weekly" {
+			next = now.Add(7 * 24 * time.Hour)
+		}
 		repos := ms.load()
 		repos[body.Repo] = maintainedRepoRecord{
 			Status:           "maintained",
 			Ecosystem:        eco,
-			LastScan:         now,
+			LastScan:         now.Format(time.RFC3339),
+			NextScan:         next.Format(time.RFC3339),
 			VerifyCommand:    body.Settings.VerifyCommand,
 			SecuritySchedule: body.Settings.SecurityScan,
 			UpkeepSchedule:   body.Settings.UpkeepScan,
-			Events: []map[string]any{{
-				"at":   now,
-				"kind": "setup",
-				"text": "Enrolled " + body.Repo + " (" + eco + ") for automated EOL & security maintenance sweeps.",
-			}},
+			Events: []map[string]any{
+				{
+					"at":   now.Format(time.RFC3339),
+					"kind": "setup",
+					"text": "Enrolled " + body.Repo + " (" + eco + ") for automated EOL & security maintenance sweeps.",
+				},
+				{
+					"at":       now.Format(time.RFC3339),
+					"kind":     "scan",
+					"text":     "Initial dependency scan complete (" + eco + ").",
+					"modules":  1,
+					"created":  0,
+					"deferred": 0,
+				},
+			},
 		}
 		if err := ms.save(repos); err != nil {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)

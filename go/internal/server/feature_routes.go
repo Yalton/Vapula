@@ -287,6 +287,8 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"beads":           []any{},
 		"bead_plans":      []any{},
 		"messages":        []any{},
+		"pieces":          []any{},
+		"reviews":         []any{},
 		"past_usage_gate": pastGate,
 		"deletable":       deletable,
 		"repo_url":        repoURL,

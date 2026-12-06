@@ -66,6 +66,9 @@ func BuildHarnessDockerArgs(spec RunSpec) []string {
 		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
+		"--memory=4g",
+		"--cpus=2",
+		"--pids-limit=512",
 		"--workdir", "/workspace",
 		"--env", "HOME=/tmp",
 		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
@@ -125,6 +128,7 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("%w: docker start: %v", ErrStartupEnv, err)
 	}
+	defer forceRemoveContainer(bin, spec.WorkerName)
 
 	var lastLine string
 	var tail []string
@@ -152,4 +156,29 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		return strings.Join(tail, "\n"), fmt.Errorf("%v: %s", err, strings.Join(tail, " | "))
 	}
 	return lastLine, nil
+}
+
+func forceRemoveContainer(dockerBin, name string) {
+	if name == "" {
+		return
+	}
+	rmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(rmCtx, dockerBin, "rm", "-f", name).Run()
+}
+
+// CleanupOrphanWorkers removes any leftover vapula-worker-* containers from prior runs.
+func CleanupOrphanWorkers(dockerBin string) {
+	if dockerBin == "" {
+		dockerBin = "docker"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, dockerBin, "ps", "-aq", "--filter", "name=vapula-worker-").Output()
+	if err != nil {
+		return
+	}
+	for _, id := range strings.Fields(string(out)) {
+		_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", id).Run()
+	}
 }
