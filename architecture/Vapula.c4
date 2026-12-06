@@ -43,6 +43,15 @@ model {
       description 'The `vapula` command (job submission, `vapula run` offload) plus beads and fleet helper scripts.'
       technology '8 files, 0 symbols'
     }
+    go_core = component 'Go core packages' {
+      summary 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, …'
+      description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient).'
+      technology '18 files, 8 symbols'
+    }
+    go_cmd = component 'Go binary entrypoints' {
+      description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
+      technology '6 files, 0 symbols'
+    }
     deploy = component 'Deployment and operations' {
       description 'Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts.'
       technology '34 files, 0 symbols'
@@ -67,6 +76,9 @@ model {
   Vapula.fleet -[uses]-> Vapula.controller {
     description 'imports (9)'
   }
+  Vapula.go_cmd -[uses]-> Vapula.go_core {
+    description 'imports (1)'
+  }
   Vapula.ui -[uses]-> Vapula.controller {
     description 'imports (3)'
   }
@@ -77,14 +89,21 @@ model {
 
 views {
   view index {
-    title 'Vapula — L4 Components (1/2)'
+    title 'Vapula — L4 Components (1/3)'
     description 'Controller, Fleet scanner and harnesses, Prompt evals, Web UI, Credential broker and their direct dependencies'
     include Vapula.controller, Vapula.fleet, Vapula.evals, Vapula.ui, Vapula.broker
     autoLayout TopBottom
   }
 
   view slice_2 {
-    title 'Vapula — L4 Components (2/2)'
+    title 'Vapula — L4 Components (2/3)'
+    description 'Go binary entrypoints, Go core packages and their direct dependencies'
+    include Vapula.go_cmd, Vapula.go_core
+    autoLayout TopBottom
+  }
+
+  view slice_3 {
+    title 'Vapula — L4 Components (3/3)'
     description 'Components with no import links to other components'
     include Vapula.catalog, Vapula.cli, Vapula.coordination_bridge, Vapula.deploy, Vapula.opencode_adapter, Vapula.runner
     autoLayout TopBottom

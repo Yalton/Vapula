@@ -19,7 +19,7 @@ TESTS = {
     "controller/tests/test_fleet_server_beads.py": 'ROOT / "adapters/opencode-vapula"',
     "controller/tests/test_both.py": '"adapters/opencode-vapula" and "coordination-bridge"',
 }
-FULL = {"controller": "full", "controller_tests": "", "adapters": "true"}
+FULL = {"controller": "full", "controller_tests": "", "adapters": "true", "go": "true"}
 
 
 class ScopeTests(unittest.TestCase):
@@ -31,7 +31,11 @@ class ScopeTests(unittest.TestCase):
 
     def test_markdown_no_controller_test_reads_needs_no_tests(self):
         self.assertEqual(ci_scope.scope(["GLOSSARY.md", "docs/design.md"], TESTS),
-                         {"controller": "none", "controller_tests": "", "adapters": "false"})
+                         {"controller": "none", "controller_tests": "", "adapters": "false", "go": "false"})
+
+    def test_go_only_change_runs_only_go_tests(self):
+        self.assertEqual(ci_scope.scope(["go/internal/config/config.go", "go/go.mod"], TESTS),
+                         {"controller": "none", "controller_tests": "", "adapters": "false", "go": "true"})
 
     def test_markdown_a_controller_test_reads_runs_everything(self):
         self.assertEqual(ci_scope.scope(["docs/design.md", "docs/runbook.md"], TESTS), FULL)
@@ -39,14 +43,14 @@ class ScopeTests(unittest.TestCase):
     def test_an_adapter_change_runs_its_tests_and_the_controller_modules_that_load_it(self):
         self.assertEqual(ci_scope.scope(["adapters/coordination-bridge/hook.py",
                                          "adapters/coordination-bridge/README.md"], TESTS),
-                         {"controller": "some", "adapters": "true",
+                         {"controller": "some", "adapters": "true", "go": "false",
                           "controller_tests": "tests/test_both.py tests/test_vapula_coordination.py"})
         self.assertEqual(ci_scope.scope(["adapters/opencode-vapula/index.js"], TESTS)["controller_tests"],
                          "tests/test_both.py tests/test_fleet_server_beads.py")
 
     def test_an_adapter_no_controller_test_loads_runs_only_the_adapter_tests(self):
         self.assertEqual(ci_scope.scope(["adapters/new-harness/plugin.py"], TESTS),
-                         {"controller": "none", "controller_tests": "", "adapters": "true"})
+                         {"controller": "none", "controller_tests": "", "adapters": "true", "go": "false"})
 
     def test_one_controller_file_among_adapter_changes_runs_everything(self):
         self.assertEqual(ci_scope.scope(["adapters/opencode-vapula/index.js", "controller/vapula/server.py"],
@@ -109,7 +113,7 @@ class ChangedPathsTests(unittest.TestCase):
                                   capture_output=True, text=True, check=True)
             self.assertIn("controller=full", done.stdout)
             self.assertEqual(output.read().splitlines(),
-                             ["controller=full", "controller_tests=", "adapters=true"])
+                             ["controller=full", "controller_tests=", "adapters=true", "go=true"])
 
 
 if __name__ == "__main__":

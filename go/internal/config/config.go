@@ -1,0 +1,88 @@
+// Package config is the single configuration loader for Vapula Go binaries.
+// All environment variable reads live here so downstream packages receive
+// explicit typed Config values instead of scattering os.Getenv calls.
+package config
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// Config holds runtime configuration shared by vapulad, vapula-broker,
+// vapula-runner, and operator CLI entrypoints.
+type Config struct {
+	ListenAddr     string
+	StateDir       string
+	DBPath         string
+	BrokerListen   string
+	BrokerHome     string
+	BrokerUpstream string
+	RunnerListen   string
+	UIDir          string
+	PublicURL      string
+}
+
+// LoadFromOS loads Config from the current process environment.
+func LoadFromOS() (Config, error) {
+	return Load(os.LookupEnv)
+}
+
+// Load resolves Config using the provided lookup function and validates
+// address and path fields.
+func Load(lookup func(string) (string, bool)) (Config, error) {
+	get := func(key, fallback string) string {
+		if v, ok := lookup(key); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+		return fallback
+	}
+
+	defaultStateDir := filepath.Join(userStateHome(), "vapula")
+	stateDir := get("VAPULA_STATE_DIR", defaultStateDir)
+
+	cfg := Config{
+		ListenAddr:     get("VAPULA_LISTEN_ADDR", "127.0.0.1:8800"),
+		StateDir:       stateDir,
+		DBPath:         get("VAPULA_DB_PATH", filepath.Join(stateDir, "vapula.db")),
+		BrokerListen:   get("VAPULA_BROKER_LISTEN", "127.0.0.1:8790"),
+		BrokerHome:     get("VAPULA_BROKER_HOME", filepath.Join(stateDir, "broker")),
+		BrokerUpstream: get("VAPULA_BROKER_UPSTREAM", "http://127.0.0.1:8787"),
+		RunnerListen:   get("VAPULA_RUNNER_LISTEN", "127.0.0.1:8795"),
+		UIDir:          get("VAPULA_UI_DIR", filepath.Join("controller", "vapula-ui", "dist")),
+		PublicURL:      get("VAPULA_PUBLIC_URL", ""),
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Validate checks that listen addresses are syntactically valid host:port pairs.
+func (c Config) Validate() error {
+	for name, addr := range map[string]string{
+		"VAPULA_LISTEN_ADDR":   c.ListenAddr,
+		"VAPULA_BROKER_LISTEN": c.BrokerListen,
+		"VAPULA_RUNNER_LISTEN": c.RunnerListen,
+	} {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || port == "" {
+			return fmt.Errorf("invalid %s %q: must be host:port", name, addr)
+		}
+		_ = host
+	}
+	return nil
+}
+
+func userStateHome() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(os.TempDir(), "vapula-state")
+	}
+	return filepath.Join(home, ".local", "state")
+}

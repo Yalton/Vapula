@@ -113,6 +113,19 @@ jobs:
         timeout-minutes: 5
         run: node --test
 
+  go-unit:
+    runs-on: ${{ vars.VAPULA_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Run Go unit tests
+        working-directory: go
+        run: go test -race -v ./...
+
   clean-install:
     # Installs Vapula on a throwaway Debian 12 host in Docker, as
     # controller/README.md describes, and runs one direct job through it
