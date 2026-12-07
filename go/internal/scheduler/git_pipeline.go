@@ -421,6 +421,9 @@ func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 	} else {
 		title = t
 		prompt = t + "\n\n" + desc
+		if strings.Contains(prompt, ".arch/registry.yaml") && !strings.Contains(strings.ToLower(prompt), "write a test") {
+			prompt += "\n\nNote: If your changes only touch .arch/registry.yaml, ARCHITECTURE.md, or architecture/*.c4, verify with `arc render && arc validate && arc gate` and finish immediately — do not run pip install or full pytest suites."
+		}
 	}
 	if title == "" {
 		title = "Vapula automated update"
