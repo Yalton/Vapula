@@ -81,7 +81,12 @@ func BuildHarnessDockerArgs(spec RunSpec) []string {
 	}
 	if spec.Runtime == "opencode" || spec.Runtime == "" {
 		// Pass OPENCODE_CONFIG_CONTENT via process env (-e without =value) so secrets never appear in argv.
-		args = append(args, "-e", "OPENCODE_CONFIG_CONTENT")
+		args = append(args,
+			"-e", "OPENCODE_CONFIG_CONTENT",
+			"--env", "OPENCODE_DISABLE_PROJECT_CONFIG=1",
+			"--env", "OPENCODE_DISABLE_DEFAULT_PLUGINS=1",
+			"--env", "OPENCODE_DISABLE_AUTOUPDATE=1",
+		)
 	}
 	for k, v := range spec.Env {
 		if k != "" && !strings.Contains(k, "=") {
