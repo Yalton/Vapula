@@ -31,6 +31,16 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 
 - `GET /api/coordination/agents` — list live connected agent sessions.
 - `POST /api/coordination/sessions` — register or heartbeat a connected agent session.
+- `POST /api/v1/coordination/sessions` — register a coordination-bridge desk session using a principal token.
+- `POST /api/v1/coordination/sessions/{id}/heartbeat` — renew a coordination-bridge desk session lease.
+- `DELETE /api/v1/coordination/sessions/{id}` — disconnect a coordination-bridge desk session.
+- `GET /api/v1/coordination/agents` — list active sessions for coordination-bridge mail MCP clients.
+- `POST /api/v1/coordination/messages` — send inter-agent mail from a coordination-bridge session.
+- `GET /api/v1/coordination/inbox` — fetch unread inter-agent mail for a coordination-bridge session.
+- `POST /api/v1/coordination/messages/{id}/ack` — acknowledge an inter-agent mail message.
+- `POST /api/v1/coordination/approvals` — create an owner approval batch from a coordination-bridge session.
+- `GET /api/v1/coordination/approvals` — poll owner approval answers for a coordination-bridge session.
+- `POST /api/v1/coordination/approvals/items/{id}/acted` — mark an answered approval item as acted on.
 - `GET /api/inbox` — list threads waiting on owner and open/answered approval batches.
 - `POST /api/approvals/items/{id}/answer` — record an owner answer or dismissal on an approval item.
 - `POST /mcp` — JSON-RPC 2.0 MCP endpoint (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`).
