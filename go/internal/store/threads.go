@@ -164,6 +164,16 @@ func (s *Store) DeleteThread(ctx context.Context, id string) error {
 	return err
 }
 
+// ReconcileInterruptedThreads resets any threads left in 'running' state after a process restart.
+func (s *Store) ReconcileInterruptedThreads(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE vap_threads
+		SET state = 'queued', updated_at = ?
+		WHERE state = 'running'
+	`, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
 // AddEvent appends an event idempotently by (thread_id, event_id) and returns its seq.
 func (s *Store) AddEvent(ctx context.Context, ev ThreadEvent) (int64, error) {
 	if ev.CreatedAt == "" {

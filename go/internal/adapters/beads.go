@@ -133,6 +133,9 @@ func (c CLIBeadsClient) ListAll(ctx context.Context, database string) ([]SourceB
 
 func (c CLIBeadsClient) Claim(ctx context.Context, database, beadID, assignee string) error {
 	_, err := c.run(ctx, database, "update", beadID, "--if-assignee=", "--status", "in_progress", "--assignee", assignee)
+	if err != nil && assignee != "" && strings.Contains(err.Error(), fmt.Sprintf("held by %q", assignee)) {
+		return nil
+	}
 	return err
 }
 
