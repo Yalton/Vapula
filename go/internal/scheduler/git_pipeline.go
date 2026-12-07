@@ -47,6 +47,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	}
 
 	prompt, title, threadID := parseItemPrompt(item)
+	threadID = g.ensureBeadThread(ctx, item, title, prompt, threadID)
 	g.updateThread(ctx, threadID, "running", "", 0, "")
 
 	wsRoot, err := os.MkdirTemp("", "vapula-ws-"+item.ExternalID+"-")
@@ -361,6 +362,23 @@ func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID str
 	if g.OnPublish != nil && seq > 0 {
 		g.OnPublish(threadID, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": payload})
 	}
+}
+
+func (g GitPipelineExecutor) ensureBeadThread(ctx context.Context, item *store.WorkItem, title, prompt, threadID string) string {
+	if threadID != "" || item.SourceKind != "bead" || g.Store == nil {
+		return threadID
+	}
+	threadID = "bead-" + sanitizeName(item.ExternalID)
+	_ = g.Store.CreateThread(ctx, store.Thread{
+		ID:          threadID,
+		Kind:        "ticket",
+		Contact:     item.AgentID,
+		Repo:        item.Repo,
+		Title:       item.ExternalID + ": " + title,
+		Instruction: prompt,
+		State:       "running",
+	})
+	return threadID
 }
 
 func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {

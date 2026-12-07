@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -241,11 +242,13 @@ func (s *Server) updateProject(w http.ResponseWriter, r *http.Request, ps *proje
 	writeError(w, r, http.StatusNotFound, "project not found", "id", nil)
 }
 
-// EnrolledProjectRepos returns active project repos for the direct intake.Watcher loop.
+// EnrolledProjectRepos returns active project repos plus auto-discovered Forgejo
+// beads workspaces (MarkedOnly=true) for the direct intake.Watcher loop.
 func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 	ps := &projectStore{path: filepath.Join(s.cfg.StateDir, "projects.json")}
 	all := ps.load()
-	out := make([]intake.EnrolledRepo, 0, len(all))
+	seen := make(map[string]bool, len(all))
+	out := make([]intake.EnrolledRepo, 0, len(all)+16)
 	for _, pr := range all {
 		if pr.State != "active" || pr.Repo == "" {
 			continue
@@ -254,11 +257,102 @@ func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 		if agent == "" {
 			agent = "local"
 		}
+		seen[strings.ToLower(pr.Repo)] = true
 		out = append(out, intake.EnrolledRepo{
 			Repo:         pr.Repo,
 			Database:     pr.Database,
 			DefaultAgent: agent,
 		})
 	}
+	for _, disc := range discoverBeadsRepos(s.cfg.ForgeURL, s.forgeToken) {
+		if seen[strings.ToLower(disc.Repo)] {
+			continue
+		}
+		seen[strings.ToLower(disc.Repo)] = true
+		out = append(out, disc)
+	}
 	return out
+}
+
+func discoverBeadsRepos(forgeURL, forgeToken string) []intake.EnrolledRepo {
+	if forgeURL == "" || forgeToken == "" {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Join(home, "agent-fleet", "beads"))
+	if err != nil {
+		return nil
+	}
+	byNorm := make(map[string]string)
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "server-") {
+			continue
+		}
+		dir := filepath.Join(home, "agent-fleet", "beads", e.Name())
+		if st, err := os.Stat(filepath.Join(dir, ".beads")); err != nil || !st.IsDir() {
+			continue
+		}
+		key := normRepoKey(strings.TrimPrefix(e.Name(), "server-"))
+		byNorm[key] = dir
+	}
+	if len(byNorm) == 0 {
+		return nil
+	}
+	if vapDir, ok := byNorm["vap"]; ok {
+		byNorm["vapula"] = vapDir
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	var out []intake.EnrolledRepo
+	for page := 1; page <= 4; page++ {
+		u := fmt.Sprintf("%s/api/v1/repos/search?limit=50&page=%d", strings.TrimRight(forgeURL, "/"), page)
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil {
+			break
+		}
+		req.Header.Set("Authorization", "token "+forgeToken)
+		resp, err := client.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			break
+		}
+		var payload struct {
+			Data []struct {
+				FullName string `json:"full_name"`
+				Name     string `json:"name"`
+				Archived bool   `json:"archived"`
+			} `json:"data"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&payload)
+		resp.Body.Close()
+		if err != nil || len(payload.Data) == 0 {
+			break
+		}
+		for _, r := range payload.Data {
+			if r.Archived || strings.HasPrefix(strings.ToLower(r.FullName), "archive/") {
+				continue
+			}
+			if dir, ok := byNorm[normRepoKey(r.Name)]; ok {
+				out = append(out, intake.EnrolledRepo{
+					Repo:       r.FullName,
+					Database:   dir,
+					MarkedOnly: true,
+				})
+			}
+		}
+		if len(payload.Data) < 50 {
+			break
+		}
+	}
+	return out
+}
+
+func normRepoKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.ReplaceAll(s, "-", "_")
+	return s
 }

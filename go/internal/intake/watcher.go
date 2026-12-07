@@ -79,7 +79,7 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 			continue
 		}
 		for _, b := range beads {
-			if hasLabel(b.Labels, "fleet:held") || hasLabel(b.Labels, "human") {
+			if hasLabel(b.Labels, "fleet:held") || hasLabel(b.Labels, "human") || hasLabel(b.Labels, "fleet:failed") || hasLabel(b.Labels, "needs-owner") {
 				continue
 			}
 			agent := agentFromLabels(b.Labels, er.DefaultAgent)
@@ -128,6 +128,11 @@ func agentFromLabels(labels []string, fallback string) string {
 	for _, l := range labels {
 		if after, ok := strings.CutPrefix(l, "agent:"); ok && after != "" {
 			return after
+		}
+	}
+	for _, l := range labels {
+		if strings.EqualFold(strings.TrimSpace(l), "tier:local") {
+			return "local"
 		}
 	}
 	return fallback

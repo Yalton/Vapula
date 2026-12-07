@@ -1,10 +1,13 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -41,6 +44,15 @@ func (c CLIBeadsClient) bin() string {
 	if c.Bin != "" {
 		return c.Bin
 	}
+	if p, err := exec.LookPath("bd"); err == nil && p != "" {
+		return p
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		cand := filepath.Join(home, ".local", "bin", "bd")
+		if _, err := os.Stat(cand); err == nil {
+			return cand
+		}
+	}
 	return "bd"
 }
 
@@ -51,25 +63,41 @@ func (c CLIBeadsClient) timeout() time.Duration {
 	return 15 * time.Second
 }
 
-func (c CLIBeadsClient) run(ctx context.Context, args ...string) ([]byte, error) {
+func (c CLIBeadsClient) run(ctx context.Context, database string, args ...string) ([]byte, error) {
 	rctx, cancel := context.WithTimeout(ctx, c.timeout())
 	defer cancel()
-	cmd := exec.CommandContext(rctx, c.bin(), args...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	dir := ""
+	if database != "" {
+		if st, err := os.Stat(database); err == nil && st.IsDir() {
+			dir = database
+		} else {
+			args = append(args, "--db", database)
+		}
 	}
-	return out, nil
+	cmd := exec.CommandContext(rctx, c.bin(), args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		return nil, fmt.Errorf("bd %s: %w: %s", strings.Join(args, " "), err, detail)
+	}
+	return stdout.Bytes(), nil
 }
 
 func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]SourceBead, error) {
-	args := []string{"ready", "--json"}
-	if database != "" {
-		args = append(args, "--db", database)
-	}
-	out, err := c.run(ctx, args...)
+	out, err := c.run(ctx, database, "ready", "--json")
 	if err != nil {
 		return nil, err
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, nil
 	}
 	var beads []SourceBead
 	if err := json.Unmarshal(out, &beads); err != nil {
@@ -79,37 +107,21 @@ func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]Sourc
 }
 
 func (c CLIBeadsClient) Claim(ctx context.Context, database, beadID, assignee string) error {
-	args := []string{"update", beadID, "--if-assignee=", "--status", "in_progress", "--assignee", assignee}
-	if database != "" {
-		args = append(args, "--db", database)
-	}
-	_, err := c.run(ctx, args...)
+	_, err := c.run(ctx, database, "update", beadID, "--if-assignee=", "--status", "in_progress", "--assignee", assignee)
 	return err
 }
 
 func (c CLIBeadsClient) Release(ctx context.Context, database, beadID string) error {
-	args := []string{"update", beadID, "--force", "--status", "open", "--assignee", ""}
-	if database != "" {
-		args = append(args, "--db", database)
-	}
-	_, err := c.run(ctx, args...)
+	_, err := c.run(ctx, database, "update", beadID, "--force", "--status", "open", "--assignee", "")
 	return err
 }
 
 func (c CLIBeadsClient) Close(ctx context.Context, database, beadID, reason string) error {
-	args := []string{"close", beadID, "--reason", reason}
-	if database != "" {
-		args = append(args, "--db", database)
-	}
-	_, err := c.run(ctx, args...)
+	_, err := c.run(ctx, database, "close", beadID, "--reason", reason)
 	return err
 }
 
 func (c CLIBeadsClient) ReclaimExpired(ctx context.Context, database string, olderThan time.Duration) error {
-	args := []string{"reclaim", "--older-than", olderThan.String()}
-	if database != "" {
-		args = append(args, "--db", database)
-	}
-	_, err := c.run(ctx, args...)
+	_, err := c.run(ctx, database, "reclaim", "--older-than", olderThan.String())
 	return err
 }
