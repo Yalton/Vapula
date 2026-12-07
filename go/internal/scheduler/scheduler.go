@@ -28,16 +28,19 @@ type ExecutionOutcome struct {
 	PRURL       string
 }
 
+const DefaultMaxLaunchFailures = 3
+
 // Scheduler dispatches queued WorkItems asynchronously under unified per-agent
 // slot limits and per-file resource locks without ever blocking on verification.
 type Scheduler struct {
-	OwnerID    string
-	Store      *store.Store
-	Beads      adapters.BeadsSource
-	Executor   WorkExecutor
-	AgentSlots map[string]int
-	LeaseTTL   time.Duration
-	Now        func() time.Time
+	OwnerID           string
+	Store             *store.Store
+	Beads             adapters.BeadsSource
+	Executor          WorkExecutor
+	AgentSlots        map[string]int
+	LeaseTTL          time.Duration
+	MaxLaunchFailures int
+	Now               func() time.Time
 
 	wg sync.WaitGroup
 }
@@ -113,6 +116,21 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 
 	outcome := s.Executor.ExecuteWorkItem(ctx, item)
 	hbCancel()
+
+	maxLaunch := s.MaxLaunchFailures
+	if maxLaunch <= 0 {
+		maxLaunch = DefaultMaxLaunchFailures
+	}
+	isLaunchFailure := outcome.ErrorKind == string(harnesses.OutcomeStartupEnvError) || outcome.Phase == "launch_failed"
+	if isLaunchFailure && item.Attempts >= maxLaunch {
+		outcome.FinalState = store.WorkStateNeedsOwner
+		outcome.Phase = "launch_failed_exhausted"
+		if outcome.ErrorDetail == "" {
+			outcome.ErrorDetail = fmt.Sprintf("worker launch failed %d consecutive times", item.Attempts)
+		} else {
+			outcome.ErrorDetail = fmt.Sprintf("launch failed after %d attempts: %s", item.Attempts, outcome.ErrorDetail)
+		}
+	}
 
 	if item.SourceKind == "bead" && s.Beads != nil {
 		db := extractDatabase(item.PayloadJSON)
