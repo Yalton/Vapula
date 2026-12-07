@@ -177,6 +177,9 @@ ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
     CARGO_HOME=/workspace/.fleet-cache/cargo \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
+# Ensure host UID 1000 has a valid /etc/passwd entry pointing to /tmp so
+# Node.js os.userInfo() (used by likec4 and other CLIs) succeeds under --user 1000:1000.
+RUN id -u 1000 >/dev/null 2>&1 || useradd -u 1000 -d /tmp -M -s /bin/bash runner
 USER worker
 WORKDIR /workspace
 CMD ["bash"]
