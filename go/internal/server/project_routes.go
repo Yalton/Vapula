@@ -297,7 +297,7 @@ func discoverBeadsRepos(forgeURL, forgeToken string) []intake.EnrolledRepo {
 	}
 	client := &http.Client{Timeout: 8 * time.Second}
 	var out []intake.EnrolledRepo
-	for page := 1; page <= 4; page++ {
+	for page := 1; page <= 20; page++ {
 		u := fmt.Sprintf("%s/api/v1/repos/search?limit=50&page=%d", strings.TrimRight(forgeURL, "/"), page)
 		req, err := http.NewRequest(http.MethodGet, u, nil)
 		if err != nil {
