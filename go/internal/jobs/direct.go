@@ -59,8 +59,8 @@ func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruct
 	return th, nil
 }
 
-// SubmitTeam creates a team job thread (kind="team") and enqueues its lead WorkItem.
-func (d DirectService) SubmitTeam(ctx context.Context, repo, instruction, standingTeamID string) (store.Thread, error) {
+// CreateTeamThread creates a team job thread (kind="team") without enqueueing a lead item.
+func (d DirectService) CreateTeamThread(ctx context.Context, repo, instruction, standingTeamID string) (store.Thread, error) {
 	if repo == "" || instruction == "" {
 		return store.Thread{}, errors.New("repo and instruction are required")
 	}
@@ -78,12 +78,21 @@ func (d DirectService) SubmitTeam(ctx context.Context, repo, instruction, standi
 	if err := d.Store.CreateThread(ctx, th); err != nil {
 		return store.Thread{}, err
 	}
-	payload, _ := json.Marshal(map[string]any{"thread_id": id, "instruction": instruction})
+	return th, nil
+}
+
+// SubmitTeam creates a team job thread (kind="team") and enqueues its lead WorkItem.
+func (d DirectService) SubmitTeam(ctx context.Context, repo, instruction, standingTeamID string) (store.Thread, error) {
+	th, err := d.CreateTeamThread(ctx, repo, instruction, standingTeamID)
+	if err != nil {
+		return store.Thread{}, err
+	}
+	payload, _ := json.Marshal(map[string]any{"thread_id": th.ID, "instruction": instruction})
 	if err := d.Store.EnqueueWorkItem(ctx, store.WorkItem{
-		ID:          "team:" + id,
+		ID:          "team:" + th.ID,
 		SourceKind:  "team",
 		Repo:        repo,
-		ExternalID:  id,
+		ExternalID:  th.ID,
 		AgentID:     "local",
 		Priority:    1,
 		PayloadJSON: string(payload),

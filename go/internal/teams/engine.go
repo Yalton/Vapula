@@ -16,7 +16,9 @@ type PieceSpec struct {
 	Repo        string   `json:"repo"`
 	Title       string   `json:"title"`
 	Description string   `json:"description"`
+	Instruction string   `json:"instruction"`
 	Builder     string   `json:"builder"`
+	Agent       string   `json:"agent"`
 	DependsOn   []string `json:"depends_on"`
 }
 
@@ -42,13 +44,20 @@ func (e Engine) EnqueuePieces(ctx context.Context, threadID string, pieces []Pie
 		for _, d := range p.DependsOn {
 			deps = append(deps, fmt.Sprintf("team:%s:%s", threadID, d))
 		}
+		desc := p.Description
+		if desc == "" {
+			desc = p.Instruction
+		}
 		payload, _ := json.Marshal(map[string]any{
 			"thread_id":   threadID,
 			"piece_id":    p.ID,
 			"title":       p.Title,
-			"description": p.Description,
+			"description": desc,
 		})
 		agent := p.Builder
+		if agent == "" {
+			agent = p.Agent
+		}
 		if agent == "" {
 			agent = "local"
 		}

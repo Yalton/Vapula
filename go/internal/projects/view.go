@@ -68,107 +68,34 @@ type ProjectBead struct {
 	Ticket            any      `json:"ticket"`
 }
 
+type allBeadsLister interface {
+	ListAll(ctx context.Context, database string) ([]adapters.SourceBead, error)
+}
+
 // Service computes live ProjectRepo views directly from BeadsSource without a mirror DB.
 type Service struct {
 	Beads adapters.BeadsSource
 }
 
-// BuildRepoView reads beads directly from database and projects UI epic lanes and cards.
+// BuildRepoView reads beads directly from database and projects UI epic lanes and DAG cards.
 func (s Service) BuildRepoView(ctx context.Context, repo, database string) RepoView {
 	if database == "" {
 		return RepoView{Repo: repo, State: "not-enrolled"}
 	}
 	dbLabel := strings.TrimPrefix(filepath.Base(database), "server-")
-	beads, err := s.Beads.ListReady(ctx, database)
+	var (
+		beads []adapters.SourceBead
+		err   error
+	)
+	if lister, ok := s.Beads.(allBeadsLister); ok {
+		beads, err = lister.ListAll(ctx, database)
+	} else {
+		beads, err = s.Beads.ListReady(ctx, database)
+	}
 	if err != nil {
 		return RepoView{Repo: repo, Database: &dbLabel, State: "unavailable"}
 	}
-	byID := make(map[string]adapters.SourceBead, len(beads))
-	for _, b := range beads {
-		byID[b.ID] = b
-	}
-	epicMap := make(map[string]*ProjectEpic)
-	agentSet := make(map[string]bool)
-	outBeads := make([]ProjectBead, 0, len(beads))
-	for _, b := range beads {
-		epicID := b.Parent
-		if epicID == "" {
-			if dot := strings.LastIndex(b.ID, "."); dot > 0 {
-				epicID = b.ID[:dot]
-			} else {
-				epicID = b.ID
-			}
-		}
-		state := beadUIState(b)
-		agent := beadAgent(b.Labels)
-		if agent != nil {
-			agentSet[*agent] = true
-		}
-		labels := b.Labels
-		if labels == nil {
-			labels = []string{}
-		}
-		var parentPtr *string
-		if b.Parent != "" {
-			p := b.Parent
-			parentPtr = &p
-		} else if epicID != b.ID {
-			p := epicID
-			parentPtr = &p
-		}
-		var assigneePtr *string
-		if b.Assignee != "" {
-			a := b.Assignee
-			assigneePtr = &a
-		}
-		issueType := "task"
-		if epicID == b.ID {
-			issueType = "epic"
-		}
-		outBeads = append(outBeads, ProjectBead{
-			ID: b.ID, Title: b.Title, Status: b.Status, IssueType: issueType,
-			Priority: b.Priority, Assignee: assigneePtr, Labels: labels,
-			Parent: parentPtr, Epic: epicID, DependsOn: []string{},
-			Agent: agent, State: state,
-		})
-		ep, ok := epicMap[epicID]
-		if !ok {
-			title := epicID
-			prio := b.Priority
-			if src, exists := byID[epicID]; exists && src.Title != "" {
-				title = src.Title
-				prio = src.Priority
-			}
-			ep = &ProjectEpic{
-				ID: epicID, Title: title, Priority: &prio, Agent: agent,
-				State: "queued", Agents: []string{},
-				Counts: map[string]int{"total": 0, "done": 0, "in_progress": 0, "needs_owner": 0},
-			}
-			epicMap[epicID] = ep
-		}
-		if epicID != b.ID || len(beads) == 1 {
-			ep.Counts["total"]++
-			if state == "in-progress" {
-				ep.Counts["in_progress"]++
-				ep.State = "running"
-			} else if state == "done" {
-				ep.Counts["done"]++
-			}
-		}
-	}
-	epics := make([]ProjectEpic, 0, len(epicMap))
-	for _, ep := range epicMap {
-		if ep.Counts["total"] == 0 {
-			ep.Counts["total"] = 1
-		}
-		epics = append(epics, *ep)
-	}
-	sort.Slice(epics, func(i, j int) bool { return epics[i].ID < epics[j].ID })
-	agents := make([]string, 0, len(agentSet))
-	for a := range agentSet {
-		agents = append(agents, a)
-	}
-	sort.Strings(agents)
+	epics, outBeads, agents := buildGraphModel(beads)
 	runState := "empty"
 	if len(outBeads) > 0 {
 		runState = "queued"
@@ -189,6 +116,139 @@ func (s Service) BuildRepoView(ctx context.Context, repo, database string) RepoV
 			Totals:        map[string]int{"open": len(outBeads), "closed": 0, "deferred": 0},
 			Complete:      len(outBeads) == 0,
 		},
+	}
+}
+
+func buildGraphModel(beads []adapters.SourceBead) ([]ProjectEpic, []ProjectBead, []string) {
+	byID := make(map[string]adapters.SourceBead, len(beads))
+	hasChildren := make(map[string]bool)
+	for _, b := range beads {
+		byID[b.ID] = b
+		if p := resolveParent(b); p != "" {
+			hasChildren[p] = true
+		}
+	}
+	epicMap := make(map[string]*ProjectEpic)
+	agentSet := make(map[string]bool)
+	outBeads := make([]ProjectBead, 0, len(beads))
+
+	for _, b := range beads {
+		isEpic := strings.EqualFold(b.IssueType, "epic") || hasChildren[b.ID]
+		parentID := resolveParent(b)
+		if isEpic && parentID == "" {
+			ensureEpic(epicMap, b.ID, b.Title, b.Priority, beadAgent(b.Labels))
+			continue
+		}
+		epicID := parentID
+		if epicID == "" {
+			epicID = "standalone"
+		}
+		epTitle := epicID
+		epPrio := b.Priority
+		if epicID == "standalone" {
+			epTitle = "Standalone beads"
+			epPrio = 2
+		} else if src, ok := byID[epicID]; ok && src.Title != "" {
+			epTitle = src.Title
+			epPrio = src.Priority
+		}
+		agent := beadAgent(b.Labels)
+		if agent != nil {
+			agentSet[*agent] = true
+		}
+		ep := ensureEpic(epicMap, epicID, epTitle, epPrio, agent)
+		state := beadUIState(b)
+		ep.Counts["total"]++
+		if state == "in-progress" {
+			ep.Counts["in_progress"]++
+			ep.State = "running"
+		} else if state == "done" {
+			ep.Counts["done"]++
+		} else if state == "needs-owner" {
+			ep.Counts["needs_owner"]++
+		}
+		outBeads = append(outBeads, toProjectBead(b, epicID, parentID, agent, state))
+	}
+
+	epics := make([]ProjectEpic, 0, len(epicMap))
+	for _, ep := range epicMap {
+		epics = append(epics, *ep)
+	}
+	sort.Slice(epics, func(i, j int) bool {
+		if epics[i].ID == "standalone" {
+			return false
+		}
+		if epics[j].ID == "standalone" {
+			return true
+		}
+		return epics[i].ID < epics[j].ID
+	})
+	agents := make([]string, 0, len(agentSet))
+	for a := range agentSet {
+		agents = append(agents, a)
+	}
+	sort.Strings(agents)
+	return epics, outBeads, agents
+}
+
+func resolveParent(b adapters.SourceBead) string {
+	if b.Parent != "" {
+		return b.Parent
+	}
+	for _, d := range b.Dependencies {
+		if d.Type == "parent-child" && d.DependsOnID != "" {
+			return d.DependsOnID
+		}
+	}
+	if dot := strings.LastIndex(b.ID, "."); dot > 0 {
+		return b.ID[:dot]
+	}
+	return ""
+}
+
+func ensureEpic(m map[string]*ProjectEpic, id, title string, prio int, agent *string) *ProjectEpic {
+	if ep, ok := m[id]; ok {
+		return ep
+	}
+	p := prio
+	ep := &ProjectEpic{
+		ID: id, Title: title, Priority: &p, Agent: agent,
+		State: "queued", Agents: []string{},
+		Counts: map[string]int{"total": 0, "done": 0, "in_progress": 0, "needs_owner": 0},
+	}
+	m[id] = ep
+	return ep
+}
+
+func toProjectBead(b adapters.SourceBead, epicID, parentID string, agent *string, state string) ProjectBead {
+	labels := b.Labels
+	if labels == nil {
+		labels = []string{}
+	}
+	deps := make([]string, 0)
+	for _, d := range b.Dependencies {
+		if d.Type == "blocks" && d.DependsOnID != "" && d.DependsOnID != epicID {
+			deps = append(deps, d.DependsOnID)
+		}
+	}
+	var parentPtr, assigneePtr *string
+	if parentID != "" {
+		p := parentID
+		parentPtr = &p
+	}
+	if b.Assignee != "" {
+		a := b.Assignee
+		assigneePtr = &a
+	}
+	issueType := b.IssueType
+	if issueType == "" {
+		issueType = "task"
+	}
+	return ProjectBead{
+		ID: b.ID, Title: b.Title, Status: b.Status, IssueType: issueType,
+		Priority: b.Priority, Assignee: assigneePtr, Labels: labels,
+		Parent: parentPtr, Epic: epicID, DependsOn: deps,
+		Agent: agent, State: state,
 	}
 }
 
