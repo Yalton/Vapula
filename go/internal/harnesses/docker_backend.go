@@ -178,8 +178,19 @@ func parseStreamJSONLine(line string, seq *int) []Event {
 		return []Event{{ID: fmt.Sprintf("log-%d", *seq), Kind: "log", Text: line, Timestamp: now}}
 	}
 	var msg struct {
-		Type    string `json:"type"`
-		Result  string `json:"result"`
+		Type       string `json:"type"`
+		Event      string `json:"event"`
+		Result     string `json:"result"`
+		StepUpdate *struct {
+			StepIndex int    `json:"step_index"`
+			State     string `json:"state"`
+			StepType  string `json:"step_type"`
+			ToolName  string `json:"tool_name"`
+			ToolInfo  *struct {
+				Name       string          `json:"name"`
+				Parameters json.RawMessage `json:"parameters"`
+			} `json:"tool_info"`
+		} `json:"step_update"`
 		Message struct {
 			Content []struct {
 				Type      string          `json:"type"`
@@ -192,9 +203,42 @@ func parseStreamJSONLine(line string, seq *int) []Event {
 			} `json:"content"`
 		} `json:"message"`
 	}
-	if err := json.Unmarshal([]byte(trimmed), &msg); err != nil || msg.Type == "" {
+	if err := json.Unmarshal([]byte(trimmed), &msg); err != nil || (msg.Type == "" && msg.Event == "") {
 		*seq++
 		return []Event{{ID: fmt.Sprintf("log-%d", *seq), Kind: "log", Text: line, Timestamp: now}}
+	}
+	if msg.Event == "step_update" && msg.StepUpdate != nil {
+		su := msg.StepUpdate
+		if su.StepType == "tool" {
+			*seq++
+			status := "running"
+			if strings.EqualFold(su.State, "DONE") {
+				status = "completed"
+			}
+			tool := su.ToolName
+			var params string
+			if su.ToolInfo != nil {
+				if tool == "" {
+					tool = su.ToolInfo.Name
+				}
+				params = string(su.ToolInfo.Parameters)
+				if len(params) > 300 {
+					params = params[:300] + "…"
+				}
+			}
+			id := fmt.Sprintf("step-%d-%s", su.StepIndex, status)
+			payload, _ := json.Marshal(map[string]any{
+				"id":        id,
+				"type":      "tool_call",
+				"tool":      tool,
+				"title":     tool,
+				"status":    status,
+				"input":     params,
+				"timestamp": now.UTC().UnixMilli(),
+			})
+			return []Event{{ID: id, Kind: "acp_tool_call", Text: string(payload), Timestamp: now}}
+		}
+		return []Event{{ID: "", Kind: "acp_thought", Timestamp: now}}
 	}
 	var out []Event
 	switch msg.Type {
