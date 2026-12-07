@@ -74,6 +74,11 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 
 - Repositories may declare `[[fixtures]]` in `.vapula/run.toml` or `"fixtures": [...]` in `.fleet.json` (`alias`, `image`, `command`, `env`, `mount_workspace`, `ready_command`).
 - When fixtures are present, `runner.DockerExecutor` creates a private per-run `--internal` Docker bridge network (`vapula-net-<run_id>`, zero LAN/internet route), launches each fixture container with `--network-alias <alias>`, runs the candidate verification container on that network, and tears down all fixtures and the network on exit.
+
+## Read-Only Post-PR Smoke Gate (`vap-7izc`)
+
+- Repositories that depend on live homelab hardware or services may declare an optional `smoke_check` block in `.fleet.json` (`url`, `method` restricted to `GET`/`HEAD`, `expect_status`, `expect_body_contains`, `timeout_seconds`).
+- `GitPipelineExecutor` runs the read-only probe on the controller host after opening the PR (never inside the untrusted worker container), records the result as a `smoke_check` event on the thread, and transitions to `needs_owner` (`smoke_failed`) if the probe fails.
 - `POST /api/projects/plan` — start a spec or concept planning project.
 - `POST /api/projects/{id}/release` — release a project from active fleet ownership.
 - `POST /api/projects/{id}/handoff` — hand off a project to another agent.

@@ -173,6 +173,9 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		if err != nil {
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()})
 		}
+		if smokeErr := g.runPostPRSmoke(ctx, repoDir, threadID); smokeErr != "" {
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL})
+		}
 		return g.finish(ctx, item, ExecutionOutcome{
 			FinalState: store.WorkStateDone,
 			Phase:      "pr_opened",
@@ -181,6 +184,32 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		})
 	}
 	return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"})
+}
+
+func (g GitPipelineExecutor) runPostPRSmoke(ctx context.Context, repoDir, threadID string) string {
+	sc, err := verify.LoadSmokeCheck(repoDir)
+	if err != nil {
+		return err.Error()
+	}
+	if sc == nil {
+		return ""
+	}
+	res := verify.RunSmokeCheck(ctx, sc)
+	status := "completed"
+	if !res.Passed {
+		status = "failed"
+	}
+	if g.Store != nil && threadID != "" {
+		raw, _ := json.Marshal(map[string]any{
+			"id": "smoke-check", "type": "tool_call", "tool": "smoke_check",
+			"status": status, "output": res.Detail, "timestamp": time.Now().UTC().UnixMilli(),
+		})
+		_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{ThreadID: threadID, EventID: "smoke-check", BodyJSON: string(raw)})
+	}
+	if !res.Passed {
+		return res.Detail
+	}
+	return ""
 }
 
 func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, out ExecutionOutcome) ExecutionOutcome {
