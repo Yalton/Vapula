@@ -144,4 +144,8 @@ func TestParseStreamJSONLineToolUseAndText(t *testing.T) {
 	if len(plain) != 1 || plain[0].Kind != "log" || plain[0].Text != "plain stderr line" {
 		t.Fatalf("unexpected plain event: %+v", plain)
 	}
+	agyEvs := parseStreamJSONLine(`{"event":"step_update","step_update":{"step_index":20,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"pytest -q"}}}}`, &seq)
+	if len(agyEvs) != 1 || agyEvs[0].Kind != "acp_tool_call" || !strings.Contains(agyEvs[0].Text, `"tool":"run_command"`) || !strings.Contains(agyEvs[0].Text, `"status":"running"`) {
+		t.Fatalf("unexpected agy step_update event: %+v", agyEvs)
+	}
 }
