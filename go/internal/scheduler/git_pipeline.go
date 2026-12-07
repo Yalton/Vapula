@@ -466,14 +466,14 @@ func detectVerifyCommand(repoDir string) ([]string, string) {
 			VerifyCommand string `json:"verify_command"`
 		}
 		if json.Unmarshal(raw, &fj) == nil && strings.TrimSpace(fj.VerifyCommand) != "" {
-			return []string{"sh", "-c", fj.VerifyCommand}, "python"
+			return []string{"sh", "-c", fj.VerifyCommand}, "worker"
 		}
 	}
 	if _, err := os.Stat(filepath.Join(repoDir, "tests")); err == nil {
-		return []string{"python3", "-m", "pytest", "-q"}, "python"
+		return []string{"python3", "-m", "pytest", "-q"}, "worker"
 	}
 	if _, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil {
-		return []string{"go", "test", "./..."}, "go"
+		return []string{"go", "test", "./..."}, "worker"
 	}
 	return nil, ""
 }
