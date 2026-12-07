@@ -118,8 +118,9 @@ func (s *Server) registerComputePoolRoutes() {
 		cp.mu.Lock()
 		h, exists := cp.hosts[rn.Name]
 		if !exists {
-			h = &computeHostState{Name: rn.Name, Enabled: true}
-			cp.hosts[rn.Name] = h
+			cp.mu.Unlock()
+			writeError(w, r, http.StatusConflict, "host not registered", "", nil)
+			return
 		}
 		h.ActiveRuns = body.ActiveRuns
 		h.Load1m = body.Load1m
@@ -128,7 +129,7 @@ func (s *Server) registerComputePoolRoutes() {
 		}
 		h.LastSeenAt = time.Now().Unix()
 		cp.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stop": []string{}})
 	})
 
 	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
