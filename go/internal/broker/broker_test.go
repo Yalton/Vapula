@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -86,6 +87,7 @@ func TestProxyInjectsAuthMetersJSONAndSSEAndEnforcesBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("proxy sse call: %v", err)
 	}
+	_, _ = io.ReadAll(resp2.Body)
 	resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("sse status = %d, want 200", resp2.StatusCode)
