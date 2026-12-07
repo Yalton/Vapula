@@ -10,6 +10,13 @@ import (
 	"strings"
 )
 
+// BindMount describes an additional host-to-container bind mount.
+type BindMount struct {
+	Source   string
+	Target   string
+	ReadOnly bool
+}
+
 // ExecSpec describes one hardened container invocation.
 type ExecSpec struct {
 	RunID        string
@@ -18,6 +25,7 @@ type ExecSpec struct {
 	Config       RunConfig
 	Command      []string
 	ReadOnlyWork bool
+	ExtraMounts  []BindMount
 }
 
 // ExecResult reports the outcome of one container run.
@@ -64,6 +72,16 @@ func BuildDockerArgs(spec ExecSpec) ([]string, error) {
 			return nil, err
 		}
 		args = append(args, "--mount", fmt.Sprintf("type=volume,src=%s,dst=%s", vol, dst))
+	}
+	for _, m := range spec.ExtraMounts {
+		if m.Source == "" || m.Target == "" {
+			continue
+		}
+		opt := fmt.Sprintf("type=bind,src=%s,dst=%s", m.Source, m.Target)
+		if m.ReadOnly {
+			opt += ",readonly"
+		}
+		args = append(args, "--mount", opt)
 	}
 	for k, v := range spec.Config.Env {
 		if strings.Contains(k, "=") || k == "" {

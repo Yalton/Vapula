@@ -34,21 +34,40 @@ type Result struct {
 // Verifier runs offline verification against cached runner environments and
 // learns per-repo timeouts in store without charging infra faults to the model.
 type Verifier struct {
-	Executor runner.Executor
-	Store    *store.Store
+	Executor     runner.Executor
+	Store        *store.Store
+	EnvCacheRoot string
 }
 
 // Verify executes verification asynchronously under ctx with learned per-repo timeouts.
 func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
 	envHash := EnvCacheKey(cand.WorkspaceDir)
 	cmd := cand.VerifyCommand
-	if cand.AllowStaticArcFastPath && IsStaticArcOnlyDiff(cand.ChangedFiles) {
+	staticArc := cand.AllowStaticArcFastPath && IsStaticArcOnlyDiff(cand.ChangedFiles)
+	if staticArc {
 		cmd = []string{"sh", "-c", "arc validate && arc gate"}
 	}
 
 	runCfg, err := runner.LoadRunConfig(cand.WorkspaceDir, cand.Requires)
 	if err != nil {
 		return Result{Outcome: OutcomeEnvError, Detail: err.Error(), EnvHash: envHash}
+	}
+
+	var extraMounts []runner.BindMount
+	if !staticArc && v.EnvCacheRoot != "" {
+		envDir, extraEnv, prepErr := PrepareEnv(ctx, v.Executor, runCfg, v.EnvCacheRoot, cand.Repo, cand.WorkspaceDir, envHash)
+		if prepErr != nil {
+			return Result{Outcome: OutcomeEnvError, Detail: prepErr.Error(), EnvHash: envHash}
+		}
+		if envDir != "" {
+			extraMounts = append(extraMounts, runner.BindMount{Source: envDir, Target: "/verify-env", ReadOnly: true})
+			if runCfg.Env == nil {
+				runCfg.Env = map[string]string{}
+			}
+			for k, val := range extraEnv {
+				runCfg.Env[k] = val
+			}
+		}
 	}
 	runCfg.Network = "none"
 
@@ -70,6 +89,7 @@ func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
 		Config:       runCfg,
 		Command:      cmd,
 		ReadOnlyWork: true,
+		ExtraMounts:  extraMounts,
 	}, &out, &out)
 
 	outcome, detail := ClassifyFailure(execRes.ExitCode, execRes.Outcome, out.String(), false)

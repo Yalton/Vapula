@@ -80,3 +80,70 @@ func TestVerifierLearnsTimeoutAndUsesStaticArcFastPath(t *testing.T) {
 		t.Fatalf("expected offline readonly verify, got %+v", sr.lastSpec)
 	}
 }
+
+type recordingRunner struct {
+	specs   []runner.ExecSpec
+	results []runner.ExecResult
+}
+
+func (r *recordingRunner) Execute(_ context.Context, spec runner.ExecSpec, _, _ io.Writer) runner.ExecResult {
+	idx := len(r.specs)
+	r.specs = append(r.specs, spec)
+	if idx < len(r.results) {
+		return r.results[idx]
+	}
+	return runner.ExecResult{ExitCode: 0, Outcome: "exited"}
+}
+
+func TestVerifierPreparesAndCachesVerifyEnv(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	envRoot := filepath.Join(tmp, "verify-envs")
+	_ = os.MkdirAll(repoDir, 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, "pyproject.toml"), []byte("[project]\nname='demo'\ndependencies=['fastapi']\n"), 0o644)
+
+	rr := &recordingRunner{}
+	v := Verifier{Executor: rr, EnvCacheRoot: envRoot}
+
+	// 1. First verify prepares the cached Python venv (bridge + RW mount), then verifies offline (none + RO mount).
+	res1 := v.Verify(context.Background(), Candidate{
+		RunID: "v-prep-1", Repo: "org/demo", WorkspaceDir: repoDir,
+		VerifyCommand: []string{"pytest", "-q"}, Requires: "python",
+	})
+	if res1.Outcome != OutcomePass {
+		t.Fatalf("first verify outcome = %+v, want pass", res1)
+	}
+	if len(rr.specs) != 2 {
+		t.Fatalf("expected 2 container runs (prepare + verify), got %d", len(rr.specs))
+	}
+	if rr.specs[0].Config.Network != "bridge" || len(rr.specs[0].ExtraMounts) != 1 || rr.specs[0].ExtraMounts[0].ReadOnly {
+		t.Fatalf("prepare spec mismatch: %+v", rr.specs[0])
+	}
+	if rr.specs[1].Config.Network != "none" || len(rr.specs[1].ExtraMounts) != 1 || !rr.specs[1].ExtraMounts[0].ReadOnly {
+		t.Fatalf("verify spec mismatch: %+v", rr.specs[1])
+	}
+	if rr.specs[1].Config.Env["VIRTUAL_ENV"] != "/verify-env/venv" {
+		t.Fatalf("expected VIRTUAL_ENV=/verify-env/venv, got %+v", rr.specs[1].Config.Env)
+	}
+
+	// 2. Second verify with unchanged pyproject.toml hits cache -> only 1 offline container run.
+	res2 := v.Verify(context.Background(), Candidate{
+		RunID: "v-prep-2", Repo: "org/demo", WorkspaceDir: repoDir,
+		VerifyCommand: []string{"pytest", "-q"}, Requires: "python",
+	})
+	if res2.Outcome != OutcomePass || len(rr.specs) != 3 {
+		t.Fatalf("expected cache hit (3 total runs) and pass, got runs=%d res=%+v", len(rr.specs), res2)
+	}
+
+	// 3. Prepare failure cleans up partial env dir and returns OutcomeEnvError.
+	_ = os.WriteFile(filepath.Join(repoDir, "pyproject.toml"), []byte("[project]\nname='broken'\n"), 0o644)
+	failRR := &recordingRunner{results: []runner.ExecResult{{ExitCode: 1, Outcome: "exited", ErrorText: "pip failed"}}}
+	vFail := Verifier{Executor: failRR, EnvCacheRoot: envRoot}
+	res3 := vFail.Verify(context.Background(), Candidate{
+		RunID: "v-prep-3", Repo: "org/demo", WorkspaceDir: repoDir,
+		VerifyCommand: []string{"pytest", "-q"}, Requires: "python",
+	})
+	if res3.Outcome != OutcomeEnvError {
+		t.Fatalf("expected OutcomeEnvError on prepare failure, got %+v", res3)
+	}
+}
