@@ -2,30 +2,10 @@
 // Generated deterministically by 'arc sync'. Manual notes outside these markers are preserved.
 model {
   Vapula = system 'Vapula' {
-    description 'Vapula is a self-hosted system that assigns software work to coding agents and keeps repositories maintained. A Python controller serves a web UI, an HTTP/MCP job API and a multi-agent team orchestrator, and runs a scheduled repository fleet scanner. A credential broker fronts model providers, a compute-pool runner executes heavy builds and tests for `vapula run`, and adapters connect external agent harnesses to Vapula\'s coordination hub.'
-    controller = component 'Controller' {
-      description 'HTTP/SSE/MCP server, direct-task and goal-job engine, multi-agent team orchestrator, SQLite store, coordination hub and compute handoff.'
-      technology '67 files, 381 symbols'
-    }
-    fleet = component 'Fleet scanner and harnesses' {
-      description 'Deterministic repository scanner, Beads queue projection, scheduled maintenance and upkeep, and the disposable worker harnesses (OpenCode, Claude, Antigravity).'
-      technology '73 files, 1094 symbols'
-    }
-    broker = component 'Credential broker' {
-      description 'Service that holds provider credentials and grants, proxies model API calls for workers and meters usage.'
-      technology '8 files, 17 symbols'
-    }
-    catalog = component 'Catalog' {
-      description 'Small service that serves the fleet\'s catalog of repositories and remote MCP endpoints.'
-      technology '3 files, 11 symbols'
-    }
+    description 'Vapula is a self-hosted system that assigns software work to coding agents and keeps repositories maintained. A Go controller (`vapulad`) serves a React web UI, an HTTP/SSE/MCP job API, a multi-agent team orchestrator, and an autonomous repository beads intake and scheduler loop. A credential broker fronts model providers, a compute-pool runner executes heavy builds and tests for `vapula run`, and adapters connect external agent harnesses to Vapula\'s coordination hub.'
     ui = component 'Web UI' {
       description 'React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts.'
       technology '247 files, 748 symbols'
-    }
-    evals = component 'Prompt evals' {
-      description 'Bench that runs the real worker prompt on fixed tasks and scores regressions.'
-      technology '8 files, 28 symbols'
     }
     runner = component 'Compute runner' {
       description 'Daemon on a pool host that runs `vapula run` tickets in hardened containers and speaks the data-port protocol.'
@@ -58,55 +38,52 @@ model {
     }
   }
 
-  Vapula.broker -[uses]-> Vapula.fleet {
-    description 'imports (6)'
-  }
-  Vapula.controller -[uses]-> Vapula.broker {
-    description 'imports (1)'
-  }
-  Vapula.controller -[uses]-> Vapula.fleet {
-    description 'imports (108)'
-  }
-  Vapula.evals -[uses]-> Vapula.controller {
-    description 'imports (1)'
-  }
-  Vapula.evals -[uses]-> Vapula.fleet {
-    description 'imports (9)'
-  }
-  Vapula.fleet -[uses]-> Vapula.controller {
-    description 'imports (9)'
-  }
   Vapula.go_cmd -[uses]-> Vapula.go_core {
     description 'imports (17)'
-  }
-  Vapula.ui -[uses]-> Vapula.controller {
-    description 'imports (3)'
-  }
-  Vapula.ui -[uses]-> Vapula.fleet {
-    description 'imports (5)'
   }
 }
 
 views {
   view index {
-    title 'Vapula — L4 Components (1/3)'
-    description 'Controller, Fleet scanner and harnesses, Prompt evals, Web UI, Credential broker and their direct dependencies'
-    include Vapula.controller, Vapula.fleet, Vapula.evals, Vapula.ui, Vapula.broker
+    title 'Vapula — L4 Components'
+    description 'Auto-generated L4 component dependency map for Vapula'
+    include Vapula.*
     autoLayout TopBottom
   }
 
-  view slice_2 {
-    title 'Vapula — L4 Components (2/3)'
-    description 'Go binary entrypoints, Go core packages and their direct dependencies'
-    include Vapula.go_cmd, Vapula.go_core
-    autoLayout TopBottom
+  view Vapula_ui of Vapula.ui {
+    title 'Web UI — Component Focus'
+    description 'Focused view for ui (247 files, 748 symbols)'
+    include Vapula.ui
+    autoLayout LeftRight
   }
 
-  view slice_3 {
-    title 'Vapula — L4 Components (3/3)'
-    description 'Components with no import links to other components'
-    include Vapula.catalog, Vapula.cli, Vapula.coordination_bridge, Vapula.deploy, Vapula.opencode_adapter, Vapula.runner
-    autoLayout TopBottom
+  view Vapula_runner of Vapula.runner {
+    title 'Compute runner — Component Focus'
+    description 'Focused view for runner (18 files, 89 symbols)'
+    include Vapula.runner
+    autoLayout LeftRight
+  }
+
+  view Vapula_opencode_adapter of Vapula.opencode_adapter {
+    title 'OpenCode adapter — Component Focus'
+    description 'Focused view for opencode-adapter (12 files, 21 symbols)'
+    include Vapula.opencode_adapter
+    autoLayout LeftRight
+  }
+
+  view Vapula_go_core of Vapula.go_core {
+    title 'Go core packages — Component Focus'
+    description 'Focused view for go-core (70 files, 331 symbols)'
+    include Vapula.go_core
+    autoLayout LeftRight
+  }
+
+  view Vapula_deploy of Vapula.deploy {
+    title 'Deployment and operations — Component Focus'
+    description 'Focused view for deploy (36 files, 0 symbols)'
+    include Vapula.deploy
+    autoLayout LeftRight
   }
 }
 // arc:likec4:end

@@ -13,12 +13,8 @@ on:
 
 jobs:
   unit:
-    # The runner label comes from the repository (or organization) variable
-    # VAPULA_CI_RUNNER, and is the standard ubuntu-latest when it is unset, so
-    # a fork's CI starts on any ordinary runner. The upstream repository sets
-    # it to ci-box, its Vapula-only runner, which keeps CI off the controller host. Gitea
-    # evaluates vars in runs-on since 1.22 (go-gitea/gitea#29468).
     runs-on: ${{ vars.VAPULA_CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,27 +61,6 @@ jobs:
         run: |
           git config --global user.name "Vapula CI"
           git config --global user.email "ci@localhost"
-      - name: Run the test suite
-        if: steps.scope.outputs.controller != 'none'
-        # Real-bd and real-dolt tests skip themselves when those tools are absent.
-        working-directory: controller
-        # Real verifier runs need the fleet worker image and a Docker host that
-        # sees the job's /tmp; they run on the controller host. An image name that never
-        # exists makes them skip here.
-        env:
-          FLEET_AGENT_IMAGE: ci-has-no-fleet-worker-image
-          # The vapula-ci runner mounts a 4 GB tmpfs at /tmp in job containers
-          # because ci-box's disk is slow; without TMPDIR, conftest.py would put
-          # the run under disk-backed /var/tmp instead (vap-k4c8). A full -n 8
-          # run peaks near 125 MB, and the container goes with the job.
-          TMPDIR: /tmp
-          TESTS: ${{ steps.scope.outputs.controller == 'some' && steps.scope.outputs.controller_tests || 'tests' }}
-        # loadgroup keeps each module on one worker (module-level setup and
-        # patches stay in one process) except the few conftest.py lets split.
-        # ci-box has 16 cores shared with other runners and runs two Vapula
-        # jobs at once; workers mostly wait on subprocesses, and locally 8
-        # beat 4 even at a load of 45 while 12 gained nothing (vap-p69s).
-        run: python -m pytest $TESTS -n 8 --dist loadgroup -q -p no:cacheprovider --durations=10
       - name: Run the compute runner tests
         if: steps.scope.outputs.controller != 'none'
         # Standard library only. The container tests need a local run image
@@ -125,19 +100,3 @@ jobs:
       - name: Run Go unit tests
         working-directory: go
         run: go test -race -v ./...
-
-  clean-install:
-    # Installs Vapula on a throwaway Debian 12 host in Docker, as
-    # controller/README.md describes, and runs one direct job through it
-    # (controller/tests/smoke/clean_install.sh). Slow, so only after a merge to
-    # master and on a manual run, never on a pull request. On a runner whose
-    # job containers have no usable Docker daemon (ci-box today) the script
-    # prints SKIPPED and the job passes; it needs a Docker socket in the job
-    # container and permission to run privileged containers to do more.
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ vars.VAPULA_CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install on a clean host and run one job
-        run: bash controller/tests/smoke/clean_install.sh
