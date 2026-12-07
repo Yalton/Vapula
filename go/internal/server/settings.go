@@ -168,6 +168,10 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 		if avatar != "" && avatar[0] != '/' {
 			avatar = "/avatars/" + avatar
 		}
+		engineLabel := a.Engine.Runtime
+		if a.Engine.Provider == "codex" {
+			engineLabel = "codex"
+		}
 		contacts = append(contacts, Contact{
 			ID:            a.ID,
 			Name:          a.Name,
@@ -176,7 +180,7 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 			Modes:         modes,
 			Handle:        a.Handle,
 			Avatar:        avatar,
-			Engine:        a.Engine.Runtime,
+			Engine:        engineLabel,
 			EngineModel:   a.Engine.Model,
 			Archived:      a.Archived,
 			PastUsageGate: a.PastUsageGate,
@@ -192,11 +196,11 @@ func (s *Server) defaultEngineOptions() map[string]any {
 	}
 	return map[string]any{
 		"engines": []map[string]string{
-			{"value": "opencode:local", "runtime": "opencode", "provider": "local", "model_field": "model", "label": "OpenCode (local)"},
-			{"value": "claude-code:claude", "runtime": "claude-code", "provider": "claude", "model_field": "model", "label": "Claude Code"},
-			{"value": "opencode:codex", "runtime": "opencode", "provider": "codex", "model_field": "model", "label": "OpenCode (Codex)"},
-			{"value": "antigravity:antigravity", "runtime": "antigravity", "provider": "antigravity", "model_field": "model", "label": "Antigravity"},
-			{"value": "auto:frontier", "runtime": "auto", "provider": "frontier", "model_field": "models", "label": "Auto (frontier)"},
+			{"value": "opencode/local", "runtime": "opencode", "provider": "local", "model_field": "model", "label": "OpenCode (local)"},
+			{"value": "claude-code/claude", "runtime": "claude-code", "provider": "claude", "model_field": "model", "label": "Claude Code"},
+			{"value": "opencode/codex", "runtime": "opencode", "provider": "codex", "model_field": "model", "label": "OpenCode (Codex)"},
+			{"value": "antigravity/antigravity", "runtime": "antigravity", "provider": "antigravity", "model_field": "model", "label": "Antigravity"},
+			{"value": "auto/frontier", "runtime": "auto", "provider": "frontier", "model_field": "models", "label": "Auto (frontier)"},
 		},
 		"default_models": map[string]string{
 			"local":       localModel,
