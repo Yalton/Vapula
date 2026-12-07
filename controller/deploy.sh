@@ -101,8 +101,21 @@ ssh "$HOST" "mkdir -p \$HOME/.config/systemd/user \
   && systemctl --user daemon-reload \
   && systemctl --user enable vapula.service"
 
+write_deployed_json() {
+  local status="$1" pending_json="$2"
+  local full_sha branch dirty now_utc payload
+  full_sha="$(git -C "$ROOT" rev-parse HEAD)"
+  branch="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD)"
+  dirty="false"
+  if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then dirty="true"; fi
+  now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  payload="{\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"deployed_at\": \"${now_utc}\", \"status\": \"${status}\", \"staged\": {\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"deployed_at\": \"${now_utc}\"}, \"active\": {\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"status\": \"running\", \"verified_at\": \"${now_utc}\"}, \"pending_restarts\": ${pending_json}}"
+  ssh "$HOST" "mkdir -p \$HOME/agent-fleet/controller && printf '%s\n' '${payload}' > \$HOME/agent-fleet/controller/DEPLOYED.json && printf '%s\n' '${payload}' > \$HOME/agent-fleet/current/DEPLOYED.json"
+}
+
 active_workers="$(ssh "$HOST" "docker ps --format '{{.Names}}' | grep -E '^(fleet-worker-|vapula-run-)' || true")"
 if [ -n "$active_workers" ] && [ "$force" != yes ]; then
+  write_deployed_json "pending_restart" '["vapula.service"]'
   echo "vapula: active workers running; binary staged in ~/agent-fleet/current — restart vapula.service once idle:"
   printf '  %s\n' $active_workers
   exit 0
@@ -121,4 +134,5 @@ if [ "$http_code" != "200" ]; then
   echo "vapula: health check failed after 15s (HTTP ${http_code})" >&2
   exit 1
 fi
+write_deployed_json "active" "[]"
 echo "vapula: deployed and healthy on ${HOST} (HTTP 200)"
