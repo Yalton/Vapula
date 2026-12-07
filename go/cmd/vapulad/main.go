@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -97,7 +98,7 @@ func main() {
 			BrokerURL:    cfg.BrokerListen,
 			ResolveAgent: srv.ResolveAgent,
 			Driver:       driver,
-			Verifier:     verify.Verifier{Executor: verifyExec, Store: st},
+			Verifier:     verify.Verifier{Executor: verifyExec, Store: st, EnvCacheRoot: filepath.Join(cfg.StateDir, "verify-envs")},
 			Forge:        forge,
 			Store:        st,
 			OnPublish:    srv.Hub().Publish,
