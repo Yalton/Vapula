@@ -62,6 +62,7 @@ RUN npm install -g --no-audit --no-fund \
         opencode-ai@${OPENCODE_VERSION} \
         @anthropic-ai/claude-code@2.1.289 \
         @playwright/mcp@0.0.83 \
+        likec4@1.60.0 \
     && npm cache clean --force
 # MCP servers for both agent CLIs: OpenCode workers (fleet/opencode_config.py
 # mcp_servers()) and Claude Code workers (claude_worker.MCP_SERVERS).

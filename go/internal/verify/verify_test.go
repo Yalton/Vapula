@@ -149,3 +149,27 @@ func TestVerifierPreparesAndCachesVerifyEnv(t *testing.T) {
 		t.Fatalf("expected OutcomeEnvError on prepare failure, got %+v", res3)
 	}
 }
+
+func TestVerifierRunsRunTomlSetupIntoVerifyEnv(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repo")
+	envRoot := filepath.Join(tmp, "verify-envs")
+	_ = os.MkdirAll(filepath.Join(repoDir, ".vapula"), 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, ".vapula", "run.toml"), []byte("setup = [\"echo setup-ok > /verify-env/bin/custom\"]\n"), 0o644)
+
+	rr := &recordingRunner{}
+	v := Verifier{Executor: rr, EnvCacheRoot: envRoot}
+	res := v.Verify(context.Background(), Candidate{
+		RunID: "v-setup", Repo: "org/setup", WorkspaceDir: repoDir,
+		VerifyCommand: []string{"custom"}, Requires: "worker",
+	})
+	if res.Outcome != OutcomePass || len(rr.specs) != 2 {
+		t.Fatalf("expected setup prepare + offline verify pass, got runs=%d res=%+v", len(rr.specs), res)
+	}
+	if rr.specs[0].Config.Image != "fleet-worker:latest" {
+		t.Fatalf("expected fleet-worker:latest for worker preset, got %q", rr.specs[0].Config.Image)
+	}
+	if got := rr.specs[0].Command[2]; got == "" || rr.specs[0].Config.Env["VERIFY_ENV"] != "/verify-env" {
+		t.Fatalf("expected setup command with VERIFY_ENV=/verify-env, got cmd=%v env=%v", rr.specs[0].Command, rr.specs[0].Config.Env)
+	}
+}

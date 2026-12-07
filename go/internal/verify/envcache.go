@@ -96,25 +96,34 @@ func lockForEnvHash(hash string) *sync.Mutex {
 	return m
 }
 
+const defaultVerifyPath = "/verify-env/bin:/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 func envVarsForKind(kind string) map[string]string {
 	switch kind {
 	case "python":
 		return map[string]string{
+			"VERIFY_ENV":  "/verify-env",
 			"VIRTUAL_ENV": "/verify-env/venv",
-			"PATH":        "/verify-env/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"PATH":        "/verify-env/venv/bin:" + defaultVerifyPath,
 		}
 	case "node":
 		return map[string]string{
-			"NODE_PATH": "/verify-env/node_modules",
-			"PATH":      "/verify-env/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+			"VERIFY_ENV": "/verify-env",
+			"NODE_PATH":  "/verify-env/node_modules",
+			"PATH":       "/verify-env/node_modules/.bin:" + defaultVerifyPath,
 		}
 	case "go":
 		return map[string]string{
+			"VERIFY_ENV": "/verify-env",
 			"GOMODCACHE": "/verify-env/gomodcache",
 			"GOPATH":     "/verify-env/gopath",
+			"PATH":       defaultVerifyPath,
 		}
 	default:
-		return nil
+		return map[string]string{
+			"VERIFY_ENV": "/verify-env",
+			"PATH":       defaultVerifyPath,
+		}
 	}
 }
 
@@ -140,7 +149,15 @@ func prepareScriptForKind(kind string) string {
 	}
 }
 
-// PrepareEnv ensures a cached dependency environment exists under envRoot/<envHash>
+func cacheKeyForImage(envHash, image string) string {
+	h := sha256.New()
+	h.Write([]byte(envHash))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.TrimSpace(image)))
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// PrepareEnv ensures a cached dependency environment exists under envRoot/<hash>
 // and returns the host directory to bind-mount read-only at /verify-env plus container env vars.
 func PrepareEnv(
 	ctx context.Context,
@@ -152,14 +169,15 @@ func PrepareEnv(
 		return "", nil, nil
 	}
 	kind := DetectEnvKind(workspaceDir)
-	if kind == "" {
+	if kind == "" && len(runCfg.Setup) == 0 {
 		return "", nil, nil
 	}
-	mu := lockForEnvHash(envHash)
+	key := cacheKeyForImage(envHash, runCfg.Image)
+	mu := lockForEnvHash(key)
 	mu.Lock()
 	defer mu.Unlock()
 
-	envDir := filepath.Join(envRoot, envHash)
+	envDir := filepath.Join(envRoot, key)
 	sentinel := filepath.Join(envDir, ".ready")
 	if _, err := os.Stat(sentinel); err == nil {
 		return envDir, envVarsForKind(kind), nil
@@ -168,18 +186,32 @@ func PrepareEnv(
 		return "", nil, fmt.Errorf("create verify env dir: %w", err)
 	}
 
+	parts := []string{"set -e", "mkdir -p /verify-env/bin"}
+	if base := prepareScriptForKind(kind); base != "" {
+		parts = append(parts, base)
+	}
+	for _, step := range runCfg.Setup {
+		if s := strings.TrimSpace(step); s != "" {
+			parts = append(parts, s)
+		}
+	}
+
 	prepCfg := runCfg
 	prepCfg.Network = "bridge"
+	if prepCfg.Env == nil {
+		prepCfg.Env = map[string]string{}
+	}
+	prepCfg.Env["VERIFY_ENV"] = "/verify-env"
 	prepCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
 	var out bytes.Buffer
 	res := exec.Execute(prepCtx, runner.ExecSpec{
-		RunID:        "prep-" + envHash,
+		RunID:        "prep-" + key,
 		WorkspaceDir: workspaceDir,
 		Repo:         repo,
 		Config:       prepCfg,
-		Command:      []string{"sh", "-c", prepareScriptForKind(kind)},
+		Command:      []string{"sh", "-c", strings.Join(parts, " && ")},
 		ReadOnlyWork: true,
 		ExtraMounts:  []runner.BindMount{{Source: envDir, Target: "/verify-env", ReadOnly: false}},
 	}, &out, &out)
@@ -187,7 +219,11 @@ func PrepareEnv(
 		_ = os.RemoveAll(envDir)
 		return "", nil, fmt.Errorf("prepare %s verify env failed (%s, exit %d): %s", kind, res.Outcome, res.ExitCode, firstLine(out.String(), res.ErrorText))
 	}
-	if err := os.WriteFile(sentinel, []byte(kind+"\n"), 0o644); err != nil {
+	label := kind
+	if label == "" {
+		label = "setup"
+	}
+	if err := os.WriteFile(sentinel, []byte(label+"\n"), 0o644); err != nil {
 		return "", nil, err
 	}
 	return envDir, envVarsForKind(kind), nil

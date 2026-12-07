@@ -44,6 +44,7 @@ var PresetImages = map[string]string{
 	"dotnet8": "mcr.microsoft.com/dotnet/sdk:8.0",
 	"go":      "golang:1.23-bookworm",
 	"node":    "node:22-slim",
+	"worker":  "fleet-worker:latest",
 }
 
 // LoadRunConfig loads .vapula/run.toml from repoDir if present, or resolves requires preset.
