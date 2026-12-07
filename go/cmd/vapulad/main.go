@@ -105,7 +105,16 @@ func main() {
 		LeaseTTL:   5 * time.Minute,
 	}
 	watcher := intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now}
+	pollOnce := func() {
+		if repos := srv.EnrolledProjectRepos(); len(repos) > 0 {
+			rep := watcher.PollOnce(ctx, repos)
+			if rep.Enqueued > 0 || len(rep.RepoErrors) > 0 {
+				fmt.Printf("intake poll: repos=%d enqueued=%d errors=%d\n", len(repos), rep.Enqueued, len(rep.RepoErrors))
+			}
+		}
+	}
 	go func() {
+		pollOnce()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -113,9 +122,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if repos := srv.EnrolledProjectRepos(); len(repos) > 0 {
-					_ = watcher.PollOnce(ctx, repos)
-				}
+				pollOnce()
 			}
 		}
 	}()

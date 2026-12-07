@@ -1,46 +1,21 @@
 [Unit]
-Description=Vapula: contacts, direct tasks, and live agent threads
-After=fleet-broker.service
+Description=Vapula Go Core (controller, scheduler, MCP, and compute pool)
+After=network-online.target fleet-broker.service
 
 [Service]
 Type=simple
-WorkingDirectory=%h/agent-fleet/controller
-Environment=PYTHONPATH=%h/agent-fleet/controller
-Environment=FLEET_WORKSPACE_ROOT=%h/vapula/projects
-Environment=FLEET_BROKER_SOCKET=%h/agent-fleet/broker/admin.sock
-Environment=FLEET_BROKER_URL=http://172.17.0.1:8790
-Environment=VAPULA_UI=%h/agent-fleet/vapula-ui
-Environment=VAPULA_PORT=8800
-# Loopback until install.env chooses an exposure profile.
-Environment=VAPULA_HOST=127.0.0.1
-Environment=VAPULA_EXPOSURE=local
-# Workers reach only this listener; vapula-firewall drops their traffic to 8800.
-Environment=FLEET_TEAM_MCP_HOST=172.17.0.1
-Environment=FLEET_TEAM_MCP_PORT=8801
-Environment=FLEET_TEAM_MCP_URL=http://172.17.0.1:8801/team-mcp
-Environment=VAPULA_BEADS_DIR=%h/agent-fleet/beads/messenger
-Environment=BD_BIN=%h/.local/bin/bd
-Environment=FLEET_GITEA_TOKEN_FILE=%h/.config/vapula/gitea-token
-# The install configuration (fleet/install_config.py, written by deploy.sh)
-# overrides the neutral defaults above.
-EnvironmentFile=-%h/.config/agent-fleet/install.env
-EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
-# Written by deploy.sh once the web search stack answers (search/compose.yml).
-EnvironmentFile=-%h/.config/agent-fleet/search.env
-# Written by deploy.sh once the read-only Gitea catalog answers (fleet-catalog.service).
-EnvironmentFile=-%h/.config/agent-fleet/catalog.env
-EnvironmentFile=-%h/.config/agent-fleet/mcp.env
-EnvironmentFile=-%h/.config/agent-fleet/arc.env
+WorkingDirectory=%h/agent-fleet/current
+Environment=VAPULA_LISTEN_ADDR=0.0.0.0:8800
+Environment=VAPULA_STATE_DIR=%h/agent-fleet/go-state
+Environment=VAPULA_UI_DIR=%h/agent-fleet/vapula-ui
+Environment=VAPULA_BROKER_LISTEN=127.0.0.1:8790
+Environment=VAPULA_REQUIRE_AUTH=1
+EnvironmentFile=-%h/.config/agent-fleet/vapulad-go.env
 # The firewall comes first: without it a fleet worker could reach port 8800.
 ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/vapula-firewall
-ExecStart=%h/agent-fleet/vapula-venv/bin/python -u -m vapula
-# No ProtectSystem=/PrivateTmp= here (vap-djn): in a user unit they imply a
-# user namespace (PrivateUsers), where setuid sudo cannot gain root, and
-# fleet/isolation.py and fleet/recovery.py need `sudo chown` to reclaim
-# worker-owned checkouts. PrivateTmp would also hide the verifier's
-# /tmp/fleet-verify-* snapshot from the Docker daemon that bind-mounts it.
+ExecStart=%h/agent-fleet/current/bin/vapulad
 Restart=on-failure
-RestartSec=5
+RestartSec=3
 StandardOutput=journal
 StandardError=journal
 

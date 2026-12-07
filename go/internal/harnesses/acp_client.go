@@ -180,7 +180,12 @@ func BuildACPDockerArgs(spec RunSpec) []string {
 		args = append(args, "--env", "VAPULA_BROKER_TOKEN="+spec.BrokerToken)
 	}
 	if spec.Runtime == "opencode" || spec.Runtime == "" {
-		args = append(args, "-e", "OPENCODE_CONFIG_CONTENT")
+		args = append(args,
+			"-e", "OPENCODE_CONFIG_CONTENT",
+			"--env", "OPENCODE_DISABLE_PROJECT_CONFIG=1",
+			"--env", "OPENCODE_DISABLE_DEFAULT_PLUGINS=1",
+			"--env", "OPENCODE_DISABLE_AUTOUPDATE=1",
+		)
 	}
 	for k, v := range spec.Env {
 		if k != "" && !strings.Contains(k, "=") {

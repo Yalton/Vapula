@@ -47,6 +47,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	}
 
 	prompt, title, threadID := parseItemPrompt(item)
+	threadID = g.ensureBeadThread(ctx, item, title, prompt, threadID)
 	g.updateThread(ctx, threadID, "running", "", 0, "")
 
 	wsRoot, err := os.MkdirTemp("", "vapula-ws-"+item.ExternalID+"-")
@@ -133,11 +134,13 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		verifyCmd, requires := detectVerifyCommand(repoDir)
 		if len(verifyCmd) > 0 {
 			vRes := g.Verifier.Verify(ctx, verify.Candidate{
-				RunID:         sanitizeName(item.ExternalID),
-				Repo:          item.Repo,
-				WorkspaceDir:  repoDir,
-				VerifyCommand: verifyCmd,
-				Requires:      requires,
+				RunID:                  sanitizeName(item.ExternalID),
+				Repo:                   item.Repo,
+				WorkspaceDir:           repoDir,
+				VerifyCommand:          verifyCmd,
+				Requires:               requires,
+				ChangedFiles:           parsePorcelainPaths(statusOut),
+				AllowStaticArcFastPath: true,
 			})
 			switch vRes.Outcome {
 			case verify.OutcomePass:
@@ -182,6 +185,9 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 
 func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, out ExecutionOutcome) ExecutionOutcome {
 	_, _, threadID := parseItemPrompt(item)
+	if threadID == "" && item.SourceKind == "bead" {
+		threadID = "bead-" + sanitizeName(item.ExternalID)
+	}
 	st := out.FinalState
 	if out.PRNumber > 0 {
 		st = "pr"
@@ -363,6 +369,42 @@ func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID str
 	}
 }
 
+func (g GitPipelineExecutor) ensureBeadThread(ctx context.Context, item *store.WorkItem, title, prompt, threadID string) string {
+	if threadID != "" || item.SourceKind != "bead" || g.Store == nil {
+		return threadID
+	}
+	threadID = "bead-" + sanitizeName(item.ExternalID)
+	_ = g.Store.CreateThread(ctx, store.Thread{
+		ID:          threadID,
+		Kind:        "ticket",
+		Contact:     item.AgentID,
+		Repo:        item.Repo,
+		Title:       item.ExternalID + ": " + title,
+		Instruction: prompt,
+		State:       "running",
+	})
+	return threadID
+}
+
+func parsePorcelainPaths(statusOut string) []string {
+	var paths []string
+	for _, line := range strings.Split(statusOut, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
+		}
+		p := strings.Trim(fields[len(fields)-1], `"`)
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
 func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 	var m map[string]any
 	_ = json.Unmarshal([]byte(item.PayloadJSON), &m)
@@ -379,6 +421,9 @@ func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 	} else {
 		title = t
 		prompt = t + "\n\n" + desc
+		if strings.Contains(prompt, ".arch/registry.yaml") && !strings.Contains(strings.ToLower(prompt), "write a test") {
+			prompt += "\n\nNote: If your changes only touch .arch/registry.yaml, ARCHITECTURE.md, or architecture/*.c4, verify with `arc render && arc validate && arc gate` and finish immediately — do not run pip install or full pytest suites."
+		}
 	}
 	if title == "" {
 		title = "Vapula automated update"

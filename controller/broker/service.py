@@ -22,8 +22,12 @@ def main() -> None:
     grants = GrantTable(home / "usage")
     # Antigravity's usage comes from Google's own agy run on the master home; the broker never
     # holds or refreshes that login (fleet/antigravity.py).
-    from fleet import antigravity
-    credentials = CredentialStore(home / "credentials", antigravity_poll=antigravity.usage_window,
+    try:
+        from fleet import antigravity
+        antigravity_poll = antigravity.usage_window
+    except ImportError:
+        antigravity_poll = None
+    credentials = CredentialStore(home / "credentials", antigravity_poll=antigravity_poll,
                                   antigravity_ttl=float(os.environ.get("FLEET_AGY_USAGE_TTL", "120")))
     control = admin.serve(home / "admin.sock", grants, credentials, upstream)
     threading.Thread(target=control.serve_forever, daemon=True).start()

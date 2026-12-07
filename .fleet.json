@@ -3,7 +3,7 @@
     "web-service",
     "orchestrator"
   ],
-  "verify_command": "cd controller && python3 -m pytest tests -q",
+  "verify_command": "cd go && go test -race ./...",
   "git_authority": {
     "commit": "agent",
     "push_branch": "agent",
