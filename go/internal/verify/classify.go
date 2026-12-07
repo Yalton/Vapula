@@ -17,8 +17,9 @@ const (
 
 var (
 	reMissingModule = regexp.MustCompile(`(?i)No module named ['"]?[A-Za-z0-9_.-]+`)
-	reNetworkFault  = regexp.MustCompile(`(?i)EAI_AGAIN|ENOTFOUND|ECONNREFUSED|Temporary failure in name resolution|Network is unreachable|Name or service not known|Unable to load the service index`)
+	reNetworkFault  = regexp.MustCompile(`(?i)EAI_AGAIN|ENOTFOUND|ECONNREFUSED|Could not resolve host|Temporary failure in name resolution|Network is unreachable|Name or service not known|Unable to load the service index`)
 	reMissingTool   = regexp.MustCompile(`(?i)(command not found|executable file not found|No such file or directory.*(dotnet|pytest|npm|go|cargo))`)
+	reContainerFS   = regexp.MustCompile(`(?i)(mkdir: cannot create directory.*Permission denied|Read-only file system)`)
 )
 
 // ClassifyFailure inspects exit code and output so missing dependencies, toolchains,
@@ -41,6 +42,9 @@ func ClassifyFailure(exitCode int, execOutcome, output string, setupFailed bool)
 	}
 	if reNetworkFault.MatchString(output) {
 		return OutcomeEnvError, "offline verify attempted network access: " + reNetworkFault.FindString(output)
+	}
+	if reContainerFS.MatchString(output) {
+		return OutcomeEnvError, "verify container filesystem/permission fault: " + firstLine(output, "permission denied")
 	}
 	return OutcomeCodeFail, firstLine(output, "verify command failed")
 }

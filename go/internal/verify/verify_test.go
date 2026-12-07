@@ -35,6 +35,8 @@ func TestVerifyInfraVsCodeClassification(t *testing.T) {
 		{"missing_module", 2, "exited", "ModuleNotFoundError: No module named 'fastapi'", OutcomeEnvError},
 		{"network_fault", 1, "exited", "npm ERR! code EAI_AGAIN", OutcomeEnvError},
 		{"missing_binary", 127, "exited", "sh: 1: dotnet: not found", OutcomeEnvError},
+		{"curl_dns_fail", 6, "exited", "curl: (6) Could not resolve host: nodejs.org", OutcomeEnvError},
+		{"container_cache_perm", 1, "exited", "mkdir: cannot create directory '//.cache': Permission denied", OutcomeEnvError},
 		{"timeout", 124, "timeout", "", OutcomeTimeout},
 		{"assertion_fail", 1, "exited", "FAILED tests/test_foo.py::test_bar - AssertionError: 1 == 2", OutcomeCodeFail},
 	}

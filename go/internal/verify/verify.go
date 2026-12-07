@@ -72,6 +72,12 @@ func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
 	runCfg.Network = "none"
 
 	timeoutSec := DefaultVerifyTimeoutSeconds
+	if runCfg.ExplicitTimeout > timeoutSec {
+		timeoutSec = runCfg.ExplicitTimeout
+		if timeoutSec > 1800 {
+			timeoutSec = 1800
+		}
+	}
 	if v.Store != nil {
 		if learned, err := v.Store.GetRepoVerifyTimeout(ctx, cand.Repo); err == nil && learned > timeoutSec {
 			timeoutSec = learned

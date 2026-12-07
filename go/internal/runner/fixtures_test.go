@@ -78,3 +78,38 @@ func TestBuildFixtureDockerArgsHardeningAndReadonlyMount(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildDockerArgsInjectsWritableHomeDefaults(t *testing.T) {
+	args, err := BuildDockerArgs(ExecSpec{
+		RunID:        "r-env",
+		WorkspaceDir: "/tmp/ws",
+		Config:       RunConfig{Image: "python:3.12-slim", Network: "none"},
+		Command:      []string{"pytest"},
+	})
+	if err != nil {
+		t.Fatalf("BuildDockerArgs: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--env HOME=/tmp",
+		"--env XDG_CACHE_HOME=/tmp/.cache",
+		"--env PYTHONDONTWRITEBYTECODE=1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in docker args: %s", want, joined)
+		}
+	}
+}
+
+func TestLoadRunConfigHonorsTimeoutAlias(t *testing.T) {
+	tmp := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(tmp, ".vapula"), 0o755)
+	_ = os.WriteFile(filepath.Join(tmp, ".vapula", "run.toml"), []byte("timeout = 1800\n"), 0o644)
+	cfg, err := LoadRunConfig(tmp, "python")
+	if err != nil {
+		t.Fatalf("LoadRunConfig: %v", err)
+	}
+	if cfg.TimeoutSeconds != 1800 || cfg.ExplicitTimeout != 1800 {
+		t.Fatalf("got timeout=%d explicit=%d, want 1800", cfg.TimeoutSeconds, cfg.ExplicitTimeout)
+	}
+}
