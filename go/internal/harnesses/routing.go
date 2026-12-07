@@ -62,7 +62,7 @@ func BuildRuntimeCommand(runtime, model, prompt string) []string {
 		}
 		return args
 	case "antigravity":
-		args := []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "-p", prompt}
+		args := []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "--output-format", "stream-json", "-p", prompt}
 		if strings.HasPrefix(model, "Gemini ") || strings.HasPrefix(model, "Claude ") {
 			args = append(args, "--model", model)
 		}

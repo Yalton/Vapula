@@ -96,9 +96,9 @@ func BuildHarnessDockerArgs(spec RunSpec) []string {
 	args = append(args, image)
 	switch spec.Runtime {
 	case "antigravity":
-		args = append(args, "agy", "--print-timeout", "0s", "-p", spec.Prompt)
+		args = append(args, "agy", "--print-timeout", "0s", "--output-format", "stream-json", "-p", spec.Prompt)
 	case "claude":
-		args = append(args, "claude", "-p", spec.Prompt)
+		args = append(args, "claude", "--output-format", "stream-json", "--verbose", "-p", spec.Prompt)
 	default:
 		args = append(args, "opencode", "run", "--format", "json", spec.Prompt)
 	}
@@ -153,20 +153,111 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		if len(tail) > 20 {
 			tail = tail[1:]
 		}
-		seq++
 		if onEvent != nil {
-			onEvent(Event{
-				ID:        fmt.Sprintf("log-%d", seq),
-				Kind:      "log",
-				Text:      line,
-				Timestamp: time.Now(),
-			})
+			for _, ev := range parseStreamJSONLine(line, &seq) {
+				onEvent(ev)
+			}
 		}
 	}
 	if err := cmd.Wait(); err != nil {
 		return strings.Join(tail, "\n"), fmt.Errorf("%v: %s", err, strings.Join(tail, " | "))
 	}
 	return lastLine, nil
+}
+
+// parseStreamJSONLine decodes Claude/Antigravity NDJSON stream-json events into
+// structured worker events so tool calls and text stream live to the UI.
+func parseStreamJSONLine(line string, seq *int) []Event {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return nil
+	}
+	now := time.Now()
+	if !strings.HasPrefix(trimmed, "{") {
+		*seq++
+		return []Event{{ID: fmt.Sprintf("log-%d", *seq), Kind: "log", Text: line, Timestamp: now}}
+	}
+	var msg struct {
+		Type    string `json:"type"`
+		Result  string `json:"result"`
+		Message struct {
+			Content []struct {
+				Type      string          `json:"type"`
+				ID        string          `json:"id"`
+				Name      string          `json:"name"`
+				Text      string          `json:"text"`
+				Input     json.RawMessage `json:"input"`
+				ToolUseID string          `json:"tool_use_id"`
+				Content   any             `json:"content"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &msg); err != nil || msg.Type == "" {
+		*seq++
+		return []Event{{ID: fmt.Sprintf("log-%d", *seq), Kind: "log", Text: line, Timestamp: now}}
+	}
+	var out []Event
+	switch msg.Type {
+	case "assistant":
+		for _, blk := range msg.Message.Content {
+			switch blk.Type {
+			case "text":
+				if t := strings.TrimSpace(blk.Text); t != "" {
+					*seq++
+					out = append(out, Event{ID: fmt.Sprintf("log-%d", *seq), Kind: "log", Text: t, Timestamp: now})
+				}
+			case "tool_use":
+				*seq++
+				id := blk.ID
+				if id == "" {
+					id = fmt.Sprintf("tc-%d", *seq)
+				}
+				payload, _ := json.Marshal(map[string]any{
+					"id":        id,
+					"type":      "tool_call",
+					"tool":      blk.Name,
+					"title":     blk.Name,
+					"status":    "running",
+					"input":     string(blk.Input),
+					"timestamp": now.UTC().UnixMilli(),
+				})
+				out = append(out, Event{ID: id, Kind: "acp_tool_call", Text: string(payload), Timestamp: now})
+			}
+		}
+	case "user":
+		for _, blk := range msg.Message.Content {
+			if blk.Type != "tool_result" {
+				continue
+			}
+			*seq++
+			id := blk.ToolUseID
+			if id == "" {
+				id = fmt.Sprintf("tr-%d", *seq)
+			}
+			outStr := fmt.Sprintf("%v", blk.Content)
+			if len(outStr) > 600 {
+				outStr = outStr[:600] + "…"
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"id":        id + "-done",
+				"type":      "tool_call",
+				"tool":      "tool_result",
+				"status":    "completed",
+				"output":    outStr,
+				"timestamp": now.UTC().UnixMilli(),
+			})
+			out = append(out, Event{ID: id + "-done", Kind: "acp_tool_call", Text: string(payload), Timestamp: now})
+		}
+	case "result":
+		if t := strings.TrimSpace(msg.Result); t != "" {
+			*seq++
+			out = append(out, Event{ID: fmt.Sprintf("log-%d", *seq), Kind: "log", Text: t, Timestamp: now})
+		}
+	default:
+		// Keep activity timer alive for system/init/heartbeat events without flooding UI.
+		out = append(out, Event{ID: "", Kind: "acp_thought", Timestamp: now})
+	}
+	return out
 }
 
 func forceRemoveContainer(dockerBin, name string) {
