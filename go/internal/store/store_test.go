@@ -149,4 +149,16 @@ func TestThreadsEventsAndCoordSessions(t *testing.T) {
 	if err != nil || len(live) != 1 || live[0].ID != "s-1" {
 		t.Fatalf("ListLiveCoordSessions = (%+v, %v)", live, err)
 	}
+	latest, err := st.LatestThreadEvent(ctx, "d-1")
+	if err != nil || latest == nil || latest.EventID != "ev-1" {
+		t.Fatalf("LatestThreadEvent = (%+v, %v)", latest, err)
+	}
+	_ = st.UpdateThreadResult(ctx, "d-1", "running", "", 0, "")
+	if err := st.ReconcileInterruptedThreads(ctx); err != nil {
+		t.Fatalf("ReconcileInterruptedThreads: %v", err)
+	}
+	th2, _ := st.GetThread(ctx, "d-1")
+	if th2 == nil || th2.State != "queued" {
+		t.Fatalf("expected reconciled state=queued, got %+v", th2)
+	}
 }

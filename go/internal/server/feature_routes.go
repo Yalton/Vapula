@@ -297,6 +297,7 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"repo_url":        repoURL,
 		"ticket_bead":     th.TicketBead,
 		"version":         th.Version,
+		"activity":        s.threadActivity(th),
 	}
 	if th.Kind == "team" {
 		teamObj, pieces := s.buildTeamUI(th)
@@ -304,6 +305,30 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		out["pieces"] = pieces
 	}
 	return out
+}
+
+func (s *Server) threadActivity(th store.Thread) map[string]any {
+	if s.store == nil {
+		return map[string]any{"last_event_at": nil, "tool": nil}
+	}
+	ev, err := s.store.LatestThreadEvent(context.Background(), th.ID)
+	if err != nil || ev == nil {
+		return map[string]any{"last_event_at": nil, "tool": nil}
+	}
+	var lastAt any
+	if ev.CreatedAt != "" {
+		lastAt = ev.CreatedAt
+	}
+	var activeTool any
+	var body map[string]any
+	if json.Unmarshal([]byte(ev.BodyJSON), &body) == nil {
+		if st, _ := body["status"].(string); st == "in_progress" || st == "pending" {
+			if tool, _ := body["tool"].(string); tool != "" {
+				activeTool = tool
+			}
+		}
+	}
+	return map[string]any{"last_event_at": lastAt, "tool": activeTool}
 }
 
 func (s *Server) buildTeamUI(th store.Thread) (map[string]any, []map[string]any) {
