@@ -100,9 +100,10 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	stopPresence := g.startWorkerPresence(ctx, threadID, rtCfg.eng, rtCfg.runtimeName, rtCfg.provName, rtCfg.modelName, item)
 	defer stopPresence()
 
+	runTag := fmt.Sprintf("r%d", time.Now().Unix())
 	curPrompt := prompt
 	for attempt := 0; attempt <= maxRepairs; attempt++ {
-		g.recordPromptEvent(ctx, threadID, attempt, curPrompt)
+		g.recordPromptEvent(ctx, threadID, runTag, attempt, curPrompt)
 		hRes := g.Driver.Run(ctx, harnesses.RunSpec{
 			WorkerName:   rtCfg.workerName,
 			Runtime:      rtCfg.runtimeName,
@@ -116,7 +117,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			IdleTimeout:  15 * time.Minute,
 			MaxRuntime:   30 * time.Minute,
 		}, func(ev harnesses.Event) {
-			g.recordWorkerEvent(ctx, threadID, attempt, ev)
+			g.recordWorkerEvent(ctx, threadID, runTag, attempt, ev)
 		})
 		if hRes.Outcome != harnesses.OutcomeCompleted {
 			state := store.WorkStateFailed
@@ -126,8 +127,11 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: state, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail})
 		}
 
-		statusOut, err := runGit(ctx, repoDir, askpass, "status", "--porcelain")
-		if err != nil || strings.TrimSpace(statusOut) == "" {
+		hasDirty, hasCommits, changedFiles, gerr := collectChangedFiles(ctx, repoDir, askpass, baseBranch)
+		if gerr != nil {
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "git", ErrorDetail: gerr.Error()})
+		}
+		if !hasDirty && !hasCommits {
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"})
 		}
 
@@ -139,7 +143,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 				WorkspaceDir:           repoDir,
 				VerifyCommand:          verifyCmd,
 				Requires:               requires,
-				ChangedFiles:           parsePorcelainPaths(statusOut),
+				ChangedFiles:           changedFiles,
 				AllowStaticArcFastPath: true,
 			})
 			switch vRes.Outcome {
@@ -158,15 +162,13 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			}
 		}
 
-		if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_add", ErrorKind: "git", ErrorDetail: out})
-		}
 		commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)
-		if out, err := runGit(ctx, repoDir, askpass, "commit", "-m", commitMsg); err != nil {
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_commit", ErrorKind: "git", ErrorDetail: out})
-		}
-		if out, err := runGit(ctx, repoDir, askpass, "push", "-u", "origin", branch); err != nil {
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "git_push", ErrorKind: "env_error", ErrorDetail: out})
+		if phase, errKind, detail := commitAndPushBranch(ctx, repoDir, askpass, branch, commitMsg, hasDirty); phase != "" {
+			state := store.WorkStateFailed
+			if errKind == "env_error" {
+				state = store.WorkStateNeedsOwner
+			}
+			return g.finish(ctx, item, ExecutionOutcome{FinalState: state, Phase: phase, ErrorKind: errKind, ErrorDetail: detail})
 		}
 
 		pr, err := g.Forge.OpenOrUpdatePR(ctx, owner, repoName, branch, baseBranch, commitMsg, "Automated PR created by Vapula Go core (`vapulad`).")
@@ -184,6 +186,42 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		})
 	}
 	return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"})
+}
+
+func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMsg string, hasDirty bool) (phase, errKind, detail string) {
+	if hasDirty {
+		if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+			return "git_add", "git", out
+		}
+		if out, err := runGit(ctx, repoDir, askpass, "commit", "-m", commitMsg); err != nil {
+			return "git_commit", "git", out
+		}
+	}
+	if out, err := runGit(ctx, repoDir, askpass, "push", "-u", "origin", branch); err != nil {
+		return "git_push", "env_error", out
+	}
+	return "", "", ""
+}
+
+func collectChangedFiles(ctx context.Context, repoDir, askpass, baseBranch string) (hasDirty, hasCommits bool, changed []string, err error) {
+	statusOut, serr := runGit(ctx, repoDir, askpass, "status", "--porcelain")
+	if serr != nil {
+		return false, false, nil, fmt.Errorf("%s", statusOut)
+	}
+	hasDirty = strings.TrimSpace(statusOut) != ""
+	aheadOut, _ := runGit(ctx, repoDir, askpass, "rev-list", "--count", "origin/"+baseBranch+"..HEAD")
+	hasCommits = strings.TrimSpace(aheadOut) != "" && strings.TrimSpace(aheadOut) != "0"
+	changed = parsePorcelainPaths(statusOut)
+	if !hasDirty && hasCommits {
+		if diffOut, derr := runGit(ctx, repoDir, askpass, "diff", "--name-only", "origin/"+baseBranch+"..HEAD"); derr == nil {
+			for _, line := range strings.Split(diffOut, "\n") {
+				if f := strings.TrimSpace(line); f != "" {
+					changed = append(changed, f)
+				}
+			}
+		}
+	}
+	return hasDirty, hasCommits, changed, nil
 }
 
 func (g GitPipelineExecutor) runPostPRSmoke(ctx context.Context, repoDir, threadID string) string {
@@ -329,11 +367,11 @@ func (g GitPipelineExecutor) startWorkerPresence(ctx context.Context, threadID s
 	}
 }
 
-func (g GitPipelineExecutor) recordPromptEvent(ctx context.Context, threadID string, attempt int, prompt string) {
+func (g GitPipelineExecutor) recordPromptEvent(ctx context.Context, threadID, runTag string, attempt int, prompt string) {
 	if g.Store == nil || threadID == "" {
 		return
 	}
-	id := fmt.Sprintf("prompt-a%d", attempt)
+	id := fmt.Sprintf("prompt-%s-a%d", runTag, attempt)
 	payload := map[string]any{
 		"id":        id,
 		"type":      "fleet.prompt",
@@ -352,12 +390,12 @@ func (g GitPipelineExecutor) recordPromptEvent(ctx context.Context, threadID str
 	}
 }
 
-func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID string, attempt int, ev harnesses.Event) {
+func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, runTag string, attempt int, ev harnesses.Event) {
 	if g.Store == nil || threadID == "" || ev.Kind == "acp_thought" {
 		return
 	}
 	var payload map[string]any
-	evID := fmt.Sprintf("a%d-%s", attempt, ev.ID)
+	evID := fmt.Sprintf("%s-a%d-%s", runTag, attempt, ev.ID)
 	switch ev.Kind {
 	case "acp_tool_call":
 		if err := json.Unmarshal([]byte(ev.Text), &payload); err != nil {

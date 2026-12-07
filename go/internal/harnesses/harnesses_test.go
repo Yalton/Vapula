@@ -125,7 +125,23 @@ func TestBuildHarnessDockerArgsHardeningAndPrintTimeoutZero(t *testing.T) {
 		BrokerURL:    "http://127.0.0.1:8790",
 	})
 	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "--cap-drop=ALL") || !strings.Contains(joined, "--print-timeout 0s") {
+	if !strings.Contains(joined, "--cap-drop=ALL") || !strings.Contains(joined, "--print-timeout 0s") || !strings.Contains(joined, "--output-format stream-json") {
 		t.Fatalf("unexpected docker harness args: %s", joined)
+	}
+}
+
+func TestParseStreamJSONLineToolUseAndText(t *testing.T) {
+	seq := 0
+	evs := parseStreamJSONLine(`{"type":"assistant","message":{"content":[{"type":"text","text":"Checking tests"},{"type":"tool_use","id":"tu_1","name":"run_command","input":{"cmd":"pytest"}}]}}`, &seq)
+	if len(evs) != 2 || evs[0].Kind != "log" || evs[0].Text != "Checking tests" || evs[1].Kind != "acp_tool_call" || evs[1].ID != "tu_1" {
+		t.Fatalf("unexpected assistant events: %+v", evs)
+	}
+	resEvs := parseStreamJSONLine(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","content":"254 passed"}]}}`, &seq)
+	if len(resEvs) != 1 || resEvs[0].Kind != "acp_tool_call" || !strings.Contains(resEvs[0].Text, "254 passed") {
+		t.Fatalf("unexpected tool_result events: %+v", resEvs)
+	}
+	plain := parseStreamJSONLine("plain stderr line", &seq)
+	if len(plain) != 1 || plain[0].Kind != "log" || plain[0].Text != "plain stderr line" {
+		t.Fatalf("unexpected plain event: %+v", plain)
 	}
 }
