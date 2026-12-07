@@ -12,16 +12,25 @@ import (
 	"time"
 )
 
-// SourceBead is a ready bead read directly from an enrolled repository's Beads database.
+// BeadDep describes one dependency edge returned by `bd list --json`.
+type BeadDep struct {
+	IssueID     string `json:"issue_id"`
+	DependsOnID string `json:"depends_on_id"`
+	Type        string `json:"type"`
+}
+
+// SourceBead is a bead read directly from an enrolled repository's Beads database.
 type SourceBead struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
-	Description string   `json:"description"`
-	Priority    int      `json:"priority"`
-	Status      string   `json:"status"`
-	Assignee    string   `json:"assignee"`
-	Parent      string   `json:"parent"`
-	Labels      []string `json:"labels"`
+	ID           string    `json:"id"`
+	Title        string    `json:"title"`
+	Description  string    `json:"description"`
+	IssueType    string    `json:"issue_type"`
+	Priority     int       `json:"priority"`
+	Status       string    `json:"status"`
+	Assignee     string    `json:"assignee"`
+	Parent       string    `json:"parent"`
+	Labels       []string  `json:"labels"`
+	Dependencies []BeadDep `json:"dependencies"`
 }
 
 // BeadsSource reads and updates enrolled repositories' Beads databases directly
@@ -95,6 +104,22 @@ func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]Sourc
 	out, err := c.run(ctx, database, "ready", "--json")
 	if err != nil {
 		return nil, err
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, nil
+	}
+	var beads []SourceBead
+	if err := json.Unmarshal(out, &beads); err != nil {
+		return nil, err
+	}
+	return beads, nil
+}
+
+// ListAll returns all open/in-progress beads including epics and dependency edges.
+func (c CLIBeadsClient) ListAll(ctx context.Context, database string) ([]SourceBead, error) {
+	out, err := c.run(ctx, database, "list", "--json", "--limit", "250")
+	if err != nil {
+		return c.ListReady(ctx, database)
 	}
 	if len(bytes.TrimSpace(out)) == 0 {
 		return nil, nil

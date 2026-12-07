@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -64,7 +65,9 @@ func (s *Server) registerFeatureRoutes() {
 		}
 		var th store.Thread
 		var err error
-		if body.Kind == "team" {
+		if body.Kind == "team" && len(body.Pieces) > 0 {
+			th, err = directSvc.CreateTeamThread(r.Context(), repo, body.Instruction, body.StandingTeamID)
+		} else if body.Kind == "team" {
 			th, err = directSvc.SubmitTeam(r.Context(), repo, body.Instruction, body.StandingTeamID)
 		} else {
 			th, err = directSvc.SubmitDirect(r.Context(), "local", repo, body.Instruction, "inherit")
@@ -265,7 +268,7 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		uiState = "needs-you"
 	}
 	deletable := th.State != "running" && th.State != "queued"
-	return map[string]any{
+	out := map[string]any{
 		"id":              th.ID,
 		"kind":            th.Kind,
 		"contact":         th.Contact,
@@ -295,4 +298,76 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"ticket_bead":     th.TicketBead,
 		"version":         th.Version,
 	}
+	if th.Kind == "team" {
+		teamObj, pieces := s.buildTeamUI(th)
+		out["team"] = teamObj
+		out["pieces"] = pieces
+	}
+	return out
+}
+
+func (s *Server) buildTeamUI(th store.Thread) (map[string]any, []map[string]any) {
+	items, _ := s.store.ListWorkItemsByEpic(context.Background(), th.ID)
+	prefix := "team:" + th.ID + ":"
+	builderSet := map[string]bool{}
+	pieces := make([]map[string]any, 0, len(items))
+	for _, w := range items {
+		var pm map[string]any
+		_ = json.Unmarshal([]byte(w.PayloadJSON), &pm)
+		pid, _ := pm["piece_id"].(string)
+		if pid == "" {
+			pid = strings.TrimPrefix(w.ID, prefix)
+		}
+		title, _ := pm["title"].(string)
+		desc, _ := pm["description"].(string)
+		deps := make([]string, 0, len(w.DependsOn))
+		for _, d := range w.DependsOn {
+			deps = append(deps, strings.TrimPrefix(d, prefix))
+		}
+		pState := "pending"
+		switch w.State {
+		case store.WorkStateRunning:
+			pState = "building"
+		case store.WorkStateDone:
+			pState = "done"
+		case store.WorkStateFailed, store.WorkStateNeedsOwner:
+			pState = "stuck"
+		}
+		agent := w.AgentID
+		if agent == "" {
+			agent = "local"
+		}
+		builderSet[agent] = true
+		pieces = append(pieces, map[string]any{
+			"id":            pid,
+			"repo":          w.Repo,
+			"title":         title,
+			"description":   desc,
+			"acceptance":    "",
+			"builder":       agent,
+			"depends_on":    deps,
+			"state":         pState,
+			"note":          w.ErrorDetail,
+			"branch":        "vapula/" + strings.ToLower(strings.ReplaceAll(w.ExternalID, ":", "-")),
+			"pr_number":     nil,
+			"pr_url":        "",
+			"review_rounds": 0,
+			"rebases":       0,
+		})
+	}
+	builders := make([]string, 0, len(builderSet))
+	for b := range builderSet {
+		builders = append(builders, b)
+	}
+	if len(builders) == 0 {
+		builders = []string{"local"}
+	}
+	teamObj := map[string]any{
+		"lead":           "local",
+		"builders":       builders,
+		"piece_reviewer": "local",
+		"final_reviewer": "local",
+		"max_parallel":   2,
+	}
+	return teamObj, pieces
 }
