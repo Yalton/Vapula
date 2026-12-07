@@ -141,6 +141,7 @@ concepts:
     reason: Side-by-side Go core libraries developed cleanly without coupling to legacy Python concepts until cutover (epic vap-f9m4).
     paths: ["go/internal/**", "go/go.*"]
     storage:
+      - repo_smoke_state
       - repo_verify_state
       - resource_locks
       - vap_alerts
