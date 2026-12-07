@@ -77,4 +77,20 @@ func TestCoordPresenceMailAndApprovalMCPFlow(t *testing.T) {
 	if len(approvals["open"].([]map[string]any)) != 0 || len(approvals["answered"].([]map[string]any)) != 1 {
 		t.Fatalf("unexpected approvals split: %+v", approvals)
 	}
+
+	// Regression test for vap-ea5s: every tool in tools/list MUST include an object inputSchema.
+	listResp := svc.HandleMCP(ctx, MCPRequest{JSONRPC: "2.0", ID: 99, Method: "tools/list"})
+	tools := listResp["result"].(map[string]any)["tools"].([]map[string]any)
+	if len(tools) != 7 {
+		t.Fatalf("expected 7 tools, got %d", len(tools))
+	}
+	for _, tool := range tools {
+		schema, ok := tool["inputSchema"].(map[string]any)
+		if !ok || schema["type"] != "object" {
+			t.Fatalf("tool %v missing object inputSchema: %+v", tool["name"], tool)
+		}
+		if _, ok := schema["properties"].(map[string]any); !ok {
+			t.Fatalf("tool %v inputSchema missing properties map: %+v", tool["name"], schema)
+		}
+	}
 }

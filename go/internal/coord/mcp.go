@@ -21,15 +21,7 @@ func (s Service) HandleMCP(ctx context.Context, req MCPRequest) map[string]any {
 	switch req.Method {
 	case "tools/list":
 		return mcpOK(req.ID, map[string]any{
-			"tools": []map[string]any{
-				{"name": "list_agents", "description": "List live connected agent sessions"},
-				{"name": "send", "description": "Send a coordination message to another agent"},
-				{"name": "inbox", "description": "Read unread messages for an agent"},
-				{"name": "ack", "description": "Acknowledge a message by id"},
-				{"name": "ask_owner", "description": "Queue questions for the owner Inbox"},
-				{"name": "check_answers", "description": "Inspect answered owner approval items"},
-				{"name": "mark_acted", "description": "Record action taken on an owner answer"},
-			},
+			"tools": mcpToolSpecs(),
 		})
 	case "tools/call":
 		name, _ := req.Params["name"].(string)
@@ -157,6 +149,83 @@ func toOptionMaps(v any) []map[string]any {
 
 func mcpOK(id, result any) map[string]any {
 	return map[string]any{"jsonrpc": "2.0", "id": id, "result": result}
+}
+
+func mcpToolSpecs() []map[string]any {
+	return []map[string]any{
+		{
+			"name":        "list_agents",
+			"description": "List live connected agent sessions",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "send",
+			"description": "Send a coordination message to another agent",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"recipient": map[string]any{"type": "string", "description": "Recipient session or agent id"},
+					"to":        map[string]any{"type": "string", "description": "Alias for recipient"},
+					"body":      map[string]any{"type": "string", "description": "Message body text"},
+					"sender":    map[string]any{"type": "string", "description": "Sender agent id"},
+					"repo":      map[string]any{"type": "string", "description": "Repository full name"},
+					"priority":  map[string]any{"type": "string", "description": "Message priority (normal or high)"},
+				},
+				"required": []string{"body"},
+			},
+		},
+		{
+			"name":        "inbox",
+			"description": "Read unread messages for an agent",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"recipient": map[string]any{"type": "string", "description": "Recipient agent or session id"},
+					"agent_id":  map[string]any{"type": "string", "description": "Alias for recipient"},
+				},
+			},
+		},
+		{
+			"name":        "ack",
+			"description": "Acknowledge a message by id",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"message_id": map[string]any{"type": "string", "description": "Message id to acknowledge"},
+					"id":         map[string]any{"type": "string", "description": "Alias for message_id"},
+				},
+			},
+		},
+		{
+			"name":        "ask_owner",
+			"description": "Queue questions for the owner Inbox",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":     map[string]any{"type": "string", "description": "Question title"},
+					"repo":      map[string]any{"type": "string", "description": "Repository full name"},
+					"questions": map[string]any{"type": "array", "description": "List of questions to queue"},
+				},
+			},
+		},
+		{
+			"name":        "check_answers",
+			"description": "Inspect answered owner approval items",
+			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
+		},
+		{
+			"name":        "mark_acted",
+			"description": "Record action taken on an owner answer",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"item_id": map[string]any{"type": "string", "description": "Approval item id"},
+					"id":      map[string]any{"type": "string", "description": "Alias for item_id"},
+					"acted":   map[string]any{"type": "string", "description": "Summary of action taken"},
+				},
+			},
+		},
+	}
 }
 
 func mcpErr(id any, code int, msg string) map[string]any {
