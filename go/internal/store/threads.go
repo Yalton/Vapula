@@ -174,6 +174,25 @@ func (s *Store) ReconcileInterruptedThreads(ctx context.Context) error {
 	return err
 }
 
+// LatestThreadEvent returns the most recent stored event for threadID (or nil if none).
+func (s *Store) LatestThreadEvent(ctx context.Context, threadID string) (*ThreadEvent, error) {
+	var ev ThreadEvent
+	err := s.db.QueryRowContext(ctx, `
+		SELECT seq, thread_id, event_id, series, bead_seq, piece_id, role, body_json, created_at
+		FROM vap_events
+		WHERE thread_id = ?
+		ORDER BY seq DESC
+		LIMIT 1
+	`, threadID).Scan(&ev.Seq, &ev.ThreadID, &ev.EventID, &ev.Series, &ev.BeadSeq, &ev.PieceID, &ev.Role, &ev.BodyJSON, &ev.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &ev, nil
+}
+
 // AddEvent appends an event idempotently by (thread_id, event_id) and returns its seq.
 func (s *Store) AddEvent(ctx context.Context, ev ThreadEvent) (int64, error) {
 	if ev.CreatedAt == "" {
