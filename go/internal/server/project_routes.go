@@ -77,16 +77,7 @@ func (s *Server) registerProjectRoutes() {
 		repo := strings.TrimSpace(r.URL.Query().Get("repo"))
 		db := strings.TrimSpace(r.URL.Query().Get("database"))
 		if db == "" && strings.Contains(repo, "/") {
-			owner, name, _ := strings.Cut(repo, "/")
-			if home, err := os.UserHomeDir(); err == nil {
-				cand := filepath.Join(home, "agent-fleet", "beads", owner+"-"+name)
-				if st, err := os.Stat(cand); err == nil && st.IsDir() {
-					db = cand
-				}
-			}
-			if db == "" {
-				db = name
-			}
+			db = resolveBeadsDir(repo)
 		}
 		writeJSON(w, http.StatusOK, projSvc.BuildRepoView(r.Context(), repo, db))
 	})))
@@ -355,4 +346,46 @@ func normRepoKey(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	s = strings.ReplaceAll(s, "-", "_")
 	return s
+}
+
+func resolveBeadsDir(repo string) string {
+	owner, name, ok := strings.Cut(strings.TrimSpace(repo), "/")
+	if !ok || name == "" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return name
+	}
+	root := filepath.Join(home, "agent-fleet", "beads")
+	candidates := []string{
+		owner + "-" + name,
+		"server-" + name,
+		"server-" + strings.ReplaceAll(name, "-", "_"),
+	}
+	if strings.EqualFold(name, "Vapula") {
+		candidates = append(candidates, "server-vap")
+	}
+	for _, c := range candidates {
+		p := filepath.Join(root, c)
+		if st, err := os.Stat(filepath.Join(p, ".beads")); err == nil && st.IsDir() {
+			return p
+		}
+	}
+	want := normRepoKey(name)
+	if entries, err := os.ReadDir(root); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			n := strings.TrimPrefix(e.Name(), "server-")
+			if normRepoKey(n) == want {
+				p := filepath.Join(root, e.Name())
+				if st, err := os.Stat(filepath.Join(p, ".beads")); err == nil && st.IsDir() {
+					return p
+				}
+			}
+		}
+	}
+	return ""
 }
