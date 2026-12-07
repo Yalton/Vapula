@@ -83,6 +83,18 @@ func BuildDockerArgs(spec ExecSpec) ([]string, error) {
 		}
 		args = append(args, "--mount", opt)
 	}
+	defaults := map[string]string{
+		"HOME":                    "/tmp",
+		"XDG_CACHE_HOME":          "/tmp/.cache",
+		"XDG_CONFIG_HOME":         "/tmp/.config",
+		"TMPDIR":                  "/tmp",
+		"PYTHONDONTWRITEBYTECODE": "1",
+	}
+	for k, v := range defaults {
+		if _, set := spec.Config.Env[k]; !set {
+			args = append(args, "--env", k+"="+v)
+		}
+	}
 	for k, v := range spec.Config.Env {
 		if strings.Contains(k, "=") || k == "" {
 			continue

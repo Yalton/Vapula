@@ -31,8 +31,10 @@ type RunConfig struct {
 	Network        string            `toml:"network" json:"network"` // "none" (default) | "bridge"
 	Setup          []string          `toml:"setup" json:"setup,omitempty"`
 	Caches         map[string]string `toml:"caches" json:"caches,omitempty"` // name -> container mount path
-	TimeoutSeconds int               `toml:"timeout_seconds" json:"timeout_seconds,omitempty"`
-	Env            map[string]string `toml:"env" json:"env,omitempty"`
+	TimeoutSeconds  int               `toml:"timeout_seconds" json:"timeout_seconds,omitempty"`
+	Timeout         int               `toml:"timeout" json:"timeout,omitempty"`
+	ExplicitTimeout int               `toml:"-" json:"-"`
+	Env             map[string]string `toml:"env" json:"env,omitempty"`
 	Fixtures       []FixtureSpec     `toml:"fixtures" json:"fixtures,omitempty"`
 }
 
@@ -72,7 +74,12 @@ func LoadRunConfig(repoDir, requires string) (RunConfig, error) {
 	if cfg.Network != "none" && cfg.Network != "bridge" {
 		return RunConfig{}, fmt.Errorf("unsupported network mode %q", cfg.Network)
 	}
-	if cfg.TimeoutSeconds <= 0 {
+	if cfg.TimeoutSeconds <= 0 && cfg.Timeout > 0 {
+		cfg.TimeoutSeconds = cfg.Timeout
+	}
+	if cfg.TimeoutSeconds > 0 {
+		cfg.ExplicitTimeout = cfg.TimeoutSeconds
+	} else {
 		cfg.TimeoutSeconds = 900
 	}
 	if len(cfg.Fixtures) == 0 {
