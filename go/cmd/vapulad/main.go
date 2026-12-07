@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -47,7 +48,11 @@ func main() {
 	}
 
 	sessions := harnesses.NewSessionRegistry()
-	srv := server.New(cfg, st, server.WithSessions(sessions), server.WithForge(forge), server.WithForgeToken(forgeToken))
+	srvOpts := []server.Option{server.WithSessions(sessions), server.WithForge(forge), server.WithForgeToken(forgeToken)}
+	if cfg.RequireAuth {
+		srvOpts = append(srvOpts, server.WithScryptAuth())
+	}
+	srv := server.New(cfg, st, srvOpts...)
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -72,6 +77,12 @@ func main() {
 
 	harnesses.CleanupOrphanWorkers("docker")
 
+	_, listenPort, _ := net.SplitHostPort(cfg.ListenAddr)
+	if listenPort == "" {
+		listenPort = "8800"
+	}
+	coordURL := "http://host.docker.internal:" + listenPort
+
 	sched := &scheduler.Scheduler{
 		OwnerID: "vapulad",
 		Store:   st,
@@ -81,7 +92,7 @@ func main() {
 			ForgeToken:   forgeToken,
 			WorkerImage:  cfg.WorkerImage,
 			DefaultModel: cfg.ModelID,
-			CoordURL:     "http://host.docker.internal:8802",
+			CoordURL:     coordURL,
 			BrokerURL:    cfg.BrokerListen,
 			ResolveAgent: srv.ResolveAgent,
 			Driver:       driver,

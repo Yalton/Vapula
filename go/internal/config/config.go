@@ -29,6 +29,7 @@ type Config struct {
 	ModelID        string
 	ModelAPIKey    string
 	WorkerImage    string
+	RequireAuth    bool
 }
 
 // LoadFromOS loads Config from the current process environment.
@@ -67,6 +68,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		ModelID:        get("VAPULA_MODEL_ID", "deep"),
 		ModelAPIKey:    get("VAPULA_MODEL_API_KEY", ""),
 		WorkerImage:    get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
+		RequireAuth:    strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
 	}
 
 	if err := cfg.Validate(); err != nil {
