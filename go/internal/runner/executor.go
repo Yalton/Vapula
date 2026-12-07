@@ -100,6 +100,14 @@ func (d DockerExecutor) Execute(ctx context.Context, spec ExecSpec, stdout, stde
 	if bin == "" {
 		bin = "docker"
 	}
+	if len(spec.Config.Fixtures) > 0 {
+		netName, cleanup, err := startFixtures(ctx, bin, spec)
+		if err != nil {
+			return ExecResult{ExitCode: 69, Outcome: "infra_error", ErrorText: err.Error()}
+		}
+		defer cleanup()
+		spec.Config.Network = netName
+	}
 	args, err := BuildDockerArgs(spec)
 	if err != nil {
 		return ExecResult{ExitCode: 69, Outcome: "infra_error", ErrorText: err.Error()}

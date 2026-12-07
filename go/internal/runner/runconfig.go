@@ -1,14 +1,29 @@
 package runner
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 )
+
+var reFixtureAlias = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+// FixtureSpec declares one ephemeral sibling container spun up on a private
+// --internal Docker network for isolated cross-service contract tests.
+type FixtureSpec struct {
+	Alias        string            `toml:"alias" json:"alias"`
+	Image        string            `toml:"image" json:"image"`
+	Command      []string          `toml:"command" json:"command,omitempty"`
+	Env          map[string]string `toml:"env" json:"env,omitempty"`
+	MountWork    bool              `toml:"mount_workspace" json:"mount_workspace,omitempty"`
+	ReadyCommand []string          `toml:"ready_command" json:"ready_command,omitempty"`
+}
 
 // RunConfig is parsed from .vapula/run.toml or resolved from a --requires preset.
 type RunConfig struct {
@@ -18,6 +33,7 @@ type RunConfig struct {
 	Caches         map[string]string `toml:"caches" json:"caches,omitempty"` // name -> container mount path
 	TimeoutSeconds int               `toml:"timeout_seconds" json:"timeout_seconds,omitempty"`
 	Env            map[string]string `toml:"env" json:"env,omitempty"`
+	Fixtures       []FixtureSpec     `toml:"fixtures" json:"fixtures,omitempty"`
 }
 
 // PresetImages maps --requires preset names to default OCI images.
@@ -59,5 +75,35 @@ func LoadRunConfig(repoDir, requires string) (RunConfig, error) {
 	if cfg.TimeoutSeconds <= 0 {
 		cfg.TimeoutSeconds = 900
 	}
+	if len(cfg.Fixtures) == 0 {
+		if raw, err := os.ReadFile(filepath.Join(repoDir, ".fleet.json")); err == nil {
+			var fj struct {
+				Fixtures []FixtureSpec `json:"fixtures"`
+			}
+			if json.Unmarshal(raw, &fj) == nil && len(fj.Fixtures) > 0 {
+				cfg.Fixtures = fj.Fixtures
+			}
+		}
+	}
+	if err := validateFixtures(cfg.Fixtures); err != nil {
+		return RunConfig{}, err
+	}
 	return cfg, nil
+}
+
+func validateFixtures(fixtures []FixtureSpec) error {
+	seen := make(map[string]bool, len(fixtures))
+	for _, f := range fixtures {
+		if !reFixtureAlias.MatchString(f.Alias) {
+			return fmt.Errorf("invalid fixture alias %q: must match ^[a-z0-9][a-z0-9-]{0,31}$", f.Alias)
+		}
+		if strings.TrimSpace(f.Image) == "" {
+			return fmt.Errorf("fixture %q missing image", f.Alias)
+		}
+		if seen[f.Alias] {
+			return fmt.Errorf("duplicate fixture alias %q", f.Alias)
+		}
+		seen[f.Alias] = true
+	}
+	return nil
 }
