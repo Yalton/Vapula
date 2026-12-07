@@ -75,7 +75,7 @@ func TestScryptAuthAndComputePoolV2Ticket(t *testing.T) {
 	runReq.Header.Set("Authorization", "Bearer "+clientTok)
 	runW := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(runW, runReq)
-	if runW.Code != http.StatusOK {
+	if runW.Code != http.StatusCreated {
 		t.Fatalf("runs status = %d body=%s", runW.Code, runW.Body.String())
 	}
 	var reply struct {

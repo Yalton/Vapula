@@ -51,6 +51,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/v1/compute/pool` — list configured and online compute pool hosts.
 - `POST /api/v1/compute/runs` — lease a compute pool host and issue a signed v2 run ticket.
 - `GET /api/v1/compute/runs/{id}` — inspect a compute pool run record.
+- `POST /api/v1/compute/runs/{id}/stop` — mark an active compute pool run stopped.
+- `POST /api/v1/compute/runs/{id}/ticket` — reissue a signed v2 ticket for a compute pool run.
 - `POST /api/v1/compute/runs/{id}/result` — record final exit status for a compute pool run.
 - `POST /api/threads` — create a multi-agent team job thread and enqueue piece DAG items.
 - `GET /api/standing-teams` — list configured standing teams.
