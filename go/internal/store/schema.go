@@ -55,6 +55,16 @@ CREATE TABLE IF NOT EXISTS repo_verify_state (
 	updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS repo_smoke_state (
+	repo TEXT NOT NULL,
+	runtime TEXT NOT NULL,
+	config_hash TEXT NOT NULL,
+	passed INTEGER NOT NULL DEFAULT 0,
+	detail TEXT NOT NULL DEFAULT '',
+	checked_at INTEGER NOT NULL,
+	PRIMARY KEY (repo, runtime)
+);
+
 CREATE TABLE IF NOT EXISTS vap_threads (
 	id TEXT PRIMARY KEY,
 	kind TEXT NOT NULL,

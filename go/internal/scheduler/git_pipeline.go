@@ -92,7 +92,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		maxRepairs = 2
 	}
 
-	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(item, threadID)
+	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(ctx, item, image, repoDir, threadID)
 	if err != nil {
 		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
 	}
@@ -284,7 +284,7 @@ type preparedRuntime struct {
 	maxRuntime  time.Duration
 }
 
-func (g GitPipelineExecutor) prepareAgentRuntime(item *store.WorkItem, threadID string) (preparedRuntime, func(), error) {
+func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *store.WorkItem, image, repoDir, threadID string) (preparedRuntime, func(), error) {
 	brokerClient := harnesses.DefaultBrokerAdminClient("")
 	eng := harnesses.AgentEngine{AgentID: item.AgentID, Name: item.AgentID, Runtime: "opencode", Provider: "local", Model: g.DefaultModel}
 	if g.ResolveAgent != nil && item.AgentID != "" {
@@ -293,6 +293,9 @@ func (g GitPipelineExecutor) prepareAgentRuntime(item *store.WorkItem, threadID 
 		}
 	}
 	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
+	if ok, smokeErr := verify.CheckRepoWorkerSmoke(ctx, g.Verifier.Executor, g.Store, item.Repo, rtName, image, repoDir); !ok {
+		return preparedRuntime{}, func() {}, fmt.Errorf("%s", smokeErr)
+	}
 	if provName == "local" && g.DefaultModel != "" {
 		modelName = g.DefaultModel
 	}
