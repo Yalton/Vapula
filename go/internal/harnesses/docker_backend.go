@@ -160,9 +160,38 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		}
 	}
 	if err := cmd.Wait(); err != nil {
+		diag := collectContainerDiagnostics(bin, spec.WorkerName, strings.Join(tail, "\n"))
+		if diag != "" {
+			return strings.Join(tail, "\n"), fmt.Errorf("%v (%s)", err, diag)
+		}
 		return strings.Join(tail, "\n"), fmt.Errorf("%v: %s", err, strings.Join(tail, " | "))
 	}
 	return lastLine, nil
+}
+
+// collectContainerDiagnostics inspects a failed worker container before teardown
+// and combines its exit state with the bounded tail of its log output.
+func collectContainerDiagnostics(dockerBin, workerName, logTail string) string {
+	var parts []string
+	if workerName != "" && dockerBin != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, dockerBin, "inspect", "--format",
+			"status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}}",
+			workerName).CombinedOutput()
+		if err == nil {
+			if s := strings.TrimSpace(string(out)); s != "" {
+				parts = append(parts, "container: "+s)
+			}
+		}
+	}
+	if tail := strings.TrimSpace(logTail); tail != "" {
+		if len(tail) > 500 {
+			tail = tail[len(tail)-500:]
+		}
+		parts = append(parts, "log: "+tail)
+	}
+	return strings.Join(parts, "; ")
 }
 
 // parseStreamJSONLine decodes Claude/Antigravity NDJSON stream-json events into

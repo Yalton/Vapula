@@ -262,12 +262,11 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 	}()
 
 	last, err := sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
-	if err != nil && stderrBuf.Len() > 0 {
-		errMsg := strings.TrimSpace(stderrBuf.String())
-		if len(errMsg) > 400 {
-			errMsg = errMsg[len(errMsg)-400:]
+	if err != nil {
+		diag := collectContainerDiagnostics(bin, spec.WorkerName, stderrBuf.String())
+		if diag != "" {
+			return last, fmt.Errorf("%w (%s)", err, diag)
 		}
-		return last, fmt.Errorf("%w (stderr: %s)", err, errMsg)
 	}
 	return last, err
 }
