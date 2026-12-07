@@ -389,15 +389,17 @@ func (g GitPipelineExecutor) ensureBeadThread(ctx context.Context, item *store.W
 func parsePorcelainPaths(statusOut string) []string {
 	var paths []string
 	for _, line := range strings.Split(statusOut, "\n") {
-		if len(line) < 4 {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			continue
 		}
-		p := strings.TrimSpace(line[3:])
-		if idx := strings.Index(p, " -> "); idx >= 0 {
-			p = strings.TrimSpace(p[idx+4:])
+		fields := strings.Fields(trimmed)
+		if len(fields) < 2 {
+			continue
 		}
+		p := strings.Trim(fields[len(fields)-1], `"`)
 		if p != "" {
-			paths = append(paths, strings.Trim(p, `"`))
+			paths = append(paths, p)
 		}
 	}
 	return paths
