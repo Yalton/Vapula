@@ -132,7 +132,7 @@ func prepareScriptForKind(kind string) string {
 	case "python":
 		return strings.Join([]string{
 			"set -e",
-			"python3 -m venv /verify-env/venv",
+			"python3 -m venv --system-site-packages /verify-env/venv",
 			"PIP=/verify-env/venv/bin/pip",
 			"$PIP install --quiet --upgrade pip",
 			"if [ -f requirements.txt ]; then $PIP install --quiet -r requirements.txt; fi",

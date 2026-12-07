@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"vapula.dev/vapula/internal/runner"
@@ -120,6 +121,9 @@ func TestVerifierPreparesAndCachesVerifyEnv(t *testing.T) {
 	}
 	if rr.specs[0].Config.Network != "bridge" || len(rr.specs[0].ExtraMounts) != 1 || rr.specs[0].ExtraMounts[0].ReadOnly {
 		t.Fatalf("prepare spec mismatch: %+v", rr.specs[0])
+	}
+	if !strings.Contains(rr.specs[0].Command[2], "--system-site-packages") {
+		t.Fatalf("expected --system-site-packages in python venv prepare script, got: %s", rr.specs[0].Command[2])
 	}
 	if rr.specs[1].Config.Network != "none" || len(rr.specs[1].ExtraMounts) != 1 || !rr.specs[1].ExtraMounts[0].ReadOnly {
 		t.Fatalf("verify spec mismatch: %+v", rr.specs[1])
