@@ -69,6 +69,11 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/projects/repo` — build live ProjectRepo / ProjectView lanes directly from Beads.
 - `GET /api/projects` — list active projects for a repository.
 - `POST /api/projects` — create and persist a new project for repository epics.
+
+## Ephemeral Sidecar Test Fixtures (`vap-gs7x`)
+
+- Repositories may declare `[[fixtures]]` in `.vapula/run.toml` or `"fixtures": [...]` in `.fleet.json` (`alias`, `image`, `command`, `env`, `mount_workspace`, `ready_command`).
+- When fixtures are present, `runner.DockerExecutor` creates a private per-run `--internal` Docker bridge network (`vapula-net-<run_id>`, zero LAN/internet route), launches each fixture container with `--network-alias <alias>`, runs the candidate verification container on that network, and tears down all fixtures and the network on exit.
 - `POST /api/projects/plan` — start a spec or concept planning project.
 - `POST /api/projects/{id}/release` — release a project from active fleet ownership.
 - `POST /api/projects/{id}/handoff` — hand off a project to another agent.
