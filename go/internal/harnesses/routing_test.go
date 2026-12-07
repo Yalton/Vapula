@@ -46,3 +46,15 @@ func TestResolveRuntimeAllFiveAgents(t *testing.T) {
 		t.Fatalf("opencode cmd mismatch: %#v", got)
 	}
 }
+
+func TestResolveWorkerTimeouts(t *testing.T) {
+	idle, max := ResolveWorkerTimeouts(AgentEngine{})
+	if idle.Minutes() != 15 || max.Minutes() != 60 {
+		t.Fatalf("default timeouts = (%v, %v), want (15m, 60m)", idle, max)
+	}
+	zero, custom := 0, 120
+	idle, max = ResolveWorkerTimeouts(AgentEngine{IdleMinutes: &zero, MaxRuntimeMinutes: &custom})
+	if idle != 0 || max.Minutes() != 120 {
+		t.Fatalf("custom timeouts = (%v, %v), want (0, 120m)", idle, max)
+	}
+}

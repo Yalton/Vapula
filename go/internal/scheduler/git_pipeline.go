@@ -114,8 +114,8 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			BrokerURL:    rtCfg.brokerURL,
 			BrokerToken:  rtCfg.brokerToken,
 			Env:          rtCfg.workerEnv,
-			IdleTimeout:  15 * time.Minute,
-			MaxRuntime:   30 * time.Minute,
+			IdleTimeout:  rtCfg.idleTimeout,
+			MaxRuntime:   rtCfg.maxRuntime,
 		}, func(ev harnesses.Event) {
 			g.recordWorkerEvent(ctx, threadID, runTag, attempt, ev)
 		})
@@ -280,6 +280,8 @@ type preparedRuntime struct {
 	brokerURL   string
 	brokerToken string
 	workerEnv   map[string]string
+	idleTimeout time.Duration
+	maxRuntime  time.Duration
 }
 
 func (g GitPipelineExecutor) prepareAgentRuntime(item *store.WorkItem, threadID string) (preparedRuntime, func(), error) {
@@ -320,9 +322,11 @@ func (g GitPipelineExecutor) prepareAgentRuntime(item *store.WorkItem, threadID 
 			}
 		}
 	}
+	idleTimeout, maxRuntime := harnesses.ResolveWorkerTimeouts(eng)
 	return preparedRuntime{
 		eng: eng, workerName: workerName, runtimeName: rtName, provName: provName,
 		modelName: modelName, brokerURL: brokerURL, brokerToken: brokerToken, workerEnv: env,
+		idleTimeout: idleTimeout, maxRuntime: maxRuntime,
 	}, cleanup, nil
 }
 

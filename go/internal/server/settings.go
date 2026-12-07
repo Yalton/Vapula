@@ -389,13 +389,15 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 	for _, a := range cfg.Agents {
 		if a.ID == agentID || a.Handle == agentID {
 			return harnesses.AgentEngine{
-				AgentID:       a.ID,
-				Name:          a.Name,
-				Runtime:       a.Engine.Runtime,
-				Provider:      a.Engine.Provider,
-				Model:         a.Engine.Model,
-				Models:        a.Engine.Models,
-				FallbackModel: a.Engine.FallbackModel,
+				AgentID:           a.ID,
+				Name:              a.Name,
+				Runtime:           a.Engine.Runtime,
+				Provider:          a.Engine.Provider,
+				Model:             a.Engine.Model,
+				Models:            a.Engine.Models,
+				FallbackModel:     a.Engine.FallbackModel,
+				IdleMinutes:       a.IdleMinutes,
+				MaxRuntimeMinutes: a.MaxRuntimeMinutes,
 			}
 		}
 	}

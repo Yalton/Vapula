@@ -508,7 +508,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <input id="agent-max-runtime" type="number" min={1} max={10080} className={input} placeholder="No limit"
             value={runtimeOf(draft) ?? ""}
             onChange={(e) => update({ max_runtime_minutes: e.target.value.trim() === "" ? null : Number(e.target.value) })} />
-          <p className="mt-1 text-xs text-slate-500">A job still running this long after it started is stopped, even if it is working. Empty: no limit. Direct OpenCode tasks still stop at one hour for now.</p>
+          <p className="mt-1 text-xs text-slate-500">A job still running this long after it started is stopped, even if it is working. Empty: no limit.</p>
           <FieldMessage error={error} field={at("max_runtime_minutes")} name="max_runtime_minutes" />
         </div>
         {!isLocal(draft.engine.provider) && <div>
