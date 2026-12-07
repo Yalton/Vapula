@@ -134,11 +134,13 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		verifyCmd, requires := detectVerifyCommand(repoDir)
 		if len(verifyCmd) > 0 {
 			vRes := g.Verifier.Verify(ctx, verify.Candidate{
-				RunID:         sanitizeName(item.ExternalID),
-				Repo:          item.Repo,
-				WorkspaceDir:  repoDir,
-				VerifyCommand: verifyCmd,
-				Requires:      requires,
+				RunID:                  sanitizeName(item.ExternalID),
+				Repo:                   item.Repo,
+				WorkspaceDir:           repoDir,
+				VerifyCommand:          verifyCmd,
+				Requires:               requires,
+				ChangedFiles:           parsePorcelainPaths(statusOut),
+				AllowStaticArcFastPath: true,
 			})
 			switch vRes.Outcome {
 			case verify.OutcomePass:
@@ -183,6 +185,9 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 
 func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, out ExecutionOutcome) ExecutionOutcome {
 	_, _, threadID := parseItemPrompt(item)
+	if threadID == "" && item.SourceKind == "bead" {
+		threadID = "bead-" + sanitizeName(item.ExternalID)
+	}
 	st := out.FinalState
 	if out.PRNumber > 0 {
 		st = "pr"
@@ -379,6 +384,23 @@ func (g GitPipelineExecutor) ensureBeadThread(ctx context.Context, item *store.W
 		State:       "running",
 	})
 	return threadID
+}
+
+func parsePorcelainPaths(statusOut string) []string {
+	var paths []string
+	for _, line := range strings.Split(statusOut, "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		p := strings.TrimSpace(line[3:])
+		if idx := strings.Index(p, " -> "); idx >= 0 {
+			p = strings.TrimSpace(p[idx+4:])
+		}
+		if p != "" {
+			paths = append(paths, strings.Trim(p, `"`))
+		}
+	}
+	return paths
 }
 
 func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {

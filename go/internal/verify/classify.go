@@ -52,7 +52,8 @@ func IsStaticArcOnlyDiff(changedFiles []string) bool {
 	}
 	for _, f := range changedFiles {
 		clean := strings.TrimPrefix(strings.TrimSpace(f), "./")
-		if clean != ".arch/registry.yaml" && clean != "ARCHITECTURE.md" {
+		isC4 := strings.HasPrefix(clean, "architecture/") && strings.HasSuffix(clean, ".c4")
+		if clean != ".arch/registry.yaml" && clean != "ARCHITECTURE.md" && !isC4 {
 			return false
 		}
 	}
