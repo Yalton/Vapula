@@ -109,9 +109,16 @@ if [ -n "$active_workers" ] && [ "$force" != yes ]; then
 fi
 
 ssh "$HOST" "systemctl --user restart vapula.service && sleep 2 && systemctl --user is-active vapula.service"
-http_code="$(ssh "$HOST" "curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8800/ || echo 000")"
+http_code="000"
+for _ in $(seq 1 15); do
+  http_code="$(ssh "$HOST" "curl -sS -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8800/ || echo 000")"
+  if [ "$http_code" = "200" ]; then
+    break
+  fi
+  sleep 1
+done
 if [ "$http_code" != "200" ]; then
-  echo "vapula: health check failed (HTTP ${http_code})" >&2
+  echo "vapula: health check failed after 15s (HTTP ${http_code})" >&2
   exit 1
 fi
 echo "vapula: deployed and healthy on ${HOST} (HTTP 200)"
