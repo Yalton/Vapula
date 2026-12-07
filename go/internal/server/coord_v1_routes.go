@@ -1,0 +1,395 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"vapula.dev/vapula/internal/store"
+)
+
+type coordV1Session struct {
+	SessionID   string
+	PrincipalID string
+	AgentID     string
+	Runtime     string
+	Repository  string
+	Status      string
+	BeadID      string
+	Token       string
+	ExpiresAt   time.Time
+}
+
+type coordV1State struct {
+	mu           sync.RWMutex
+	principals   map[string]CoordPrincipalSpec // token_sha256 -> spec
+	sessionsByID map[string]*coordV1Session
+	byToken      map[string]*coordV1Session
+}
+
+func newCoordV1State(cfg CoordPrincipalsCfg) *coordV1State {
+	st := &coordV1State{
+		principals:   make(map[string]CoordPrincipalSpec, len(cfg.Principals)),
+		sessionsByID: make(map[string]*coordV1Session),
+		byToken:      make(map[string]*coordV1Session),
+	}
+	for _, p := range cfg.Principals {
+		if h := strings.ToLower(strings.TrimSpace(p.TokenSHA256)); h != "" {
+			st.principals[h] = p
+		}
+	}
+	return st
+}
+
+func bearerTokenFrom(r *http.Request) string {
+	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(hdr) <= 7 || !strings.EqualFold(hdr[:7], "Bearer ") {
+		return ""
+	}
+	return strings.TrimSpace(hdr[7:])
+}
+
+func (c *coordV1State) authPrincipal(r *http.Request) (CoordPrincipalSpec, bool) {
+	tok := bearerTokenFrom(r)
+	if tok == "" {
+		return CoordPrincipalSpec{}, false
+	}
+	sum := sha256.Sum256([]byte(tok))
+	c.mu.RLock()
+	p, ok := c.principals[hex.EncodeToString(sum[:])]
+	c.mu.RUnlock()
+	return p, ok
+}
+
+func (c *coordV1State) authSession(r *http.Request) (*coordV1Session, bool) {
+	tok := bearerTokenFrom(r)
+	if tok == "" {
+		return nil, false
+	}
+	c.mu.RLock()
+	sess, ok := c.byToken[tok]
+	c.mu.RUnlock()
+	if !ok || time.Now().After(sess.ExpiresAt) {
+		return nil, false
+	}
+	return sess, true
+}
+
+func (s *Server) registerCoordV1Routes() {
+	cv := newCoordV1State(s.vapulaCfg.Coordination)
+	s.registerCoordV1SessionRoutes(cv)
+	s.registerCoordV1MailRoutes(cv)
+	s.registerCoordV1ApprovalRoutes(cv)
+}
+
+func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
+	s.mux.HandleFunc("POST /api/v1/coordination/sessions", func(w http.ResponseWriter, r *http.Request) {
+		p, ok := cv.authPrincipal(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		var body struct {
+			AgentID    string `json:"agentId"`
+			Runtime    string `json:"runtime"`
+			Repository string `json:"repository"`
+			Status     string `json:"status"`
+			BeadID     string `json:"beadId"`
+			InstanceID string `json:"instanceId"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		idBytes := make([]byte, 8)
+		tokBytes := make([]byte, 24)
+		_, _ = rand.Read(idBytes)
+		_, _ = rand.Read(tokBytes)
+		sid := "cs-" + hex.EncodeToString(idBytes)
+		tok := "st-" + hex.EncodeToString(tokBytes)
+		agent := strings.TrimSpace(body.AgentID)
+		if agent == "" {
+			agent = p.ID
+		}
+		status := strings.TrimSpace(body.Status)
+		if status == "" {
+			status = "idle"
+		}
+		now := time.Now()
+		exp := now.Add(2 * time.Minute)
+		sess := &coordV1Session{
+			SessionID: sid, PrincipalID: p.ID, AgentID: agent, Runtime: body.Runtime,
+			Repository: body.Repository, Status: status, BeadID: body.BeadID, Token: tok, ExpiresAt: exp,
+		}
+		cv.mu.Lock()
+		cv.sessionsByID[sid] = sess
+		cv.byToken[tok] = sess
+		cv.mu.Unlock()
+		_ = s.store.UpsertCoordSession(r.Context(), store.CoordSession{
+			ID: sid, PrincipalID: agent, InstanceID: body.InstanceID, Generation: 1, TokenHash: sid,
+			Runtime: body.Runtime, Repo: body.Repository, Status: status, BeadID: body.BeadID,
+			StartedAt: now.Unix(), LastHeartbeatAt: now.Unix(), ExpiresAt: exp.Unix(),
+		})
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"sessionId": sid, "sessionToken": tok, "heartbeatIntervalSeconds": 20,
+		})
+	})
+
+	s.mux.HandleFunc("POST /api/v1/coordination/sessions/{id}/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok || sess.SessionID != r.PathValue("id") {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		var body struct {
+			Status     string `json:"status"`
+			Repository string `json:"repository"`
+			BeadID     string `json:"beadId"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		now := time.Now()
+		exp := now.Add(2 * time.Minute)
+		cv.mu.Lock()
+		if body.Status != "" {
+			sess.Status = body.Status
+		}
+		if body.Repository != "" {
+			sess.Repository = body.Repository
+		}
+		if body.BeadID != "" {
+			sess.BeadID = body.BeadID
+		}
+		sess.ExpiresAt = exp
+		status := sess.Status
+		cv.mu.Unlock()
+		_ = s.store.UpsertCoordSession(r.Context(), store.CoordSession{
+			ID: sess.SessionID, PrincipalID: sess.AgentID, Generation: 1, TokenHash: sess.SessionID,
+			Runtime: sess.Runtime, Repo: sess.Repository, Status: sess.Status, BeadID: sess.BeadID,
+			StartedAt: now.Unix(), LastHeartbeatAt: now.Unix(), ExpiresAt: exp.Unix(),
+		})
+		writeJSON(w, http.StatusOK, map[string]any{"status": status})
+	})
+
+	s.mux.HandleFunc("DELETE /api/v1/coordination/sessions/{id}", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok || sess.SessionID != r.PathValue("id") {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		cv.mu.Lock()
+		delete(cv.sessionsByID, sess.SessionID)
+		delete(cv.byToken, sess.Token)
+		cv.mu.Unlock()
+		_ = s.store.UpsertCoordSession(r.Context(), store.CoordSession{
+			ID: sess.SessionID, PrincipalID: sess.AgentID, Generation: 1, TokenHash: sess.SessionID,
+			Runtime: sess.Runtime, Repo: sess.Repository, Status: "ended",
+			StartedAt: time.Now().Unix(), LastHeartbeatAt: time.Now().Unix(), ExpiresAt: time.Now().Add(-time.Second).Unix(),
+		})
+		writeJSON(w, http.StatusOK, map[string]any{})
+	})
+}
+
+func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
+	s.mux.HandleFunc("GET /api/v1/coordination/agents", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := cv.authSession(r); !ok {
+			if _, ok2 := cv.authPrincipal(r); !ok2 {
+				writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+				return
+			}
+		}
+		rows, err := s.store.ListLiveCoordSessions(r.Context(), time.Now())
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		out := make([]map[string]any, 0, len(rows))
+		for _, a := range rows {
+			out = append(out, map[string]any{
+				"sessionId":  a.ID,
+				"agentId":    a.PrincipalID,
+				"runtime":    a.Runtime,
+				"repository": a.Repo,
+				"status":     a.Status,
+				"beadId":     a.BeadID,
+				"online":     true,
+				"mailable":   true,
+			})
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
+	s.mux.HandleFunc("POST /api/v1/coordination/messages", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		var body struct {
+			To struct {
+				SessionID string `json:"sessionId"`
+				AgentID   string `json:"agentId"`
+			} `json:"to"`
+			Body     string `json:"body"`
+			Priority string `json:"priority"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		to := body.To.SessionID
+		if to == "" {
+			to = body.To.AgentID
+		}
+		if to == "" {
+			writeError(w, r, http.StatusBadRequest, "recipient required", "", nil)
+			return
+		}
+		prio := body.Priority
+		if prio == "" {
+			prio = "normal"
+		}
+		b := make([]byte, 8)
+		_, _ = rand.Read(b)
+		msgID := "cm-" + hex.EncodeToString(b)
+		now := time.Now()
+		_, _ = s.store.SendCoordMail(r.Context(), store.CoordMail{
+			ID: msgID, SenderSession: sess.SessionID, SenderPrincipal: sess.AgentID,
+			RecipientKey: to, Repo: sess.Repository, Body: body.Body, Priority: prio,
+			State: "queued", CreatedAt: now.Unix(), ExpiresAt: now.Add(24 * time.Hour).Unix(),
+		})
+		writeJSON(w, http.StatusCreated, map[string]any{"messageId": msgID, "created": true})
+	})
+
+	s.mux.HandleFunc("GET /api/v1/coordination/inbox", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		now := time.Now()
+		msgs1, _ := s.store.ListInboxMail(r.Context(), sess.SessionID, 0, now)
+		msgs2, _ := s.store.ListInboxMail(r.Context(), sess.AgentID, 0, now)
+		seen := map[string]bool{}
+		out := make([]map[string]any, 0, len(msgs1)+len(msgs2))
+		for _, m := range append(msgs1, msgs2...) {
+			if seen[m.ID] {
+				continue
+			}
+			seen[m.ID] = true
+			out = append(out, map[string]any{
+				"messageId":  m.ID,
+				"to":         m.RecipientKey,
+				"state":      m.State,
+				"from":       map[string]any{"agentId": m.SenderPrincipal, "sessionId": m.SenderSession},
+				"repository": m.Repo,
+				"body":       m.Body,
+				"priority":   m.Priority,
+				"createdAt":  float64(m.CreatedAt),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"messages": out})
+	})
+
+	s.mux.HandleFunc("POST /api/v1/coordination/messages/{id}/ack", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := cv.authSession(r); !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		var body struct {
+			State string `json:"state"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.State == "" {
+			body.State = "read"
+		}
+		id := r.PathValue("id")
+		_ = s.store.AckCoordMail(r.Context(), id)
+		writeJSON(w, http.StatusOK, map[string]any{"messageId": id, "state": body.State})
+	})
+}
+
+func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
+	s.mux.HandleFunc("POST /api/v1/coordination/approvals", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		var body struct {
+			Label string `json:"label"`
+			Items []struct {
+				Title   string           `json:"title"`
+				Body    []string         `json:"body"`
+				Options []map[string]any `json:"options"`
+			} `json:"items"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		b := make([]byte, 6)
+		_, _ = rand.Read(b)
+		batchID := "ab-" + hex.EncodeToString(b)
+		items := make([]store.ApprovalItem, 0, len(body.Items))
+		itemIDs := make([]string, 0, len(body.Items))
+		for idx, it := range body.Items {
+			id := "ai-" + hex.EncodeToString(b) + "-" + string(rune('0'+idx%10))
+			items = append(items, store.ApprovalItem{
+				ID: id, BatchID: batchID, Position: idx, Title: it.Title, Body: it.Body, Options: it.Options,
+			})
+			itemIDs = append(itemIDs, id)
+		}
+		_ = s.store.CreateApprovalBatch(r.Context(), store.ApprovalBatch{
+			ID: batchID, SessionID: sess.SessionID, PrincipalID: sess.AgentID,
+			Repo: sess.Repository, SessionLabel: body.Label, CreatedAt: time.Now().Unix(), Items: items,
+		})
+		writeJSON(w, http.StatusCreated, map[string]any{"id": batchID, "items": itemIDs})
+	})
+
+	s.mux.HandleFunc("GET /api/v1/coordination/approvals", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		batches, _ := s.store.ListApprovalBatches(r.Context())
+		out := make([]map[string]any, 0)
+		for _, b := range batches {
+			if b.SessionID != sess.SessionID && b.PrincipalID != sess.AgentID {
+				continue
+			}
+			outItems := make([]map[string]any, 0, len(b.Items))
+			answered := len(b.Items) > 0
+			for _, it := range b.Items {
+				if it.AnsweredAt == 0 {
+					answered = false
+				}
+				outItems = append(outItems, map[string]any{
+					"id": it.ID, "title": it.Title, "answer": it.Answer, "note": it.Note,
+				})
+			}
+			out = append(out, map[string]any{
+				"id": b.ID, "repository": b.Repo, "answered": answered, "items": outItems,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"batches": out})
+	})
+
+	s.mux.HandleFunc("POST /api/v1/coordination/approvals/items/{id}/acted", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := cv.authSession(r); !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		var body struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = s.store.MarkApprovalActed(r.Context(), r.PathValue("id"), body.Text)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+}

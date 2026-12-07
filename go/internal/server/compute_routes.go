@@ -118,8 +118,9 @@ func (s *Server) registerComputePoolRoutes() {
 		cp.mu.Lock()
 		h, exists := cp.hosts[rn.Name]
 		if !exists {
-			h = &computeHostState{Name: rn.Name, Enabled: true}
-			cp.hosts[rn.Name] = h
+			cp.mu.Unlock()
+			writeError(w, r, http.StatusConflict, "host not registered", "", nil)
+			return
 		}
 		h.ActiveRuns = body.ActiveRuns
 		h.Load1m = body.Load1m
@@ -128,7 +129,7 @@ func (s *Server) registerComputePoolRoutes() {
 		}
 		h.LastSeenAt = time.Now().Unix()
 		cp.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stop": []string{}})
 	})
 
 	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -146,13 +147,19 @@ func (s *Server) registerComputePoolRoutes() {
 		})
 	})))
 
+	s.registerComputeRunRoutes(cp)
+}
+
+func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 	s.mux.Handle("POST /api/v1/compute/runs", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Command []string `json:"command"`
-			Tree    string   `json:"tree"`
-			Image   string   `json:"image"`
-			Labels  []string `json:"labels"`
-			DryRun  bool     `json:"dry_run"`
+			Request  json.RawMessage `json:"request"`
+			Requires []string        `json:"requires"`
+			Host     string          `json:"host"`
+			Repo     string          `json:"repo"`
+			Command  []string        `json:"command"`
+			Tree     string          `json:"tree"`
+			DryRun   bool            `json:"dry_run"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
@@ -162,6 +169,12 @@ func (s *Server) registerComputePoolRoutes() {
 		var best *computeHostState
 		for _, h := range cp.hosts {
 			if !h.Enabled || time.Since(time.Unix(h.LastSeenAt, 0)) > 5*time.Minute {
+				continue
+			}
+			if body.Host != "" && h.Name != body.Host {
+				continue
+			}
+			if !hostHasLabels(h.Labels, body.Requires) {
 				continue
 			}
 			if best == nil || h.FreeCores > best.FreeCores {
@@ -180,16 +193,61 @@ func (s *Server) registerComputePoolRoutes() {
 		b := make([]byte, 5)
 		_, _ = rand.Read(b)
 		runID := "r-" + hex.EncodeToString(b)
-		reqBytes, _ := json.Marshal(body)
-		tok, _ := runner.SignTicket(secret, runID, "cli", time.Now().Add(5*time.Minute).Unix(), reqBytes, body.Tree)
+		reqBytes := []byte(strings.TrimSpace(string(body.Request)))
+		if len(reqBytes) == 0 {
+			reqBytes, _ = json.Marshal(body)
+		}
+		expires := time.Now().Add(5 * time.Minute).Unix()
+		tok, err := runner.SignTicket(secret, runID, "cli", expires, reqBytes, body.Repo)
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
 		rec := &computeRunRecord{ID: runID, Host: best.Name, DataURL: best.DataURL, State: "leased", Command: body.Command, Created: time.Now().Unix()}
 		if !body.DryRun {
 			cp.mu.Lock()
 			cp.runs[runID] = rec
 			cp.mu.Unlock()
 		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"run":            map[string]any{"id": runID},
+			"run_id":         runID,
+			"host":           best.Name,
+			"data_url":       best.DataURL,
+			"ticket":         tok,
+			"ticket_expires": expires,
+		})
+	})))
+
+	s.mux.Handle("POST /api/v1/compute/runs/{id}/stop", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cp.mu.Lock()
+		if rec := cp.runs[r.PathValue("id")]; rec != nil {
+			rec.State = "stopped"
+		}
+		cp.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})))
+
+	s.mux.Handle("POST /api/v1/compute/runs/{id}/ticket", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cp.mu.RLock()
+		rec := cp.runs[r.PathValue("id")]
+		secret := ""
+		if rec != nil {
+			secret = cp.secrets[rec.Host]
+		}
+		cp.mu.RUnlock()
+		if rec == nil {
+			writeError(w, r, http.StatusNotFound, "run not found", "id", nil)
+			return
+		}
+		expires := time.Now().Add(5 * time.Minute).Unix()
+		tok, err := runner.SignTicket(secret, rec.ID, "cli", expires, nil, "")
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"run_id": runID, "host": best.Name, "data_url": best.DataURL, "ticket": tok,
+			"host": rec.Host, "data_url": rec.DataURL, "ticket": tok, "ticket_expires": expires,
 		})
 	})))
 
@@ -222,4 +280,20 @@ func (s *Server) registerComputePoolRoutes() {
 		cp.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+}
+
+func hostHasLabels(have, need []string) bool {
+	if len(need) == 0 {
+		return true
+	}
+	set := make(map[string]bool, len(have))
+	for _, l := range have {
+		set[strings.ToLower(strings.TrimSpace(l))] = true
+	}
+	for _, req := range need {
+		if !set[strings.ToLower(strings.TrimSpace(req))] {
+			return false
+		}
+	}
+	return true
 }

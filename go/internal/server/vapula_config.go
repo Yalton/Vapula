@@ -8,10 +8,26 @@ import (
 
 // VapulaConfig mirrors ~/.config/vapula/config.json for seamless drop-in cutover.
 type VapulaConfig struct {
-	PasswordScrypt string               `json:"password_scrypt"`
-	APIClients     []VapulaAPIClient    `json:"api_clients"`
-	Repos          []string             `json:"repos"`
-	Compute        VapulaComputeConfig  `json:"compute"`
+	PasswordScrypt string              `json:"password_scrypt"`
+	APIClients     []VapulaAPIClient   `json:"api_clients"`
+	Repos          []string            `json:"repos"`
+	Compute        VapulaComputeConfig `json:"compute"`
+	Coordination   CoordPrincipalsCfg  `json:"coordination"`
+}
+
+// CoordPrincipalsCfg holds coordination-bridge principal registrations from config.json.
+type CoordPrincipalsCfg struct {
+	Enabled    bool                 `json:"enabled"`
+	Principals []CoordPrincipalSpec `json:"principals"`
+}
+
+// CoordPrincipalSpec describes one desk-session coordination principal.
+type CoordPrincipalSpec struct {
+	ID          string   `json:"id"`
+	TokenSHA256 string   `json:"token_sha256"`
+	Scopes      []string `json:"scopes"`
+	Repos       []string `json:"repos"`
+	BeadsActor  string   `json:"beads_actor"`
 }
 
 // VapulaAPIClient is one bearer-token API client entry in config.json.
