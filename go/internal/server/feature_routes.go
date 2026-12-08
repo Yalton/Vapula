@@ -21,6 +21,7 @@ func (s *Server) registerFeatureRoutes() {
 	s.registerThreadRoutes(directSvc)
 	s.registerMaintenanceRoutes()
 	s.registerProjectRoutes()
+	s.registerRepoResolveRoute()
 
 	s.mux.Handle("POST /api/v1/compute/lease", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -111,7 +112,16 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 			return
 		}
-		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), body.Repo, body.Instruction, body.PastGate)
+		repo := strings.TrimSpace(body.Repo)
+		if repo == "" || !strings.Contains(repo, "/") {
+			createdRepo, _, err := s.ensureRepo(r.Context(), repo, body.Instruction)
+			if err != nil {
+				writeError(w, r, http.StatusBadGateway, "create repository failed: "+err.Error(), "repo", nil)
+				return
+			}
+			repo = createdRepo
+		}
+		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), repo, body.Instruction, body.PastGate)
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return
