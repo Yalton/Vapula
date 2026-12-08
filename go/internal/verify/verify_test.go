@@ -204,9 +204,11 @@ func TestVerifierPreparesDotnetNugetCache(t *testing.T) {
 	if rr.specs[1].Config.Env["NUGET_PACKAGES"] != "/verify-env/nuget" ||
 		rr.specs[1].Config.Env["RestoreSources"] != "/verify-env/nuget" ||
 		rr.specs[1].Config.Env["RestoreIgnoreFailedSources"] != "true" ||
+		rr.specs[1].Config.Env["GodotProjectDir"] != "/tmp/dotnet-out/" ||
+		rr.specs[1].Config.Env["BaseIntermediateOutputPath"] != "/tmp/dotnet-out/obj/" ||
 		rr.specs[1].Config.Env["DOTNET_CLI_TELEMETRY_OPTOUT"] != "1" ||
 		rr.specs[1].Config.Env["MSBuildEnableWorkloadResolver"] != "false" {
-		t.Fatalf("expected offline NuGet RestoreSources and opt-outs in verify env, got %+v", rr.specs[1].Config.Env)
+		t.Fatalf("expected offline NuGet RestoreSources, /tmp/dotnet-out build paths, and opt-outs in verify env, got %+v", rr.specs[1].Config.Env)
 	}
 }
 
