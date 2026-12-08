@@ -208,6 +208,13 @@ func (s *Server) defaultEngineOptions() map[string]any {
 			"codex":       "frontier",
 			"antigravity": "frontier",
 		},
+		"default_max_concurrent": map[string]int{
+			"local":       1,
+			"claude":      4,
+			"codex":       4,
+			"antigravity": 4,
+			"frontier":    4,
+		},
 		"frontier_providers": []map[string]any{
 			{"id": "claude", "label": "Claude", "builtin": true, "required": false},
 			{"id": "codex", "label": "Codex", "builtin": true, "required": false},

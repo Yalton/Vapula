@@ -69,9 +69,18 @@ function withEngine(current: EngineSettings, choice: EngineOption, agents: Agent
   return { runtime, provider, model: modelFor(provider) };
 }
 
-const blankAgent = (choice: EngineOption, agents: AgentSettings[], defaults: Record<string, string>): AgentSettings => ({
+const defaultMaxConcurrent = (provider: string, defaults?: Record<string, number>): number =>
+  defaults?.[provider] ?? (provider === "local" ? 1 : 4);
+
+const blankAgent = (
+  choice: EngineOption,
+  agents: AgentSettings[],
+  defaults: Record<string, string>,
+  maxConcurrentDefaults?: Record<string, number>,
+): AgentSettings => ({
   id: "", name: "", handle: "", avatar: "", engine: withEngine({ runtime: "", provider: "" }, choice, agents, defaults),
   modes: ["direct"], archived: false,
+  max_concurrent: defaultMaxConcurrent(choice.provider, maxConcurrentDefaults),
 });
 
 /** The agent as AgentAvatar draws it: a stored picture's URL, or its initial. */
@@ -412,7 +421,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
               {dir === "up" ? <ArrowUp size={15} /> : <ArrowDown size={15} />}</button>;
           })}
         </div>)}
-        <button disabled={!newChoice} onClick={() => { if (newChoice && engineOptions) select(blankAgent(newChoice, active, engineOptions.default_models)); }}
+        <button disabled={!newChoice} onClick={() => { if (newChoice && engineOptions) select(blankAgent(newChoice, active, engineOptions.default_models, engineOptions.default_max_concurrent)); }}
           className={`${button} mt-2 w-full justify-center`}><Plus size={15} />Add agent</button>
         {archived.length > 0 && <details className="mt-4">
           <summary className="cursor-pointer px-3 text-xs font-semibold uppercase tracking-[.14em] text-slate-500">Archived ({archived.length})</summary>
@@ -448,7 +457,13 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <select id="agent-engine" className={input} value={engineKey(draft.engine)} disabled={!engineOptions}
             onChange={(e) => {
               const choice = engineOptions?.engines.find((entry) => entry.value === e.target.value);
-              if (choice && engineOptions) update({ engine: withEngine(draft.engine, choice, settings.agents, engineOptions.default_models) });
+              if (choice && engineOptions) {
+                const prevDefault = defaultMaxConcurrent(draft.engine.provider, engineOptions.default_max_concurrent);
+                const nextLimit = draft.max_concurrent === undefined || draft.max_concurrent === prevDefault
+                  ? defaultMaxConcurrent(choice.provider, engineOptions.default_max_concurrent)
+                  : draft.max_concurrent;
+                update({ engine: withEngine(draft.engine, choice, settings.agents, engineOptions.default_models), max_concurrent: nextLimit });
+              }
             }}>
             {engineOptions?.engines.map((engine) => <option key={engine.value} value={engine.value}>{engine.label}</option>)}
           </select>
