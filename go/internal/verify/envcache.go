@@ -64,7 +64,7 @@ func EnvCacheKey(repoDir string) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// DetectEnvKind returns "python", "node", "go", "dotnet", or "" based on dependency manifests in repoDir.
+// DetectEnvKind returns "python", "node", "go", "dotnet", "rust", or "" based on dependency manifests in repoDir.
 func DetectEnvKind(repoDir string) string {
 	for _, f := range []string{"pyproject.toml", "requirements.txt", "requirements-dev.txt"} {
 		if st, err := os.Stat(filepath.Join(repoDir, f)); err == nil && st.Mode().IsRegular() {
@@ -76,6 +76,9 @@ func DetectEnvKind(repoDir string) string {
 	}
 	if st, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil && st.Mode().IsRegular() {
 		return "go"
+	}
+	if st, err := os.Stat(filepath.Join(repoDir, "Cargo.toml")); err == nil && st.Mode().IsRegular() {
+		return "rust"
 	}
 	if csprojs, _ := filepath.Glob(filepath.Join(repoDir, "*.csproj")); len(csprojs) > 0 {
 		return "dotnet"
@@ -127,12 +130,20 @@ func envVarsForKind(kind string) map[string]string {
 		}
 	case "dotnet":
 		return map[string]string{
-			"VERIFY_ENV":                       "/verify-env",
-			"NUGET_PACKAGES":                   "/verify-env/nuget",
-			"DOTNET_CLI_TELEMETRY_OPTOUT":      "1",
-			"DOTNET_NOLOGO":                    "1",
+			"VERIFY_ENV":                        "/verify-env",
+			"NUGET_PACKAGES":                    "/verify-env/nuget",
+			"DOTNET_CLI_TELEMETRY_OPTOUT":       "1",
+			"DOTNET_NOLOGO":                     "1",
 			"DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
-			"PATH":                             defaultVerifyPath,
+			"PATH":                              defaultVerifyPath,
+		}
+	case "rust":
+		return map[string]string{
+			"VERIFY_ENV":        "/verify-env",
+			"CARGO_HOME":        "/verify-env/cargo",
+			"CARGO_NET_OFFLINE": "true",
+			"CARGO_TARGET_DIR":  "/tmp/cargo-target",
+			"PATH":              defaultVerifyPath,
 		}
 	default:
 		return map[string]string{
@@ -161,6 +172,8 @@ func prepareScriptForKind(kind string) string {
 		return "set -e && mkdir -p /verify-env/gomodcache /verify-env/gopath && GOMODCACHE=/verify-env/gomodcache GOPATH=/verify-env/gopath go mod download"
 	case "dotnet":
 		return "set -e && mkdir -p /verify-env/nuget && NUGET_PACKAGES=/verify-env/nuget dotnet restore --packages /verify-env/nuget"
+	case "rust":
+		return "set -e && mkdir -p /verify-env/cargo && if [ -f Cargo.lock ]; then CARGO_HOME=/verify-env/cargo cargo fetch --locked; else CARGO_HOME=/verify-env/cargo cargo fetch; fi"
 	default:
 		return ""
 	}
