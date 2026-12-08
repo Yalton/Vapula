@@ -64,7 +64,7 @@ func EnvCacheKey(repoDir string) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
-// DetectEnvKind returns "python", "node", "go", or "" based on dependency manifests in repoDir.
+// DetectEnvKind returns "python", "node", "go", "dotnet", or "" based on dependency manifests in repoDir.
 func DetectEnvKind(repoDir string) string {
 	for _, f := range []string{"pyproject.toml", "requirements.txt", "requirements-dev.txt"} {
 		if st, err := os.Stat(filepath.Join(repoDir, f)); err == nil && st.Mode().IsRegular() {
@@ -76,6 +76,12 @@ func DetectEnvKind(repoDir string) string {
 	}
 	if st, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil && st.Mode().IsRegular() {
 		return "go"
+	}
+	if csprojs, _ := filepath.Glob(filepath.Join(repoDir, "*.csproj")); len(csprojs) > 0 {
+		return "dotnet"
+	}
+	if slns, _ := filepath.Glob(filepath.Join(repoDir, "*.sln")); len(slns) > 0 {
+		return "dotnet"
 	}
 	return ""
 }
@@ -119,6 +125,15 @@ func envVarsForKind(kind string) map[string]string {
 			"GOPATH":     "/verify-env/gopath",
 			"PATH":       defaultVerifyPath,
 		}
+	case "dotnet":
+		return map[string]string{
+			"VERIFY_ENV":                       "/verify-env",
+			"NUGET_PACKAGES":                   "/verify-env/nuget",
+			"DOTNET_CLI_TELEMETRY_OPTOUT":      "1",
+			"DOTNET_NOLOGO":                    "1",
+			"DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+			"PATH":                             defaultVerifyPath,
+		}
 	default:
 		return map[string]string{
 			"VERIFY_ENV": "/verify-env",
@@ -144,6 +159,8 @@ func prepareScriptForKind(kind string) string {
 		return "set -e && cp package.json /verify-env/ && if [ -f package-lock.json ]; then cp package-lock.json /verify-env/ && cd /verify-env && npm ci --silent; else cd /verify-env && npm install --silent; fi"
 	case "go":
 		return "set -e && mkdir -p /verify-env/gomodcache /verify-env/gopath && GOMODCACHE=/verify-env/gomodcache GOPATH=/verify-env/gopath go mod download"
+	case "dotnet":
+		return "set -e && mkdir -p /verify-env/nuget && NUGET_PACKAGES=/verify-env/nuget dotnet restore --packages /verify-env/nuget"
 	default:
 		return ""
 	}

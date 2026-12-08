@@ -11,16 +11,23 @@
 # Python is the official image so `python` exists and pip installs work without
 # --break-system-packages.
 FROM node:22-trixie-slim@sha256:b26b04c123d9ff8ab646ceb18b9d75a1173acf64b9a401094b906d27b29338d4 AS node
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS dotnet
 
 FROM python:3.13-slim-trixie@sha256:3dd7cc108ec1493442514f5c2a871af6af0ec31d768ff6e378a93340c3b3db5f
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY --from=dotnet /usr/share/dotnet /usr/share/dotnet
+RUN ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
+ENV DOTNET_ROOT=/usr/share/dotnet \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1 \
+    DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
 # ripgrep on PATH stops OpenCode from downloading its own at runtime.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash build-essential ca-certificates curl git jq less openssh-client \
+        bash build-essential ca-certificates curl git jq less libicu76 openssh-client \
         procps ripgrep unzip wget xz-utils \
     && rm -rf /var/lib/apt/lists/*
 # pytest-xdist, so a slow suite can verify in parallel (pytest -n).

@@ -177,3 +177,27 @@ func TestVerifierRunsRunTomlSetupIntoVerifyEnv(t *testing.T) {
 		t.Fatalf("expected setup command with VERIFY_ENV=/verify-env, got cmd=%v env=%v", rr.specs[0].Command, rr.specs[0].Config.Env)
 	}
 }
+
+func TestVerifierPreparesDotnetNugetCache(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "game")
+	envRoot := filepath.Join(tmp, "verify-envs")
+	_ = os.MkdirAll(repoDir, 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, "Game.csproj"), []byte("<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n"), 0o644)
+
+	rr := &recordingRunner{}
+	v := Verifier{Executor: rr, EnvCacheRoot: envRoot}
+	res := v.Verify(context.Background(), Candidate{
+		RunID: "v-dotnet", Repo: "games/BrutalArena", WorkspaceDir: repoDir,
+		VerifyCommand: []string{"dotnet", "build", "--no-restore"}, Requires: "worker",
+	})
+	if res.Outcome != OutcomePass || len(rr.specs) != 2 {
+		t.Fatalf("expected dotnet prepare + offline verify pass, got runs=%d res=%+v", len(rr.specs), res)
+	}
+	if !strings.Contains(rr.specs[0].Command[2], "dotnet restore --packages /verify-env/nuget") {
+		t.Fatalf("expected dotnet restore in prepare command, got: %s", rr.specs[0].Command[2])
+	}
+	if rr.specs[1].Config.Env["NUGET_PACKAGES"] != "/verify-env/nuget" || rr.specs[1].Config.Env["DOTNET_CLI_TELEMETRY_OPTOUT"] != "1" {
+		t.Fatalf("expected NUGET_PACKAGES and telemetry opt-out in verify env, got %+v", rr.specs[1].Config.Env)
+	}
+}
