@@ -202,9 +202,11 @@ func TestVerifierPreparesDotnetNugetCache(t *testing.T) {
 		t.Fatalf("expected writable-tmp dotnet restore with workload resolver disabled, got: %s", rr.specs[0].Command[2])
 	}
 	if rr.specs[1].Config.Env["NUGET_PACKAGES"] != "/verify-env/nuget" ||
+		rr.specs[1].Config.Env["RestoreSources"] != "/verify-env/nuget" ||
+		rr.specs[1].Config.Env["RestoreIgnoreFailedSources"] != "true" ||
 		rr.specs[1].Config.Env["DOTNET_CLI_TELEMETRY_OPTOUT"] != "1" ||
 		rr.specs[1].Config.Env["MSBuildEnableWorkloadResolver"] != "false" {
-		t.Fatalf("expected NUGET_PACKAGES, telemetry opt-out, and workload resolver opt-out in verify env, got %+v", rr.specs[1].Config.Env)
+		t.Fatalf("expected offline NuGet RestoreSources and opt-outs in verify env, got %+v", rr.specs[1].Config.Env)
 	}
 }
 
