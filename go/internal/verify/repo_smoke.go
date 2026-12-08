@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"vapula.dev/vapula/internal/runner"
@@ -71,6 +73,19 @@ func AgentConfigHash(repoDir string) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+var (
+	smokeKeyLocks sync.Map
+	smokeRunSeq   atomic.Uint64
+)
+
+func lockSmokeKey(repo, runtime string) func() {
+	key := repo + "\x00" + runtime
+	actual, _ := smokeKeyLocks.LoadOrStore(key, &sync.Mutex{})
+	mu := actual.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // CheckRepoWorkerSmoke runs a bounded offline (--network=none) worker smoke check
 // against repoDir before the first launch for (repo, runtime) and whenever the
 // repo's agent-config hash changes. Passing hashes are cached in st.
@@ -87,6 +102,9 @@ func CheckRepoWorkerSmoke(
 	if rt == "" {
 		rt = "opencode"
 	}
+	unlock := lockSmokeKey(repo, rt)
+	defer unlock()
+
 	hash := AgentConfigHash(repoDir)
 	if st != nil {
 		if rec, ok, err := st.GetRepoSmoke(ctx, repo, rt); err == nil && ok && rec.ConfigHash == hash {
@@ -101,8 +119,9 @@ func CheckRepoWorkerSmoke(
 	defer cancel()
 
 	var out bytes.Buffer
+	seq := smokeRunSeq.Add(1)
 	res := exec.Execute(smokeCtx, runner.ExecSpec{
-		RunID:        "smoke-" + hash,
+		RunID:        fmt.Sprintf("smoke-%s-%d-%d", hash, time.Now().UnixNano(), seq),
 		WorkspaceDir: repoDir,
 		Repo:         repo,
 		Config:       runner.RunConfig{Image: image, Network: "none", Env: env},
