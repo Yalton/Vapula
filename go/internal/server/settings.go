@@ -442,9 +442,6 @@ func (s *Server) AgentSlots() map[string]int {
 		if a.Handle != "" {
 			slots[a.Handle] = limit
 		}
-		if a.ID == "forge" || strings.EqualFold(a.Engine.Runtime, "opencode") {
-			slots["local"] = limit
-		}
 	}
 	return slots
 }
