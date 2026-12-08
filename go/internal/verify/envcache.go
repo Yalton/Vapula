@@ -132,6 +132,8 @@ func envVarsForKind(kind string) map[string]string {
 		return map[string]string{
 			"VERIFY_ENV":                        "/verify-env",
 			"NUGET_PACKAGES":                    "/verify-env/nuget",
+			"RestoreSources":                    "/verify-env/nuget",
+			"RestoreIgnoreFailedSources":        "true",
 			"DOTNET_CLI_TELEMETRY_OPTOUT":       "1",
 			"DOTNET_NOLOGO":                     "1",
 			"DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
