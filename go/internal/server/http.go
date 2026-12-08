@@ -25,9 +25,10 @@ type Server struct {
 	auth       *AuthManager
 	hub        *SSEHub
 	sessions   *harnesses.SessionRegistry
-	forge      adapters.Forge
-	forgeToken string
-	mux        *http.ServeMux
+	forge       adapters.Forge
+	forgeToken  string
+	githubToken string
+	mux         *http.ServeMux
 }
 
 // New constructs a Server wired to cfg and st.
@@ -81,6 +82,13 @@ func WithForge(f adapters.Forge) Option {
 func WithForgeToken(tok string) Option {
 	return func(s *Server) {
 		s.forgeToken = tok
+	}
+}
+
+// WithGitHubToken supplies the GitHub token for GitHub repo discovery and API access.
+func WithGitHubToken(tok string) Option {
+	return func(s *Server) {
+		s.githubToken = strings.TrimSpace(tok)
 	}
 }
 

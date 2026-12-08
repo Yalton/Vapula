@@ -115,7 +115,7 @@ func (s *Server) registerProjectRoutes() {
 		if body.Epics == nil {
 			body.Epics = []string{}
 		}
-		_, db, _ := strings.Cut(body.Repo, "/")
+		db := repoBaseName(body.Repo)
 		now := time.Now().UTC().Format(time.RFC3339)
 		buf := make([]byte, 5)
 		_, _ = rand.Read(buf)
@@ -194,7 +194,7 @@ func (s *Server) handlePlanProject(w http.ResponseWriter, r *http.Request, ps *p
 	if body.Kind == "" {
 		body.Kind = "spec"
 	}
-	_, db, _ := strings.Cut(body.Repo, "/")
+	db := repoBaseName(body.Repo)
 	now := time.Now().UTC().Format(time.RFC3339)
 	buf := make([]byte, 5)
 	_, _ = rand.Read(buf)
@@ -255,7 +255,7 @@ func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 			DefaultAgent: agent,
 		})
 	}
-	for _, disc := range discoverBeadsRepos(s.cfg.ForgeURL, s.forgeToken) {
+	for _, disc := range discoverBeadsRepos(s.cfg.ForgeURL, s.forgeToken, s.githubToken) {
 		if seen[strings.ToLower(disc.Repo)] {
 			continue
 		}
@@ -265,8 +265,8 @@ func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 	return out
 }
 
-func discoverBeadsRepos(forgeURL, forgeToken string) []intake.EnrolledRepo {
-	if forgeURL == "" || forgeToken == "" {
+func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.EnrolledRepo {
+	if (forgeURL == "" || forgeToken == "") && githubToken == "" {
 		return nil
 	}
 	home, err := os.UserHomeDir()
@@ -297,13 +297,69 @@ func discoverBeadsRepos(forgeURL, forgeToken string) []intake.EnrolledRepo {
 	}
 	client := &http.Client{Timeout: 8 * time.Second}
 	var out []intake.EnrolledRepo
-	for page := 1; page <= 20; page++ {
-		u := fmt.Sprintf("%s/api/v1/repos/search?limit=50&page=%d", strings.TrimRight(forgeURL, "/"), page)
+	matched := make(map[string]bool)
+	if forgeURL != "" && forgeToken != "" {
+		for page := 1; page <= 20; page++ {
+			u := fmt.Sprintf("%s/api/v1/repos/search?limit=50&page=%d", strings.TrimRight(forgeURL, "/"), page)
+			req, err := http.NewRequest(http.MethodGet, u, nil)
+			if err != nil {
+				break
+			}
+			req.Header.Set("Authorization", "token "+forgeToken)
+			resp, err := client.Do(req)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				if resp != nil {
+					resp.Body.Close()
+				}
+				break
+			}
+			var payload struct {
+				Data []struct {
+					FullName string `json:"full_name"`
+					Name     string `json:"name"`
+					Archived bool   `json:"archived"`
+				} `json:"data"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&payload)
+			resp.Body.Close()
+			if err != nil || len(payload.Data) == 0 {
+				break
+			}
+			for _, r := range payload.Data {
+				if r.Archived || strings.HasPrefix(strings.ToLower(r.FullName), "archive/") {
+					continue
+				}
+				key := normRepoKey(r.Name)
+				if dir, ok := byNorm[key]; ok {
+					matched[key] = true
+					out = append(out, intake.EnrolledRepo{
+						Repo:       r.FullName,
+						Database:   dir,
+						MarkedOnly: true,
+					})
+				}
+			}
+			if len(payload.Data) < 50 {
+				break
+			}
+		}
+	}
+	if githubToken != "" {
+		out = append(out, discoverGitHubBeadsRepos(client, githubToken, byNorm, matched)...)
+	}
+	return out
+}
+
+func discoverGitHubBeadsRepos(client *http.Client, githubToken string, byNorm map[string]string, matched map[string]bool) []intake.EnrolledRepo {
+	var out []intake.EnrolledRepo
+	for page := 1; page <= 10; page++ {
+		u := fmt.Sprintf("https://api.github.com/user/repos?per_page=100&page=%d", page)
 		req, err := http.NewRequest(http.MethodGet, u, nil)
 		if err != nil {
 			break
 		}
-		req.Header.Set("Authorization", "token "+forgeToken)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("Authorization", "Bearer "+githubToken)
 		resp, err := client.Do(req)
 		if err != nil || resp.StatusCode != http.StatusOK {
 			if resp != nil {
@@ -311,35 +367,46 @@ func discoverBeadsRepos(forgeURL, forgeToken string) []intake.EnrolledRepo {
 			}
 			break
 		}
-		var payload struct {
-			Data []struct {
-				FullName string `json:"full_name"`
-				Name     string `json:"name"`
-				Archived bool   `json:"archived"`
-			} `json:"data"`
+		var repos []struct {
+			FullName string `json:"full_name"`
+			Name     string `json:"name"`
+			Archived bool   `json:"archived"`
 		}
-		err = json.NewDecoder(resp.Body).Decode(&payload)
+		err = json.NewDecoder(resp.Body).Decode(&repos)
 		resp.Body.Close()
-		if err != nil || len(payload.Data) == 0 {
+		if err != nil || len(repos) == 0 {
 			break
 		}
-		for _, r := range payload.Data {
-			if r.Archived || strings.HasPrefix(strings.ToLower(r.FullName), "archive/") {
+		for _, r := range repos {
+			if r.Archived {
 				continue
 			}
-			if dir, ok := byNorm[normRepoKey(r.Name)]; ok {
+			key := normRepoKey(r.Name)
+			if matched[key] {
+				continue
+			}
+			if dir, ok := byNorm[key]; ok {
+				matched[key] = true
 				out = append(out, intake.EnrolledRepo{
-					Repo:       r.FullName,
+					Repo:       "github.com/" + r.FullName,
 					Database:   dir,
 					MarkedOnly: true,
 				})
 			}
 		}
-		if len(payload.Data) < 50 {
+		if len(repos) < 100 {
 			break
 		}
 	}
 	return out
+}
+
+func repoBaseName(repo string) string {
+	trimmed := strings.Trim(strings.TrimSpace(repo), "/")
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 {
+		return trimmed[idx+1:]
+	}
+	return trimmed
 }
 
 func normRepoKey(s string) string {
@@ -349,7 +416,11 @@ func normRepoKey(s string) string {
 }
 
 func resolveBeadsDir(repo string) string {
-	owner, name, ok := strings.Cut(strings.TrimSpace(repo), "/")
+	trimmed := strings.TrimSpace(repo)
+	if strings.HasPrefix(strings.ToLower(trimmed), "github.com/") {
+		trimmed = trimmed[len("github.com/"):]
+	}
+	owner, name, ok := strings.Cut(trimmed, "/")
 	if !ok || name == "" {
 		return ""
 	}

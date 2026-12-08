@@ -253,8 +253,12 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		prURL = th.PRURL
 	}
 	var repoURL any
-	if s.cfg.ForgeURL != "" && th.Repo != "" {
-		repoURL = strings.TrimRight(s.cfg.ForgeURL, "/") + "/" + th.Repo
+	if th.Repo != "" {
+		if strings.HasPrefix(strings.ToLower(th.Repo), "github.com/") {
+			repoURL = "https://" + th.Repo
+		} else if s.cfg.ForgeURL != "" {
+			repoURL = strings.TrimRight(s.cfg.ForgeURL, "/") + "/" + th.Repo
+		}
 	}
 	pastGate := th.PastGate
 	if pastGate == "" {

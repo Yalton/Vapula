@@ -23,6 +23,7 @@ import (
 type GitPipelineExecutor struct {
 	ForgeURL     string
 	ForgeToken   string
+	GitHubToken  string
 	WorkerImage  string
 	DefaultModel string
 	CoordURL     string
@@ -40,13 +41,17 @@ type GitPipelineExecutor struct {
 
 // ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.
 func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.WorkItem) ExecutionOutcome {
-	owner, repoName, ok := strings.Cut(strings.TrimSpace(item.Repo), "/")
-	if !ok || owner == "" || repoName == "" {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "bad_repo", ErrorKind: "config", ErrorDetail: "invalid repo name"})
+	target, err := adapters.ParseRepoTarget(item.Repo, g.ForgeURL, g.ForgeToken, g.GitHubToken)
+	if err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "bad_repo", ErrorKind: "config", ErrorDetail: err.Error()})
 	}
-	if g.ForgeURL == "" || g.Forge == nil {
+	if g.Forge == nil || (!target.IsGitHub && g.ForgeURL == "") {
 		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "forge URL not configured"})
 	}
+	if target.IsGitHub && target.GitToken == "" {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "GITHUB_TOKEN not configured"})
+	}
+	forgeOwner, repoName := target.ForgeOwner(), target.Name
 
 	prompt, title, threadID := parseItemPrompt(item)
 	threadID = g.ensureBeadThread(ctx, item, title, prompt, threadID)
@@ -58,12 +63,12 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	}
 	defer os.RemoveAll(wsRoot)
 
-	askpass, err := writeAskPass(wsRoot, g.ForgeToken)
+	askpass, err := writeAskPass(wsRoot, target.GitUser, target.GitToken)
 	if err != nil {
 		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
 	}
 
-	repoMeta, err := g.Forge.GetRepo(ctx, owner, repoName)
+	repoMeta, err := g.Forge.GetRepo(ctx, forgeOwner, repoName)
 	if err != nil {
 		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "get repo: " + err.Error()})
 	}
@@ -73,8 +78,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	}
 
 	repoDir := filepath.Join(wsRoot, "repo")
-	cloneURL := fmt.Sprintf("%s/%s/%s.git", strings.TrimRight(g.ForgeURL, "/"), owner, repoName)
-	if out, err := runGit(ctx, wsRoot, askpass, "clone", "--depth", "1", "--branch", baseBranch, cloneURL, repoDir); err != nil {
+	if out, err := runGit(ctx, wsRoot, askpass, "clone", "--depth", "1", "--branch", baseBranch, target.CloneURL, repoDir); err != nil {
 		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "git clone failed: " + out})
 	}
 
@@ -173,14 +177,14 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: state, Phase: phase, ErrorKind: errKind, ErrorDetail: detail})
 		}
 
-		pr, err := g.Forge.OpenOrUpdatePR(ctx, owner, repoName, branch, baseBranch, commitMsg, "Automated PR created by Vapula Go core (`vapulad`).")
+		pr, err := g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, commitMsg, "Automated PR created by Vapula Go core (`vapulad`).")
 		if err != nil {
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()})
 		}
 		if smokeErr := g.runPostPRSmoke(ctx, repoDir, threadID); smokeErr != "" {
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL})
 		}
-		return g.finish(ctx, item, g.publishAndMergePR(ctx, item, repoDir, askpass, owner, repoName, branch, baseBranch, pr))
+		return g.finish(ctx, item, g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, pr))
 	}
 	return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"})
 }
@@ -520,9 +524,12 @@ func detectVerifyCommand(repoDir string) ([]string, string) {
 	return nil, ""
 }
 
-func writeAskPass(dir, token string) (string, error) {
+func writeAskPass(dir, user, token string) (string, error) {
+	if strings.TrimSpace(user) == "" {
+		user = "vapula-bot"
+	}
 	p := filepath.Join(dir, "askpass.sh")
-	body := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n*Username*) echo \"vapula-bot\" ;;\n*) echo %q ;;\nesac\n", token)
+	body := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n*Username*) echo %q ;;\n*) echo %q ;;\nesac\n", user, token)
 	if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
 		return "", err
 	}

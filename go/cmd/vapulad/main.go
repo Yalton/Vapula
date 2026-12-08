@@ -37,19 +37,15 @@ func main() {
 	}
 	defer st.Close()
 
-	forgeToken := ""
-	if cfg.ForgeTokenFile != "" {
-		if raw, err := os.ReadFile(cfg.ForgeTokenFile); err == nil {
-			forgeToken = strings.TrimSpace(string(raw))
-		}
-	}
-	var forge adapters.Forge
-	if cfg.ForgeURL != "" {
-		forge = adapters.NewForgejoClient(cfg.ForgeURL, forgeToken, 30*time.Second)
-	}
+	forge, forgeToken, ghToken := buildForges(cfg)
 
 	sessions := harnesses.NewSessionRegistry()
-	srvOpts := []server.Option{server.WithSessions(sessions), server.WithForge(forge), server.WithForgeToken(forgeToken)}
+	srvOpts := []server.Option{
+		server.WithSessions(sessions),
+		server.WithForge(forge),
+		server.WithForgeToken(forgeToken),
+		server.WithGitHubToken(ghToken),
+	}
 	if cfg.RequireAuth {
 		srvOpts = append(srvOpts, server.WithScryptAuth())
 	}
@@ -92,6 +88,7 @@ func main() {
 		Executor: scheduler.GitPipelineExecutor{
 			ForgeURL:     cfg.ForgeURL,
 			ForgeToken:   forgeToken,
+			GitHubToken:  ghToken,
 			WorkerImage:  cfg.WorkerImage,
 			DefaultModel: cfg.ModelID,
 			CoordURL:     coordURL,
@@ -156,6 +153,32 @@ func main() {
 		os.Exit(1)
 	}
 	sched.Wait()
+}
+
+func buildForges(cfg config.Config) (adapters.Forge, string, string) {
+	forgeToken := ""
+	if cfg.ForgeTokenFile != "" {
+		if raw, err := os.ReadFile(cfg.ForgeTokenFile); err == nil {
+			forgeToken = strings.TrimSpace(string(raw))
+		}
+	}
+	ghToken := cfg.GitHubToken
+	if ghToken == "" && cfg.GitHubTokenFile != "" {
+		if raw, err := os.ReadFile(cfg.GitHubTokenFile); err == nil {
+			ghToken = strings.TrimSpace(string(raw))
+		}
+	}
+	var forgejoForge, githubForge adapters.Forge
+	if cfg.ForgeURL != "" {
+		forgejoForge = adapters.NewForgejoClient(cfg.ForgeURL, forgeToken, 30*time.Second)
+	}
+	if ghToken != "" {
+		githubForge = adapters.NewGitHubClient("", ghToken, 30*time.Second)
+	}
+	if forgejoForge == nil && githubForge == nil {
+		return nil, forgeToken, ghToken
+	}
+	return adapters.NewForgeRouter(forgejoForge, githubForge), forgeToken, ghToken
 }
 
 type fixedImageExecutor struct {

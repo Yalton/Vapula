@@ -1,0 +1,170 @@
+package adapters
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+const githubHostPrefix = "github.com/"
+
+// RepoTarget holds the parsed forge routing and git remote details for a repository reference.
+type RepoTarget struct {
+	Host     string
+	Owner    string
+	Name     string
+	CloneURL string
+	HTMLURL  string
+	GitUser  string
+	GitToken string
+	IsGitHub bool
+}
+
+// ForgeOwner returns the owner argument to pass into ForgeRouter so GitHub repos
+// route to GitHubClient while Forgejo repos keep their plain owner name.
+func (t RepoTarget) ForgeOwner() string {
+	if t.IsGitHub {
+		return githubHostPrefix + t.Owner
+	}
+	return t.Owner
+}
+
+// ParseRepoTarget resolves a repository identifier ("owner/repo", "github.com/owner/repo",
+// "https://github.com/owner/repo[.git]", or "git@github.com:owner/repo[.git]") into
+// git clone credentials and forge routing metadata.
+func ParseRepoTarget(repoRef, forgeURL, forgeToken, ghToken string) (RepoTarget, error) {
+	ref := strings.TrimSpace(repoRef)
+	if ref == "" {
+		return RepoTarget{}, fmt.Errorf("invalid repo name")
+	}
+
+	var isGitHub bool
+	switch {
+	case strings.HasPrefix(strings.ToLower(ref), "https://github.com/"):
+		ref = ref[len("https://github.com/"):]
+		isGitHub = true
+	case strings.HasPrefix(strings.ToLower(ref), "http://github.com/"):
+		ref = ref[len("http://github.com/"):]
+		isGitHub = true
+	case strings.HasPrefix(strings.ToLower(ref), "git@github.com:"):
+		ref = ref[len("git@github.com:"):]
+		isGitHub = true
+	case strings.HasPrefix(strings.ToLower(ref), githubHostPrefix):
+		ref = ref[len(githubHostPrefix):]
+		isGitHub = true
+	}
+
+	ref = strings.TrimSuffix(strings.Trim(ref, "/"), ".git")
+	owner, name, ok := strings.Cut(ref, "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		return RepoTarget{}, fmt.Errorf("invalid repo name %q", repoRef)
+	}
+
+	if isGitHub {
+		return RepoTarget{
+			Host:     "github.com",
+			Owner:    owner,
+			Name:     name,
+			CloneURL: fmt.Sprintf("https://github.com/%s/%s.git", owner, name),
+			HTMLURL:  fmt.Sprintf("https://github.com/%s/%s", owner, name),
+			GitUser:  "x-access-token",
+			GitToken: strings.TrimSpace(ghToken),
+			IsGitHub: true,
+		}, nil
+	}
+
+	base := strings.TrimRight(strings.TrimSpace(forgeURL), "/")
+	return RepoTarget{
+		Host:     base,
+		Owner:    owner,
+		Name:     name,
+		CloneURL: fmt.Sprintf("%s/%s/%s.git", base, owner, name),
+		HTMLURL:  fmt.Sprintf("%s/%s/%s", base, owner, name),
+		GitUser:  "vapula-bot",
+		GitToken: strings.TrimSpace(forgeToken),
+		IsGitHub: false,
+	}, nil
+}
+
+// ForgeRouter dispatches Forge operations per repository between the default
+// Forgejo/Gitea client and an optional GitHub client.
+type ForgeRouter struct {
+	Default Forge
+	GitHub  Forge
+}
+
+// NewForgeRouter returns a Forge that routes github.com-prefixed owners to github
+// and all other repositories to defaultForge.
+func NewForgeRouter(defaultForge, github Forge) *ForgeRouter {
+	return &ForgeRouter{Default: defaultForge, GitHub: github}
+}
+
+func (r *ForgeRouter) route(owner string) (Forge, string, error) {
+	trimmed := strings.TrimSpace(owner)
+	if strings.HasPrefix(strings.ToLower(trimmed), githubHostPrefix) {
+		if r.GitHub == nil {
+			return nil, "", fmt.Errorf("github forge not configured (set GITHUB_TOKEN or VAPULA_GITHUB_TOKEN_FILE)")
+		}
+		return r.GitHub, trimmed[len(githubHostPrefix):], nil
+	}
+	if r.Default == nil {
+		return nil, "", fmt.Errorf("default forge not configured")
+	}
+	return r.Default, trimmed, nil
+}
+
+func (r *ForgeRouter) GetRepo(ctx context.Context, owner, repo string) (RepoMeta, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return RepoMeta{}, err
+	}
+	return f.GetRepo(ctx, realOwner, repo)
+}
+
+func (r *ForgeRouter) HasCIWorkflows(ctx context.Context, owner, repo, ref string) (bool, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return false, err
+	}
+	return f.HasCIWorkflows(ctx, realOwner, repo, ref)
+}
+
+func (r *ForgeRouter) FastForwardBranch(ctx context.Context, owner, repo, branch, targetSHA string) (bool, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return false, err
+	}
+	return f.FastForwardBranch(ctx, realOwner, repo, branch, targetSHA)
+}
+
+func (r *ForgeRouter) OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, title, body string) (PullRequest, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	return f.OpenOrUpdatePR(ctx, realOwner, repo, head, base, title, body)
+}
+
+func (r *ForgeRouter) GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return "", err
+	}
+	return f.GetCIStatus(ctx, realOwner, repo, sha)
+}
+
+func (r *ForgeRouter) MergePR(ctx context.Context, owner, repo string, req MergeRequest) error {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return err
+	}
+	return f.MergePR(ctx, realOwner, repo, req)
+}
+
+func (r *ForgeRouter) ListAgentIssues(ctx context.Context, owner, repo, label string) ([]ForgeIssue, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return nil, err
+	}
+	return f.ListAgentIssues(ctx, realOwner, repo, label)
+}
