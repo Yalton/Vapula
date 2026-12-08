@@ -862,6 +862,20 @@ class MailTests(unittest.TestCase):
             self.assertTrue(hook.capture_antigravity_api(pid, conv2, agy2))
         self.assertEqual(hook.read_json(agy2), {"address": "127.0.0.1:44444", "token": "turn1-csrf"})
 
+        # 3. Fresh agy CLI tab (different live PID, zero shell commands) probes other live .agy files.
+        conv3 = "conv-fresh-tab-other-pid"
+        other_pid = pid + 99999
+        path3 = hook.state_path("antigravity", conv3, other_pid)
+        agy3 = path3.with_suffix(".agy")
+        probed = []
+        with patch.dict(os.environ, {}, clear=False), \
+             patch.object(hook, "_probe_antigravity_conversation", side_effect=lambda a, t, c: (probed.append((a, t, c)), True)[1]):
+            os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+            os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+            self.assertTrue(hook.capture_antigravity_api(other_pid, conv3, agy3))
+        self.assertEqual(probed, [("127.0.0.1:44444", "turn1-csrf", conv3)])
+        self.assertEqual(hook.read_json(agy3), {"address": "127.0.0.1:44444", "token": "turn1-csrf"})
+
     def test_managed_codex_daemon_presence_survives_restart(self):
         codex_home = Path(self.temp.name) / "codex-home"
         daemon_dir = codex_home / "app-server-daemon"

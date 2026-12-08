@@ -1496,107 +1496,32 @@ def push_codex(target, text, attached=None):
     return done.returncode == 0
 
 
-def capture_antigravity_env(agy_path, conv_id=None):
-    """Capture ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN directly from os.environ.
+import agy_capture
 
-    When Antigravity exports these to hook subprocesses (SessionStart/PreInvocation/etc.),
-    saving them immediately populates .agy on turn 1 without needing a shell tool call."""
-    if agy_path.exists():
-        return False
-    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-    token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-    env_conv = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
-    if not (addr and token):
-        return False
-    if conv_id and env_conv and env_conv != conv_id:
-        return False
-    try:
-        bridge.save_state(agy_path, {"address": addr, "token": token})
-        return True
-    except OSError:
-        return False
+
+def capture_antigravity_env(agy_path, conv_id=None):
+    return agy_capture.capture_antigravity_env(agy_path, bridge.save_state, conv_id=conv_id)
 
 
 def capture_antigravity_sibling(owner_pid, agy_path):
-    """Reuse cached .agy credentials from another conversation in the same live *owner_pid*."""
-    if not isinstance(owner_pid, int) or agy_path.exists():
-        return False
-    pattern = f"antigravity-*-{owner_pid}.agy"
-    try:
-        candidates = sorted(agy_path.parent.glob(pattern))
-    except OSError:
-        return False
-    for sibling in candidates:
-        if sibling == agy_path:
-            continue
-        sib_state = read_json(sibling.with_suffix(".json"))
-        if sib_state and (sib_state.get("ownerPid") != owner_pid or not live(sib_state)):
-            continue
-        creds = read_json(sibling)
-        addr, token = creds.get("address"), creds.get("token")
-        if isinstance(addr, str) and addr and isinstance(token, str) and token:
-            try:
-                bridge.save_state(agy_path, {"address": addr, "token": token})
-                return True
-            except OSError:
-                return False
-    return False
+    return agy_capture.capture_antigravity_sibling(owner_pid, agy_path, read_json, live, bridge.save_state)
+
+
+def _probe_antigravity_conversation(address, token, conv_id):
+    return agy_capture.probe_antigravity_conversation(address, token, conv_id, THREAD_ID, agy_bin)
 
 
 def capture_antigravity_api(owner_pid, conv_id, agy_path):
-    """Capture ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN for *owner_pid*.
-
-    Tries direct env vars, then sibling .agy files from the same live agy process,
-    and finally scans /proc/<child>/environ of *owner_pid*. Caching them in a
-    mode-0600 file beside the presence state lets the watcher wake an idle
-    conversation later; the token is never logged or sent to Vapula.
-    """
+    """Capture ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN for *owner_pid*."""
     if not isinstance(owner_pid, int) or agy_path.exists():
         return False
     if capture_antigravity_env(agy_path, conv_id=conv_id) or capture_antigravity_sibling(owner_pid, agy_path):
         return True
-    uid = os.getuid()
-    try:
-        entries = list(Path("/proc").iterdir())
-    except OSError:
-        return False
-    fallback = None
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-            stat = (entry / "stat").read_text().rsplit(") ", 1)[1].split()
-            if int(stat[1]) != owner_pid:
-                continue
-            raw_env = (entry / "environ").read_bytes()
-        except (OSError, ValueError, IndexError):
-            continue
-        env = {}
-        for item in raw_env.split(b"\0"):
-            if b"=" in item:
-                k, v = item.split(b"=", 1)
-                env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
-        addr = env.get("ANTIGRAVITY_LS_ADDRESS")
-        token = env.get("ANTIGRAVITY_CSRF_TOKEN")
-        child_conv = env.get("ANTIGRAVITY_CONVERSATION_ID")
-        if addr and token:
-            if not child_conv or child_conv == conv_id:
-                try:
-                    bridge.save_state(agy_path, {"address": addr, "token": token})
-                    return True
-                except OSError:
-                    return False
-            if fallback is None:
-                fallback = (addr, token)
-    if fallback is not None:
-        try:
-            bridge.save_state(agy_path, {"address": fallback[0], "token": fallback[1]})
-            return True
-        except OSError:
-            return False
-    return False
+    if agy_capture.capture_antigravity_proc(owner_pid, conv_id, agy_path, bridge.save_state):
+        return True
+    return agy_capture.capture_antigravity_other_live(
+        owner_pid, conv_id, agy_path, read_json, live, bridge.save_state, _probe_antigravity_conversation
+    )
 
 
 def push_antigravity(target, text, agy_path):
