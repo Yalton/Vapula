@@ -53,6 +53,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/threads/{id}` — inspect a direct, ticket, or team thread.
 - `DELETE /api/threads/{id}` — delete a finished thread and its stored events.
 - `POST /api/threads/{id}/stop` — cancel an active ACP session and mark the thread stopped.
+- `POST /api/threads/{id}/retry` — requeue a failed or needs-owner thread under normal per-agent slot limits.
 - `POST /api/threads/{id}/messages` — steer a live ACP session mid-run or queue a follow-up turn.
 - `POST /api/threads/{id}/agent-messages` — steer a team job agent by address.
 - `POST /api/v1/compute/lease` — select a warm compute-pool host and issue a signed v2 run ticket.

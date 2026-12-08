@@ -86,6 +86,31 @@ func (s *Store) EnqueueWorkItem(ctx context.Context, item WorkItem, now time.Tim
 	return err
 }
 
+// RequeueWorkItemForThread resets a failed/needs_owner/held work item matching
+// threadID or (repo, externalID) back to queued so the scheduler claims it again
+// under normal per-agent slot limits. Returns true if an existing item was requeued.
+func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
+	ts := now.Unix()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE work_items
+		SET state = ?, phase = 'requeued', error_kind = '', error_detail = '',
+		    launch_failures = 0, owner_id = '', lease_expires_at = 0, updated_at = ?
+		WHERE state IN (?, ?, ?)
+		  AND (
+		    external_id = ?
+		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
+		    OR payload_json LIKE ?
+		  )
+	`, WorkStateQueued, ts,
+		WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld,
+		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // ClaimNextWorkItem atomically expires stale leases, checks per-agent slot limits,
 // dependencies, and resource_locks, and claims the highest-priority eligible WorkItem.
 func (s *Store) ClaimNextWorkItem(
