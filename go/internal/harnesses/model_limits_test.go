@@ -1,0 +1,61 @@
+package harnesses
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestResolveModelLimitsFromEndpoint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":"deep","context_length":262144,"max_output_tokens":32768},
+			{"id":"fast"}
+		]}`))
+	}))
+	defer srv.Close()
+
+	// 1. Role with context_length and max_output_tokens in /models.
+	ctxLen, outLen := ResolveModelLimits(context.Background(), srv.URL+"/v1", "tok", "deep")
+	if ctxLen != 262144 || outLen != 32768 {
+		t.Fatalf("deep limits = (%d, %d), want (262144, 32768)", ctxLen, outLen)
+	}
+	raw := BuildOpenCodeConfig("deep", srv.URL+"/v1", "tok")
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatalf("unmarshal config: %v", err)
+	}
+	prov := parsed["provider"].(map[string]any)["fleet"].(map[string]any)
+	lim := prov["models"].(map[string]any)["deep"].(map[string]any)["limit"].(map[string]any)
+	if int(lim["context"].(float64)) != 262144 || int(lim["output"].(float64)) != 32768 {
+		t.Fatalf("rendered opencode config limit = %+v, want 262144/32768", lim)
+	}
+
+	// 2. Role present without limit fields -> defaults.
+	ctxLen, outLen = ResolveModelLimits(context.Background(), srv.URL+"/v1", "tok", "fast")
+	if ctxLen != DefaultModelContext || outLen != DefaultModelMaxOutput {
+		t.Fatalf("fast limits = (%d, %d), want defaults (%d, %d)", ctxLen, outLen, DefaultModelContext, DefaultModelMaxOutput)
+	}
+
+	// 3. Env overrides take precedence.
+	t.Setenv("FLEET_OPENCODE_CONTEXT", "524288")
+	t.Setenv("FLEET_OPENCODE_MAX_OUTPUT", "65536")
+	ctxLen, outLen = ResolveModelLimits(context.Background(), srv.URL+"/v1", "tok", "deep")
+	if ctxLen != 524288 || outLen != 65536 {
+		t.Fatalf("override limits = (%d, %d), want (524288, 65536)", ctxLen, outLen)
+	}
+}
+
+func TestResolveModelLimitsEndpointDownFallsBackToDefaults(t *testing.T) {
+	ctxLen, outLen := ResolveModelLimits(context.Background(), "http://127.0.0.1:1/v1", "", "deep")
+	if ctxLen != DefaultModelContext || outLen != DefaultModelMaxOutput {
+		t.Fatalf("down endpoint limits = (%d, %d), want defaults (%d, %d)", ctxLen, outLen, DefaultModelContext, DefaultModelMaxOutput)
+	}
+}

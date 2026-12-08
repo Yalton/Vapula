@@ -156,6 +156,8 @@ concepts:
       - vap_threads
       - work_items
     env:
+      - FLEET_OPENCODE_CONTEXT
+      - FLEET_OPENCODE_MAX_OUTPUT
       - VAPULA_LISTEN_ADDR
       - VAPULA_STATE_DIR
       - VAPULA_DB_PATH

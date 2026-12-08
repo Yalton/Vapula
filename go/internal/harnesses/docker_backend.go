@@ -12,8 +12,10 @@ import (
 )
 
 // BuildOpenCodeConfig builds headless OPENCODE_CONFIG_CONTENT JSON for an
-// OpenAI-compatible model endpoint (never asking interactive permission prompts).
+// OpenAI-compatible model endpoint, querying GET {baseURL}/models for context/output
+// limits with fallback to 131072/16384.
 func BuildOpenCodeConfig(modelID, baseURL, apiKey string) string {
+	ctxLen, outLen := ResolveModelLimits(context.Background(), baseURL, apiKey, modelID)
 	opts := map[string]any{"baseURL": strings.TrimRight(baseURL, "/")}
 	if apiKey != "" {
 		opts["apiKey"] = apiKey
@@ -28,7 +30,7 @@ func BuildOpenCodeConfig(modelID, baseURL, apiKey string) string {
 				"models": map[string]any{
 					modelID: map[string]any{
 						"name":  modelID,
-						"limit": map[string]int{"context": 131072, "output": 16384},
+						"limit": map[string]int{"context": ctxLen, "output": outLen},
 					},
 				},
 			},
