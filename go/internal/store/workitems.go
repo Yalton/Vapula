@@ -94,7 +94,7 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE work_items
 		SET state = ?, phase = 'requeued', error_kind = '', error_detail = '',
-		    launch_failures = 0, owner_id = '', lease_expires_at = 0, updated_at = ?
+		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?
 		WHERE state IN (?, ?, ?)
 		  AND (
 		    external_id = ?
