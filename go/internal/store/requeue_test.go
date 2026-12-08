@@ -63,3 +63,35 @@ func TestReconcileInterruptedWorkItems(t *testing.T) {
 		t.Fatalf("expected immediate reclaim after reconcile, got (%+v, %v, %v)", got, ok, err)
 	}
 }
+
+func TestReassignWorkItemAndThreadHandoff(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	t0 := time.Unix(1700000000, 0)
+
+	_ = st.CreateThread(ctx, Thread{
+		ID: "bead-innetwork-boc6", Kind: "ticket", Contact: "local",
+		Repo: "games/InNetwork", Title: "InNetwork-boc6: Fix async void", State: "failed",
+	})
+	_ = st.EnqueueWorkItem(ctx, WorkItem{
+		ID: "bead:games/InNetwork:InNetwork-boc6", SourceKind: "bead", Repo: "games/InNetwork",
+		ExternalID: "InNetwork-boc6", AgentID: "local", Priority: 1,
+	}, t0)
+	_ = st.TransitionWorkItem(ctx, "bead:games/InNetwork:InNetwork-boc6", WorkStateFailed, "ci_failed", "ci_failed", "red", t0.Add(time.Second))
+
+	ok, err := st.ReassignWorkItemForThread(ctx, "bead-innetwork-boc6", "games/InNetwork", "InNetwork-boc6", "claude", t0.Add(2*time.Second))
+	if err != nil || !ok {
+		t.Fatalf("ReassignWorkItemForThread = (%v, %v), want (true, nil)", ok, err)
+	}
+	if err := st.ReassignThread(ctx, "bead-innetwork-boc6", "claude", "queued", ""); err != nil {
+		t.Fatalf("ReassignThread: %v", err)
+	}
+	th, err := st.GetThread(ctx, "bead-innetwork-boc6")
+	if err != nil || th == nil || th.Contact != "claude" || th.State != "queued" {
+		t.Fatalf("unexpected thread after handoff: %+v err=%v", th, err)
+	}
+	got, claimed, err := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"claude": 4}, time.Minute, t0.Add(3*time.Second))
+	if err != nil || !claimed || got.AgentID != "claude" {
+		t.Fatalf("expected claude claim after handoff, got (%+v, %v, %v)", got, claimed, err)
+	}
+}

@@ -596,6 +596,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const latestRisk = (thread.reviews ?? []).filter((r) => r.risk).at(-1);
   // A paused, stalled or stopped chat with no worker running: the owner may release it or hand it off.
   const settled = thread.kind === "direct" && ["usage-wait", "stalled", "stopped"].includes(thread.state) && !thread.released_branch;
+  const canHandOff = thread.kind !== "team" && ["usage-wait", "stalled", "stopped", "failed", "needs-you"].includes(thread.state) && !thread.released_branch;
   const releasedUrl = thread.released_branch && thread.repo_url
     ? `${thread.repo_url}/src/branch/${thread.released_branch.split("/").map(encodeURIComponent).join("/")}` : null;
   return (
@@ -638,7 +639,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           <GitBranch size={13} className="shrink-0" />{releasedUrl
             ? <a className="truncate hover:underline" href={releasedUrl} target="_blank" rel="noreferrer">{thread.released_branch}</a>
             : <span className="truncate select-all">{thread.released_branch}</span>}</span>}
-        {settled && <HandOff thread={thread} contacts={contacts} disabled={chatAction !== null} onAuthLost={onAuthLost}
+        {canHandOff && <HandOff thread={thread} contacts={contacts} disabled={chatAction !== null} onAuthLost={onAuthLost}
           onDone={(t) => setThread((prev) => ({ ...prev, ...t }))} />}
         {settled && <button onClick={release} disabled={chatAction !== null} aria-label="Release chat"
           title="End this chat and push its unpublished work to a branch you can pull"
@@ -948,8 +949,8 @@ function HandOff({ thread, contacts, disabled, onDone, onAuthLost }: { thread: T
   const dialogRef = useRef<HTMLDialogElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const selectId = useId();
-  // The agents that take direct tasks (the server checks again), other than the chat's own.
-  const choices = contacts.filter((c) => !c.archived && c.modes.includes("direct") && c.id !== thread.contact);
+  // Any other non-archived agent that can take work (frontier or local).
+  const choices = contacts.filter((c) => !c.archived && c.id !== thread.contact);
   useEffect(() => {
     if (open && dialogRef.current && !dialogRef.current.open) dialogRef.current.showModal();
   }, [open]);
