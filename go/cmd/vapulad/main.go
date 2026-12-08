@@ -74,6 +74,7 @@ func main() {
 
 	harnesses.CleanupOrphanWorkers("docker")
 	_ = st.ReconcileInterruptedThreads(ctx)
+	_, _ = st.ReconcileInterruptedWorkItems(ctx, "vapulad", time.Now())
 
 	_, listenPort, _ := net.SplitHostPort(cfg.ListenAddr)
 	if listenPort == "" {

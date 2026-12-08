@@ -111,6 +111,39 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 	return n > 0, nil
 }
 
+// ReconcileInterruptedWorkItems requeues any claimed/running work items left
+// behind by ownerID from a prior daemon lifecycle and releases their locks.
+func (s *Store) ReconcileInterruptedWorkItems(ctx context.Context, ownerID string, now time.Time) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM resource_locks
+		WHERE work_item_id IN (
+			SELECT id FROM work_items
+			WHERE state IN (?, ?) AND (lease_owner = ? OR lease_owner = '')
+		)
+	`, WorkStateClaimed, WorkStateRunning, ownerID); err != nil {
+		return 0, err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE work_items
+		SET state = ?, phase = 'requeued', lease_owner = '', leased_until = 0, updated_at = ?
+		WHERE state IN (?, ?) AND (lease_owner = ? OR lease_owner = '')
+	`, WorkStateQueued, now.Unix(), WorkStateClaimed, WorkStateRunning, ownerID)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 // ClaimNextWorkItem atomically expires stale leases, checks per-agent slot limits,
 // dependencies, and resource_locks, and claims the highest-priority eligible WorkItem.
 func (s *Store) ClaimNextWorkItem(
