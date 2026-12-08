@@ -87,7 +87,7 @@ fi
 # 3. Smoke-check fleet-worker:latest on host (verify Python/Node/LikeC4/OpenCode offline).
 if ssh "$HOST" "docker image inspect fleet-worker:latest >/dev/null 2>&1"; then
   ssh "$HOST" "docker run --rm --network=none --user \$(id -u):\$(id -g) --entrypoint sh fleet-worker:latest \
-    -c 'python3 -c \"import yaml, jsonschema, pytest\" && node -e \"require(\\\"os\\\").userInfo()\" && likec4 --version >/dev/null && opencode --version >/dev/null'"
+    -c 'python3 -c \"import yaml, jsonschema, pytest\" && node -e \"require(\\\"os\\\").userInfo()\" && likec4 --version >/dev/null && opencode --version >/dev/null && dotnet --info >/dev/null'"
   echo "fleet-worker:latest: offline smoke ok"
 else
   echo "warning: fleet-worker:latest not present on ${HOST}; build controller/worker-image/Dockerfile" >&2
