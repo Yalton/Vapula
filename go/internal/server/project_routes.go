@@ -86,6 +86,27 @@ func (s *Server) registerProjectRoutes() {
 		if db == "" && strings.Contains(repo, "/") {
 			db = resolveBeadsDir(repo)
 		}
+		if db == "" && strings.Contains(repo, "/") {
+			dbLabel := repoBaseName(repo)
+			writeJSON(w, http.StatusOK, projects.RepoView{
+				Repo:     repo,
+				Database: &dbLabel,
+				State:    "ok",
+				View: &projects.ProjectView{
+					State:         "empty",
+					Epics:         []projects.ProjectEpic{},
+					Beads:         []projects.ProjectBead{},
+					Agents:        []string{},
+					NeedsOwner:    []projects.ProjectBead{},
+					Assumptions:   []projects.ProjectBead{},
+					Finished:      []projects.ProjectEpic{},
+					FinishedBeads: []projects.ProjectBead{},
+					Totals:        map[string]int{"open": 0, "closed": 0, "deferred": 0},
+					Complete:      false,
+				},
+			})
+			return
+		}
 		writeJSON(w, http.StatusOK, projSvc.BuildRepoView(r.Context(), repo, db))
 	})))
 
