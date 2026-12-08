@@ -18,6 +18,7 @@ type EnrolledRepo struct {
 	Repo         string
 	Database     string
 	DefaultAgent string
+	Epics        []string
 	Archived     bool
 	MarkedOnly   bool
 }
@@ -79,7 +80,10 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 			continue
 		}
 		for _, b := range beads {
-			if hasLabel(b.Labels, "fleet:held") || hasLabel(b.Labels, "human") || hasLabel(b.Labels, "fleet:failed") || hasLabel(b.Labels, "needs-owner") {
+			if hasLabel(b.Labels, "fleet:held") || hasLabel(b.Labels, "human") || hasLabel(b.Labels, "fleet:failed") || hasLabel(b.Labels, "needs-owner") || hasLabel(b.Labels, "plan:pending") {
+				continue
+			}
+			if len(er.Epics) > 0 && !matchesAnyEpic(b, er.Epics) {
 				continue
 			}
 			agent := agentFromLabels(b.Labels, er.DefaultAgent)
@@ -131,9 +135,22 @@ func agentFromLabels(labels []string, fallback string) string {
 		}
 	}
 	for _, l := range labels {
-		if strings.EqualFold(strings.TrimSpace(l), "tier:local") {
+		if strings.EqualFold(strings.TrimSpace(l), "tier:local") || strings.EqualFold(strings.TrimSpace(l), "fleet:intake") {
 			return "local"
 		}
 	}
 	return fallback
+}
+
+func matchesAnyEpic(b adapters.SourceBead, epics []string) bool {
+	for _, ep := range epics {
+		ep = strings.TrimSpace(ep)
+		if ep == "" {
+			continue
+		}
+		if strings.EqualFold(b.Parent, ep) || strings.HasPrefix(strings.ToLower(b.ID), strings.ToLower(ep)+".") {
+			return true
+		}
+	}
+	return false
 }
