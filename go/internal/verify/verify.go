@@ -132,7 +132,7 @@ func wrapNodeVerifyCommand(cmd []string) []string {
 		inner = strings.Join(quoted, " ")
 	}
 	script := fmt.Sprintf(
-		"set -e && mkdir -p /tmp/verify-work && cp -a /workspace/. /tmp/verify-work/ && rm -rf /tmp/verify-work/node_modules && ln -sfn /verify-env/node_modules /tmp/verify-work/node_modules && cd /tmp/verify-work && %s",
+		`set -e && mkdir -p /tmp/verify-work && cp -a /workspace/. /tmp/verify-work/ && rm -rf /tmp/verify-work/node_modules && mkdir -p /tmp/verify-work/node_modules && for p in /verify-env/node_modules/* /verify-env/node_modules/.bin; do [ -e "$p" ] && ln -s "$p" /tmp/verify-work/node_modules/; done && cd /tmp/verify-work && %s`,
 		inner,
 	)
 	return []string{"sh", "-c", script}
