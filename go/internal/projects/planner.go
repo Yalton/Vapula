@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vapula.dev/vapula/internal/adapters"
 )
 
 // BreakdownBead mirrors controller/vapula-ui/src/api.ts BreakdownBead.
@@ -236,7 +238,7 @@ func MaterializeBreakdown(ctx context.Context, beadsDir string, bd *Breakdown, n
 			childID := keyToID[ch.Key]
 			for _, depKey := range ch.DependsOn {
 				if depID := keyToID[depKey]; childID != "" && depID != "" && depID != childID {
-					cmd := exec.CommandContext(ctx, "bd", "dep", "add", childID, depID)
+					cmd := exec.CommandContext(ctx, adapters.ResolveBDBinary(), "dep", "add", childID, depID)
 					cmd.Dir = beadsDir
 					_ = cmd.Run()
 				}
@@ -255,7 +257,7 @@ func ApproveBeads(ctx context.Context, beadsDir string, beadIDs []string) error 
 		if strings.TrimSpace(id) == "" {
 			continue
 		}
-		cmd := exec.CommandContext(ctx, "bd", "label", "remove", id, "plan:pending")
+		cmd := exec.CommandContext(ctx, adapters.ResolveBDBinary(), "label", "remove", id, "plan:pending")
 		cmd.Dir = beadsDir
 		_ = cmd.Run()
 	}
@@ -263,7 +265,7 @@ func ApproveBeads(ctx context.Context, beadsDir string, beadIDs []string) error 
 }
 
 func runBDCreate(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "bd", args...)
+	cmd := exec.CommandContext(ctx, adapters.ResolveBDBinary(), args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {

@@ -49,10 +49,8 @@ type CLIBeadsClient struct {
 	Timeout time.Duration
 }
 
-func (c CLIBeadsClient) bin() string {
-	if c.Bin != "" {
-		return c.Bin
-	}
+// ResolveBDBinary locates the bd executable on PATH or under ~/.local/bin/bd.
+func ResolveBDBinary() string {
 	if p, err := exec.LookPath("bd"); err == nil && p != "" {
 		return p
 	}
@@ -63,6 +61,13 @@ func (c CLIBeadsClient) bin() string {
 		}
 	}
 	return "bd"
+}
+
+func (c CLIBeadsClient) bin() string {
+	if c.Bin != "" {
+		return c.Bin
+	}
+	return ResolveBDBinary()
 }
 
 func (c CLIBeadsClient) timeout() time.Duration {

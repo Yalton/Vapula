@@ -116,7 +116,7 @@ func ensureBeadsWorkspace(ctx context.Context, fullRepo string) (string, error) 
 	if len(prefix) > 16 {
 		prefix = prefix[:16]
 	}
-	cmd := exec.CommandContext(ctx, "bd", "init", "--prefix", prefix, "--quiet")
+	cmd := exec.CommandContext(ctx, adapters.ResolveBDBinary(), "init", "--prefix", prefix, "--quiet")
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("bd init in %s: %w: %s", dir, err, strings.TrimSpace(string(out)))
