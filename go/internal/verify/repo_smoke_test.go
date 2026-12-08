@@ -2,9 +2,13 @@ package verify
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/store"
@@ -44,5 +48,50 @@ func TestRepoWorkerSmokeCachesPassAndRerunsOnConfigChange(t *testing.T) {
 	ok3, detail3 := CheckRepoWorkerSmoke(context.Background(), failRR, st, "org/demo", "opencode", "fleet-worker:latest", repoDir)
 	if ok3 || detail3 == "" || len(failRR.specs) != 1 {
 		t.Fatalf("expected smoke failure on changed config, got (%v, %q, runs=%d)", ok3, detail3, len(failRR.specs))
+	}
+}
+
+type slowSmokeRunner struct {
+	calls atomic.Int32
+}
+
+func (s *slowSmokeRunner) Execute(_ context.Context, _ runner.ExecSpec, _, _ io.Writer) runner.ExecResult {
+	s.calls.Add(1)
+	time.Sleep(40 * time.Millisecond)
+	return runner.ExecResult{ExitCode: 0, Outcome: "exited"}
+}
+
+func TestRepoWorkerSmokeSerializesConcurrentSiblings(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "s.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	repoDir := filepath.Join(tmp, "repo")
+	_ = os.MkdirAll(repoDir, 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, "AGENTS.md"), []byte("# rules"), 0o644)
+
+	sr := &slowSmokeRunner{}
+	var wg sync.WaitGroup
+	results := make([]bool, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			ok, _ := CheckRepoWorkerSmoke(context.Background(), sr, st, "games/InNetwork", "opencode", "fleet-worker:latest", repoDir)
+			results[idx] = ok
+		}(i)
+	}
+	wg.Wait()
+
+	for i, ok := range results {
+		if !ok {
+			t.Fatalf("goroutine %d failed smoke check", i)
+		}
+	}
+	if got := sr.calls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 smoke container run for 3 concurrent siblings, got %d", got)
 	}
 }
