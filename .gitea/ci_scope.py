@@ -38,31 +38,49 @@ CONTROLLER_TESTS = "controller/tests"
 
 def scope(paths: list[str], tests: dict[str, str]) -> dict[str, str]:
     """The steps `paths` need, given each controller test module's text by path."""
-    full = {"controller": "full", "controller_tests": "", "adapters": "true", "go": "true"}
+    full = {"controller": "full", "controller_tests": "", "adapters": "true", "go": "true", "runner": "true", "ui": "true"}
     if not paths:
         return full
     modules: set[str] = set()
     adapters = False
     go_changed = False
+    runner_changed = False
+    ui_changed = False
     for path in paths:
         parts = path.split("/")
         if parts[0] == "go" and len(parts) >= 2:
             go_changed = True
             continue
+        if parts[0] == "runner" and len(parts) >= 2:
+            runner_changed = True
+            continue
+        if len(parts) >= 2 and parts[0] == "controller" and parts[1] == "vapula-ui":
+            ui_changed = True
+            continue
         if parts[0] == "adapters" and len(parts) > 2:
             adapters = True
             modules.update(test for test, text in tests.items() if parts[1] in text)
+            continue
+        if parts[0] in (".arch", "architecture", "scripts") or path in (
+            "ARCHITECTURE.md",
+            "controller/deploy.sh",
+            "controller/worker-image/Dockerfile",
+            "controller/systemd/vapula.service",
+        ):
             continue
         if parts[0] != "controller" and path.endswith(".md"):
             if any(parts[-1] in text for text in tests.values()):
                 return full
             continue
         return full
+    need_controller = bool(modules or runner_changed or ui_changed)
     return {
-        "controller": "some" if modules else "none",
+        "controller": "some" if need_controller else "none",
         "controller_tests": " ".join(sorted(m.removeprefix("controller/") for m in modules)),
         "adapters": "true" if adapters else "false",
         "go": "true" if go_changed else "false",
+        "runner": "true" if runner_changed else "false",
+        "ui": "true" if ui_changed else "false",
     }
 
 
