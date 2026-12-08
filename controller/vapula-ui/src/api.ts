@@ -304,6 +304,7 @@ export type EngineSettings = {
 export type EngineOption = { value: string; runtime: string; provider: string; model_field: "model" | "models"; label: string };
 export type EngineOptions = {
   engines: EngineOption[]; default_models: Record<string, string>;
+  default_max_concurrent?: Record<string, number>;
   frontier_providers?: FrontierProviderOption[];
 };
 export type AgentSettings = {
