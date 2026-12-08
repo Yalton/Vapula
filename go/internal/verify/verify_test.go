@@ -195,11 +195,16 @@ func TestVerifierPreparesDotnetNugetCache(t *testing.T) {
 	if res.Outcome != OutcomePass || len(rr.specs) != 2 {
 		t.Fatalf("expected dotnet prepare + offline verify pass, got runs=%d res=%+v", len(rr.specs), res)
 	}
-	if !strings.Contains(rr.specs[0].Command[2], "dotnet restore --packages /verify-env/nuget") {
-		t.Fatalf("expected dotnet restore in prepare command, got: %s", rr.specs[0].Command[2])
+	if !strings.Contains(rr.specs[0].Command[2], "dotnet restore") ||
+		!strings.Contains(rr.specs[0].Command[2], "--packages /verify-env/nuget") ||
+		!strings.Contains(rr.specs[0].Command[2], "/tmp/dotnet-prep") ||
+		!strings.Contains(rr.specs[0].Command[2], "MSBuildEnableWorkloadResolver=false") {
+		t.Fatalf("expected writable-tmp dotnet restore with workload resolver disabled, got: %s", rr.specs[0].Command[2])
 	}
-	if rr.specs[1].Config.Env["NUGET_PACKAGES"] != "/verify-env/nuget" || rr.specs[1].Config.Env["DOTNET_CLI_TELEMETRY_OPTOUT"] != "1" {
-		t.Fatalf("expected NUGET_PACKAGES and telemetry opt-out in verify env, got %+v", rr.specs[1].Config.Env)
+	if rr.specs[1].Config.Env["NUGET_PACKAGES"] != "/verify-env/nuget" ||
+		rr.specs[1].Config.Env["DOTNET_CLI_TELEMETRY_OPTOUT"] != "1" ||
+		rr.specs[1].Config.Env["MSBuildEnableWorkloadResolver"] != "false" {
+		t.Fatalf("expected NUGET_PACKAGES, telemetry opt-out, and workload resolver opt-out in verify env, got %+v", rr.specs[1].Config.Env)
 	}
 }
 

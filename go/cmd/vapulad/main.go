@@ -100,8 +100,9 @@ func main() {
 			Store:        st,
 			OnPublish:    srv.Hub().Publish,
 		},
-		AgentSlots: map[string]int{"local": 2, "claude": 2, "codex": 2, "antigravity": 2},
-		LeaseTTL:   5 * time.Minute,
+		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
+		ResolveSlots: srv.AgentSlots,
+		LeaseTTL:     5 * time.Minute,
 	}
 	watcher := intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now}
 	pollOnce := func() {

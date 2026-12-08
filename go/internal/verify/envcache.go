@@ -135,6 +135,7 @@ func envVarsForKind(kind string) map[string]string {
 			"DOTNET_CLI_TELEMETRY_OPTOUT":       "1",
 			"DOTNET_NOLOGO":                     "1",
 			"DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+			"MSBuildEnableWorkloadResolver":     "false",
 			"PATH":                              defaultVerifyPath,
 		}
 	case "rust":
@@ -171,7 +172,13 @@ func prepareScriptForKind(kind string) string {
 	case "go":
 		return "set -e && mkdir -p /verify-env/gomodcache /verify-env/gopath && GOMODCACHE=/verify-env/gomodcache GOPATH=/verify-env/gopath go mod download"
 	case "dotnet":
-		return "set -e && mkdir -p /verify-env/nuget && NUGET_PACKAGES=/verify-env/nuget dotnet restore --packages /verify-env/nuget"
+		return strings.Join([]string{
+			"set -e",
+			"mkdir -p /verify-env/nuget /tmp/dotnet-prep",
+			`find . -maxdepth 4 \( -name '*.sln' -o -name '*.csproj' -o -name 'Directory.Build.*' -o -name 'Directory.Packages.*' -o -name 'global.json' -o -name 'nuget.config' -o -name 'NuGet.Config' \) -exec sh -c 'for f; do mkdir -p "/tmp/dotnet-prep/$(dirname "$f")" && cp "$f" "/tmp/dotnet-prep/$f"; done' _ {} +`,
+			"cd /tmp/dotnet-prep",
+			`for f in $(find . -name '*.csproj' | sort); do MSBuildEnableWorkloadResolver=false NUGET_PACKAGES=/verify-env/nuget dotnet restore "$f" --packages /verify-env/nuget; done`,
+		}, " && ")
 	case "rust":
 		return "set -e && mkdir -p /verify-env/cargo && if [ -f Cargo.lock ]; then CARGO_HOME=/verify-env/cargo cargo fetch --locked; else CARGO_HOME=/verify-env/cargo cargo fetch; fi"
 	default:
@@ -237,7 +244,7 @@ func PrepareEnv(
 
 	var out bytes.Buffer
 	res := exec.Execute(prepCtx, runner.ExecSpec{
-		RunID:        "prep-" + key,
+		RunID:        fmt.Sprintf("prep-%s-%d", key, time.Now().UnixNano()),
 		WorkspaceDir: workspaceDir,
 		Repo:         repo,
 		Config:       prepCfg,
@@ -247,7 +254,7 @@ func PrepareEnv(
 	}, &out, &out)
 	if res.ExitCode != 0 || res.Outcome != "exited" {
 		_ = os.RemoveAll(envDir)
-		return "", nil, fmt.Errorf("prepare %s verify env failed (%s, exit %d): %s", kind, res.Outcome, res.ExitCode, firstLine(out.String(), res.ErrorText))
+		return "", nil, fmt.Errorf("prepare %s verify env failed (%s, exit %d): %s", kind, res.Outcome, res.ExitCode, lastErrorLines(out.String(), res.ErrorText, 3))
 	}
 	label := kind
 	if label == "" {
@@ -257,4 +264,20 @@ func PrepareEnv(
 		return "", nil, err
 	}
 	return envDir, envVarsForKind(kind), nil
+}
+
+func lastErrorLines(output, fallback string, maxLines int) string {
+	var lines []string
+	for _, raw := range strings.Split(output, "\n") {
+		if t := strings.TrimSpace(raw); t != "" {
+			lines = append(lines, t)
+		}
+	}
+	if len(lines) == 0 {
+		return strings.TrimSpace(fallback)
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	return strings.Join(lines, " | ")
 }

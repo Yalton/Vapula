@@ -38,6 +38,7 @@ type Scheduler struct {
 	Beads             adapters.BeadsSource
 	Executor          WorkExecutor
 	AgentSlots        map[string]int
+	ResolveSlots      func() map[string]int
 	LeaseTTL          time.Duration
 	MaxLaunchFailures int
 	Now               func() time.Time
@@ -60,9 +61,14 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 		nowFn = time.Now
 	}
 
+	slots := s.AgentSlots
+	if s.ResolveSlots != nil {
+		slots = s.ResolveSlots()
+	}
+
 	launched := 0
 	for i := 0; i < maxBatch; i++ {
-		item, ok, err := s.Store.ClaimNextWorkItem(ctx, s.OwnerID, s.AgentSlots, leaseTTL, nowFn())
+		item, ok, err := s.Store.ClaimNextWorkItem(ctx, s.OwnerID, slots, leaseTTL, nowFn())
 		if err != nil {
 			return launched, err
 		}
