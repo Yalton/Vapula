@@ -23,9 +23,11 @@ type Config struct {
 	RunnerListen   string
 	UIDir          string
 	PublicURL      string
-	ForgeURL       string
-	ForgeTokenFile string
-	ModelBaseURL   string
+	ForgeURL        string
+	ForgeTokenFile  string
+	GitHubToken     string
+	GitHubTokenFile string
+	ModelBaseURL    string
 	ModelID        string
 	ModelAPIKey    string
 	WorkerImage    string
@@ -62,9 +64,11 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		RunnerListen:   get("VAPULA_RUNNER_LISTEN", "127.0.0.1:8795"),
 		UIDir:          get("VAPULA_UI_DIR", filepath.Join("controller", "vapula-ui", "dist")),
 		PublicURL:      get("VAPULA_PUBLIC_URL", ""),
-		ForgeURL:       get("VAPULA_FORGE_URL", ""),
-		ForgeTokenFile: get("VAPULA_FORGE_TOKEN_FILE", ""),
-		ModelBaseURL:   get("VAPULA_MODEL_BASE_URL", ""),
+		ForgeURL:        get("VAPULA_FORGE_URL", ""),
+		ForgeTokenFile:  get("VAPULA_FORGE_TOKEN_FILE", ""),
+		GitHubToken:     get("GITHUB_TOKEN", ""),
+		GitHubTokenFile: get("VAPULA_GITHUB_TOKEN_FILE", ""),
+		ModelBaseURL:    get("VAPULA_MODEL_BASE_URL", ""),
 		ModelID:        get("VAPULA_MODEL_ID", "deep"),
 		ModelAPIKey:    get("VAPULA_MODEL_API_KEY", ""),
 		WorkerImage:    get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
