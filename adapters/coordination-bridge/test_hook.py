@@ -634,7 +634,7 @@ class HookTests(unittest.TestCase):
         """Copies of the hook and its imports standing in for the installed code."""
         install = self.root / "install"
         install.mkdir()
-        for name in ("hook.py", "bridge.py", "mail_signing.py"):
+        for name in ("hook.py", "bridge.py", "mail_signing.py", "agy_capture.py"):
             (install / name).write_text(Path(hook.__file__).with_name(name).read_text())
         return install / "hook.py", install / "bridge.py"
 
