@@ -158,6 +158,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 	})))
 
 	s.mux.Handle("POST /api/threads/{id}/retry", s.requireAuth(http.HandlerFunc(s.handleThreadRetry)))
+	s.mux.Handle("POST /api/threads/{id}/handoff", s.requireAuth(http.HandlerFunc(s.handleThreadHandoff)))
 
 	s.mux.Handle("POST /api/threads/{id}/messages", s.requireAuth(http.HandlerFunc(s.handleThreadMessage)))
 
@@ -284,6 +285,58 @@ func (s *Server) handleThreadRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": "queued"})
+}
+
+func (s *Server) handleThreadHandoff(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Contact string `json:"contact"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Contact) == "" {
+		writeError(w, r, http.StatusBadRequest, "contact is required", "contact", nil)
+		return
+	}
+	target := strings.TrimSpace(body.Contact)
+	th, err := s.store.GetThread(r.Context(), id)
+	if err != nil || th == nil {
+		writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
+		return
+	}
+	extID := strings.TrimPrefix(id, "bead-")
+	if prefix, _, ok := strings.Cut(th.Title, ": "); ok && strings.TrimSpace(prefix) != "" {
+		extID = strings.TrimSpace(prefix)
+	}
+	now := time.Now()
+	reassigned, err := s.store.ReassignWorkItemForThread(r.Context(), id, th.Repo, extID, target, now)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+		return
+	}
+	if !reassigned {
+		payload, _ := json.Marshal(map[string]any{
+			"thread_id":   id,
+			"contact":     target,
+			"instruction": th.Instruction,
+		})
+		_ = s.store.EnqueueWorkItem(r.Context(), store.WorkItem{
+			ID:          "handoff:" + id + ":" + now.UTC().Format("20060102T150405.000000000"),
+			SourceKind:  "direct",
+			Repo:        th.Repo,
+			ExternalID:  id + "-handoff-" + now.UTC().Format("150405"),
+			AgentID:     target,
+			Priority:    1,
+			PayloadJSON: string(payload),
+		}, now)
+	}
+	if err := s.store.ReassignThread(r.Context(), id, target, "queued", ""); err != nil {
+		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+		return
+	}
+	if updated, err := s.store.GetThread(r.Context(), id); err == nil && updated != nil {
+		writeJSON(w, http.StatusOK, s.threadToUI(*updated))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "contact": target, "state": "queued"})
 }
 
 func (s *Server) threadToUI(th store.Thread) map[string]any {

@@ -101,6 +101,18 @@ func (s *Store) UpdateThreadResult(ctx context.Context, id, state, reason string
 	return err
 }
 
+// ReassignThread updates a thread's contact (agent), resets its state/reason,
+// and increments version so SSE/UI refreshes move it to the target agent.
+func (s *Store) ReassignThread(ctx context.Context, id, contact, state, reason string) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE vap_threads
+		SET contact = ?, state = ?, reason = ?, updated_at = ?, version = version + 1
+		WHERE id = ?
+	`, contact, state, reason, now, id)
+	return err
+}
+
 // ListThreadsByContact returns all threads for a contact ordered newest first.
 func (s *Store) ListThreadsByContact(ctx context.Context, contact string) ([]Thread, error) {
 	rows, err := s.db.QueryContext(ctx, `

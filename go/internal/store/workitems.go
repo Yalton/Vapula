@@ -111,6 +111,30 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 	return n > 0, nil
 }
 
+// ReassignWorkItemForThread moves a non-done work item matching threadID or
+// (repo, externalID) to newAgentID and requeues it under normal slot limits.
+func (s *Store) ReassignWorkItemForThread(ctx context.Context, threadID, repo, externalID, newAgentID string, now time.Time) (bool, error) {
+	ts := now.Unix()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE work_items
+		SET agent_id = ?, state = ?, phase = 'handoff', error_kind = '', error_detail = '',
+		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?
+		WHERE state IN (?, ?, ?, ?)
+		  AND (
+		    external_id = ?
+		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
+		    OR payload_json LIKE ?
+		  )
+	`, newAgentID, WorkStateQueued, ts,
+		WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld, WorkStateQueued,
+		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // ReconcileInterruptedWorkItems requeues any claimed/running work items left
 // behind by ownerID from a prior daemon lifecycle and releases their locks.
 func (s *Store) ReconcileInterruptedWorkItems(ctx context.Context, ownerID string, now time.Time) (int64, error) {
