@@ -65,6 +65,15 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	pr adapters.PullRequest,
 ) ExecutionOutcome {
 	auth := loadGitAuthority(repoDir)
+	if auth.Merge == "" && strings.EqualFold(strings.TrimSpace(owner), "vapula-bot") {
+		auth = adapters.GitAuthority{
+			Commit:        "agent",
+			PushBranch:    "agent",
+			PushMain:      "owner",
+			Merge:         "agent",
+			DefaultBranch: baseBranch,
+		}
+	}
 	if !canAutoMerge(auth) {
 		return ExecutionOutcome{
 			FinalState: store.WorkStateDone,
