@@ -198,10 +198,42 @@ func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMs
 			return "git_commit", "git", out
 		}
 	}
-	if out, err := runGit(ctx, repoDir, askpass, "push", "-u", "origin", branch); err != nil {
-		return "git_push", "env_error", out
+	var lastOut string
+	for attempt := 0; attempt < 3; attempt++ {
+		out, err := runGit(ctx, repoDir, askpass, "push", "-u", "origin", branch)
+		if err == nil {
+			return "", "", ""
+		}
+		lastOut = out
+		if !isTransientGitNetError(out) || attempt == 2 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "git_push", "env_error", lastOut
+		case <-time.After(time.Duration(attempt+1) * 2 * time.Second):
+		}
 	}
-	return "", "", ""
+	return "git_push", "env_error", lastOut
+}
+
+func isTransientGitNetError(out string) bool {
+	lower := strings.ToLower(out)
+	for _, needle := range []string{
+		"gnutls_handshake",
+		"tls connection was non-properly terminated",
+		"connection reset by peer",
+		"unexpected eof",
+		"could not resolve host",
+		"the requested url returned error: 502",
+		"the requested url returned error: 503",
+		"the requested url returned error: 504",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectChangedFiles(ctx context.Context, repoDir, askpass, baseBranch string) (hasDirty, hasCommits bool, changed []string, err error) {
