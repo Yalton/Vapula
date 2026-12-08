@@ -1,0 +1,126 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/store"
+)
+
+type fakePublishForge struct {
+	hasCI       bool
+	ciStates    []adapters.CIState
+	ciCalls     int
+	mergeErrors []error
+	mergeReqs   []adapters.MergeRequest
+}
+
+func (f *fakePublishForge) GetRepo(context.Context, string, string) (adapters.RepoMeta, error) {
+	return adapters.RepoMeta{DefaultBranch: "main"}, nil
+}
+func (f *fakePublishForge) HasCIWorkflows(context.Context, string, string, string) (bool, error) {
+	return f.hasCI, nil
+}
+func (f *fakePublishForge) FastForwardBranch(context.Context, string, string, string, string) (bool, error) {
+	return false, nil
+}
+func (f *fakePublishForge) OpenOrUpdatePR(context.Context, string, string, string, string, string, string) (adapters.PullRequest, error) {
+	return adapters.PullRequest{}, nil
+}
+func (f *fakePublishForge) GetCIStatus(context.Context, string, string, string) (adapters.CIState, error) {
+	idx := f.ciCalls
+	f.ciCalls++
+	if idx < len(f.ciStates) {
+		return f.ciStates[idx], nil
+	}
+	if len(f.ciStates) > 0 {
+		return f.ciStates[len(f.ciStates)-1], nil
+	}
+	return adapters.CISuccess, nil
+}
+func (f *fakePublishForge) MergePR(_ context.Context, _, _ string, req adapters.MergeRequest) error {
+	idx := len(f.mergeReqs)
+	f.mergeReqs = append(f.mergeReqs, req)
+	if idx < len(f.mergeErrors) {
+		return f.mergeErrors[idx]
+	}
+	return nil
+}
+func (f *fakePublishForge) ListAgentIssues(context.Context, string, string, string) ([]adapters.ForgeIssue, error) {
+	return nil, nil
+}
+
+func TestPublishAndMergePRWaitsForCIAndMergesWhenAuthorized(t *testing.T) {
+	repoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoDir, ".fleet.json"), []byte(`{"git_authority":{"merge":"agent","default_branch":"main"}}`), 0o644)
+
+	forge := &fakePublishForge{
+		hasCI:    true,
+		ciStates: []adapters.CIState{adapters.CIPending, adapters.CISuccess},
+	}
+	g := GitPipelineExecutor{
+		Forge:          forge,
+		CIPollInterval: 5 * time.Millisecond,
+		CIWaitTimeout:  time.Second,
+	}
+	out := g.publishAndMergePR(
+		context.Background(),
+		&store.WorkItem{ExternalID: "b-1", Repo: "ancilla/hermes-ancilla"},
+		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-1", "main",
+		adapters.PullRequest{Number: 330, URL: "https://forge.example/pulls/330", HeadSHA: "abc123"},
+	)
+	if out.FinalState != store.WorkStateDone || out.Phase != "merged" || out.PRNumber != 330 {
+		t.Fatalf("outcome = %+v, want done/merged PR #330", out)
+	}
+	if forge.ciCalls != 2 || len(forge.mergeReqs) != 1 || forge.mergeReqs[0].HeadSHA != "abc123" {
+		t.Fatalf("expected 2 CI polls + 1 merge call, got ci=%d merges=%+v", forge.ciCalls, forge.mergeReqs)
+	}
+}
+
+func TestPublishAndMergePRSkipsAutoMergeForOwnerPolicy(t *testing.T) {
+	repoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoDir, ".fleet.json"), []byte(`{"git_authority":{"merge":"pr","default_branch":"main"}}`), 0o644)
+
+	forge := &fakePublishForge{hasCI: true}
+	g := GitPipelineExecutor{Forge: forge, CIPollInterval: 5 * time.Millisecond}
+	out := g.publishAndMergePR(
+		context.Background(),
+		&store.WorkItem{ExternalID: "b-2", Repo: "yalt/map"},
+		repoDir, "", "yalt", "map", "vapula/b-2", "main",
+		adapters.PullRequest{Number: 165, URL: "https://forge.example/pulls/165", HeadSHA: "def456"},
+	)
+	if out.FinalState != store.WorkStateDone || out.Phase != "pr_opened" || len(forge.mergeReqs) != 0 {
+		t.Fatalf("expected pr_opened with 0 merges for merge=pr repo, got out=%+v merges=%d", out, len(forge.mergeReqs))
+	}
+}
+
+func TestPublishAndMergePRReturnsFailedOnCIFailure(t *testing.T) {
+	repoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoDir, ".fleet.json"), []byte(`{"git_authority":{"merge":"agent","default_branch":"main"}}`), 0o644)
+
+	forge := &fakePublishForge{hasCI: true, ciStates: []adapters.CIState{adapters.CIFailure}}
+	g := GitPipelineExecutor{Forge: forge, CIPollInterval: 5 * time.Millisecond}
+	out := g.publishAndMergePR(
+		context.Background(),
+		&store.WorkItem{ExternalID: "b-3", Repo: "ancilla/hermes-ancilla"},
+		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-3", "main",
+		adapters.PullRequest{Number: 331, URL: "https://forge.example/pulls/331", HeadSHA: "bad123"},
+	)
+	if out.FinalState != store.WorkStateFailed || out.Phase != "ci_failed" || len(forge.mergeReqs) != 0 {
+		t.Fatalf("expected failed/ci_failed with 0 merges, got out=%+v merges=%d", out, len(forge.mergeReqs))
+	}
+}
+
+func TestIsMergeConflictErr(t *testing.T) {
+	if !isMergeConflictErr(errors.New("forgejo POST /merge: status 405: Pull request is not mergeable")) {
+		t.Fatalf("expected 405 not mergeable to classify as conflict")
+	}
+	if isMergeConflictErr(errors.New("500 internal server error")) {
+		t.Fatalf("did not expect 500 to classify as conflict")
+	}
+}

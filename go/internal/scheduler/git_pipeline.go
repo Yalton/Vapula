@@ -32,8 +32,10 @@ type GitPipelineExecutor struct {
 	Verifier     verify.Verifier
 	Forge        adapters.Forge
 	Store        *store.Store
-	OnPublish    func(threadID string, payload any)
-	MaxRepairs   int
+	OnPublish      func(threadID string, payload any)
+	MaxRepairs     int
+	CIPollInterval time.Duration
+	CIWaitTimeout  time.Duration
 }
 
 // ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.
@@ -178,12 +180,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		if smokeErr := g.runPostPRSmoke(ctx, repoDir, threadID); smokeErr != "" {
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL})
 		}
-		return g.finish(ctx, item, ExecutionOutcome{
-			FinalState: store.WorkStateDone,
-			Phase:      "pr_opened",
-			PRNumber:   pr.Number,
-			PRURL:      pr.URL,
-		})
+		return g.finish(ctx, item, g.publishAndMergePR(ctx, item, repoDir, askpass, owner, repoName, branch, baseBranch, pr))
 	}
 	return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"})
 }

@@ -137,10 +137,14 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		switch outcome.FinalState {
 		case store.WorkStateDone:
 			reason := "Merged"
-			if outcome.PRNumber > 0 {
+			if outcome.PRNumber > 0 && outcome.PRURL != "" {
+				reason = fmt.Sprintf("Merged in PR #%d (%s)", outcome.PRNumber, outcome.PRURL)
+			} else if outcome.PRNumber > 0 {
 				reason = fmt.Sprintf("Merged in PR #%d", outcome.PRNumber)
 			}
-			_ = s.Beads.Close(ctx, db, item.ExternalID, reason)
+			if cerr := s.Beads.Close(ctx, db, item.ExternalID, reason); cerr != nil {
+				fmt.Printf("vapulad bead close failed bead=%s db=%s err=%v\n", item.ExternalID, db, cerr)
+			}
 		case store.WorkStateQueued, store.WorkStateHeld, store.WorkStateFailed, store.WorkStateNeedsOwner:
 			_ = s.Beads.Release(ctx, db, item.ExternalID)
 		}
