@@ -125,6 +125,8 @@ concepts:
     summary: Standard-library CLI and hook that let a harness without a native adapter register, message peers and read its inbox via the coordination API.
     reason: Harness-side client in plain Python, shipped separately from the controller.
     paths: ["adapters/coordination-bridge/**"]
+    kind: entrypoint
+    env: [VAPULA_MAIL_CHECK_SECONDS, ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN, ANTIGRAVITY_CONVERSATION_ID]
   - id: opencode-adapter
     name: OpenCode adapter
     summary: OpenCode plugin providing presence, mailbox, approvals, bead claiming and handoff against the Vapula API.

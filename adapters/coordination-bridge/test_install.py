@@ -9,7 +9,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "bin" / "install-presence-hook"
-NAMES = ["bridge.py", "hook.py", "mail_mcp.py", "mail_signing.py"]
+NAMES = ["agy_capture.py", "bridge.py", "hook.py", "mail_mcp.py", "mail_signing.py"]
 
 
 def run(tmp_path, *extra, check=None):
