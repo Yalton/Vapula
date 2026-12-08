@@ -145,7 +145,7 @@ func (c CLIBeadsClient) Release(ctx context.Context, database, beadID string) er
 }
 
 func (c CLIBeadsClient) Close(ctx context.Context, database, beadID, reason string) error {
-	_, err := c.run(ctx, database, "close", beadID, "--reason", reason)
+	_, err := c.run(ctx, database, "close", beadID, "--force", "--reason", reason)
 	return err
 }
 
