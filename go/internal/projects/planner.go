@@ -85,7 +85,8 @@ Return ONLY valid JSON matching this exact schema (no prose outside JSON):
     }
   ]
 }
-Keep each task small enough for one focused PR. Use depends_on keys only when order truly matters.`
+Keep each task small enough for one focused PR. Use depends_on keys only when order truly matters.
+IMPORTANT: If there is a repository scaffolding/setup task (creating package.json, go.mod, .fleet.json, etc.), every later epic's initial task(s) MUST include that setup task's key in depends_on so feature tasks never start against an empty repository.`
 
 var reThinkBlock = regexp.MustCompile(`(?s)<think>.*?</think>`)
 
