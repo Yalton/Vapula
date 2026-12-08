@@ -32,9 +32,16 @@ type projectRecord struct {
 	Labels          string            `json:"labels"`
 	LabelsFailed    []any             `json:"labels_failed"`
 	Writing         bool              `json:"writing"`
-	CreatedAt       string            `json:"created_at"`
-	UpdatedAt       string            `json:"updated_at"`
-	BeadPins        map[string]string `json:"bead_pins,omitempty"`
+	CreatedAt       string                 `json:"created_at"`
+	UpdatedAt       string                 `json:"updated_at"`
+	Brief           string                 `json:"brief,omitempty"`
+	Breakdown       *projects.Breakdown    `json:"breakdown,omitempty"`
+	PlanningThread  string                 `json:"planning_thread,omitempty"`
+	Planning        *projects.PlanningChat `json:"planning,omitempty"`
+	PlanBeads       map[string]string      `json:"plan_beads,omitempty"`
+	PlanPending     bool                   `json:"plan_pending,omitempty"`
+	Approved        bool                   `json:"approved,omitempty"`
+	BeadPins        map[string]string      `json:"bead_pins,omitempty"`
 }
 
 type projectStore struct {
@@ -85,6 +92,7 @@ func (s *Server) registerProjectRoutes() {
 	s.mux.Handle("POST /api/projects/plan", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.handlePlanProject(w, r, ps)
 	})))
+	s.registerProjectPlanRoutes(ps)
 
 	s.mux.Handle("GET /api/projects", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		repo := strings.TrimSpace(r.URL.Query().Get("repo"))
@@ -115,7 +123,10 @@ func (s *Server) registerProjectRoutes() {
 		if body.Epics == nil {
 			body.Epics = []string{}
 		}
-		db := repoBaseName(body.Repo)
+		db := resolveBeadsDir(body.Repo)
+		if db == "" {
+			db = repoBaseName(body.Repo)
+		}
 		now := time.Now().UTC().Format(time.RFC3339)
 		buf := make([]byte, 5)
 		_, _ = rand.Read(buf)
@@ -194,27 +205,43 @@ func (s *Server) handlePlanProject(w http.ResponseWriter, r *http.Request, ps *p
 	if body.Kind == "" {
 		body.Kind = "spec"
 	}
-	db := repoBaseName(body.Repo)
+	db := resolveBeadsDir(body.Repo)
+	if db == "" {
+		db = repoBaseName(body.Repo)
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	buf := make([]byte, 5)
 	_, _ = rand.Read(buf)
+	projID := "proj-" + hex.EncodeToString(buf)
+	planThread := "plan-" + projID
+	brief := strings.TrimSpace(body.Text)
 	pr := projectRecord{
-		ID:            "proj-" + hex.EncodeToString(buf),
-		Repo:          body.Repo,
-		Database:      db,
-		Epics:         []string{},
-		Agent:         body.Agent,
-		PastGate:      body.PastGate,
-		NeedsApproval: body.Approval,
-		Source:        body.Kind,
-		State:         "planning",
-		Labels:        "pending",
-		LabelsFailed:  []any{},
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:             projID,
+		Repo:           body.Repo,
+		Database:       db,
+		Epics:          []string{},
+		Agent:          body.Agent,
+		PastGate:       body.PastGate,
+		NeedsApproval:  body.Approval,
+		Source:         body.Kind,
+		State:          "planning",
+		Labels:         "pending",
+		LabelsFailed:   []any{},
+		CreatedAt:      now,
+		UpdatedAt:      now,
+		Brief:          brief,
+		PlanningThread: planThread,
+		Planning: &projects.PlanningChat{
+			ThreadID: planThread,
+			State:    "planning",
+			Messages: []projects.PlanningMessage{
+				{Role: "owner", Text: brief, At: now},
+			},
+		},
 	}
 	items := append(ps.load(), pr)
 	_ = ps.save(items)
+	go s.runProjectPlanTurn(ps, projID)
 	writeJSON(w, http.StatusOK, map[string]any{"project": pr})
 }
 
@@ -248,11 +275,20 @@ func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 		if agent == "" {
 			agent = "local"
 		}
-		seen[strings.ToLower(pr.Repo)] = true
+		db := pr.Database
+		if db == "" || !filepath.IsAbs(db) {
+			if resolved := resolveBeadsDir(pr.Repo); resolved != "" {
+				db = resolved
+			}
+		}
+		if len(pr.Epics) == 0 {
+			seen[strings.ToLower(pr.Repo)] = true
+		}
 		out = append(out, intake.EnrolledRepo{
 			Repo:         pr.Repo,
-			Database:     pr.Database,
+			Database:     db,
 			DefaultAgent: agent,
+			Epics:        pr.Epics,
 		})
 	}
 	for _, disc := range discoverBeadsRepos(s.cfg.ForgeURL, s.forgeToken, s.githubToken) {
