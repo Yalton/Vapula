@@ -38,6 +38,7 @@ func TestVerifyInfraVsCodeClassification(t *testing.T) {
 		{"missing_binary", 127, "exited", "sh: 1: dotnet: not found", OutcomeEnvError},
 		{"curl_dns_fail", 6, "exited", "curl: (6) Could not resolve host: nodejs.org", OutcomeEnvError},
 		{"container_cache_perm", 1, "exited", "mkdir: cannot create directory '//.cache': Permission denied", OutcomeEnvError},
+		{"missing_syslib", 101, "exited", "The system library `alsa` required by crate `alsa-sys` was not found.", OutcomeEnvError},
 		{"timeout", 124, "timeout", "", OutcomeTimeout},
 		{"assertion_fail", 1, "exited", "FAILED tests/test_foo.py::test_bar - AssertionError: 1 == 2", OutcomeCodeFail},
 	}
@@ -199,5 +200,32 @@ func TestVerifierPreparesDotnetNugetCache(t *testing.T) {
 	}
 	if rr.specs[1].Config.Env["NUGET_PACKAGES"] != "/verify-env/nuget" || rr.specs[1].Config.Env["DOTNET_CLI_TELEMETRY_OPTOUT"] != "1" {
 		t.Fatalf("expected NUGET_PACKAGES and telemetry opt-out in verify env, got %+v", rr.specs[1].Config.Env)
+	}
+}
+
+func TestVerifierPreparesRustCargoCache(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "sim")
+	envRoot := filepath.Join(tmp, "verify-envs")
+	_ = os.MkdirAll(repoDir, 0o755)
+	_ = os.WriteFile(filepath.Join(repoDir, "Cargo.toml"), []byte("[package]\nname=\"sim\"\nversion=\"0.1.0\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repoDir, "Cargo.lock"), []byte("version = 3\n"), 0o644)
+
+	rr := &recordingRunner{}
+	v := Verifier{Executor: rr, EnvCacheRoot: envRoot}
+	res := v.Verify(context.Background(), Candidate{
+		RunID: "v-rust", Repo: "games/UntitledSim", WorkspaceDir: repoDir,
+		VerifyCommand: []string{"cargo", "test"}, Requires: "worker",
+	})
+	if res.Outcome != OutcomePass || len(rr.specs) != 2 {
+		t.Fatalf("expected rust prepare + offline verify pass, got runs=%d res=%+v", len(rr.specs), res)
+	}
+	if !strings.Contains(rr.specs[0].Command[2], "cargo fetch --locked") {
+		t.Fatalf("expected cargo fetch --locked in prepare command, got: %s", rr.specs[0].Command[2])
+	}
+	if rr.specs[1].Config.Env["CARGO_HOME"] != "/verify-env/cargo" ||
+		rr.specs[1].Config.Env["CARGO_NET_OFFLINE"] != "true" ||
+		rr.specs[1].Config.Env["CARGO_TARGET_DIR"] != "/tmp/cargo-target" {
+		t.Fatalf("expected rust offline cargo env vars, got %+v", rr.specs[1].Config.Env)
 	}
 }

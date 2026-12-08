@@ -20,6 +20,7 @@ var (
 	reNetworkFault  = regexp.MustCompile(`(?i)EAI_AGAIN|ENOTFOUND|ECONNREFUSED|Could not resolve host|Temporary failure in name resolution|Network is unreachable|Name or service not known|Unable to load the service index`)
 	reMissingTool   = regexp.MustCompile(`(?i)(command not found|executable file not found|No such file or directory.*(dotnet|pytest|npm|go|cargo))`)
 	reContainerFS   = regexp.MustCompile(`(?i)(mkdir: cannot create directory.*Permission denied|Read-only file system)`)
+	reMissingSysLib = regexp.MustCompile(`(?i)(The system library .* was not found|pkg-config.*not found|cannot find -l[A-Za-z0-9_+-]+|fatal error: [A-Za-z0-9_/.-]+\.h: No such file or directory)`)
 )
 
 // ClassifyFailure inspects exit code and output so missing dependencies, toolchains,
@@ -45,6 +46,9 @@ func ClassifyFailure(exitCode int, execOutcome, output string, setupFailed bool)
 	}
 	if reContainerFS.MatchString(output) {
 		return OutcomeEnvError, "verify container filesystem/permission fault: " + firstLine(output, "permission denied")
+	}
+	if reMissingSysLib.MatchString(output) {
+		return OutcomeEnvError, "missing system library or header in verify image: " + reMissingSysLib.FindString(output)
 	}
 	return OutcomeCodeFail, firstLine(output, "verify command failed")
 }
