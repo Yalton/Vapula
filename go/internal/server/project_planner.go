@@ -122,9 +122,9 @@ func (s *Server) handleCreateProjectBeads(w http.ResponseWriter, r *http.Request
 			writeError(w, r, http.StatusBadRequest, "project has no breakdown yet", "breakdown", nil)
 			return
 		}
-		dbDir := resolveBeadsDir(all[i].Repo)
-		if dbDir == "" {
-			writeError(w, r, http.StatusBadRequest, "beads workspace not found for "+all[i].Repo, "repo", nil)
+		dbDir, err := ensureBeadsWorkspace(r.Context(), all[i].Repo)
+		if err != nil || dbDir == "" {
+			writeError(w, r, http.StatusBadRequest, "beads workspace unavailable for "+all[i].Repo+": "+err.Error(), "repo", nil)
 			return
 		}
 		epics, beadMap, err := projects.MaterializeBreakdown(r.Context(), dbDir, all[i].Breakdown, all[i].NeedsApproval)

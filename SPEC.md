@@ -81,7 +81,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 
 - Repositories that depend on live homelab hardware or services may declare an optional `smoke_check` block in `.fleet.json` (`url`, `method` restricted to `GET`/`HEAD`, `expect_status`, `expect_body_contains`, `timeout_seconds`).
 - `GitPipelineExecutor` runs the read-only probe on the controller host after opening the PR (never inside the untrusted worker container), records the result as a `smoke_check` event on the thread, and transitions to `needs_owner` (`smoke_failed`) if the probe fails.
-- `POST /api/projects/plan` — start a spec or concept planning project.
+- `POST /api/projects/plan` — start a spec or concept planning project (auto-creates new repo + beads workspace when needed).
+- `GET /api/repositories/resolve` — match existing repositories or propose a new repository slug.
 - `POST /api/projects/{id}/messages` — send a follow-up planning message to refine a project breakdown.
 - `POST /api/projects/{id}/create-beads` — materialize a planned project's epics and child tasks into Beads.
 - `POST /api/projects/{id}/approve` — approve materialized project beads and activate fleet execution.

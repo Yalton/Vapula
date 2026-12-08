@@ -168,3 +168,15 @@ func (r *ForgeRouter) ListAgentIssues(ctx context.Context, owner, repo, label st
 	}
 	return f.ListAgentIssues(ctx, realOwner, repo, label)
 }
+
+func (r *ForgeRouter) CreateRepo(ctx context.Context, owner, name, description string, private bool) (RepoMeta, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return RepoMeta{}, err
+	}
+	creator, ok := f.(RepoCreator)
+	if !ok {
+		return RepoMeta{}, fmt.Errorf("forge does not support CreateRepo")
+	}
+	return creator.CreateRepo(ctx, realOwner, name, description, private)
+}

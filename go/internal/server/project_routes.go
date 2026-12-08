@@ -195,8 +195,8 @@ func (s *Server) handlePlanProject(w http.ResponseWriter, r *http.Request, ps *p
 		PastGate string `json:"past_usage_gate"`
 		Approval bool   `json:"approval"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Repo == "" || strings.TrimSpace(body.Text) == "" {
-		writeError(w, r, http.StatusBadRequest, "repo and text are required", "repo", nil)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Text) == "" {
+		writeError(w, r, http.StatusBadRequest, "text is required", "text", nil)
 		return
 	}
 	if body.PastGate == "" {
@@ -205,10 +205,24 @@ func (s *Server) handlePlanProject(w http.ResponseWriter, r *http.Request, ps *p
 	if body.Kind == "" {
 		body.Kind = "spec"
 	}
-	db := resolveBeadsDir(body.Repo)
-	if db == "" {
-		db = repoBaseName(body.Repo)
+	repoName := strings.TrimSpace(body.Repo)
+	if repoName == "" || !strings.Contains(repoName, "/") || s.forge != nil {
+		if resolvedRepo, _, err := s.ensureRepo(r.Context(), repoName, body.Text); err == nil && resolvedRepo != "" {
+			repoName = resolvedRepo
+		} else if repoName == "" {
+			writeError(w, r, http.StatusBadGateway, "create repository failed: "+err.Error(), "repo", nil)
+			return
+		}
 	}
+	db := resolveBeadsDir(repoName)
+	if db == "" {
+		if initDir, err := ensureBeadsWorkspace(r.Context(), repoName); err == nil {
+			db = initDir
+		} else {
+			db = repoBaseName(repoName)
+		}
+	}
+	body.Repo = repoName
 	now := time.Now().UTC().Format(time.RFC3339)
 	buf := make([]byte, 5)
 	_, _ = rand.Read(buf)

@@ -84,6 +84,51 @@ func (f *ForgejoClient) GetRepo(ctx context.Context, owner, repo string) (RepoMe
 	}, nil
 }
 
+// CreateRepo creates a new repository on Forgejo (auto-initialized with main).
+// When owner is provided, it tries creating under that organization first and
+// falls back to the authenticated user's personal namespace on 403/404.
+func (f *ForgejoClient) CreateRepo(ctx context.Context, owner, name, description string, private bool) (RepoMeta, error) {
+	payload := map[string]any{
+		"name":           strings.TrimSpace(name),
+		"description":    strings.TrimSpace(description),
+		"private":        private,
+		"auto_init":      true,
+		"default_branch": "main",
+	}
+	var raw struct {
+		FullName      string `json:"full_name"`
+		DefaultBranch string `json:"default_branch"`
+		Archived      bool   `json:"archived"`
+		CloneURL      string `json:"clone_url"`
+		HTMLURL       string `json:"html_url"`
+	}
+	if o := strings.TrimSpace(owner); o != "" {
+		status, err := f.doJSON(ctx, http.MethodPost, fmt.Sprintf("/orgs/%s/repos", url.PathEscape(o)), payload, &raw)
+		if err == nil {
+			return RepoMeta{
+				FullName:      raw.FullName,
+				DefaultBranch: raw.DefaultBranch,
+				Archived:      raw.Archived,
+				CloneURL:      raw.CloneURL,
+				HTMLURL:       raw.HTMLURL,
+			}, nil
+		}
+		if status != http.StatusNotFound && status != http.StatusForbidden {
+			return RepoMeta{}, err
+		}
+	}
+	if _, err := f.doJSON(ctx, http.MethodPost, "/user/repos", payload, &raw); err != nil {
+		return RepoMeta{}, err
+	}
+	return RepoMeta{
+		FullName:      raw.FullName,
+		DefaultBranch: raw.DefaultBranch,
+		Archived:      raw.Archived,
+		CloneURL:      raw.CloneURL,
+		HTMLURL:       raw.HTMLURL,
+	}, nil
+}
+
 func (f *ForgejoClient) HasCIWorkflows(ctx context.Context, owner, repo, ref string) (bool, error) {
 	q := ""
 	if ref != "" {

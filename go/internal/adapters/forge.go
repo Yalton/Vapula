@@ -92,6 +92,12 @@ type Forge interface {
 	ListAgentIssues(ctx context.Context, owner, repo, label string) ([]ForgeIssue, error)
 }
 
+// RepoCreator is an optional capability on Forge implementations that can
+// provision brand-new repositories for greenfield projects and direct tasks.
+type RepoCreator interface {
+	CreateRepo(ctx context.Context, owner, name, description string, private bool) (RepoMeta, error)
+}
+
 // WorkflowDirs are checked in priority order when detecting repository CI workflows.
 var WorkflowDirs = []string{".forgejo/workflows", ".gitea/workflows", ".github/workflows"}
 
