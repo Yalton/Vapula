@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
@@ -43,7 +44,13 @@ type Scheduler struct {
 	MaxLaunchFailures int
 	Now               func() time.Time
 
-	wg sync.WaitGroup
+	wg     sync.WaitGroup
+	active atomic.Int64
+}
+
+// ActiveCount reports how many worker goroutines are currently running.
+func (s *Scheduler) ActiveCount() int64 {
+	return s.active.Load()
 }
 
 // Tick claims up to maxBatch eligible WorkItems and launches each asynchronously.
@@ -84,9 +91,11 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 			}
 		}
 		launched++
+		s.active.Add(1)
 		s.wg.Add(1)
 		go func(w *store.WorkItem) {
 			defer s.wg.Done()
+			defer s.active.Add(-1)
 			s.runAsync(ctx, w, leaseTTL, nowFn)
 		}(item)
 	}

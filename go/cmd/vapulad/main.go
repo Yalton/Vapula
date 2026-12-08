@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -128,18 +129,10 @@ func main() {
 		}
 	}()
 
-	go func() {
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				_, _ = sched.Tick(ctx, 4)
-			}
-		}
-	}()
+	exePath, _ := os.Executable()
+	binWatcher := scheduler.NewStagedBinaryWatcher(exePath)
+	var restartForUpgrade atomic.Bool
+	go runSchedulerLoop(ctx, stop, sched, binWatcher, &restartForUpgrade)
 
 	go func() {
 		<-ctx.Done()
@@ -155,6 +148,36 @@ func main() {
 		os.Exit(1)
 	}
 	sched.Wait()
+	if restartForUpgrade.Load() {
+		fmt.Println("vapulad: exiting with code 75 so systemd restarts onto staged binary")
+		os.Exit(75)
+	}
+}
+
+func runSchedulerLoop(ctx context.Context, stop context.CancelFunc, sched *scheduler.Scheduler, watcher *scheduler.StagedBinaryWatcher, restartFlag *atomic.Bool) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	draining := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !draining && watcher.HasNewerBinary() {
+				draining = true
+				fmt.Printf("vapulad: newer binary staged; draining %d active worker(s) before restart\n", sched.ActiveCount())
+			}
+			if draining {
+				if sched.ActiveCount() == 0 {
+					restartFlag.Store(true)
+					stop()
+					return
+				}
+				continue
+			}
+			_, _ = sched.Tick(ctx, 4)
+		}
+	}
 }
 
 func buildForges(cfg config.Config) (adapters.Forge, string, string) {
