@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -409,4 +410,41 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 		}
 	}
 	return harnesses.AgentEngine{AgentID: agentID}
+}
+
+// AgentSlots returns the live per-agent concurrency caps from settings.json,
+// falling back to 1 for local/unknown agents and 4 for frontier runtimes.
+func (s *Server) AgentSlots() map[string]int {
+	slots := map[string]int{
+		"local":       1,
+		"claude":      4,
+		"codex":       4,
+		"antigravity": 4,
+		"*":           1,
+	}
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return slots
+	}
+	for _, a := range cfg.Agents {
+		limit := a.MaxConcurrent
+		if limit <= 0 {
+			switch strings.ToLower(strings.TrimSpace(a.Engine.Runtime)) {
+			case "claude", "claude-code", "codex", "antigravity":
+				limit = 4
+			default:
+				limit = 1
+			}
+		}
+		if a.ID != "" {
+			slots[a.ID] = limit
+		}
+		if a.Handle != "" {
+			slots[a.Handle] = limit
+		}
+		if a.ID == "forge" || strings.EqualFold(a.Engine.Runtime, "opencode") {
+			slots["local"] = limit
+		}
+	}
+	return slots
 }

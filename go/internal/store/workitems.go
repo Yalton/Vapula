@@ -127,7 +127,11 @@ func (s *Store) ClaimNextWorkItem(
 	var chosen *WorkItem
 	for i := range candidates {
 		c := &candidates[i]
-		if limit, ok := agentSlots[c.AgentID]; ok && limit > 0 && activeByAgent[c.AgentID] >= limit {
+		limit, ok := agentSlots[c.AgentID]
+		if !ok {
+			limit, ok = agentSlots["*"]
+		}
+		if ok && limit > 0 && activeByAgent[c.AgentID] >= limit {
 			continue
 		}
 		if !allDone(c.DependsOn, doneSet) {
