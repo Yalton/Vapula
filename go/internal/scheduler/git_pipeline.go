@@ -163,7 +163,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 				if attempt == maxRepairs {
 					return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: vRes.Detail})
 				}
-				curPrompt = fmt.Sprintf("Verification failed:\n%s\n\nFix the issue and keep changes minimal.", vRes.Detail)
+				curPrompt = buildVerifyRepairPrompt(vRes)
 				continue
 			}
 		}
@@ -187,6 +187,17 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		return g.finish(ctx, item, g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, pr))
 	}
 	return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"})
+}
+
+func buildVerifyRepairPrompt(vRes verify.Result) string {
+	out := strings.TrimSpace(vRes.Output)
+	if out == "" {
+		out = vRes.Detail
+	}
+	if len(out) > 3000 {
+		out = out[len(out)-3000:]
+	}
+	return fmt.Sprintf("Verification failed:\n%s\n\nFix the issue and keep changes minimal.", out)
 }
 
 func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMsg string, hasDirty bool) (phase, errKind, detail string) {
