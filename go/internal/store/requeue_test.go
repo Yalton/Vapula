@@ -39,3 +39,27 @@ func TestRequeueWorkItemForThread(t *testing.T) {
 		t.Fatalf("ClaimNextWorkItem after requeue = (%+v, %v, %v)", got, ok, err)
 	}
 }
+
+func TestReconcileInterruptedWorkItems(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	t0 := time.Unix(1700000000, 0)
+
+	_ = st.EnqueueWorkItem(ctx, WorkItem{
+		ID: "bead:games/InNetwork:InNetwork-y712", SourceKind: "bead", Repo: "games/InNetwork",
+		ExternalID: "InNetwork-y712", AgentID: "local", Priority: 1, LockKeys: []string{"repo:games/InNetwork"},
+	}, t0)
+	if _, ok, err := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"local": 1}, 5*time.Minute, t0); err != nil || !ok {
+		t.Fatalf("claim: ok=%v err=%v", ok, err)
+	}
+	_ = st.TransitionWorkItem(ctx, "bead:games/InNetwork:InNetwork-y712", WorkStateRunning, "running", "", "", t0.Add(time.Second))
+
+	n, err := st.ReconcileInterruptedWorkItems(ctx, "vapulad", t0.Add(2*time.Second))
+	if err != nil || n != 1 {
+		t.Fatalf("ReconcileInterruptedWorkItems = (%d, %v), want (1, nil)", n, err)
+	}
+	got, ok, err := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"local": 1}, 5*time.Minute, t0.Add(3*time.Second))
+	if err != nil || !ok || got.ExternalID != "InNetwork-y712" {
+		t.Fatalf("expected immediate reclaim after reconcile, got (%+v, %v, %v)", got, ok, err)
+	}
+}
