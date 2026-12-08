@@ -3,6 +3,8 @@ package verify
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"vapula.dev/vapula/internal/runner"
@@ -67,6 +69,9 @@ func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
 			for k, val := range extraEnv {
 				runCfg.Env[k] = val
 			}
+			if DetectEnvKind(cand.WorkspaceDir) == "node" {
+				cmd = wrapNodeVerifyCommand(cmd)
+			}
 		}
 	}
 	runCfg.Network = "none"
@@ -110,4 +115,25 @@ func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
 		EnvHash:        envHash,
 		LearnedTimeout: learned,
 	}
+}
+
+func wrapNodeVerifyCommand(cmd []string) []string {
+	if len(cmd) == 0 {
+		return cmd
+	}
+	var inner string
+	if len(cmd) == 3 && (cmd[0] == "sh" || cmd[0] == "/bin/sh") && cmd[1] == "-c" {
+		inner = cmd[2]
+	} else {
+		quoted := make([]string, len(cmd))
+		for i, a := range cmd {
+			quoted[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+		inner = strings.Join(quoted, " ")
+	}
+	script := fmt.Sprintf(
+		"set -e && mkdir -p /tmp/verify-work && cp -a /workspace/. /tmp/verify-work/ && rm -rf /tmp/verify-work/node_modules && ln -sfn /verify-env/node_modules /tmp/verify-work/node_modules && cd /tmp/verify-work && %s",
+		inner,
+	)
+	return []string{"sh", "-c", script}
 }
