@@ -114,7 +114,7 @@ func BuildWorkerDockerArgs(spec RunSpec, interactive bool) []string {
 		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
-		"--memory=4g",
+		"--memory="+WorkerMemoryLimit,
 		"--cpus=2",
 		"--pids-limit=512",
 		"--workdir", "/workspace",
