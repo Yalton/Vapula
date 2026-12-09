@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+// WorkerMemoryLimit is the docker --memory cap for every worker container.
+// OpenCode alone grows to 3-4 GB over a long session, so a 4 GB cap left no
+// room for the builds and renders a worker runs and the kernel OOM-killed
+// opencode mid-run (reported as "EOF"; vap-tilr).
+const WorkerMemoryLimit = "8g"
+
 // BuildOpenCodeConfig builds headless OPENCODE_CONFIG_CONTENT JSON for an
 // OpenAI-compatible model endpoint, querying GET {baseURL}/models for context/output
 // limits with fallback to 131072/16384.
@@ -68,7 +74,7 @@ func BuildHarnessDockerArgs(spec RunSpec) []string {
 		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
-		"--memory=4g",
+		"--memory=" + WorkerMemoryLimit,
 		"--cpus=2",
 		"--pids-limit=512",
 		"--workdir", "/workspace",
