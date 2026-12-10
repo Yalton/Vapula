@@ -9,11 +9,11 @@ import (
 )
 
 type fakeOpenCodeBackend struct {
-	probeErr     error
-	probeDelay   time.Duration
-	runDelay     time.Duration
-	emitEvery    time.Duration
-	cleanedUp    bool
+	probeErr   error
+	probeDelay time.Duration
+	runDelay   time.Duration
+	emitEvery  time.Duration
+	cleanedUp  bool
 }
 
 func (f *fakeOpenCodeBackend) StartContainer(_ context.Context, _ RunSpec) (string, func(), error) {
@@ -116,17 +116,21 @@ func TestClaudeDriverPropagatesStartupEnvError(t *testing.T) {
 	}
 }
 
-func TestBuildHarnessDockerArgsHardeningAndPrintTimeoutZero(t *testing.T) {
-	args := BuildHarnessDockerArgs(RunSpec{
+func TestBuildWorkerDockerArgsHardeningAndPrintTimeoutZero(t *testing.T) {
+	args := BuildWorkerDockerArgs(RunSpec{
 		WorkerName:   "vapula-worker-test",
 		Runtime:      "antigravity",
 		WorkspaceDir: "/tmp/ws",
 		Prompt:       "fix lint",
 		BrokerURL:    "http://127.0.0.1:8790",
-	})
+	}, false)
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "--cap-drop=ALL") || !strings.Contains(joined, "--print-timeout 0s") || !strings.Contains(joined, "--output-format stream-json") {
 		t.Fatalf("unexpected docker harness args: %s", joined)
+	}
+	// The worker must outlive its process so docker inspect can report an OOM kill.
+	if strings.Contains(joined, "--rm") {
+		t.Fatalf("worker containers must not use --rm: %s", joined)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -62,57 +63,6 @@ type DockerCLIBackend struct {
 	ModelAPIKey  string
 }
 
-// BuildHarnessDockerArgs builds hardened docker run arguments for spec.
-func BuildHarnessDockerArgs(spec RunSpec) []string {
-	image := spec.Image
-	if image == "" {
-		image = "fleet-worker:latest"
-	}
-	args := []string{
-		"run", "--rm",
-		"--name", spec.WorkerName,
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-		"--cap-drop=ALL",
-		"--security-opt=no-new-privileges",
-		"--memory=" + WorkerMemoryLimit,
-		"--cpus=2",
-		"--pids-limit=512",
-		"--workdir", "/workspace",
-		"--env", "HOME=/tmp",
-		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
-	}
-	if spec.BrokerURL != "" {
-		args = append(args, "--env", "VAPULA_BROKER_URL="+spec.BrokerURL)
-	}
-	if spec.BrokerToken != "" {
-		args = append(args, "--env", "VAPULA_BROKER_TOKEN="+spec.BrokerToken)
-	}
-	if spec.Runtime == "opencode" || spec.Runtime == "" {
-		// Pass OPENCODE_CONFIG_CONTENT via process env (-e without =value) so secrets never appear in argv.
-		args = append(args,
-			"-e", "OPENCODE_CONFIG_CONTENT",
-			"--env", "OPENCODE_DISABLE_PROJECT_CONFIG=1",
-			"--env", "OPENCODE_DISABLE_DEFAULT_PLUGINS=1",
-			"--env", "OPENCODE_DISABLE_AUTOUPDATE=1",
-		)
-	}
-	for k, v := range spec.Env {
-		if k != "" && !strings.Contains(k, "=") {
-			args = append(args, "--env", k+"="+v)
-		}
-	}
-	args = append(args, image)
-	switch spec.Runtime {
-	case "antigravity":
-		args = append(args, "agy", "--print-timeout", "0s", "--output-format", "stream-json", "-p", spec.Prompt)
-	case "claude":
-		args = append(args, "claude", "--output-format", "stream-json", "--verbose", "-p", spec.Prompt)
-	default:
-		args = append(args, "opencode", "run", "--format", "json", spec.Prompt)
-	}
-	return args
-}
-
 // RunCLI executes the containerized agent CLI, streaming output lines to onEvent
 // so every emitted log line resets the idle-activity timer.
 func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event)) (string, error) {
@@ -144,6 +94,7 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		return "", fmt.Errorf("%w: stdout pipe: %v", ErrStartupEnv, err)
 	}
 	cmd.Stderr = cmd.Stdout
+	forceRemoveContainer(bin, spec.WorkerName)
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("%w: docker start: %v", ErrStartupEnv, err)
 	}
@@ -168,21 +119,33 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		}
 	}
 	if err := cmd.Wait(); err != nil {
-		diag := collectContainerDiagnostics(bin, spec.WorkerName, strings.Join(tail, "\n"))
-		if diag != "" {
-			return strings.Join(tail, "\n"), fmt.Errorf("%v (%s)", err, diag)
-		}
-		return strings.Join(tail, "\n"), fmt.Errorf("%v: %s", err, strings.Join(tail, " | "))
+		return strings.Join(tail, "\n"), workerExitError(err, bin, spec.WorkerName, strings.Join(tail, "\n"))
 	}
 	return lastLine, nil
 }
 
+// workerExitError wraps a worker's failure with the container's exit state.
+// A memory-cgroup OOM kill is returned as ErrWorkerOOM so callers report it
+// as running out of memory instead of a bare "EOF" or exit status.
+func workerExitError(err error, dockerBin, workerName, logTail string) error {
+	diag, oom := collectContainerDiagnostics(dockerBin, workerName, logTail)
+	if oom {
+		return fmt.Errorf("%w: the kernel killed the agent process at the container's %s memory limit (%v; %s)", ErrWorkerOOM, WorkerMemoryLimit, err, diag)
+	}
+	if diag != "" {
+		return fmt.Errorf("%w (%s)", err, diag)
+	}
+	return err
+}
+
 // collectContainerDiagnostics inspects a failed worker container before teardown
-// and combines its exit state with the bounded tail of its log output.
-func collectContainerDiagnostics(dockerBin, workerName, logTail string) string {
+// and combines its exit state with the bounded tail of its log output. oom is
+// true when docker saw the container OOM-killed or, for a container that is
+// still running, its memory cgroup recorded an OOM kill of a process inside it.
+func collectContainerDiagnostics(dockerBin, workerName, logTail string) (diag string, oom bool) {
 	var parts []string
 	if workerName != "" && dockerBin != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, dockerBin, "inspect", "--format",
 			"status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}}",
@@ -190,6 +153,14 @@ func collectContainerDiagnostics(dockerBin, workerName, logTail string) string {
 		if err == nil {
 			if s := strings.TrimSpace(string(out)); s != "" {
 				parts = append(parts, "container: "+s)
+				oom = strings.Contains(s, "oom=true")
+				if strings.Contains(s, "status=running") {
+					events, _ := exec.CommandContext(ctx, dockerBin, "exec", workerName, "cat", "/sys/fs/cgroup/memory.events").Output()
+					if n := parseOOMKills(string(events)); n > 0 {
+						oom = true
+						parts = append(parts, fmt.Sprintf("memory cgroup oom_kill=%d", n))
+					}
+				}
 			}
 		}
 	}
@@ -199,7 +170,19 @@ func collectContainerDiagnostics(dockerBin, workerName, logTail string) string {
 		}
 		parts = append(parts, "log: "+tail)
 	}
-	return strings.Join(parts, "; ")
+	return strings.Join(parts, "; "), oom
+}
+
+// parseOOMKills reads the oom_kill counter from a cgroup v2 memory.events file.
+func parseOOMKills(memoryEvents string) int {
+	for _, line := range strings.Split(memoryEvents, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "oom_kill" {
+			n, _ := strconv.Atoi(f[1])
+			return n
+		}
+	}
+	return 0
 }
 
 // parseStreamJSONLine decodes Claude/Antigravity NDJSON stream-json events into
@@ -350,18 +333,22 @@ func forceRemoveContainer(dockerBin, name string) {
 	_ = exec.CommandContext(rmCtx, dockerBin, "rm", "-f", name).Run()
 }
 
-// CleanupOrphanWorkers removes any leftover vapula-worker-* containers from prior runs.
+// CleanupOrphanWorkers removes worker containers left over from prior runs.
+// Workers are not started with --rm, so a crash of vapulad can leave stopped
+// fleet-worker-* containers behind.
 func CleanupOrphanWorkers(dockerBin string) {
 	if dockerBin == "" {
 		dockerBin = "docker"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, dockerBin, "ps", "-aq", "--filter", "name=vapula-worker-").Output()
-	if err != nil {
-		return
-	}
-	for _, id := range strings.Fields(string(out)) {
-		_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", id).Run()
+	for _, prefix := range []string{"vapula-worker-", "fleet-worker-"} {
+		out, err := exec.CommandContext(ctx, dockerBin, "ps", "-aq", "--filter", "name=^"+prefix).Output()
+		if err != nil {
+			continue
+		}
+		for _, id := range strings.Fields(string(out)) {
+			_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", id).Run()
+		}
 	}
 }

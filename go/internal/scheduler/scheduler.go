@@ -163,9 +163,41 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		case store.WorkStateQueued, store.WorkStateHeld, store.WorkStateFailed, store.WorkStateNeedsOwner:
 			_ = s.Beads.Release(ctx, db, item.ExternalID)
 		}
+		if note := failureNote(outcome, nowFn()); note != "" {
+			if noter, ok := s.Beads.(adapters.BeadNoter); ok {
+				if nerr := noter.Note(ctx, db, item.ExternalID, note); nerr != nil {
+					fmt.Printf("vapulad bead note failed bead=%s db=%s err=%v\n", item.ExternalID, db, nerr)
+				}
+			}
+		}
 	}
 
 	_ = s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail, nowFn())
+}
+
+// failureNote is the bead note recorded when a work item stops without
+// finishing, so the reason (for example running out of memory) is on the bead
+// itself and not only in vapulad's state.
+func failureNote(outcome ExecutionOutcome, now time.Time) string {
+	if outcome.FinalState != store.WorkStateFailed && outcome.FinalState != store.WorkStateNeedsOwner {
+		return ""
+	}
+	detail := outcome.ErrorDetail
+	if len(detail) > 600 {
+		detail = detail[:600] + "…"
+	}
+	reason := outcome.Phase
+	if outcome.ErrorKind != "" {
+		reason += " (" + outcome.ErrorKind + ")"
+	}
+	if outcome.ErrorKind == string(harnesses.OutcomeOOM) {
+		reason = "worker ran out of memory (oom); handed back, not counted as a model failure"
+	}
+	note := fmt.Sprintf("%s Vapula: %s", now.UTC().Format("2006-01-02 15:04 UTC"), reason)
+	if detail != "" {
+		note += ": " + detail
+	}
+	return note
 }
 
 // PipelineExecutor wires Driver + Verifier + Forge into a standard WorkExecutor
@@ -192,6 +224,8 @@ func (p PipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.WorkI
 		switch hRes.Outcome {
 		case harnesses.OutcomeStartupEnvError:
 			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: hRes.ErrorDetail}
+		case harnesses.OutcomeOOM:
+			return workerFailureOutcome(hRes)
 		case harnesses.OutcomeIdleTimeout, harnesses.OutcomeMaxRuntime, harnesses.OutcomeFailed:
 			return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
 		case harnesses.OutcomeCancelled:
