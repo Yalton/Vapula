@@ -22,6 +22,9 @@ type Candidate struct {
 	Requires               string
 	ChangedFiles           []string
 	AllowStaticArcFastPath bool
+	// BaseRef is the git ref of the branch the candidate targets (for example
+	// "origin/main"), used to tell pre-existing test failures from new ones.
+	BaseRef string
 }
 
 // Result is the structured outcome of verifying a Candidate.
@@ -41,8 +44,21 @@ type Verifier struct {
 	EnvCacheRoot string
 }
 
-// Verify executes verification asynchronously under ctx with learned per-repo timeouts.
+// Verify executes verification asynchronously under ctx with learned per-repo
+// timeouts. When the candidate fails and BaseRef is set, the same check runs
+// once on the base commit (cached per base SHA) so tests that already fail
+// there do not block the candidate.
 func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
+	res := v.verifyDir(ctx, cand, true)
+	if res.Outcome == OutcomeCodeFail && strings.TrimSpace(cand.BaseRef) != "" {
+		res = v.compareWithBase(ctx, cand, res)
+	}
+	return res
+}
+
+// verifyDir runs the verify command against cand.WorkspaceDir. learnTimeout
+// is false for base-branch runs so they never change the repo's learned limit.
+func (v Verifier) verifyDir(ctx context.Context, cand Candidate, learnTimeout bool) Result {
 	envHash := EnvCacheKey(cand.WorkspaceDir)
 	cmd := cand.VerifyCommand
 	staticArc := cand.AllowStaticArcFastPath && IsStaticArcOnlyDiff(cand.ChangedFiles)
@@ -75,6 +91,7 @@ func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
 		}
 	}
 	runCfg.Network = "none"
+	quietPythonCaches(&runCfg)
 
 	timeoutSec := DefaultVerifyTimeoutSeconds
 	if runCfg.ExplicitTimeout > timeoutSec {
@@ -105,7 +122,7 @@ func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
 
 	outcome, detail := ClassifyFailure(execRes.ExitCode, execRes.Outcome, out.String(), false)
 	learned := 0
-	if outcome == OutcomeTimeout && v.Store != nil {
+	if outcome == OutcomeTimeout && v.Store != nil && learnTimeout {
 		learned, _ = v.Store.RecordRepoVerifyTimeout(ctx, cand.Repo, timeoutSec, time.Now())
 	}
 	return Result{
@@ -114,6 +131,20 @@ func (v Verifier) Verify(ctx context.Context, cand Candidate) Result {
 		Output:         out.String(),
 		EnvHash:        envHash,
 		LearnedTimeout: learned,
+	}
+}
+
+// quietPythonCaches stops Python and pytest writing caches into the read-only
+// workspace, so their "Read-only file system" warnings never reach the output.
+func quietPythonCaches(cfg *runner.RunConfig) {
+	if cfg.Env == nil {
+		cfg.Env = map[string]string{}
+	}
+	if _, ok := cfg.Env["PYTHONDONTWRITEBYTECODE"]; !ok {
+		cfg.Env["PYTHONDONTWRITEBYTECODE"] = "1"
+	}
+	if opts := cfg.Env["PYTEST_ADDOPTS"]; !strings.Contains(opts, "cacheprovider") {
+		cfg.Env["PYTEST_ADDOPTS"] = strings.TrimSpace(opts + " -p no:cacheprovider")
 	}
 }
 

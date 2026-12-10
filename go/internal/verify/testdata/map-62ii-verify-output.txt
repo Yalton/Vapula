@@ -1,0 +1,173 @@
+........................................................F........F...... [ 28%]
+................................................................F....... [ 56%]
+........................................................................ [ 85%]
+......................................                                   [100%]
+=================================== FAILURES ===================================
+_____________ test_findings_html_shows_human_readable_node_labels ______________
+
+tmp_path = PosixPath('/tmp/pytest-of-runner/pytest-0/test_findings_html_shows_human0')
+
+    def test_findings_html_shows_human_readable_node_labels(tmp_path: Path):
+        res = check_directory(MODEL_DIR, out_dir=tmp_path)
+        assert res.ok
+        html_text = (tmp_path / "index.html").read_text(encoding="utf-8")
+        data = json.loads((tmp_path / "findings.json").read_text(encoding="utf-8"))
+        assert data["node_labels"].get("llcbox.sfa") == "shortform-analytics"
+>       assert "<strong>shortform-analytics</strong>" in html_text
+E       assert '<strong>shortform-analytics</strong>' in '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <title>Findings &amp; Proposals — model</title...ementById(h).scrollIntoView();\n        }\n      }\n      loadProposals();\n    })();\n  </script>\n</body>\n</html>\n'
+
+tests/test_discovery_rules.py:22: AssertionError
+______ test_audit_log_is_append_only_and_weekly_view_ranks_biggest_misses ______
+
+tmp_path = PosixPath('/tmp/pytest-of-runner/pytest-0/test_audit_log_is_append_only_0')
+
+    def test_audit_log_is_append_only_and_weekly_view_ranks_biggest_misses(tmp_path: Path):
+        model_dir = _setup_model_copy(tmp_path)
+        now = dt.datetime(2026, 11, 24, 18, 0, tzinfo=dt.timezone.utc)
+    
+        record_estimate_event(
+            model_dir,
+            "shop.fulfillment.orderLoop",
+            {
+                "goals": {"shop.fulfillment": 9},
+                "confidence": 0.7,
+                "who": "owner",
+                "cost": 30,
+                "reason": "Initial estimate",
+                "estimator": "ornith-1.5-q4",
+                "date": "2026-11-24",
+            },
+            now=now - dt.timedelta(days=2),
+        )
+    
+        corr = correct_estimate(
+            model_dir,
+            "shop.fulfillment.orderLoop",
+            cost=60,
+            confidence=0.9,
+            note="takes an hour in practice",
+            now=now - dt.timedelta(days=1),
+        )
+        assert corr["ok"] is True
+        assert corr["old"]["cost"] == 30
+        assert corr["new"]["cost"] == 60
+        assert corr["new"]["input_hash"] == "abc123"  # preserved so refresh won't overwrite
+    
+        # Reload estimates.yaml and confirm persisted
+        reloaded = load_estimates(model_dir)
+        assert reloaded["shop.fulfillment.orderLoop"]["cost"] == 60
+    
+        # Record two actuals: one huge miss (agent task took 400k vs 50k = 8x), one small miss (owner 75 vs 60 = 1.25x),
+        # plus one old actual (>7 days ago) that should be excluded from the weekly window.
+        record_actual(
+            model_dir,
+            "shop.fulfillment.orderLoop",
+            outcome="done",
+            actual_minutes=75,
+            system_maintained="vps.orderSync",
+            now=now - dt.timedelta(hours=3),
+        )
+        record_actual(
+            model_dir,
+            "beads:repo:agent-1",
+            outcome="done",
+            actual_tokens=400_000,
+            capability_unlocked="fast-catalog",
+            now=now - dt.timedelta(hours=2),
+        )
+        record_actual(
+            model_dir,
+            "old:item",
+            outcome="dropped",
+            now=now - dt.timedelta(days=14),
+        )
+    
+        events = read_audit_events(model_dir)
+        assert [e["kind"] for e in events] == ["estimate", "correction", "actual", "actual", "actual"]
+    
+        weekly = compute_weekly_estimate_vs_actual(model_dir, days=7, now=now)
+        assert weekly["total_audit_events"] == 5
+        assert weekly["total_actuals_all_time"] == 3
+        assert len(weekly["weekly_actuals"]) == 2
+        # Biggest miss first: 400k vs 50k (8.0x) before 75 vs 60 (1.25x)
+        assert weekly["weekly_actuals"][0]["item_id"] == "beads:repo:agent-1"
+        assert weekly["weekly_actuals"][0]["miss_ratio"] == 8.0
+        assert weekly["weekly_actuals"][1]["item_id"] == "shop.fulfillment.orderLoop"
+        assert weekly["weekly_actuals"][1]["miss_ratio"] == 1.25
+        assert len(weekly["weekly_corrections"]) == 1
+    
+        # Next moves HTML & JSON include weekly_audit section
+        out_dir = tmp_path / "next-moves"
+        write_next_moves(load_model(model_dir), [], out_dir)
+        html_text = (out_dir / "index.html").read_text(encoding="utf-8")
+        assert "Weekly Estimate vs Actual" in html_text
+>       assert "beads:repo:agent-1" in html_text
+E       assert 'beads:repo:agent-1' in '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">\n<meta name="viewport" content="width=device-width, ini...atus));\n  } catch(e) {\n    btn.textContent = \'Failed\';\n  }\n  btn.disabled = false;\n}\n</script></body></html>\n'
+
+tests/test_estimate_audit.py:134: AssertionError
+____ test_excludes_built_recurring_routines_and_badges_research_only_repos _____
+
+tmp_path = PosixPath('/tmp/pytest-of-runner/pytest-0/test_excludes_built_recurring_0')
+
+    def test_excludes_built_recurring_routines_and_badges_research_only_repos(tmp_path):
+        """map-eae: exclude active recurring automated routines & badge research_only_repos as AUTO · HERMES ($0)."""
+        from engine.loader import load_model
+    
+        repo_root = Path(__file__).resolve().parent.parent
+        real_model = load_model(repo_root / "model")
+        real_est = load_estimates(repo_root / "model")
+        real_weights = load_goal_weights(repo_root / "model")
+        discovered = [
+            {
+                "id": "mkt-128",
+                "title": "Review Short at 7 days",
+                "source": "beads",
+                "repo": "mkt",
+                "status": "open",
+            },
+            {
+                "id": "ven-3l3",
+                "title": "Research market lead",
+                "source": "beads",
+                "repo": "ven",
+                "status": "open",
+            },
+            {
+                "id": "slop-1",
+                "title": "Fix video pipeline bug",
+                "description": "Change: fix render loop in engine/pipeline.py; verify with pytest -q.",
+                "source": "beads",
+                "repo": "slop",
+                "status": "open",
+            },
+        ]
+        est = {
+            **real_est,
+            "beads:slop:slop-1": _estimate({"mission.goal3": 9}, who="agent", cost="M"),
+        }
+        ranked = rank_next_moves(real_model, discovered, est, real_weights)
+        agent_ids = {r["id"] for r in ranked["agent"]}
+        # Already-active recurring automated routines must NOT appear in Next moves or Dispatch Queue
+        assert "mission.chainshot.attention.read48h" not in agent_ids
+        assert "mission.ops.sync.watchYoutubeOauth" not in agent_ids
+        assert "mission.ops.researchLoop.nightlyResearch" not in agent_ids
+        # Unbuilt code build task still appears
+>       assert "mission.ops.factory.fixAnalyticsMcp" in agent_ids
+E       AssertionError: assert 'mission.ops.factory.fixAnalyticsMcp' in {'beads:mkt:mkt-128', 'beads:slop:slop-1', 'beads:ven:ven-3l3', 'mission.chainshot.attention.addTikTokToShortsPulse', 'mission.chainshot.attention.digestComments', 'mission.chainshot.attention.readShortsKillSignal', ...}
+
+tests/test_next_moves.py:474: AssertionError
+=============================== warnings summary ===============================
+../usr/local/lib/python3.13/site-packages/_pytest/cacheprovider.py:469
+  /usr/local/lib/python3.13/site-packages/_pytest/cacheprovider.py:469: PytestCacheWarning: could not create cache path /workspace/.pytest_cache/v/cache/nodeids: [Errno 30] Read-only file system: '/workspace/pytest-cache-files-e68_53kf'
+    config.cache.set("cache/nodeids", sorted(self.cached_nodeids))
+
+../usr/local/lib/python3.13/site-packages/_pytest/cacheprovider.py:423
+  /usr/local/lib/python3.13/site-packages/_pytest/cacheprovider.py:423: PytestCacheWarning: could not create cache path /workspace/.pytest_cache/v/cache/lastfailed: [Errno 30] Read-only file system: '/workspace/pytest-cache-files-jlu5ftcy'
+    config.cache.set("cache/lastfailed", self.lastfailed)
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_discovery_rules.py::test_findings_html_shows_human_readable_node_labels
+FAILED tests/test_estimate_audit.py::test_audit_log_is_append_only_and_weekly_view_ranks_biggest_misses
+FAILED tests/test_next_moves.py::test_excludes_built_recurring_routines_and_badges_research_only_repos
+3 failed, 251 passed, 2 warnings in 288.70s (0:04:48)
