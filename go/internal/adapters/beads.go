@@ -43,6 +43,11 @@ type BeadsSource interface {
 	ReclaimExpired(ctx context.Context, database string, olderThan time.Duration) error
 }
 
+// BeadNoter is implemented by bead sources that can append a note to a bead.
+type BeadNoter interface {
+	Note(ctx context.Context, database, beadID, text string) error
+}
+
 // CLIBeadsClient implements BeadsSource using bounded context calls to the bd CLI.
 type CLIBeadsClient struct {
 	Bin     string
@@ -156,5 +161,11 @@ func (c CLIBeadsClient) Close(ctx context.Context, database, beadID, reason stri
 
 func (c CLIBeadsClient) ReclaimExpired(ctx context.Context, database string, olderThan time.Duration) error {
 	_, err := c.run(ctx, database, "reclaim", "--older-than", olderThan.String())
+	return err
+}
+
+// Note appends text to the bead's notes field.
+func (c CLIBeadsClient) Note(ctx context.Context, database, beadID, text string) error {
+	_, err := c.run(ctx, database, "update", beadID, "--append-notes", text)
 	return err
 }

@@ -99,12 +99,15 @@ func BuildRuntimeCommand(runtime, model, prompt string) []string {
 }
 
 // BuildWorkerDockerArgs builds hardened docker run args for any agent runtime.
+// The container is not started with --rm: callers remove it themselves after
+// reading its exit state, so an OOM kill of the agent (PID 1) stays visible to
+// docker inspect instead of vanishing with the container.
 func BuildWorkerDockerArgs(spec RunSpec, interactive bool) []string {
 	image := spec.Image
 	if image == "" {
 		image = "fleet-worker:latest"
 	}
-	args := []string{"run", "--rm"}
+	args := []string{"run"}
 	if interactive {
 		args = append(args, "-i")
 	}

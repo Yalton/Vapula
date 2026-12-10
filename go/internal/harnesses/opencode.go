@@ -60,10 +60,7 @@ func (d OpenCodeDriver) Run(ctx context.Context, spec RunSpec, sink EventSink) R
 			}
 		})
 		if err != nil {
-			if errors.Is(err, ErrStartupEnv) {
-				return RunResult{Outcome: OutcomeStartupEnvError, ErrorDetail: err.Error()}
-			}
-			return RunResult{Outcome: OutcomeFailed, ErrorDetail: err.Error()}
+			return failedRunResult(err)
 		}
 		return RunResult{Outcome: OutcomeCompleted, FinalMessage: finalMsg}
 	})

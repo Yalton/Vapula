@@ -3,6 +3,8 @@ package harnesses
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,10 +18,17 @@ const (
 	OutcomeStartupEnvError RunOutcome = "startup_env_error"
 	OutcomeCancelled       RunOutcome = "cancelled"
 	OutcomeFailed          RunOutcome = "failed"
+	// OutcomeOOM means the kernel's memory-cgroup OOM killer killed the agent
+	// (or a process it ran) inside the worker container.
+	OutcomeOOM RunOutcome = "oom"
 )
 
 // ErrStartupEnv marks a container/plugin/auth boot failure (never charged to the model).
 var ErrStartupEnv = errors.New("harness startup environment error")
+
+// ErrWorkerOOM marks a run that ended because the worker container hit its
+// memory limit and the kernel OOM-killed a process inside it.
+var ErrWorkerOOM = errors.New("worker ran out of memory")
 
 // Event is one streamed activity or message frame from a harness session.
 type Event struct {
@@ -36,19 +45,19 @@ type EventSink func(Event)
 
 // RunSpec configures one container harness run for a bead, direct task, or team piece.
 type RunSpec struct {
-	WorkerName      string
-	Runtime         string // "opencode" | "claude" | "antigravity" | "cli"
-	Provider        string
-	Model           string
-	Image           string
-	WorkspaceDir    string
-	Prompt          string
-	BrokerURL       string
-	BrokerToken     string
-	StartupTimeout  time.Duration
-	IdleTimeout     time.Duration
-	MaxRuntime      time.Duration
-	Env             map[string]string
+	WorkerName     string
+	Runtime        string // "opencode" | "claude" | "antigravity" | "cli"
+	Provider       string
+	Model          string
+	Image          string
+	WorkspaceDir   string
+	Prompt         string
+	BrokerURL      string
+	BrokerToken    string
+	StartupTimeout time.Duration
+	IdleTimeout    time.Duration
+	MaxRuntime     time.Duration
+	Env            map[string]string
 }
 
 // RunResult summarizes a completed or terminated harness run.
@@ -77,11 +86,10 @@ func RunWithLimits(
 	runCtx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	var maxTimer *time.Timer
-	var maxFired bool
+	var maxFired, idleFired atomic.Bool
 	if maxRuntime > 0 {
-		maxTimer = time.AfterFunc(maxRuntime, func() {
-			maxFired = true
+		maxTimer := time.AfterFunc(maxRuntime, func() {
+			maxFired.Store(true)
 			cancel()
 		})
 		defer maxTimer.Stop()
@@ -95,7 +103,6 @@ func RunWithLimits(
 		}
 	}
 
-	var idleFired bool
 	doneCh := make(chan struct{})
 	if idleTimeout > 0 {
 		go func() {
@@ -114,7 +121,7 @@ func RunWithLimits(
 					}
 					timer.Reset(idleTimeout)
 				case <-timer.C:
-					idleFired = true
+					idleFired.Store(true)
 					cancel()
 					return
 				}
@@ -126,20 +133,37 @@ func RunWithLimits(
 	close(doneCh)
 	res.Duration = time.Since(start)
 
+	// A limit stop kills the container, so the agent's stream ends with a bare
+	// EOF; name the limit first so the stop is not mistaken for a crash.
 	if res.Outcome == "" || res.Outcome == OutcomeCancelled || res.Outcome == OutcomeFailed {
-		if idleFired {
+		if idleFired.Load() {
 			res.Outcome = OutcomeIdleTimeout
-			if res.ErrorDetail == "" {
-				res.ErrorDetail = "worker quiet past idle timeout"
-			}
-		} else if maxFired {
+			res.ErrorDetail = limitDetail(fmt.Sprintf("worker was stopped after %s with no activity (idle timeout)", idleTimeout), res.ErrorDetail)
+		} else if maxFired.Load() {
 			res.Outcome = OutcomeMaxRuntime
-			if res.ErrorDetail == "" {
-				res.ErrorDetail = "worker reached max runtime limit"
-			}
+			res.ErrorDetail = limitDetail(fmt.Sprintf("worker was stopped at the %s max runtime limit", maxRuntime), res.ErrorDetail)
 		} else if parent.Err() != nil {
 			res.Outcome = OutcomeCancelled
 		}
 	}
 	return res
+}
+
+func limitDetail(reason, prior string) string {
+	if prior == "" {
+		return reason
+	}
+	return reason + " (stream ended: " + prior + ")"
+}
+
+// failedRunResult classifies a backend error into a RunResult outcome.
+func failedRunResult(err error) RunResult {
+	switch {
+	case errors.Is(err, ErrStartupEnv):
+		return RunResult{Outcome: OutcomeStartupEnvError, ErrorDetail: err.Error()}
+	case errors.Is(err, ErrWorkerOOM):
+		return RunResult{Outcome: OutcomeOOM, ErrorDetail: err.Error()}
+	default:
+		return RunResult{Outcome: OutcomeFailed, ErrorDetail: err.Error()}
+	}
 }

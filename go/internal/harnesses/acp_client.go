@@ -154,48 +154,6 @@ func (s *ACPSession) sendJSON(v any) error {
 	return err
 }
 
-// BuildACPDockerArgs builds hardened interactive (`-i`) docker run args for ACP.
-func BuildACPDockerArgs(spec RunSpec) []string {
-	image := spec.Image
-	if image == "" {
-		image = "fleet-worker:latest"
-	}
-	args := []string{
-		"run", "--rm", "-i",
-		"--name", spec.WorkerName,
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-		"--cap-drop=ALL",
-		"--security-opt=no-new-privileges",
-		"--memory=" + WorkerMemoryLimit,
-		"--cpus=2",
-		"--pids-limit=512",
-		"--workdir", "/workspace",
-		"--env", "HOME=/tmp",
-		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
-	}
-	if spec.BrokerURL != "" {
-		args = append(args, "--env", "VAPULA_BROKER_URL="+spec.BrokerURL)
-	}
-	if spec.BrokerToken != "" {
-		args = append(args, "--env", "VAPULA_BROKER_TOKEN="+spec.BrokerToken)
-	}
-	if spec.Runtime == "opencode" || spec.Runtime == "" {
-		args = append(args,
-			"-e", "OPENCODE_CONFIG_CONTENT",
-			"--env", "OPENCODE_DISABLE_PROJECT_CONFIG=1",
-			"--env", "OPENCODE_DISABLE_DEFAULT_PLUGINS=1",
-			"--env", "OPENCODE_DISABLE_AUTOUPDATE=1",
-		)
-	}
-	for k, v := range spec.Env {
-		if k != "" && !strings.Contains(k, "=") {
-			args = append(args, "--env", k+"="+v)
-		}
-	}
-	args = append(args, image, "opencode", "acp")
-	return args
-}
-
 // RunCLI launches a containerized agent: uses ACP stdio (`opencode acp`) for
 // OpenCode runtimes (with live steering via Registry) and streaming CLI output
 // for claude-code / antigravity runtimes.
@@ -263,12 +221,9 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 
 	last, err := sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
 	if err != nil {
-		diag := collectContainerDiagnostics(bin, spec.WorkerName, stderrBuf.String())
-		if diag != "" {
-			return last, fmt.Errorf("%w (%s)", err, diag)
-		}
+		return last, workerExitError(err, bin, spec.WorkerName, stderrBuf.String())
 	}
-	return last, err
+	return last, nil
 }
 
 // RunPromptLoop executes ACP initialize -> session/new -> session/prompt and

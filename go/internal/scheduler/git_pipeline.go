@@ -21,18 +21,18 @@ import (
 // GitPipelineExecutor executes a WorkItem end-to-end:
 // clone -> branch -> container harness -> offline verify -> commit/push -> Forge PR.
 type GitPipelineExecutor struct {
-	ForgeURL     string
-	ForgeToken   string
-	GitHubToken  string
-	WorkerImage  string
-	DefaultModel string
-	CoordURL     string
-	BrokerURL    string
-	ResolveAgent func(agentID string) harnesses.AgentEngine
-	Driver       harnesses.Driver
-	Verifier     verify.Verifier
-	Forge        adapters.Forge
-	Store        *store.Store
+	ForgeURL       string
+	ForgeToken     string
+	GitHubToken    string
+	WorkerImage    string
+	DefaultModel   string
+	CoordURL       string
+	BrokerURL      string
+	ResolveAgent   func(agentID string) harnesses.AgentEngine
+	Driver         harnesses.Driver
+	Verifier       verify.Verifier
+	Forge          adapters.Forge
+	Store          *store.Store
 	OnPublish      func(threadID string, payload any)
 	MaxRepairs     int
 	CIPollInterval time.Duration
@@ -125,12 +125,11 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		}, func(ev harnesses.Event) {
 			g.recordWorkerEvent(ctx, threadID, runTag, attempt, ev)
 		})
-		if hRes.Outcome != harnesses.OutcomeCompleted {
-			state := store.WorkStateFailed
-			if hRes.Outcome == harnesses.OutcomeStartupEnvError {
-				state = store.WorkStateNeedsOwner
-			}
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: state, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail})
+		// A time-limit stop (often right after the worker finished) still has
+		// its changes on disk: collect and verify them like a completed run.
+		stoppedByLimit := hRes.Outcome == harnesses.OutcomeMaxRuntime || hRes.Outcome == harnesses.OutcomeIdleTimeout
+		if hRes.Outcome != harnesses.OutcomeCompleted && !stoppedByLimit {
+			return g.finish(ctx, item, workerFailureOutcome(hRes))
 		}
 
 		hasDirty, hasCommits, changedFiles, gerr := collectChangedFiles(ctx, repoDir, askpass, baseBranch)
@@ -138,6 +137,9 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "git", ErrorDetail: gerr.Error()})
 		}
 		if !hasDirty && !hasCommits {
+			if stoppedByLimit {
+				return g.finish(ctx, item, workerFailureOutcome(hRes))
+			}
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"})
 		}
 
@@ -187,6 +189,20 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		return g.finish(ctx, item, g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, pr))
 	}
 	return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"})
+}
+
+// workerFailureOutcome maps a harness run that did not complete to the item's
+// outcome. An OOM kill is an infrastructure fault, not a model failure, so it
+// goes to the owner with the out-of-memory reason instead of failing the bead.
+func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
+	switch hRes.Outcome {
+	case harnesses.OutcomeStartupEnvError:
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	case harnesses.OutcomeOOM:
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_oom", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	default:
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	}
 }
 
 func buildVerifyRepairPrompt(vRes verify.Result) string {
