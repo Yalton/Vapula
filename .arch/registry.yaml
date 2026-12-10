@@ -137,6 +137,7 @@ concepts:
     summary: The `vapula` command (job submission, `vapula run` offload) plus beads and fleet helper scripts.
     reason: Operator-side entry points installed on workstations, separate from the server.
     paths: ["bin/**"]
+    env: [BEADS_INIT_TIMEOUT, BEADS_CREDENTIALS_FILE, BEADS_DOLT_PASSWORD]  # bin/beads_server_stub.py, shared by beads-enroll, beads-doctor and beads-migrate
   - id: go-core
     name: Go core packages
     summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient).

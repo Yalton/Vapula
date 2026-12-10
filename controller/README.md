@@ -16,7 +16,6 @@ image, and their deployment scripts. `deploy.sh` ships them to
 | `fleet/launch.py` | The one launch contract the scanner and Vapula share |
 | `fleet/opencode_worker.py`, `fleet/claude_worker.py` | OpenCode workers (local and codex tiers) and headless Claude Code workers (claude tier) |
 | `fleet/isolation.py` | Hardened worker and networkless verifier containers |
-| `fleet/server_stub.py` | Beads server stub writer, shared with `bin/beads-enroll`, `beads-doctor` and `beads-migrate` |
 | `broker/` | Credential broker: holds the subscription logins, issues per-worker grants |
 | `catalog/` | Read-only Gitea catalog for the search-first skill |
 | `search/` | SearXNG behind an MCP server, for worker web search |

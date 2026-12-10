@@ -91,15 +91,15 @@ else
 fi
 
 here="$(real_dir "${BASH_SOURCE[0]}")"
-server_stub="${BEADS_SERVER_STUB:-$here/../controller/fleet/server_stub.py}"
+server_stub="${BEADS_SERVER_STUB:-$here/beads_server_stub.py}"
 if [ ! -f "$server_stub" ]; then
-  echo "server_stub.py: missing at $server_stub (this checkout predates it; git pull)"
+  echo "beads_server_stub.py: missing at $server_stub (git pull, or set BEADS_SERVER_STUB)"
 elif ! command -v python3 >/dev/null 2>&1; then
-  echo "server_stub.py: present, but no python3 to run it"
+  echo "beads_server_stub.py: present, but no python3 to run it"
 elif out="$(python3 -c 'import ast, sys; ast.parse(open(sys.argv[1]).read())' "$server_stub" 2>&1)"; then
-  echo "server_stub.py: ok ($server_stub)"
+  echo "beads_server_stub.py: ok ($server_stub)"
 else
-  echo "server_stub.py: this python3 cannot parse it: $out"
+  echo "beads_server_stub.py: this python3 cannot parse it: $out"
 fi
 echo "tools checkout: $(git -C "$here" log -1 --format='%h %cd %s' --date=short 2>&1 | head -n 1)"
 echo "tools branch: $(git -C "$here" rev-parse --abbrev-ref HEAD 2>&1 | head -n 1)"
