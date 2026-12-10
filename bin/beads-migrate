@@ -90,9 +90,9 @@ def missing(local, server):
 
 
 def _server_stub_module():
-    """fleet/server_stub.py, the stub writer shared with beads-enroll and the fleet."""
+    """bin/beads_server_stub.py, the stub writer shared with beads-enroll."""
     path = Path(os.environ.get("BEADS_SERVER_STUB")
-                or Path(__file__).resolve().parent / "../controller/fleet/server_stub.py")
+                or Path(__file__).resolve().parent / "beads_server_stub.py")
     loader = importlib.machinery.SourceFileLoader("beads_server_stub", str(path))
     spec = importlib.util.spec_from_loader("beads_server_stub", loader)
     module = importlib.util.module_from_spec(spec)

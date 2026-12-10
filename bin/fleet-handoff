@@ -52,8 +52,7 @@ CONFIG = ".fleet.json"
 # a new server database only letters, digits and _ (Example-App -> Example_App).
 PREFIX = re.compile(r"^[A-Za-z](?:[A-Za-z0-9_-]*[A-Za-z0-9_])?$")
 DATABASE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
-# What .fleet.json's beads.database accepts (controller/fleet/project.py
-# BEADS_DATABASE): DATABASE, or an older all-lowercase name that may hold -.
+# What .fleet.json's beads.database accepts: DATABASE, or an older all-lowercase name that may hold -.
 FLEET_DATABASE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9_]{0,63}|[a-z][a-z0-9_-]{0,63})$")
 TEAM_NAME = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 AGENT_ID = re.compile(r"^[a-z][a-z0-9-]{0,31}$")  # fleet settings ID
