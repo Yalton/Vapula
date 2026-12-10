@@ -108,6 +108,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 
 	runTag := fmt.Sprintf("r%d", time.Now().Unix())
 	curPrompt := prompt
+	verifyNote := ""
 	for attempt := 0; attempt <= maxRepairs; attempt++ {
 		g.recordPromptEvent(ctx, threadID, runTag, attempt, curPrompt)
 		hRes := g.Driver.Run(ctx, harnesses.RunSpec{
@@ -143,20 +144,12 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"})
 		}
 
-		verifyCmd, requires := detectVerifyCommand(repoDir)
-		if len(verifyCmd) > 0 {
-			vRes := g.Verifier.Verify(ctx, verify.Candidate{
-				RunID:                  sanitizeName(item.ExternalID),
-				Repo:                   item.Repo,
-				WorkspaceDir:           repoDir,
-				VerifyCommand:          verifyCmd,
-				Requires:               requires,
-				ChangedFiles:           changedFiles,
-				AllowStaticArcFastPath: true,
-			})
+		if vRes, ok := g.verifyCandidate(ctx, item, repoDir, baseBranch, changedFiles); ok {
 			switch vRes.Outcome {
 			case verify.OutcomePass:
-				// verified!
+				// Passing with a detail means only tests that already fail on
+				// the base branch failed; say so on the PR.
+				verifyNote = vRes.Detail
 			case verify.OutcomeEnvError:
 				return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: vRes.Detail})
 			case verify.OutcomeTimeout:
@@ -179,7 +172,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: state, Phase: phase, ErrorKind: errKind, ErrorDetail: detail})
 		}
 
-		pr, err := g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, commitMsg, "Automated PR created by Vapula Go core (`vapulad`).")
+		pr, err := g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, commitMsg, prBody(verifyNote))
 		if err != nil {
 			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()})
 		}
@@ -203,6 +196,36 @@ func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
 	default:
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
 	}
+}
+
+// verifyCandidate runs the repo's verify command on the worker's changes; ok
+// is false when the repo has no verify command. BaseRef lets the verifier
+// tell tests that already fail on the base branch from new failures.
+func (g GitPipelineExecutor) verifyCandidate(ctx context.Context, item *store.WorkItem, repoDir, baseBranch string, changedFiles []string) (verify.Result, bool) {
+	verifyCmd, requires := detectVerifyCommand(repoDir)
+	if len(verifyCmd) == 0 {
+		return verify.Result{}, false
+	}
+	return g.Verifier.Verify(ctx, verify.Candidate{
+		RunID:                  sanitizeName(item.ExternalID),
+		Repo:                   item.Repo,
+		WorkspaceDir:           repoDir,
+		VerifyCommand:          verifyCmd,
+		Requires:               requires,
+		ChangedFiles:           changedFiles,
+		AllowStaticArcFastPath: true,
+		BaseRef:                "origin/" + baseBranch,
+	}), true
+}
+
+// prBody is the PR description; a verify note (tests that only fail on the
+// base branch too) is added so the reviewer sees it.
+func prBody(verifyNote string) string {
+	body := "Automated PR created by Vapula Go core (`vapulad`)."
+	if verifyNote != "" {
+		body += "\n\nVerify: " + verifyNote
+	}
+	return body
 }
 
 func buildVerifyRepairPrompt(vRes verify.Result) string {
