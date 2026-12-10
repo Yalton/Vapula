@@ -14,6 +14,7 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/store"
 	"vapula.dev/vapula/internal/verify"
@@ -288,7 +289,7 @@ func (g GitPipelineExecutor) checkAndPublish(ctx context.Context, item *store.Wo
 		if stoppedByLimit {
 			return workerFailureOutcome(hRes)
 		}
-		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"}
+		return noChangesOutcome(repoDir, js.Prompt, item.Repo)
 	}
 	if stoppedByLimit || vs.state == verifyNotRun {
 		vs.finalCheck(ctx, js.IdleTimeout)
@@ -895,4 +896,35 @@ func itemThreadID(item *store.WorkItem) string {
 		threadID = "bead-" + sanitizeName(item.ExternalID)
 	}
 	return threadID
+}
+
+// noChangesOutcome reports a worker that changed nothing; when none of the
+// files the bead names exist, it says the bead may be in the wrong repository.
+func noChangesOutcome(repoDir, prompt, repo string) ExecutionOutcome {
+	missing := missingNamedFiles(repoDir, prompt)
+	if len(missing) == 0 {
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"}
+	}
+	verb := "do"
+	if len(missing) == 1 {
+		verb = "does"
+	}
+	return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "files_missing",
+		ErrorDetail: fmt.Sprintf("no changes: the bead names %s, which %s not exist in %s; it may belong to another repository", strings.Join(missing, ", "), verb, repo)}
+}
+
+// missingNamedFiles returns the files a bead names that are absent from the
+// checkout, when every named file is absent (a bead sent to the wrong repo).
+// Files the bead may have meant to create are mixed with existing ones in a
+// right-repo bead, so any present file means nothing is reported.
+func missingNamedFiles(repoDir, text string) []string {
+	var missing []string
+	for _, key := range intake.ExtractFileLockKeys("", text) {
+		p := strings.TrimPrefix(key, "repo:path::")
+		if _, err := os.Stat(filepath.Join(repoDir, p)); err == nil {
+			return nil
+		}
+		missing = append(missing, p)
+	}
+	return missing
 }
