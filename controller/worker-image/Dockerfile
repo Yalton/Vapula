@@ -62,12 +62,22 @@ RUN curl -fsSL -o /tmp/go.tgz https://go.dev/dl/go1.26.9.linux-amd64.tar.gz \
         | sha256sum -c - \
     && tar -C /usr/local -xzf /tmp/go.tgz \
     && rm /tmp/go.tgz
-# One OpenCode version for the CLI and the plugin package seeded below.
+# OpenCode 2.x from the upstream release (anomalyco/opencode), checked by
+# SHA-256. `opencode acp` in 1.18.29 and 1.19.6 (the newest on npm) spins a
+# CPU and grows its heap from the moment it starts, with no input at all, and
+# the kernel OOM-killed workers at 4 and 8 GB (vap-tilr); 2.5.1 idles at a few
+# percent and a flat ~300 MB. Bump the version and hash together.
+ARG OPENCODE_CLI_VERSION=2.5.1
+ARG OPENCODE_CLI_SHA256=44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def
+RUN curl -fsSL -o /tmp/opencode.tgz \
+        https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_CLI_VERSION}/opencode-linux-x64.tar.gz \
+    && echo "${OPENCODE_CLI_SHA256}  /tmp/opencode.tgz" | sha256sum -c - \
+    && tar -xzf /tmp/opencode.tgz -C /usr/local/bin opencode \
+    && chmod 0755 /usr/local/bin/opencode \
+    && rm /tmp/opencode.tgz
+# The plugin package seeded below (opencode-seed-deps); npm has no 2.x build.
 ARG OPENCODE_VERSION=1.18.29
-# The opencode-ai package's postinstall fetches the platform binary, so
-# scripts must run.
 RUN npm install -g --no-audit --no-fund \
-        opencode-ai@${OPENCODE_VERSION} \
         @anthropic-ai/claude-code@2.1.289 \
         @playwright/mcp@0.0.83 \
         likec4@1.60.0 \
