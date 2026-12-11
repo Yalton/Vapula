@@ -41,15 +41,15 @@ func TestApprovalsSurviveAReconnectAndUseIDsTheClientsTake(t *testing.T) {
 		_ = json.Unmarshal(w.Body.Bytes(), &answer)
 		return w.Code, answer
 	}
-	session := func(repo string) string {
+	session := func(repo, instance string) string {
 		code, answer := call("POST", "/api/v1/coordination/sessions", "desk-tok",
-			`{"agentId":"claude-local","runtime":"claude-code","repository":"`+repo+`","instanceId":"x"}`)
+			`{"agentId":"claude-local","runtime":"claude-code","repository":"`+repo+`","instanceId":"`+instance+`"}`)
 		if code != http.StatusCreated {
 			t.Fatalf("register: %d %v", code, answer)
 		}
 		return answer["sessionToken"].(string)
 	}
-	first := session("agents/Vapula")
+	first := session("agents/Vapula", "claude-code:100:a")
 
 	questions := `{"items":[` + func() string {
 		out := ""
@@ -80,7 +80,7 @@ func TestApprovalsSurviveAReconnectAndUseIDsTheClientsTake(t *testing.T) {
 	}
 
 	// The session reconnects: same agent and repository, new session id and token.
-	again := session("agents/Vapula")
+	again := session("agents/Vapula", "claude-code:200:b")
 	code, batch := call("GET", "/api/v1/coordination/approvals/"+batchID, again, "")
 	if code != http.StatusOK {
 		t.Fatalf("check_answers by batch id after a reconnect: %d %v", code, batch)
@@ -94,7 +94,7 @@ func TestApprovalsSurviveAReconnectAndUseIDsTheClientsTake(t *testing.T) {
 	}
 
 	// Another repository's session of the same agent sees none of it.
-	other := session("yalt/map")
+	other := session("yalt/map", "claude-code:300:c")
 	if code, _ := call("GET", "/api/v1/coordination/approvals/"+batchID, other, ""); code != http.StatusNotFound {
 		t.Fatalf("other repository reads the batch: %d", code)
 	}
