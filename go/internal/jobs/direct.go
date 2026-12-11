@@ -26,6 +26,13 @@ func (d DirectService) now() time.Time {
 	return time.Now()
 }
 
+// stamp sets a new thread's created and updated times, so the thread a
+// Submit call returns matches the stored row.
+func (d DirectService) stamp(th *store.Thread) {
+	now := d.now().UTC().Format(time.RFC3339)
+	th.CreatedAt, th.UpdatedAt = now, now
+}
+
 // SubmitDirect creates a direct thread row and queues a matching WorkItem on the shared scheduler.
 func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruction, pastGate string) (store.Thread, error) {
 	if contact == "" || repo == "" || instruction == "" {
@@ -41,6 +48,7 @@ func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruct
 		State:       "queued",
 		PastGate:    pastGate,
 	}
+	d.stamp(&th)
 	if err := d.Store.CreateThread(ctx, th); err != nil {
 		return store.Thread{}, err
 	}
@@ -75,6 +83,7 @@ func (d DirectService) CreateTeamThread(ctx context.Context, repo, instruction, 
 		PastGate:       "inherit",
 		StandingTeamID: standingTeamID,
 	}
+	d.stamp(&th)
 	if err := d.Store.CreateThread(ctx, th); err != nil {
 		return store.Thread{}, err
 	}

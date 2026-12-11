@@ -132,7 +132,7 @@ func TestJobsMCPOverHTTPWithBearerAuth(t *testing.T) {
 		t.Fatalf("submit_job: %s", text)
 	}
 	id, _ := job["job_id"].(string)
-	if id == "" || job["state"] != "queued" || job["contact"] != "local" || job["branch"] != "vapula/"+id {
+	if id == "" || job["state"] != "queued" || job["contact"] != "local" || job["branch"] != "vapula/"+id || job["created_at"] == "" || job["updated_at"] == "" {
 		t.Fatalf("submit_job = %v", job)
 	}
 	// The job reaches the scheduler: the local agent can claim its work item.
