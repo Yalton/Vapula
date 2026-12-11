@@ -157,8 +157,9 @@ type jobRun struct {
 }
 
 // A stageHandler carries a job on from one stage to its end and returns how
-// the job ended. Each stage runs the next one itself. Every handler keeps one
-// contract:
+// the job ended. From the agent stage on, each stage runs the next one
+// itself; startJob returns to ExecuteWorkItem, which calls runJob. Every
+// stage keeps one contract:
 //
 //   - State: it reads what it needs from run.js and records its progress
 //     with run.vs.setStage, which saves job.json. A step that must not run
