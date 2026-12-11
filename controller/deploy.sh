@@ -53,7 +53,79 @@ if [ "$finish_broker" = yes ]; then
   exit 0
 fi
 
-# 1. Build and atomically deploy Go binaries via release symlink swap.
+# 1. Rebuild the worker image when its inputs changed (or --force), smoke it,
+# then retag it as fleet-worker:latest. Done before the binaries flip, so a
+# failed build leaves both the old binaries and the old image in place.
+# The previous image stays tagged
+# fleet-worker:previous for rollback (docker tag fleet-worker:previous
+# fleet-worker:latest). Containers already running keep the image they
+# started with. Inputs: controller/worker-image, bin/vapula and the pinned
+# Eyesol8 and Arc commits, fetched here so the host needs no access to them.
+EYESOL8_REPO="${FLEET_EYESOL8_REPO:-$(read_env_key "$install_config" FLEET_EYESOL8_REPO)}"
+EYESOL8_REPO="${EYESOL8_REPO:-https://github.com/Yalton/Eyesol8.git}"
+EYESOL8_REV="${FLEET_EYESOL8_REV:-9db5748cb9d56835d672479ccec81d8f3a227f64}"
+if [ -z "${FLEET_ARC_REPO:-}" ] && [ -f "$HOME/.config/agent-fleet/arc-build.env" ]; then
+  FLEET_ARC_REPO="$(read_env_key "$HOME/.config/agent-fleet/arc-build.env" FLEET_ARC_REPO)"
+fi
+ARC_REPO="${FLEET_ARC_REPO:-}"
+ARC_REV="${FLEET_ARC_REV:-554afda2b1d4e98e641ae15f44949526708798a1}" # v0.3.5
+image_inputs="$(git -C "$ROOT" rev-parse HEAD:controller/worker-image HEAD:bin/vapula) ${EYESOL8_REV} ${ARC_REPO:+$ARC_REV}"
+image_hash="$(printf '%s\n' "$image_inputs" | sha256sum | cut -c1-12)"
+remote_image_hash="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/worker-image.sha256 2>/dev/null || true")"
+if [ "$force" = yes ] || [ "$first_install" = yes ] || [ "$image_hash" != "$remote_image_hash" ] \
+  || ! ssh "$HOST" "docker image inspect fleet-worker:latest >/dev/null 2>&1"; then
+  echo "building worker image fleet-worker:${image_hash} (was ${remote_image_hash:-none})..."
+  stage="$(mktemp -d)"
+  trap 'rm -rf "$stage"' EXIT
+  git -C "$ROOT" archive --prefix=worker-image/ HEAD:controller/worker-image | tar -C "$stage" -xf -
+  git -C "$ROOT" show HEAD:bin/vapula > "$stage/worker-image/vapula"
+  if ! git clone --quiet --bare "$EYESOL8_REPO" "$stage/eyesol8.git" \
+    || ! git -C "$stage/eyesol8.git" archive --prefix=worker-image/eyesol8/ "$EYESOL8_REV" | tar -C "$stage" -xf -; then
+    echo "could not fetch Eyesol8 ${EYESOL8_REV} from ${EYESOL8_REPO}; the worker image needs it" >&2
+    exit 1
+  fi
+  mkdir -p "$stage/worker-image/arc-src"
+  if [ -n "$ARC_REPO" ]; then
+    if ! git clone --quiet --bare "$ARC_REPO" "$stage/arc.git" \
+      || ! git -C "$stage/arc.git" archive --prefix=worker-image/arc-src/ "$ARC_REV" | tar -C "$stage" -xf -; then
+      echo "could not fetch Arc ${ARC_REV} from ${ARC_REPO}" >&2
+      exit 1
+    fi
+  fi
+  remote_ctx="/tmp/vapula-worker-image-${image_hash}"
+  tar -C "$stage/worker-image" -cf - . | ssh "$HOST" "rm -rf ${remote_ctx} && mkdir -p ${remote_ctx} && tar -C ${remote_ctx} -xf -"
+  if ! ssh "$HOST" "docker build -q -t fleet-worker:${image_hash} ${remote_ctx} >/dev/null; rc=\$?; rm -rf ${remote_ctx}; exit \$rc"; then
+    echo "worker image build failed on ${HOST}; fleet-worker:latest is unchanged" >&2
+    exit 1
+  fi
+  new_image="fleet-worker:${image_hash}"
+else
+  echo "fleet-worker: unchanged (${image_hash}), skipping build"
+  new_image=""
+fi
+
+# Smoke the image workers will run (Python/Node/LikeC4/OpenCode/.NET offline)
+# before it becomes fleet-worker:latest.
+smoke_image="${new_image:-fleet-worker:latest}"
+if ssh "$HOST" "docker image inspect ${smoke_image} >/dev/null 2>&1"; then
+  ssh "$HOST" "docker run --rm --network=none --user \$(id -u):\$(id -g) --entrypoint sh ${smoke_image} \
+    -c 'python3 -c \"import yaml, jsonschema, pytest\" && node -e \"require(\\\"os\\\").userInfo()\" && likec4 --version >/dev/null && opencode --version >/dev/null && dotnet --info >/dev/null'"
+  echo "${smoke_image}: offline smoke ok ($(ssh "$HOST" "docker run --rm --entrypoint opencode ${smoke_image} --version") opencode)"
+else
+  echo "warning: ${smoke_image} not present on ${HOST}" >&2
+fi
+if [ -n "$new_image" ]; then
+  # Keep the replaced image as previous, unless a forced rebuild produced the
+  # same image; the build tag is dropped so only latest and previous remain.
+  ssh "$HOST" "old=\$(docker image inspect -f '{{.Id}}' fleet-worker:latest 2>/dev/null || true); \
+    new=\$(docker image inspect -f '{{.Id}}' ${new_image}); \
+    { [ -z \"\$old\" ] || [ \"\$old\" = \"\$new\" ] || docker tag fleet-worker:latest fleet-worker:previous; } \
+    && docker tag ${new_image} fleet-worker:latest && docker rmi ${new_image} >/dev/null \
+    && mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${image_hash}' > \$HOME/.config/agent-fleet/worker-image.sha256"
+  echo "fleet-worker:latest is now ${new_image} (rollback: docker tag fleet-worker:previous fleet-worker:latest)"
+fi
+
+# 1b. Build and atomically deploy Go binaries via release symlink swap.
 "$ROOT/scripts/deploy-go.sh" --host "$HOST"
 
 # 2. Build and deploy Vapula UI when its source tree hash changed (or --force).
@@ -82,15 +154,6 @@ if [ -f "$ui_dir/package.json" ]; then
   else
     echo "vapula-ui: unchanged (${ui_hash:0:12}), skipping build"
   fi
-fi
-
-# 3. Smoke-check fleet-worker:latest on host (verify Python/Node/LikeC4/OpenCode offline).
-if ssh "$HOST" "docker image inspect fleet-worker:latest >/dev/null 2>&1"; then
-  ssh "$HOST" "docker run --rm --network=none --user \$(id -u):\$(id -g) --entrypoint sh fleet-worker:latest \
-    -c 'python3 -c \"import yaml, jsonschema, pytest\" && node -e \"require(\\\"os\\\").userInfo()\" && likec4 --version >/dev/null && opencode --version >/dev/null && dotnet --info >/dev/null'"
-  echo "fleet-worker:latest: offline smoke ok"
-else
-  echo "warning: fleet-worker:latest not present on ${HOST}; build controller/worker-image/Dockerfile" >&2
 fi
 
 # 4. Install Go vapula.service unit and restart when no worker containers are active (or --force).

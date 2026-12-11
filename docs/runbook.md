@@ -50,9 +50,18 @@ its own checkout mounted, on the default bridge with internet access. The
 job's tests run in that same container (see
 [How a job's tests run](#how-a-jobs-tests-run)).
 
-Controller code is deployed from `controller/` to `~/agent-fleet/controller`
-by `controller/deploy.sh`, which also builds the worker image and pins the
-units to it through `~/.config/agent-fleet/worker-image.env`.
+`controller/deploy.sh` deploys the Go binaries and rebuilds the worker image
+when its inputs change: `controller/worker-image/`, `bin/vapula`, and the
+Eyesol8 and Arc commits pinned in `deploy.sh` (`FLEET_EYESOL8_REV`,
+`FLEET_ARC_REV`; Arc comes from `FLEET_ARC_REPO`, set in
+`~/.config/agent-fleet/arc-build.env` on the deploying machine). The hash of
+those inputs is kept in `~/.config/agent-fleet/worker-image.sha256` on the
+host. A new build is tagged `fleet-worker:<hash>`. It is smoke-tested offline
+and then tagged `fleet-worker:latest`, which new workers use. The image it
+replaces stays tagged as `fleet-worker:previous`. To roll back, run
+`docker tag fleet-worker:previous fleet-worker:latest`. Workers that are
+already running keep their image. `deploy.sh --force` rebuilds even when
+nothing changed.
 
 | Installed path on the host | Repo copy |
 |---|---|
