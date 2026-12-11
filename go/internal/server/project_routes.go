@@ -349,6 +349,7 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 		return nil
 	}
 	byNorm := make(map[string]string)
+	byDatabase := make(map[string]string) // dolt_database -> stub dir
 	for _, e := range entries {
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "server-") {
 			continue
@@ -359,6 +360,9 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 		}
 		key := normRepoKey(strings.TrimPrefix(e.Name(), "server-"))
 		byNorm[key] = dir
+		if db := stubDatabase(dir); db != "" {
+			byDatabase[db] = dir
+		}
 	}
 	if len(byNorm) == 0 {
 		return nil
@@ -386,9 +390,11 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 			}
 			var payload struct {
 				Data []struct {
-					FullName string `json:"full_name"`
-					Name     string `json:"name"`
-					Archived bool   `json:"archived"`
+					FullName      string `json:"full_name"`
+					Name          string `json:"name"`
+					Archived      bool   `json:"archived"`
+					UpdatedAt     string `json:"updated_at"`
+					DefaultBranch string `json:"default_branch"`
 				} `json:"data"`
 			}
 			err = json.NewDecoder(resp.Body).Decode(&payload)
@@ -401,12 +407,22 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 					continue
 				}
 				key := normRepoKey(r.Name)
-				if dir, ok := byNorm[key]; ok {
+				info := forgeRepoInfos.get(client, forgeURL, forgeToken, r.FullName, r.DefaultBranch, r.UpdatedAt)
+				// .fleet.json beads.database names the database (docs/beads.md
+				// step 6); the repo-name match is the fallback for repos
+				// without one.
+				dir, ok := byDatabase[info.database]
+				if !ok {
+					dir, ok = byNorm[key]
+				}
+				if ok {
 					matched[key] = true
 					out = append(out, intake.EnrolledRepo{
-						Repo:       r.FullName,
-						Database:   dir,
-						MarkedOnly: true,
+						Repo:         r.FullName,
+						Database:     dir,
+						MarkedOnly:   true,
+						RootEntries:  info.roots,
+						OwnsDatabase: byNorm[key] == dir,
 					})
 				}
 			}

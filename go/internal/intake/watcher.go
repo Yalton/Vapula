@@ -21,6 +21,13 @@ type EnrolledRepo struct {
 	Epics        []string
 	Archived     bool
 	MarkedOnly   bool
+	// RootEntries lists the names at the top of the repository (files and
+	// directories). Only needed when the database is shared: it decides
+	// which repository a bead's named paths belong to.
+	RootEntries map[string]bool
+	// OwnsDatabase marks the repository a shared database is named after; it
+	// takes the beads that name no path or label pointing elsewhere.
+	OwnsDatabase bool
 }
 
 // Watcher reads ready beads directly from enrolled repositories and enqueues
@@ -70,16 +77,18 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 	rep := PollReport{RepoErrors: make(map[string]error)}
 	now := nowFn()
 
-	for _, er := range repos {
-		if er.Archived || er.Database == "" {
-			continue
-		}
-		beads, err := w.Beads.ListReady(ctx, er.Database)
+	groups, order := groupByDatabase(repos)
+	for _, db := range order {
+		group := groups[db]
+		beads, err := w.Beads.ListReady(ctx, db)
 		if err != nil {
-			rep.RepoErrors[er.Repo] = err
+			for _, er := range group {
+				rep.RepoErrors[er.Repo] = err
+			}
 			continue
 		}
 		for _, b := range beads {
+			er, holdReason := routeBead(b, group)
 			if hasLabel(b.Labels, "fleet:held") || hasLabel(b.Labels, "human") || hasLabel(b.Labels, "fleet:failed") || hasLabel(b.Labels, "needs-owner") || hasLabel(b.Labels, "plan:pending") {
 				continue
 			}
@@ -94,12 +103,16 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 				agent = "local"
 			}
 			locks := ExtractFileLockKeys(er.Repo, b.Title+"\n"+b.Description)
-			payload, _ := json.Marshal(map[string]any{
+			fields := map[string]any{
 				"database":    er.Database,
 				"title":       b.Title,
 				"description": b.Description,
 				"labels":      b.Labels,
-			})
+			}
+			if holdReason != "" {
+				fields["hold_reason"] = holdReason
+			}
+			payload, _ := json.Marshal(fields)
 			item := store.WorkItem{
 				ID:          fmt.Sprintf("bead:%s:%s", er.Repo, b.ID),
 				SourceKind:  "bead",
@@ -110,6 +123,11 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 				Priority:    b.Priority,
 				LockKeys:    locks,
 				PayloadJSON: string(payload),
+			}
+			if holdReason != "" {
+				// Not sent anywhere until a person says which repository it is for.
+				item.State = store.WorkStateHeld
+				item.Phase = "repo_unresolved"
 			}
 			if err := w.Store.EnqueueWorkItem(ctx, item, now); err == nil {
 				rep.Enqueued++
@@ -153,4 +171,107 @@ func matchesAnyEpic(b adapters.SourceBead, epics []string) bool {
 		}
 	}
 	return false
+}
+
+// groupByDatabase groups the active repositories by beads database, keeping
+// the order databases first appear in.
+func groupByDatabase(repos []EnrolledRepo) (map[string][]EnrolledRepo, []string) {
+	groups := map[string][]EnrolledRepo{}
+	var order []string
+	for _, er := range repos {
+		if er.Archived || er.Database == "" {
+			continue
+		}
+		if _, ok := groups[er.Database]; !ok {
+			order = append(order, er.Database)
+		}
+		groups[er.Database] = append(groups[er.Database], er)
+	}
+	return groups, order
+}
+
+// routeBead picks the repository a bead belongs to when several repositories
+// share one beads database: a repo:<name> label first, then the repository
+// that holds the paths the bead names, then the repository the database is
+// named after. With no answer the bead is held with the reason, on the first
+// repository of the group, rather than sent to a repository that may not
+// hold its files.
+func routeBead(b adapters.SourceBead, group []EnrolledRepo) (EnrolledRepo, string) {
+	if len(group) == 1 {
+		return group[0], ""
+	}
+	names := make([]string, len(group))
+	for i, er := range group {
+		names[i] = er.Repo
+	}
+	for _, l := range b.Labels {
+		want, ok := strings.CutPrefix(strings.TrimSpace(l), "repo:")
+		if !ok || want == "" {
+			continue
+		}
+		for _, er := range group {
+			if strings.EqualFold(er.Repo, want) || strings.EqualFold(repoBase(er.Repo), want) {
+				return er, ""
+			}
+		}
+		return group[0], fmt.Sprintf("label %s names no repository that shares this beads database (%s)", l, strings.Join(names, ", "))
+	}
+	paths := beadPaths(b.Title + "\n" + b.Description)
+	best, bestScore, tied := -1, 0, false
+	for i, er := range group {
+		score := 0
+		for _, p := range paths {
+			if er.RootEntries[firstSegment(p)] {
+				score++
+			}
+		}
+		switch {
+		case score > bestScore:
+			best, bestScore, tied = i, score, false
+		case score == bestScore && score > 0:
+			tied = true
+		}
+	}
+	if best >= 0 && !tied {
+		return group[best], ""
+	}
+	for _, er := range group {
+		if er.OwnsDatabase && (best < 0 || er.RootEntries[firstSegmentOfAny(paths, er.RootEntries)]) {
+			return er, ""
+		}
+	}
+	reason := fmt.Sprintf("the beads database is shared by %s and the bead names no repo: label or path that picks one; add a repo:<name> label", strings.Join(names, ", "))
+	return group[0], reason
+}
+
+func beadPaths(text string) []string {
+	var out []string
+	for _, m := range reFilePath.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			out = append(out, strings.TrimPrefix(strings.TrimSpace(m[1]), "./"))
+		}
+	}
+	return out
+}
+
+func firstSegment(p string) string {
+	seg, _, _ := strings.Cut(p, "/")
+	return seg
+}
+
+// firstSegmentOfAny returns the first path segment that roots contains, or "".
+func firstSegmentOfAny(paths []string, roots map[string]bool) string {
+	for _, p := range paths {
+		if roots[firstSegment(p)] {
+			return firstSegment(p)
+		}
+	}
+	return ""
+}
+
+func repoBase(repo string) string {
+	if i := strings.LastIndex(repo, "/"); i >= 0 {
+		return repo[i+1:]
+	}
+	return repo
 }

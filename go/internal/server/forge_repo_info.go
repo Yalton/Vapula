@@ -1,0 +1,126 @@
+package server
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+// forgeRepoInfo is what beads discovery needs from a Forgejo repository: the
+// beads database its .fleet.json names and the names at its top level, used
+// to tell which repository a bead from a shared database belongs to.
+type forgeRepoInfo struct {
+	updatedAt string
+	database  string
+	roots     map[string]bool
+}
+
+// forgeRepoInfoCache re-reads a repository only when its updated_at changes,
+// so the 30-second intake poll does not refetch every repository.
+type forgeRepoInfoCache struct {
+	mu    sync.Mutex
+	repos map[string]forgeRepoInfo
+}
+
+var forgeRepoInfos = &forgeRepoInfoCache{repos: map[string]forgeRepoInfo{}}
+
+func (c *forgeRepoInfoCache) get(client *http.Client, forgeURL, token, fullName, branch, updatedAt string) forgeRepoInfo {
+	c.mu.Lock()
+	cached, ok := c.repos[fullName]
+	c.mu.Unlock()
+	if ok && cached.updatedAt == updatedAt && updatedAt != "" {
+		return cached
+	}
+	info := forgeRepoInfo{updatedAt: updatedAt, roots: map[string]bool{}}
+	base := strings.TrimRight(forgeURL, "/") + "/api/v1/repos/" + fullName
+	ref := ""
+	if branch != "" {
+		ref = "?ref=" + url.QueryEscape(branch)
+	}
+	var listing []struct {
+		Name string `json:"name"`
+	}
+	if forgeGetJSON(client, token, base+"/contents"+ref, &listing) != nil {
+		return info // not cached: retried next poll
+	}
+	for _, e := range listing {
+		info.roots[e.Name] = true
+	}
+	if info.roots[".fleet.json"] {
+		var file struct {
+			Content  string `json:"content"`
+			Encoding string `json:"encoding"`
+		}
+		if err := forgeGetJSON(client, token, base+"/contents/.fleet.json"+ref, &file); err == nil {
+			info.database = fleetBeadsDatabase(file.Content, file.Encoding)
+		}
+	}
+	c.mu.Lock()
+	c.repos[fullName] = info
+	c.mu.Unlock()
+	return info
+}
+
+func forgeGetJSON(client *http.Client, token, u string, v any) error {
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "token "+token)
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: %s", u, resp.Status)
+	}
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
+// fleetBeadsDatabase returns beads.database from a .fleet.json body as the
+// Forgejo contents API returns it (base64).
+func fleetBeadsDatabase(content, encoding string) string {
+	raw := []byte(content)
+	if encoding == "base64" {
+		decoded, err := decodeBase64Lenient(content)
+		if err != nil {
+			return ""
+		}
+		raw = decoded
+	}
+	var fj struct {
+		Beads struct {
+			Database string `json:"database"`
+		} `json:"beads"`
+	}
+	if json.Unmarshal(raw, &fj) != nil {
+		return ""
+	}
+	return strings.TrimSpace(fj.Beads.Database)
+}
+
+// stubDatabase reads dolt_database from a server-mode stub's metadata.json.
+func stubDatabase(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, ".beads", "metadata.json"))
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		Database string `json:"dolt_database"`
+	}
+	if json.Unmarshal(raw, &meta) != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.Database)
+}
+
+func decodeBase64Lenient(s string) ([]byte, error) {
+	return base64.StdEncoding.DecodeString(strings.Join(strings.Fields(s), ""))
+}
