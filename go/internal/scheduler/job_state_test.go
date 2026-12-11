@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -61,6 +62,16 @@ func newRestartFixture(t *testing.T, verifyCmd string, d *turnDriver) *restartFi
 	}
 	f.js, f.dir = js, dir
 	return f
+}
+
+// commitWIP commits the checkout the way a verify run does before it starts.
+func (f *restartFixture) commitWIP(t *testing.T) {
+	t.Helper()
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "vapula: work in progress"}} {
+		if out, err := exec.Command("git", append([]string{"-C", f.repo()}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
 }
 
 func (f *restartFixture) repo() string { return filepath.Join(f.dir, "repo") }
@@ -140,11 +151,7 @@ func TestRestartDuringVerifyRestoresTheCheckout(t *testing.T) {
 	d := &turnDriver{}
 	f := newRestartFixture(t, "test -f work.txt", d)
 	_ = os.WriteFile(filepath.Join(f.repo(), "work.txt"), []byte("x\n"), 0o644)
-	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "vapula: work in progress"}} {
-		if out, err := exec.Command("git", append([]string{"-C", f.repo()}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s", args, out)
-		}
-	}
+	f.commitWIP(t)
 	_ = os.MkdirAll(filepath.Join(f.repo(), "build"), 0o755)
 	_ = os.WriteFile(filepath.Join(f.repo(), "build", "out.bin"), []byte("junk"), 0o644)
 	f.js.Stage, f.js.Verify.Repairs = stageVerify, 1
@@ -217,4 +224,68 @@ func TestShutdownDoesNotCancelRunningJobs(t *testing.T) {
 		t.Fatal("job's context was cancelled when vapulad's was")
 	}
 	sched.Wait()
+}
+
+// vapulad stopped while the work of an idle-stopped agent was being checked:
+// the agent is not run again, and the work is kept and published.
+func TestRestartDuringFinalCheckKeepsTheWork(t *testing.T) {
+	d := &turnDriver{}
+	f := newRestartFixture(t, "test -f work.txt", d)
+	_ = os.WriteFile(filepath.Join(f.repo(), "work.txt"), []byte("x\n"), 0o644)
+	f.commitWIP(t)
+	_ = os.WriteFile(filepath.Join(f.repo(), ".git", "index.lock"), nil, 0o644) // git killed mid-command
+	f.js.AgentResult = &harnesses.RunResult{Outcome: harnesses.OutcomeIdleTimeout, ErrorDetail: "idle"}
+	f.js.Stage, f.js.VerifyFrom = stageVerify, stageAgentDone
+	if err := f.js.save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+
+	f.restart(t)
+	if len(d.prompts) != 0 {
+		t.Fatalf("agent ran again with %q", d.prompts)
+	}
+	if got := f.state(t); got.State != store.WorkStateDone || got.Phase != "pr_opened" {
+		t.Fatalf("item = %s/%s %s, want done/pr_opened", got.State, got.Phase, got.ErrorDetail)
+	}
+	if files := f.publishedFiles(); !strings.Contains(files, "work.txt") {
+		t.Fatalf("published files = %q, want the idle-stopped agent's work", files)
+	}
+}
+
+// snoopContainers saves a copy of job.json when the n-th command runs.
+type snoopContainers struct {
+	*hostContainers
+	dir   string
+	n     int
+	runs  int
+	saved *jobState
+}
+
+func (s *snoopContainers) Run(ctx context.Context, name string, argv []string, emit func(harnesses.Event)) (harnesses.ExecResult, error) {
+	s.runs++
+	if s.runs == s.n {
+		s.saved, _ = loadJobState(s.dir)
+	}
+	return s.hostContainers.Run(ctx, name, argv, emit)
+}
+
+// The state saved during the base comparison has neither used up the repair
+// nor marked the comparison done, so a restart there loses neither.
+func TestStateSavedDuringBaseComparisonKeepsTheRepair(t *testing.T) {
+	d := &turnDriver{turns: []map[string]string{{"work.txt": "x\n"}, {"fixed.txt": "x\n"}}}
+	f := newRestartFixture(t, "test -f fixed.txt", d)
+	snoop := &snoopContainers{hostContainers: f.ctrs, dir: f.dir, n: 2} // 1: the worker's run, 2: the base run
+	f.g.Containers = snoop
+
+	f.restart(t)
+	if snoop.saved == nil {
+		t.Fatal("no base run happened")
+	}
+	if snoop.saved.Stage != stageVerify || snoop.saved.Verify.Repairs != 0 || snoop.saved.Verify.BaseChecked {
+		t.Fatalf("saved during the base run: stage %s, repairs %d, base checked %v; want verify, 0, false",
+			snoop.saved.Stage, snoop.saved.Verify.Repairs, snoop.saved.Verify.BaseChecked)
+	}
+	if got := f.state(t); got.State != store.WorkStateDone {
+		t.Fatalf("item = %s/%s %s, want done", got.State, got.Phase, got.ErrorDetail)
+	}
 }

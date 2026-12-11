@@ -200,15 +200,27 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		js.Stage = stageAgent
 	}
 	vs.onStage = func(stage string) {
+		if stage == stageVerify && js.Stage != stageVerify {
+			js.VerifyFrom = js.Stage
+		}
 		js.Stage, js.Verify = stage, vs.snapshot()
 		_ = js.save(dir)
 	}
+	if js.Stage != "" && js.Stage != stageAgent {
+		// vapulad's own git may have been killed mid-command; the agent is
+		// not working at these stages, so no lock is held legitimately.
+		_ = os.Remove(filepath.Join(repoDir, ".git", "index.lock"))
+	}
 	if js.Stage == stageVerify {
-		vs.recoverInterruptedRun(ctx)
+		vs.recoverInterruptedRun(ctx, js.VerifyFrom)
 	}
 	vs.setStage(js.Stage)
-	if js.Stage == stagePublish {
+	switch {
+	case js.Stage == stagePublish:
 		return g.publishWork(ctx, item, vs, repoDir, askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, threadID)
+	case js.Stage == stageAgentDone && js.AgentResult != nil:
+		// The agent finished before the restart; only the checks remain.
+		return g.checkAndPublish(ctx, item, js, vs, repoDir, askpass, *js.AgentResult)
 	}
 
 	runSpec := js.runSpec(dir)
@@ -223,6 +235,15 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	hRes := g.Driver.Run(ctx, runSpec, func(ev harnesses.Event) {
 		g.recordWorkerEvent(ctx, threadID, js.RunTag, ev)
 	})
+	js.AgentResult = &hRes
+	vs.setStage(stageAgentDone)
+	return g.checkAndPublish(ctx, item, js, vs, repoDir, askpass, hRes)
+}
+
+// checkAndPublish collects what the agent's run left, checks it once more if
+// needed, and publishes it.
+func (g GitPipelineExecutor) checkAndPublish(ctx context.Context, item *store.WorkItem, js *jobState, vs *verifySession,
+	repoDir, askpass string, hRes harnesses.RunResult) ExecutionOutcome {
 	// An idle stop still has the worker's changes on disk: collect and
 	// verify them like a completed run.
 	stoppedByLimit := hRes.Outcome == harnesses.OutcomeIdleTimeout
@@ -248,7 +269,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 			ErrorDetail: "the verify command was killed at the worker container's " + harnesses.WorkerMemoryLimit + " memory limit"}
 	}
 	vs.setStage(stagePublish)
-	return g.publishWork(ctx, item, vs, repoDir, askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, threadID)
+	return g.publishWork(ctx, item, vs, repoDir, askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, js.ThreadID)
 }
 
 // publishWork squashes the job's work into one commit, pushes its branch and

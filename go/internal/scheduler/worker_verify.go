@@ -87,9 +87,11 @@ type verifySession struct {
 	// onStage, when set, records the job's stage and this session's state
 	// (job.json), so a vapulad restart resumes where the job was.
 	onStage func(stage string)
+	stage   string
 }
 
 func (v *verifySession) setStage(stage string) {
+	v.stage = stage
 	if v.onStage != nil {
 		v.onStage(stage)
 	}
@@ -138,12 +140,14 @@ func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event
 		v.state = verifyFailing
 		return ""
 	}
-	v.repairs++
+	// The repair and the base comparison count only once done, so a
+	// restart during the comparison runs it again without losing a repair.
 	if !v.baseChecked {
-		v.baseChecked = true
 		v.checkBase(ctx, emit)
+		v.baseChecked = true
 	}
-	v.setStage(stageAgent)
+	v.repairs++
+	v.setStage(v.stage)
 	return v.repairPrompt()
 }
 
@@ -153,12 +157,14 @@ func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event
 // true when the run failed and the agent should repair it.
 func (v *verifySession) check(ctx context.Context, emit func(harnesses.Event)) bool {
 	cmd := v.command()
-	v.setStage(stageVerify)
-	defer v.setStage(stageAgent)
+	// Commit first: a restart in the verify stage checks the branch out
+	// clean, which must not lose the agent's uncommitted work.
 	if !v.commitWIP(ctx) {
 		v.state = verifyIncomplete
 		return false
 	}
+	defer v.setStage(v.stage)
+	v.setStage(stageVerify)
 	res, err := v.g.containers().Run(ctx, v.worker, cmd, emit)
 	v.cleanTree(ctx)
 	if err != nil {
@@ -188,8 +194,8 @@ func (v *verifySession) checkBase(ctx context.Context, emit func(harnesses.Event
 	if len(v.baseCommand) == 0 {
 		return
 	}
+	defer v.setStage(v.stage)
 	v.setStage(stageVerify)
-	defer v.setStage(stageAgent)
 	if _, err := runGit(ctx, v.repoDir, v.askpass, "checkout", "-q", "--detach", "origin/"+v.baseBranch); err != nil {
 		return
 	}
@@ -324,9 +330,12 @@ func (v *verifySession) failureSummary() string {
 // recoverInterruptedRun puts the checkout back after vapulad stopped during a
 // verify run: the run is stopped and the branch, with the work-in-progress
 // commit made before the run, is checked out clean.
-func (v *verifySession) recoverInterruptedRun(ctx context.Context) {
+func (v *verifySession) recoverInterruptedRun(ctx context.Context, returnTo string) {
 	v.g.containers().StopRun(v.worker)
 	_, _ = runGit(ctx, v.repoDir, v.askpass, "checkout", "-q", "-f", v.branch)
 	_, _ = runGit(ctx, v.repoDir, v.askpass, "clean", "-q", "-fd")
-	v.setStage(stageAgent)
+	if returnTo == "" {
+		returnTo = stageAgent
+	}
+	v.setStage(returnTo)
 }

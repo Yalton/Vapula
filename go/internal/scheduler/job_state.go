@@ -28,9 +28,10 @@ const jobStateLayout = 1
 
 // Job stages, saved so a restart resumes at the right place.
 const (
-	stageAgent   = "agent"   // the agent is working, or its turn just ended
-	stageVerify  = "verify"  // a verify run (or the base comparison) is in progress
-	stagePublish = "publish" // the agent is done; the PR is being opened or merged
+	stageAgent     = "agent"      // the agent is working, or its turn just ended
+	stageAgentDone = "agent_done" // the agent's run ended (AgentResult); the work is being checked
+	stageVerify    = "verify"     // a verify run (or the base comparison) is in progress
+	stagePublish   = "publish"    // the work is checked; the PR is being opened or merged
 )
 
 type jobState struct {
@@ -53,7 +54,11 @@ type jobState struct {
 	Env         map[string]string     `json:"env"`
 	IdleTimeout time.Duration         `json:"idle_timeout"`
 	Stage       string                `json:"stage"`
-	Verify      verifySnapshot        `json:"verify"`
+	// VerifyFrom is the stage a verify run started from, where an
+	// interrupted run returns to.
+	VerifyFrom  string               `json:"verify_from,omitempty"`
+	AgentResult *harnesses.RunResult `json:"agent_result,omitempty"`
+	Verify      verifySnapshot       `json:"verify"`
 }
 
 // verifySnapshot is the saved part of a verifySession.
