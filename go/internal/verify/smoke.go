@@ -40,6 +40,12 @@ func LoadSmokeCheck(repoDir string) (*SmokeCheckSpec, error) {
 		}
 		return nil, err
 	}
+	return ParseSmokeCheck(raw)
+}
+
+// ParseSmokeCheck reads the smoke_check block of a .fleet.json body; nil when
+// it has none.
+func ParseSmokeCheck(raw []byte) (*SmokeCheckSpec, error) {
 	var fj struct {
 		SmokeCheck *SmokeCheckSpec `json:"smoke_check"`
 	}

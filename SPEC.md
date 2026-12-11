@@ -23,6 +23,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/operator-config` — read operator configuration summary for Settings UI.
 - `GET /api/operator-install` — read host install settings summary for Settings UI.
 - `GET /api/operator-credentials` — read credential configuration status for Settings UI.
+- `GET /api/v1/config/effective?repo=owner/name` — vapulad's effective configuration (settings, limits, agents, and with `repo` the pipeline's policy there), each value tagged with its source; secrets only as set or not set (`vapula config show`).
 - `GET /api/coordination/beads` — list connected repository bead summaries.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.

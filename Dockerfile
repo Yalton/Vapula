@@ -28,7 +28,7 @@ COPY controller/catalog /app/controller/catalog
 COPY controller/fleet /app/controller/fleet
 COPY controller/vapula /app/controller/vapula
 COPY controller/worker-image /app/controller/worker-image
-COPY bin/vapula /app/bin/vapula
+COPY bin/vapula bin/vapula_config.py /app/bin/
 COPY --from=ui-builder /ui/dist /app/controller/vapula-ui/dist
 
 RUN chmod +x /app/controller/docker-entrypoint.sh /app/bin/vapula \

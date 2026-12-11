@@ -3,6 +3,7 @@
 
     vapula agents [--all] [--json]          the agents this token may submit to
     vapula run [options] -- COMMAND [ARGS]  run a command on a pool host (experimental)
+    vapula config show [REPO] [--json]     what the fleet will do, and where each setting comes from
 
 The token is a job API client's (python3 -m vapula.apitoken on the
 controller; see docs/job-api.md), read from $VAPULA_TOKEN or, failing that,
@@ -129,32 +130,21 @@ def token():
 
 def get(path, query=None):
     """The JSON body of GET /api/v1/<path>."""
-    base = client_setting("VAPULA_URL", DEFAULT_URL).strip() or DEFAULT_URL
-    url = f"{base.rstrip('/')}/api/v1/{path}" + (f"?{urllib.parse.urlencode(query)}" if query else "")
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token()}",
-                                                   "Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as exc:
-        try:
-            error = json.load(exc).get("error")
-        except (ValueError, AttributeError):
-            error = None
-        raise CliError(f"{url}: HTTP {exc.code}: {error or exc.reason}") from None
-    except (urllib.error.URLError, OSError) as exc:
-        raise CliError(f"{url}: {getattr(exc, 'reason', exc)}") from None
+    return _call("GET", path + (f"?{urllib.parse.urlencode(query)}" if query else ""))
 
 
 def post(path, payload=None):
     """The JSON body of POST /api/v1/<path>."""
+    return _call("POST", path, json.dumps({} if payload is None else payload).encode())
+
+
+def _call(method, path, data=None):
     base = client_setting("VAPULA_URL", DEFAULT_URL).strip() or DEFAULT_URL
     url = f"{base.rstrip('/')}/api/v1/{path}"
-    data = json.dumps({} if payload is None else payload).encode()
-    request = urllib.request.Request(url, data=data, method="POST",
-                                     headers={"Authorization": f"Bearer {token()}",
-                                              "Content-Type": "application/json",
-                                              "Accept": "application/json"})
+    headers = {"Authorization": f"Bearer {token()}", "Accept": "application/json"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             return json.load(response)
@@ -166,6 +156,15 @@ def post(path, payload=None):
         raise CliError(f"{url}: HTTP {exc.code}: {error or exc.reason}") from None
     except (urllib.error.URLError, OSError) as exc:
         raise CliError(f"{url}: {getattr(exc, 'reason', exc)}") from None
+
+
+def _sibling(name):
+    """A module kept next to this script (bin/NAME.py), wherever it is run from."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        return __import__(name)
+    finally:
+        sys.path.pop(0)
 
 
 def pool_list(args):
@@ -2348,6 +2347,7 @@ def main(argv=None):
     listing.add_argument("--all", action="store_true", help="include archived agents")
     listing.add_argument("--json", action="store_true", help="print the API's JSON")
     listing.set_defaults(run=agents)
+    _sibling("vapula_config").add_parser(commands, get)
     pooling = commands.add_parser("pool", help="inspect or manage compute pool hosts")
     pool_cmds = pooling.add_subparsers(dest="pool_command", required=True)
     p_list = pool_cmds.add_parser("list", help="list compute pool hosts")

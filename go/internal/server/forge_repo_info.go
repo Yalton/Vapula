@@ -19,6 +19,8 @@ type forgeRepoInfo struct {
 	updatedAt string
 	database  string
 	roots     map[string]bool
+	// fleet is the repository's .fleet.json, nil when it has none.
+	fleet []byte
 }
 
 // forgeRepoInfoCache re-reads a repository only when its updated_at changes,
@@ -37,7 +39,21 @@ func (c *forgeRepoInfoCache) get(client *http.Client, forgeURL, token, fullName,
 	if ok && cached.updatedAt == updatedAt && updatedAt != "" {
 		return cached
 	}
-	info := forgeRepoInfo{updatedAt: updatedAt, roots: map[string]bool{}}
+	info, err := fetchForgeRepoInfo(client, forgeURL, token, fullName, branch)
+	info.updatedAt = updatedAt
+	if err != nil {
+		return info // not cached: retried next poll
+	}
+	c.mu.Lock()
+	c.repos[fullName] = info
+	c.mu.Unlock()
+	return info
+}
+
+// fetchForgeRepoInfo reads a repository's top-level names and .fleet.json on
+// branch (the default branch when empty) without a checkout.
+func fetchForgeRepoInfo(client *http.Client, forgeURL, token, fullName, branch string) (forgeRepoInfo, error) {
+	info := forgeRepoInfo{roots: map[string]bool{}}
 	base := strings.TrimRight(forgeURL, "/") + "/api/v1/repos/" + fullName
 	ref := ""
 	if branch != "" {
@@ -46,8 +62,8 @@ func (c *forgeRepoInfoCache) get(client *http.Client, forgeURL, token, fullName,
 	var listing []struct {
 		Name string `json:"name"`
 	}
-	if forgeGetJSON(client, token, base+"/contents"+ref, &listing) != nil {
-		return info // not cached: retried next poll
+	if err := forgeGetJSON(client, token, base+"/contents"+ref, &listing); err != nil {
+		return info, err
 	}
 	for _, e := range listing {
 		info.roots[e.Name] = true
@@ -57,14 +73,13 @@ func (c *forgeRepoInfoCache) get(client *http.Client, forgeURL, token, fullName,
 			Content  string `json:"content"`
 			Encoding string `json:"encoding"`
 		}
-		if err := forgeGetJSON(client, token, base+"/contents/.fleet.json"+ref, &file); err == nil {
-			info.database = fleetBeadsDatabase(file.Content, file.Encoding)
+		if err := forgeGetJSON(client, token, base+"/contents/.fleet.json"+ref, &file); err != nil {
+			return info, err
 		}
+		info.fleet = decodeContent(file.Content, file.Encoding)
+		info.database = fleetBeadsDatabase(info.fleet)
 	}
-	c.mu.Lock()
-	c.repos[fullName] = info
-	c.mu.Unlock()
-	return info
+	return info, nil
 }
 
 func forgeGetJSON(client *http.Client, token, u string, v any) error {
@@ -84,23 +99,27 @@ func forgeGetJSON(client *http.Client, token, u string, v any) error {
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
-// fleetBeadsDatabase returns beads.database from a .fleet.json body as the
-// Forgejo contents API returns it (base64).
-func fleetBeadsDatabase(content, encoding string) string {
-	raw := []byte(content)
-	if encoding == "base64" {
-		decoded, err := decodeBase64Lenient(content)
-		if err != nil {
-			return ""
-		}
-		raw = decoded
+// decodeContent returns a file body as the Forgejo contents API returns it
+// (usually base64); nil when it cannot be decoded.
+func decodeContent(content, encoding string) []byte {
+	if encoding != "base64" {
+		return []byte(content)
 	}
+	decoded, err := decodeBase64Lenient(content)
+	if err != nil {
+		return nil
+	}
+	return decoded
+}
+
+// fleetBeadsDatabase returns beads.database from a .fleet.json body.
+func fleetBeadsDatabase(raw []byte) string {
 	var fj struct {
 		Beads struct {
 			Database string `json:"database"`
 		} `json:"beads"`
 	}
-	if json.Unmarshal(raw, &fj) != nil {
+	if raw == nil || json.Unmarshal(raw, &fj) != nil {
 		return ""
 	}
 	return strings.TrimSpace(fj.Beads.Database)

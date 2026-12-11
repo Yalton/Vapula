@@ -50,6 +50,7 @@ func main() {
 		server.WithForge(forge),
 		server.WithForgeToken(forgeToken),
 		server.WithGitHubToken(ghToken),
+		server.WithLimits(limits),
 	}
 	if cfg.RequireAuth {
 		srvOpts = append(srvOpts, server.WithScryptAuth())

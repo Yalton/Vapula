@@ -29,6 +29,8 @@ type Server struct {
 	forgeToken  string
 	githubToken string
 	mux         *http.ServeMux
+	// limits are the limits vapulad loaded (WithLimits); nil in tests.
+	limits *config.LoadedLimits
 }
 
 // New constructs a Server wired to cfg and st.
@@ -135,6 +137,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/operator-config", s.requireAuth(http.HandlerFunc(s.handleOperatorConfig)))
 	s.mux.Handle("GET /api/operator-install", s.requireAuth(http.HandlerFunc(s.handleOperatorInstall)))
 	s.mux.Handle("GET /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleOperatorCredentials)))
+	s.mux.Handle("GET /api/v1/config/effective", s.requireAuth(http.HandlerFunc(s.handleEffectiveConfig)))
 	s.mux.Handle("GET /api/coordination/beads", s.requireAuth(http.HandlerFunc(s.handleCoordBeads)))
 
 	s.mux.Handle("GET /api/threads/{id}/events", s.requireAuth(http.HandlerFunc(s.handleThreadEvents)))

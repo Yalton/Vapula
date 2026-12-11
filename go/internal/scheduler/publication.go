@@ -2,10 +2,7 @@ package scheduler
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,17 +12,7 @@ import (
 )
 
 func loadGitAuthority(repoDir string) adapters.GitAuthority {
-	raw, err := os.ReadFile(filepath.Join(repoDir, ".fleet.json"))
-	if err != nil {
-		return adapters.GitAuthority{}
-	}
-	var fj struct {
-		GitAuthority adapters.GitAuthority `json:"git_authority"`
-	}
-	if err := json.Unmarshal(raw, &fj); err != nil {
-		return adapters.GitAuthority{}
-	}
-	return fj.GitAuthority
+	return readRepoPolicyFromDir(repoDir).GitAuthority
 }
 
 // canAutoMerge reports whether .fleet.json explicitly authorizes Vapula to
