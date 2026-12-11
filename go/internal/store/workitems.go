@@ -536,3 +536,15 @@ func nonNilSlice(s []string) []string {
 	}
 	return s
 }
+
+// BumpInfraAttempts adds one to an item's count of attempts that ended for an
+// infrastructure reason (such as the model server staying down) and returns
+// the new count. Restart requeues and code failures do not count.
+func (s *Store) BumpInfraAttempts(ctx context.Context, id string) (int, error) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE work_items SET infra_attempts = infra_attempts + 1 WHERE id = ?`, id); err != nil {
+		return 0, err
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT infra_attempts FROM work_items WHERE id = ?`, id).Scan(&n)
+	return n, err
+}

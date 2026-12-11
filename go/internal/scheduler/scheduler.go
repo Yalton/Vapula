@@ -152,10 +152,14 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
-	if outcome.Phase == "model_unavailable" && item.Attempts >= DefaultMaxModelRequeues {
-		outcome.FinalState = store.WorkStateNeedsOwner
-		outcome.Phase = "model_unavailable_exhausted"
-		outcome.ErrorDetail = fmt.Sprintf("model server kept failing across %d attempts: %s", item.Attempts, outcome.ErrorDetail)
+	if outcome.Phase == "model_unavailable" {
+		// Counted apart from item.Attempts, which also counts restart requeues.
+		n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
+		if err == nil && n >= DefaultMaxModelRequeues {
+			outcome.FinalState = store.WorkStateNeedsOwner
+			outcome.Phase = "model_unavailable_exhausted"
+			outcome.ErrorDetail = fmt.Sprintf("model server kept failing across %d attempts: %s", n, outcome.ErrorDetail)
+		}
 	}
 
 	if item.SourceKind == "bead" && s.Beads != nil {

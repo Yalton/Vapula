@@ -235,3 +235,38 @@ func TestSchedulerStopsRequeuingWhenModelStaysDown(t *testing.T) {
 		t.Fatalf("final items = (%+v, %v), want needs_owner / model_unavailable_exhausted", items, err)
 	}
 }
+
+// Requeues for other reasons (a vapulad restart) must not use up the
+// model-unavailable allowance.
+func TestModelRequeueCapIgnoresOtherAttempts(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{
+		ID: "b-mix", SourceKind: "bead", ExternalID: "b-mix", Repo: "org/r", EpicID: "ep-mix", AgentID: "local", Priority: 1,
+	}, time.Now()); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	calls := 0
+	exec := &stubWorkExecutor{fn: func(_ *store.WorkItem) ExecutionOutcome {
+		calls++
+		if calls <= 3 {
+			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "restart_requeue"}
+		}
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable", ErrorKind: "model_unavailable"}
+	}}
+	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute}
+	for i := 0; i < 4; i++ {
+		if n, err := sched.Tick(ctx, 1); err != nil || n != 1 {
+			t.Fatalf("tick %d = (%d, %v)", i, n, err)
+		}
+		sched.Wait()
+	}
+	items, _ := st.ListWorkItemsByEpic(ctx, "ep-mix")
+	if len(items) != 1 || items[0].State != store.WorkStateQueued || items[0].Phase != "model_unavailable" {
+		t.Fatalf("item = %+v, want still queued after its first model_unavailable", items)
+	}
+}
