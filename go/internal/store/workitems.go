@@ -135,7 +135,9 @@ func (s *Store) ReassignWorkItemForThread(ctx context.Context, threadID, repo, e
 
 // ReconcileInterruptedWorkItems requeues any claimed/running work items left
 // behind by ownerID from a prior daemon lifecycle and releases their locks.
-func (s *Store) ReconcileInterruptedWorkItems(ctx context.Context, ownerID string, now time.Time) (int64, error) {
+func (s *Store) ReconcileInterruptedWorkItems(ctx context.Context, ownerID string, now time.Time, keep ...string) (int64, error) {
+	// keep lists items whose workers are being reattached; they stay running.
+	keepJSON, _ := json.Marshal(append([]string{}, keep...))
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -147,15 +149,17 @@ func (s *Store) ReconcileInterruptedWorkItems(ctx context.Context, ownerID strin
 		WHERE work_item_id IN (
 			SELECT id FROM work_items
 			WHERE state IN (?, ?) AND (lease_owner = ? OR lease_owner = '')
+			  AND id NOT IN (SELECT value FROM json_each(?))
 		)
-	`, WorkStateClaimed, WorkStateRunning, ownerID); err != nil {
+	`, WorkStateClaimed, WorkStateRunning, ownerID, string(keepJSON)); err != nil {
 		return 0, err
 	}
 	res, err := tx.ExecContext(ctx, `
 		UPDATE work_items
 		SET state = ?, phase = 'requeued', lease_owner = '', leased_until = 0, updated_at = ?
 		WHERE state IN (?, ?) AND (lease_owner = ? OR lease_owner = '')
-	`, WorkStateQueued, now.Unix(), WorkStateClaimed, WorkStateRunning, ownerID)
+		  AND id NOT IN (SELECT value FROM json_each(?))
+	`, WorkStateQueued, now.Unix(), WorkStateClaimed, WorkStateRunning, ownerID, string(keepJSON))
 	if err != nil {
 		return 0, err
 	}
@@ -365,6 +369,36 @@ func (s *Store) ListWorkItemsByEpic(ctx context.Context, epicID string) ([]WorkI
 		var depsJSON string
 		if err := rows.Scan(&w.ID, &w.SourceKind, &w.Repo, &w.ExternalID, &w.EpicID, &w.AgentID,
 			&w.Priority, &w.State, &w.Phase, &w.ErrorKind, &w.ErrorDetail, &depsJSON, &w.PayloadJSON); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(depsJSON), &w.DependsOn)
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// ListInterruptedWorkItems returns the items a previous vapulad process
+// (ownerID) was running when it stopped.
+func (s *Store) ListInterruptedWorkItems(ctx context.Context, ownerID string) ([]WorkItem, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, source_kind, repo, external_id, epic_id, agent_id, priority,
+		       state, phase, error_kind, error_detail, depends_on_json, payload_json,
+		       lease_owner, attempts, infra_attempts
+		FROM work_items
+		WHERE state IN (?, ?) AND lease_owner = ?
+		ORDER BY created_at ASC, id ASC
+	`, WorkStateClaimed, WorkStateRunning, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkItem
+	for rows.Next() {
+		var w WorkItem
+		var depsJSON string
+		if err := rows.Scan(&w.ID, &w.SourceKind, &w.Repo, &w.ExternalID, &w.EpicID, &w.AgentID,
+			&w.Priority, &w.State, &w.Phase, &w.ErrorKind, &w.ErrorDetail, &depsJSON, &w.PayloadJSON,
+			&w.LeaseOwner, &w.Attempts, &w.InfraAttempts); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(depsJSON), &w.DependsOn)

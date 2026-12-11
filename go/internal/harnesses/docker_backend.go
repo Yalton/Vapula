@@ -408,22 +408,26 @@ func forceRemoveContainer(dockerBin, name string) {
 	_ = exec.CommandContext(rmCtx, dockerBin, "rm", "-f", name).Run()
 }
 
-// CleanupOrphanWorkers removes worker containers left over from prior runs.
-// Workers are not started with --rm, so a crash of vapulad can leave stopped
-// fleet-worker-* containers behind.
-func CleanupOrphanWorkers(dockerBin string) {
-	if dockerBin == "" {
-		dockerBin = "docker"
+// CleanupOrphanWorkers removes worker containers left over from prior runs,
+// except those named in keep (workers being reattached after a restart).
+// Workers are not started with --rm, so they outlive vapulad.
+func CleanupOrphanWorkers(dockerBin string, keep ...string) {
+	dockerBin = dockerOrDefault(dockerBin)
+	spare := map[string]bool{}
+	for _, k := range keep {
+		spare[k] = true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	for _, prefix := range []string{"vapula-worker-", "fleet-worker-"} {
-		out, err := exec.CommandContext(ctx, dockerBin, "ps", "-aq", "--filter", "name=^"+prefix).Output()
+		out, err := exec.CommandContext(ctx, dockerBin, "ps", "-a", "--format", "{{.Names}}", "--filter", "name=^"+prefix).Output()
 		if err != nil {
 			continue
 		}
-		for _, id := range strings.Fields(string(out)) {
-			_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", id).Run()
+		for _, name := range strings.Fields(string(out)) {
+			if !spare[name] {
+				_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", name).Run()
+			}
 		}
 	}
 }

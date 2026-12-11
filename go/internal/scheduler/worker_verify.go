@@ -20,6 +20,10 @@ type WorkerContainers interface {
 	Start(ctx context.Context, spec harnesses.RunSpec) error
 	Run(ctx context.Context, name string, argv []string, emit func(harnesses.Event)) (harnesses.ExecResult, error)
 	Remove(name string)
+	// Running reports whether the container runs; StopRun stops a verify run
+	// left behind in it.
+	Running(ctx context.Context, name string) bool
+	StopRun(name string)
 }
 
 type dockerContainers struct{ bin string }
@@ -33,6 +37,12 @@ func (d dockerContainers) Run(ctx context.Context, name string, argv []string, e
 }
 
 func (d dockerContainers) Remove(name string) { harnesses.RemoveWorkerContainer(d.bin, name) }
+
+func (d dockerContainers) Running(ctx context.Context, name string) bool {
+	return harnesses.WorkerRunning(ctx, d.bin, name)
+}
+
+func (d dockerContainers) StopRun(name string) { harnesses.StopWorkerRun(d.bin, name) }
 
 func (g GitPipelineExecutor) containers() WorkerContainers {
 	if g.Containers != nil {
@@ -73,6 +83,28 @@ type verifySession struct {
 	baseChecked bool
 	basePasses  bool   // the base branch ran and passed
 	baseOutput  string // the base branch's failing output, if it failed
+
+	// onStage, when set, records the job's stage and this session's state
+	// (job.json), so a vapulad restart resumes where the job was.
+	onStage func(stage string)
+}
+
+func (v *verifySession) setStage(stage string) {
+	if v.onStage != nil {
+		v.onStage(stage)
+	}
+}
+
+func (v *verifySession) snapshot() verifySnapshot {
+	return verifySnapshot{
+		BaseCommand: v.baseCommand, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit,
+		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput,
+	}
+}
+
+func (v *verifySession) restore(s verifySnapshot) {
+	v.baseCommand, v.repairs, v.state, v.lastOutput, v.lastExit = s.BaseCommand, s.Repairs, s.State, s.LastOutput, s.LastExit
+	v.baseChecked, v.basePasses, v.baseOutput = s.BaseChecked, s.BasePasses, s.BaseOutput
 }
 
 func (g GitPipelineExecutor) newVerifySession(worker, repoDir, askpass, branch, baseBranch string, maxRepairs int) *verifySession {
@@ -111,6 +143,7 @@ func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event
 		v.baseChecked = true
 		v.checkBase(ctx, emit)
 	}
+	v.setStage(stageAgent)
 	return v.repairPrompt()
 }
 
@@ -120,6 +153,8 @@ func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event
 // true when the run failed and the agent should repair it.
 func (v *verifySession) check(ctx context.Context, emit func(harnesses.Event)) bool {
 	cmd := v.command()
+	v.setStage(stageVerify)
+	defer v.setStage(stageAgent)
 	if !v.commitWIP(ctx) {
 		v.state = verifyIncomplete
 		return false
@@ -153,6 +188,8 @@ func (v *verifySession) checkBase(ctx context.Context, emit func(harnesses.Event
 	if len(v.baseCommand) == 0 {
 		return
 	}
+	v.setStage(stageVerify)
+	defer v.setStage(stageAgent)
 	if _, err := runGit(ctx, v.repoDir, v.askpass, "checkout", "-q", "--detach", "origin/"+v.baseBranch); err != nil {
 		return
 	}
@@ -282,4 +319,14 @@ func (v *verifySession) failureSummary() string {
 		return fmt.Sprintf("The verify command `%s` did not finish", v.commandText())
 	}
 	return fmt.Sprintf("The verify command `%s` still fails after %d repair turns", v.commandText(), v.repairs)
+}
+
+// recoverInterruptedRun puts the checkout back after vapulad stopped during a
+// verify run: the run is stopped and the branch, with the work-in-progress
+// commit made before the run, is checked out clean.
+func (v *verifySession) recoverInterruptedRun(ctx context.Context) {
+	v.g.containers().StopRun(v.worker)
+	_, _ = runGit(ctx, v.repoDir, v.askpass, "checkout", "-q", "-f", v.branch)
+	_, _ = runGit(ctx, v.repoDir, v.askpass, "clean", "-q", "-fd")
+	v.setStage(stageAgent)
 }

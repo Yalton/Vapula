@@ -112,7 +112,7 @@ uncharged. A wrong model name or key fails at once, since a retry cannot fix it.
 **How vapulad talks to an agent.** No pipe connects vapulad to an agent. The
 agent runs detached in its worker container (`docker exec -d`). Its stdin,
 stdout and stderr, its pid and its exit code are files in the job's control
-directory: `<workspace>/ctl` on the host, mounted at `/vapula-ctl`.
+directory: `ctl` in the job's directory, mounted at `/vapula-ctl`.
 
 - vapulad appends each request to `agent.in`; the agent follows that file.
 - vapulad reads `agent.out` from the start.
@@ -124,6 +124,24 @@ that have no answer yet, and waits for the reply to the prompt in progress.
 Thread event ids come from positions in the log, so replaying it records
 nothing twice. A `layout` file marks the directory's format. A directory with
 another layout is refused, not reused.
+
+**Restarting vapulad does not stop or wait for jobs.** On SIGTERM vapulad
+exits at once; agents keep working in their worker containers. Each job has a
+directory under `$VAPULA_STATE_DIR/jobs/` holding `job.json` (the container,
+branch, broker grant, and how far the job got), the checkout `repo` and the
+control files `ctl`. On start, vapulad reattaches every item it was running
+whose `job.json` and container are intact, and continues it where it was:
+
+- during the agent's work: it attaches to the running agent as above;
+- during a verify run: the run is stopped, the branch with its
+  work-in-progress commit is checked out clean, and the agent's finished
+  turn is read again from its log, so verify runs again;
+- after the agent finished: it goes straight to opening or merging the PR,
+  which is safe to repeat.
+
+Items whose container is gone go back to the queue, and orphan cleanup
+removes every other worker container and job directory. `deploy.sh` always
+restarts vapulad, with or without running jobs.
 
 **Every worker exit says why.** When an agent's output ends early, Vapula
 waits up to 10 s for its exit file and records why it stopped:
@@ -189,9 +207,8 @@ reach. `vapula-firewall` (`/usr/local/sbin`, from
 - A missing `fleet-workers` network is created by the script with the same
   flags `deploy.sh` uses (the script is where they live), so a reboot that
   loses it does not stop Vapula.
-- `deploy.sh` reapplies the rules only together with a Vapula restart, so a
-  deploy that defers the restart for running workers does not change what
-  they can reach mid-job.
+- `deploy.sh` reapplies the rules with every Vapula restart; running workers
+  keep running through it.
 
 ## Persistence
 
@@ -1103,9 +1120,8 @@ lost piece.
 - There is no Stop or Delete for chats or jobs yet. A job you no
   longer want can only be left in `needs-you` or `merged`; archiving its lead
   parks it in `needs-you`, and open PRs and branches must be closed by hand.
-- A restart keeps merged pieces. Fleet workers keep running and are watched
-  again, but OpenCode workers are interrupted: their pieces restart, and an
-  interrupted lead run is run again.
+- A restart keeps merged pieces. Fleet workers keep running and are
+  reattached; an interrupted lead run is run again.
 
 ## Compute pool (experimental)
 
