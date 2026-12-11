@@ -5,11 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/runner"
 )
 
@@ -25,6 +29,10 @@ type computeHostState struct {
 	RunnerVersion string   `json:"runner_version"`
 	Enabled       bool     `json:"enabled"`
 	LastSeenAt    int64    `json:"last_seen_at"`
+	// The most cpus and memory one run may ask for on this host, as its runner reports at
+	// registration; 0 when the runner is older and says nothing.
+	MaxRunCPUs        float64 `json:"max_run_cpus"`
+	MaxRunMemoryBytes int64   `json:"max_run_memory_bytes"`
 }
 
 type computeRunRecord struct {
@@ -91,6 +99,8 @@ func (s *Server) registerComputePoolRoutes() {
 			Cores         int      `json:"cores"`
 			MemoryMB      int      `json:"memory_mb"`
 			RunnerVersion string   `json:"runner_version"`
+			MaxRunCPUs    float64  `json:"max_run_cpus"`
+			MaxRunMemory  int64    `json:"max_run_memory_bytes"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		cp.mu.Lock()
@@ -98,6 +108,7 @@ func (s *Server) registerComputePoolRoutes() {
 			Name: rn.Name, DataURL: body.DataURL, Labels: body.Labels,
 			Cores: body.Cores, MemoryMB: body.MemoryMB, FreeCores: float64(body.Cores),
 			RunnerVersion: body.RunnerVersion, Enabled: true, LastSeenAt: time.Now().Unix(),
+			MaxRunCPUs: body.MaxRunCPUs, MaxRunMemoryBytes: body.MaxRunMemory,
 		}
 		cp.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "host": rn.Name})
@@ -165,8 +176,14 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 			return
 		}
+		size, err := parseRunSize(body.Request)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, err.Error(), "request", nil)
+			return
+		}
 		cp.mu.RLock()
 		var best *computeHostState
+		tooSmall := 0
 		for _, h := range cp.hosts {
 			if !h.Enabled || time.Since(time.Unix(h.LastSeenAt, 0)) > 5*time.Minute {
 				continue
@@ -175,6 +192,10 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 				continue
 			}
 			if !hostHasLabels(h.Labels, body.Requires) {
+				continue
+			}
+			if !size.fits(h) {
+				tooSmall++
 				continue
 			}
 			if best == nil || h.FreeCores > best.FreeCores {
@@ -186,6 +207,15 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 			secret = cp.secrets[best.Name]
 		}
 		cp.mu.RUnlock()
+		if best == nil && tooSmall > 0 {
+			// Not a matter of waiting: every host that could run it allows less in one run.
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error":      fmt.Sprintf("no pool host allows %s in one run", size),
+				"reason":     "no host can take the run",
+				"request_id": adapters.RequestIDFromContext(r.Context()),
+			})
+			return
+		}
 		if best == nil {
 			writeError(w, r, http.StatusServiceUnavailable, "no online compute pool hosts", "", nil)
 			return
@@ -296,4 +326,68 @@ func hostHasLabels(have, need []string) bool {
 		}
 	}
 	return true
+}
+
+// runSize is what one run asks for: cpus and memory in bytes, 0 when it leaves them to the runner.
+type runSize struct {
+	cpus   float64
+	memory int64
+	asked  string
+}
+
+func (z runSize) String() string { return z.asked }
+
+// fits says whether the host's runner takes a run this large. A runner that reported no limit
+// (one from before the limits were sent) is given the benefit of the doubt.
+func (z runSize) fits(h *computeHostState) bool {
+	if z.cpus > 0 && h.MaxRunCPUs > 0 && z.cpus > h.MaxRunCPUs {
+		return false
+	}
+	return z.memory == 0 || h.MaxRunMemoryBytes == 0 || z.memory <= h.MaxRunMemoryBytes
+}
+
+var runMemorySize = regexp.MustCompile(`^([1-9][0-9]*)([bkmg]?)$`)
+
+// parseRunSize reads cpus and memory from a run request, written as the runner reads them
+// (runner/vapula_runner/server.py): cpus a number, memory a size such as 4g or 512m.
+func parseRunSize(raw json.RawMessage) (runSize, error) {
+	var req struct {
+		CPUs   json.RawMessage `json:"cpus"`
+		Memory json.RawMessage `json:"memory"`
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return runSize{}, nil
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return runSize{}, fmt.Errorf("the request is not a JSON object")
+	}
+	var z runSize
+	var parts []string
+	if len(req.CPUs) > 0 && string(req.CPUs) != "null" {
+		if err := json.Unmarshal(req.CPUs, &z.cpus); err != nil || z.cpus <= 0 {
+			return runSize{}, fmt.Errorf("cpus must be a number above 0")
+		}
+		parts = append(parts, strconv.FormatFloat(z.cpus, 'g', -1, 64)+" cpus")
+	}
+	if len(req.Memory) > 0 && string(req.Memory) != "null" {
+		var text string
+		if err := json.Unmarshal(req.Memory, &text); err != nil {
+			return runSize{}, fmt.Errorf("memory must be a size such as 4g or 512m")
+		}
+		if text != "" {
+			m := runMemorySize.FindStringSubmatch(strings.ToLower(text))
+			if m == nil {
+				return runSize{}, fmt.Errorf("memory must be a size such as 4g or 512m")
+			}
+			n, err := strconv.ParseInt(m[1], 10, 64)
+			shift := map[string]uint{"": 0, "b": 0, "k": 10, "m": 20, "g": 30}[m[2]]
+			if err != nil || n > (1<<62)>>shift {
+				return runSize{}, fmt.Errorf("memory must be a size such as 4g or 512m")
+			}
+			z.memory = n << shift
+			parts = append(parts, text+" of memory")
+		}
+	}
+	z.asked = strings.Join(parts, " and ")
+	return z, nil
 }
