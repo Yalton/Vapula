@@ -25,7 +25,7 @@ func (d limitDriver) Run(_ context.Context, spec harnesses.RunSpec, _ harnesses.
 	if d.write {
 		_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, "done.txt"), []byte("finished work\n"), 0o644)
 	}
-	return harnesses.RunResult{Outcome: d.outcome, ErrorDetail: "worker was stopped at the 1h0m0s max runtime limit (stream ended: EOF)"}
+	return harnesses.RunResult{Outcome: d.outcome, ErrorDetail: "worker was stopped after 30m0s with no activity (idle timeout) (stream ended: EOF)"}
 }
 
 // newLocalForge creates a bare repo at <root>/org/r.git with one commit on main.
@@ -59,8 +59,8 @@ func runLimitPipeline(t *testing.T, d limitDriver) (ExecutionOutcome, string) {
 	return out, string(branches)
 }
 
-func TestMaxRuntimeStopKeepsFinishedWork(t *testing.T) {
-	out, branches := runLimitPipeline(t, limitDriver{outcome: harnesses.OutcomeMaxRuntime, write: true})
+func TestIdleStopKeepsFinishedWork(t *testing.T) {
+	out, branches := runLimitPipeline(t, limitDriver{outcome: harnesses.OutcomeIdleTimeout, write: true})
 	if out.Phase != "pr_opened" || out.FinalState != store.WorkStateDone {
 		t.Fatalf("outcome = %+v, want pr_opened/done (work collected after the limit stop)", out)
 	}
@@ -69,12 +69,12 @@ func TestMaxRuntimeStopKeepsFinishedWork(t *testing.T) {
 	}
 }
 
-func TestMaxRuntimeStopWithoutChangesReportsTheLimit(t *testing.T) {
-	out, _ := runLimitPipeline(t, limitDriver{outcome: harnesses.OutcomeMaxRuntime})
-	if out.ErrorKind != string(harnesses.OutcomeMaxRuntime) || out.FinalState != store.WorkStateFailed {
-		t.Fatalf("outcome = %+v, want failed/max_runtime", out)
+func TestIdleStopWithoutChangesReportsTheLimit(t *testing.T) {
+	out, _ := runLimitPipeline(t, limitDriver{outcome: harnesses.OutcomeIdleTimeout})
+	if out.ErrorKind != string(harnesses.OutcomeIdleTimeout) || out.FinalState != store.WorkStateFailed {
+		t.Fatalf("outcome = %+v, want failed/idle_timeout", out)
 	}
-	if !strings.HasPrefix(out.ErrorDetail, "worker was stopped at the") {
+	if !strings.HasPrefix(out.ErrorDetail, "worker was stopped after") {
 		t.Fatalf("detail must name the limit, got %q", out.ErrorDetail)
 	}
 }

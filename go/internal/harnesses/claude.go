@@ -36,7 +36,7 @@ func runCLIDriver(ctx context.Context, name string, backend CLIBackend, spec Run
 	if backend == nil {
 		return RunResult{Outcome: OutcomeStartupEnvError, ErrorDetail: fmt.Sprintf("%s backend not configured", name)}
 	}
-	return RunWithLimits(ctx, spec.IdleTimeout, spec.MaxRuntime, func(runCtx context.Context, touch func()) RunResult {
+	return RunWithLimits(ctx, spec.IdleTimeout, func(runCtx context.Context, touch func()) RunResult {
 		msg, err := backend.RunCLI(runCtx, spec, func(ev Event) {
 			touch()
 			if sink != nil {

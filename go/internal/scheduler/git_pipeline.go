@@ -122,13 +122,12 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			BrokerToken:  rtCfg.brokerToken,
 			Env:          rtCfg.workerEnv,
 			IdleTimeout:  rtCfg.idleTimeout,
-			MaxRuntime:   rtCfg.maxRuntime,
 		}, func(ev harnesses.Event) {
 			g.recordWorkerEvent(ctx, threadID, runTag, attempt, ev)
 		})
-		// A time-limit stop (often right after the worker finished) still has
-		// its changes on disk: collect and verify them like a completed run.
-		stoppedByLimit := hRes.Outcome == harnesses.OutcomeMaxRuntime || hRes.Outcome == harnesses.OutcomeIdleTimeout
+		// An idle stop still has the worker's changes on disk: collect and
+		// verify them like a completed run.
+		stoppedByLimit := hRes.Outcome == harnesses.OutcomeIdleTimeout
 		if hRes.Outcome != harnesses.OutcomeCompleted && !stoppedByLimit {
 			return g.finish(ctx, item, workerFailureOutcome(hRes))
 		}
@@ -364,8 +363,10 @@ type preparedRuntime struct {
 	brokerToken string
 	workerEnv   map[string]string
 	idleTimeout time.Duration
-	maxRuntime  time.Duration
 }
+
+// brokerGrantDeadlineSeconds is 30 days: workers have no wall-clock limit.
+const brokerGrantDeadlineSeconds = 30 * 24 * 60 * 60
 
 func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *store.WorkItem, image, repoDir, threadID string) (preparedRuntime, func(), error) {
 	brokerClient := harnesses.DefaultBrokerAdminClient("")
@@ -387,7 +388,9 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 	cleanup := func() {}
 	brokerURL, brokerToken := "", ""
 	if provName == "claude" || provName == "codex" {
-		tok, err := brokerClient.Register(workerName, provName, 500000, 1800)
+		// The grant is revoked when the run ends; its deadline only bounds a
+		// grant leaked by a crash, so it must not act as a run time limit.
+		tok, err := brokerClient.Register(workerName, provName, 500000, brokerGrantDeadlineSeconds)
 		if err != nil {
 			return preparedRuntime{}, cleanup, fmt.Errorf("broker grant failed: %w", err)
 		}
@@ -408,11 +411,11 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 			}
 		}
 	}
-	idleTimeout, maxRuntime := harnesses.ResolveWorkerTimeouts(eng)
+	idleTimeout := harnesses.ResolveIdleTimeout(eng)
 	return preparedRuntime{
 		eng: eng, workerName: workerName, runtimeName: rtName, provName: provName,
 		modelName: modelName, brokerURL: brokerURL, brokerToken: brokerToken, workerEnv: env,
-		idleTimeout: idleTimeout, maxRuntime: maxRuntime,
+		idleTimeout: idleTimeout,
 	}, cleanup, nil
 }
 

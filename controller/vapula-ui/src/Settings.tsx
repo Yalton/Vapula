@@ -15,13 +15,11 @@ const isLocal = (provider: string): provider is LocalProvider => LOCAL_PROVIDERS
 const MODES = [{ value: "direct", label: "Direct tasks" }, { value: "tickets", label: "Tickets" }];
 const AGENT_FIELDS = ["name", "handle", "engine", "engine.model", "engine.models.claude", "engine.models.codex",
   "engine.models.antigravity", "engine.fallback_model", "modes", "archived", "past_usage_gate", "max_concurrent",
-  "idle_minutes", "max_runtime_minutes"];
-// Worker stop limits (fleet/settings.py, vap-4vqk.7): the server's defaults when a file leaves them out.
-const DEFAULT_IDLE_MINUTES = 90;
-const TIMED_PROVIDERS: Record<string, number> = { claude: 120, codex: 120, frontier: 120 };
+  "idle_minutes"];
+// Worker idle stop (go/internal/harnesses DefaultIdleMinutes): the server's default when a file leaves it out.
+// There is no wall-clock limit on a worker.
+const DEFAULT_IDLE_MINUTES = 30;
 const idleOf = (agent: AgentSettings) => agent.idle_minutes ?? DEFAULT_IDLE_MINUTES;
-const runtimeOf = (agent: AgentSettings) =>
-  agent.max_runtime_minutes !== undefined ? agent.max_runtime_minutes : TIMED_PROVIDERS[agent.engine.provider] ?? null;
 const wholeIn = (value: unknown, low: number, high: number) =>
   typeof value === "number" && Number.isInteger(value) && value >= low && value <= high;
 const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint"];
@@ -243,12 +241,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       setError({ field: at("idle_minutes"), message: "Stop when quiet for must be a whole number of minutes, 0 to 1440." });
       return;
     }
-    const runtime = runtimeOf(agent);
-    if (runtime !== null && !wholeIn(runtime, 1, 10080)) {
-      setError({ field: at("max_runtime_minutes"), message: "Time limit must be 1 to 10080 minutes, or empty for none." });
-      return;
-    }
-    agent = { ...agent, idle_minutes: idleOf(agent), max_runtime_minutes: runtime };
+    const { max_runtime_minutes: _dropped, ...rest } = agent as AgentSettings & { max_runtime_minutes?: unknown };
+    agent = { ...rest, idle_minutes: idleOf(agent) };
     begin();
     const exists = agent.id !== "" && settings.agents.some((a) => a.id === agent.id);
     const agents = exists ? settings.agents.map((a) => (a.id === agent.id ? agent : a)) : [...settings.agents, agent];
@@ -517,14 +511,6 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             onChange={(e) => update({ idle_minutes: e.target.value.trim() === "" ? Number.NaN : Number(e.target.value) })} />
           <p className="mt-1 text-xs text-slate-500">A job with no output or tool activity for this long is stopped as hung. 0 never stops a quiet job.</p>
           <FieldMessage error={error} field={at("idle_minutes")} name="idle_minutes" />
-        </div>
-        <div>
-          <label htmlFor="agent-max-runtime" className={label}>Time limit (minutes)</label>
-          <input id="agent-max-runtime" type="number" min={1} max={10080} className={input} placeholder="No limit"
-            value={runtimeOf(draft) ?? ""}
-            onChange={(e) => update({ max_runtime_minutes: e.target.value.trim() === "" ? null : Number(e.target.value) })} />
-          <p className="mt-1 text-xs text-slate-500">A job still running this long after it started is stopped, even if it is working. Empty: no limit.</p>
-          <FieldMessage error={error} field={at("max_runtime_minutes")} name="max_runtime_minutes" />
         </div>
         {!isLocal(draft.engine.provider) && <div>
           <label className="flex items-center gap-2 text-sm text-slate-200">
