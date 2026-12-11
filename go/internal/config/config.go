@@ -32,6 +32,9 @@ type Config struct {
 	ModelAPIKey    string
 	WorkerImage    string
 	RequireAuth    bool
+	// FromEnv names the environment variables that were set; the others
+	// took their default. The effective-configuration view reads it.
+	FromEnv map[string]bool
 }
 
 // LoadFromOS loads Config from the current process environment.
@@ -42,9 +45,11 @@ func LoadFromOS() (Config, error) {
 // Load resolves Config using the provided lookup function and validates
 // address and path fields.
 func Load(lookup func(string) (string, bool)) (Config, error) {
+	fromEnv := map[string]bool{}
 	get := func(key, fallback string) string {
 		if v, ok := lookup(key); ok {
 			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				fromEnv[key] = true
 				return trimmed
 			}
 		}
@@ -75,6 +80,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		RequireAuth:    strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
 	}
 
+	cfg.FromEnv = fromEnv
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}

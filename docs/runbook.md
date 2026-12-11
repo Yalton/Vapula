@@ -255,6 +255,31 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 Per-agent slots (`max_concurrent`) and `idle_minutes` stay in the agent
 settings; a repository's `.fleet.json` cannot change these limits.
 
+### What the fleet will do: `vapula config show`
+
+`vapula config show [owner/name]` prints vapulad's effective configuration,
+from `GET /api/v1/config/effective` (same login or token as the rest of the
+API). Every value carries its source:
+
+- `default`: nothing set it;
+- `env NAME`: vapulad's environment;
+- `config.json`: the `limits` section above;
+- `agent settings`: the agent's settings in the UI (`max_concurrent`,
+  `idle_minutes`, runtime and model);
+- `.fleet.json`: the repository's file, on its default branch;
+- `detected`: the pipeline found it, e.g. a verify command from `tests/` or
+  `go.mod` when `.fleet.json` names none.
+
+Sections: `vapulad` (forge, model, worker image; tokens and keys show only as
+`set` or `not set`), `limits` (the values the running vapulad loaded; an
+edit to `config.json` shows after the restart), `agents` (each agent's
+runtime, provider and model after routing, its slots and idle stop), and with
+a repository, what the pipeline reads there: verify command, `git_authority`,
+whether Vapula merges a green PR itself, smoke check, beads database. The
+repository part uses the same code as the pipeline, so it cannot disagree
+with what a job does. GitHub repositories are not read; the view says so.
+`--json` prints the API's body.
+
 ## Agent backends
 
 A bead carries `tier:local` or `tier:frontier`. Frontier resolves at launch to

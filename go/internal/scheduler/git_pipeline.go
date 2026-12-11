@@ -745,21 +745,11 @@ func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 }
 
 func detectVerifyCommand(repoDir string) ([]string, string) {
-	if raw, err := os.ReadFile(filepath.Join(repoDir, ".fleet.json")); err == nil {
-		var fj struct {
-			VerifyCommand string `json:"verify_command"`
-		}
-		if json.Unmarshal(raw, &fj) == nil && strings.TrimSpace(fj.VerifyCommand) != "" {
-			return []string{"sh", "-c", fj.VerifyCommand}, "worker"
-		}
+	p := readRepoPolicyFromDir(repoDir)
+	if p.VerifyCommand == nil {
+		return nil, ""
 	}
-	if _, err := os.Stat(filepath.Join(repoDir, "tests")); err == nil {
-		return []string{"python3", "-m", "pytest", "-q"}, "worker"
-	}
-	if _, err := os.Stat(filepath.Join(repoDir, "go.mod")); err == nil {
-		return []string{"go", "test", "./..."}, "worker"
-	}
-	return nil, ""
+	return p.VerifyCommand, "worker"
 }
 
 func writeAskPass(dir, user, token string) (string, error) {

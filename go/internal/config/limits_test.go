@@ -115,7 +115,7 @@ func TestRunbookListsEveryLimit(t *testing.T) {
 	for _, f := range LimitFields() {
 		v := fmt.Sprint(f.Value(def))
 		if d, ok := f.Value(def).(time.Duration); ok {
-			v = shortDuration(d)
+			v = FormatDuration(d)
 		}
 		row := fmt.Sprintf("| `%s` | `%s` |", f.Key, v)
 		if !strings.Contains(doc, row) {

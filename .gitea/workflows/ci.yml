@@ -68,6 +68,11 @@ jobs:
         working-directory: runner
         timeout-minutes: 10
         run: python -m pytest tests -q -p no:cacheprovider -n 8 --dist loadgroup
+      - name: Run the vapula CLI tests
+        if: steps.scope.outputs.controller != 'none'
+        # bin/vapula, the operator's command; standard library plus pytest.
+        timeout-minutes: 5
+        run: python -m pytest bin/tests -q -p no:cacheprovider
       - name: Build the Vapula UI
         if: steps.scope.outputs.ui != 'false' && steps.scope.outputs.controller != 'none'
         working-directory: controller/vapula-ui

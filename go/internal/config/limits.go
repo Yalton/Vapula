@@ -180,9 +180,9 @@ func LoadLimits(path string) (LoadedLimits, error) {
 	return out, nil
 }
 
-// shortDuration writes d the way a person would put it in the config file:
+// FormatDuration writes d the way a person would put it in the config file:
 // "15m" rather than time.Duration's "15m0s".
-func shortDuration(d time.Duration) string {
+func FormatDuration(d time.Duration) string {
 	s := d.String()
 	if strings.HasSuffix(s, "m0s") {
 		s = strings.TrimSuffix(s, "0s")
