@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"vapula.dev/vapula/internal/adapters"
 
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
@@ -75,6 +76,9 @@ type verifySnapshot struct {
 	BaseChecked bool        `json:"base_checked"`
 	BasePasses  bool        `json:"base_passes"`
 	BaseOutput  string      `json:"base_output"`
+	// PR is the job's pull request once it is open, so a restart picks it
+	// up instead of opening a second one.
+	PR *adapters.PullRequest `json:"pr,omitempty"`
 }
 
 // jobDir is the item's job directory; the same item always gets the same

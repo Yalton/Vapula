@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"fmt"
 	"context"
 	"errors"
 	"os"
@@ -23,6 +24,16 @@ type fakePublishForge struct {
 	ciErrors    []error // returned by the matching GetCIStatus call when not nil
 	repoErrors  []error // returned by the matching GetRepo call when not nil
 	repoCalls   int
+	prs         map[int]adapters.PullRequest // what GetPR returns
+}
+
+func (f *fakePublishForge) GetPR(_ context.Context, _, _ string, number int) (adapters.PullRequest, error) {
+	pr, ok := f.prs[number]
+	if !ok {
+		return adapters.PullRequest{}, fmt.Errorf("PR #%d not found", number)
+	}
+	pr.Number = number
+	return pr, nil
 }
 
 func (f *fakePublishForge) GetRepo(context.Context, string, string) (adapters.RepoMeta, error) {

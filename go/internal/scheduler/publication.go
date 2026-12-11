@@ -132,6 +132,9 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			Method:        "merge",
 			Authority:     auth,
 		})
+		if mergeErr != nil && g.prMerged(ctx, owner, repoName, pr.Number) {
+			mergeErr = nil // the reply was lost (a timeout or a proxy error) but the merge went through
+		}
 		if mergeErr == nil {
 			return ExecutionOutcome{
 				FinalState: store.WorkStateDone,
@@ -244,4 +247,41 @@ func (g GitPipelineExecutor) rebaseAndReverify(
 		return "", err
 	}
 	return strings.TrimSpace(sha), nil
+}
+
+// resumeOpenedPR reads the PR a job opened before a vapulad restart. A PR
+// that was merged or closed in the meantime settles the job (settled true);
+// an open one is returned as the forge has it now.
+func (g GitPipelineExecutor) resumeOpenedPR(ctx context.Context, pr adapters.PullRequest, owner, repoName string) (adapters.PullRequest, ExecutionOutcome, bool) {
+	reader, ok := g.Forge.(adapters.PRReader)
+	if !ok {
+		return pr, ExecutionOutcome{}, false
+	}
+	cur, err := reader.GetPR(ctx, owner, repoName, pr.Number)
+	if err != nil {
+		return pr, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_check", ErrorKind: "env_error",
+			ErrorDetail: fmt.Sprintf("read PR #%d after a restart: %v", pr.Number, err), PRNumber: pr.Number, PRURL: pr.URL}, true
+	}
+	if cur.URL == "" {
+		cur.URL = pr.URL
+	}
+	switch {
+	case cur.Merged:
+		return cur, ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged", PRNumber: cur.Number, PRURL: cur.URL}, true
+	case cur.State == "closed":
+		return cur, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_closed", ErrorKind: "pr_closed",
+			ErrorDetail: fmt.Sprintf("PR #%d was closed without merging", cur.Number), PRNumber: cur.Number, PRURL: cur.URL}, true
+	}
+	return cur, ExecutionOutcome{}, false
+}
+
+// prMerged reports whether the forge says PR number is merged; false when
+// the forge cannot say.
+func (g GitPipelineExecutor) prMerged(ctx context.Context, owner, repoName string, number int) bool {
+	reader, ok := g.Forge.(adapters.PRReader)
+	if !ok {
+		return false
+	}
+	cur, err := reader.GetPR(ctx, owner, repoName, number)
+	return err == nil && cur.Merged
 }
