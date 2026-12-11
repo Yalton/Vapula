@@ -224,7 +224,12 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 	}
 	// Killing the exec client does not stop the agent inside the container,
 	// so a cancel or idle stop kills its process group directly.
-	stopKill := context.AfterFunc(runCtx, func() { killWorkerExec(bin, spec.WorkerName, agentPIDFile) })
+	stopKill := context.AfterFunc(runCtx, func() {
+		killWorkerExec(bin, spec.WorkerName, agentPIDFile)
+		// If the kill inside the container missed, ending the client still
+		// closes the stream so nothing here blocks.
+		_ = cmd.Process.Kill()
+	})
 	defer stopKill()
 
 	sess := NewACPSession(stdout, stdin, cancel)
@@ -241,7 +246,9 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		b.Registry.Unregister(regKey)
 		_ = stdin.Close()
 		killWorkerExec(bin, spec.WorkerName, agentPIDFile)
+		_ = cmd.Process.Kill()
 		<-waitCh
+		reapWorkerProcesses(bin, spec.WorkerName)
 	}()
 
 	last, err := sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)

@@ -192,7 +192,7 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 		return ExecutionOutcome{FinalState: state, Phase: phase, ErrorKind: errKind, ErrorDetail: detail}
 	}
 
-	failing := vs.state == verifyFailing
+	failing := vs.state == verifyFailing || vs.state == verifyIncomplete
 	prTitle := commitMsg
 	if failing {
 		// Forgejo and Gitea refuse to merge a PR whose title starts with WIP:.
@@ -205,8 +205,8 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	if failing {
 		return ExecutionOutcome{
 			FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed_pr_open", ErrorKind: "code_fail",
-			ErrorDetail: fmt.Sprintf("verify still fails after %d repair turns; PR #%d is open and will not be merged: %s",
-				vs.repairs, pr.Number, tailText(vs.lastOutput, 1500)),
+			ErrorDetail: fmt.Sprintf("%s; PR #%d is open and will not be merged: %s",
+				vs.failureSummary(), pr.Number, tailText(vs.lastOutput, 1500)),
 			PRNumber: pr.Number, PRURL: pr.URL,
 		}
 	}
@@ -236,11 +236,11 @@ func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
 // prBody is the PR description. A failing PR says why it is marked WIP.
 func prBody(vs *verifySession) string {
 	body := "Automated PR created by Vapula Go core (`vapulad`)."
-	if vs == nil || vs.state != verifyFailing {
+	if vs == nil || (vs.state != verifyFailing && vs.state != verifyIncomplete) {
 		return body
 	}
-	body += fmt.Sprintf("\n\n**The verify command `%s` still fails after %d repair turns.** This PR is marked WIP and Vapula will not merge it.\n\n```\n%s\n```",
-		vs.commandText(), vs.repairs, tailText(vs.lastOutput, 3000))
+	body += fmt.Sprintf("\n\n**%s.** This PR is marked WIP and Vapula will not merge it.\n\n```\n%s\n```",
+		vs.failureSummary(), tailText(vs.lastOutput, 3000))
 	if vs.baseOutput != "" {
 		body += fmt.Sprintf("\n\nThe same command also fails on `%s` without this change:\n\n```\n%s\n```", vs.baseBranch, tailText(vs.baseOutput, 1500))
 	}

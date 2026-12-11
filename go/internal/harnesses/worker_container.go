@@ -1,7 +1,6 @@
 package harnesses
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -129,6 +128,30 @@ rm -f "$1"`
 	_ = exec.CommandContext(ctx, dockerOrDefault(dockerBin), "exec", name, "sh", "-c", script, "sh", pidFile).Run()
 }
 
+// reapWorkerProcesses kills every process in the container except init and
+// its idle sleep. An agent's tools can run in process groups of their own
+// (OpenCode starts each shell command under its own pty daemon), so killing
+// the agent's group alone may leave them running; when an agent run ends,
+// nothing else in the container should be.
+func reapWorkerProcesses(dockerBin, name string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	script := `self=$$
+for d in /proc/[0-9]*; do
+  p=${d#/proc/}
+  [ "$p" = 1 ] && continue
+  [ "$p" = "$self" ] && continue
+  comm=; ppid=
+  read -r comm < "$d/comm" 2>/dev/null || continue
+  while read -r k v; do [ "$k" = PPid: ] && ppid=$v; done < "$d/status" 2>/dev/null
+  [ "$ppid" = 1 ] && [ "$comm" = sleep ] && continue
+  [ "$ppid" = "$self" ] && continue
+  kill -9 "$p" 2>/dev/null
+done
+exit 0`
+	_ = exec.CommandContext(ctx, dockerOrDefault(dockerBin), "exec", name, "sh", "-c", script).Run()
+}
+
 // oomKillCount reads the container's cumulative memory-cgroup OOM kill count.
 func oomKillCount(dockerBin, name string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -171,31 +194,39 @@ func RunInWorker(ctx context.Context, dockerBin, name string, argv []string, emi
 
 	var (
 		mu    sync.Mutex
-		out   strings.Builder
-		batch []string
+		out   []byte
+		batch []byte
 		last  = time.Now()
 	)
 	flush := func() {
 		if len(batch) > 0 && emit != nil {
-			emit(Event{ID: fmt.Sprintf("verify-%d", time.Now().UnixNano()), Kind: "verify_output", Text: strings.Join(batch, "\n"), Timestamp: time.Now()})
+			emit(Event{ID: fmt.Sprintf("verify-%d", time.Now().UnixNano()), Kind: "verify_output", Text: string(batch), Timestamp: time.Now()})
 		}
 		batch, last = nil, time.Now()
 	}
 	readDone := make(chan struct{})
 	go func() {
+		// Read in chunks, not lines: a test printing progress dots, or one
+		// very long line, is still activity and must never stall the pipe.
 		defer close(readDone)
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			mu.Lock()
-			out.WriteString(line)
-			out.WriteByte('\n')
-			batch = append(batch, line)
-			if len(batch) >= 50 || time.Since(last) > 2*time.Second {
-				flush()
+		buf := make([]byte, 32*1024)
+		for {
+			n, rerr := pr.Read(buf)
+			if n > 0 {
+				mu.Lock()
+				out = append(out, buf[:n]...)
+				if len(out) > 2*maxExecOutput {
+					out = append([]byte(nil), out[len(out)-maxExecOutput:]...)
+				}
+				batch = append(batch, buf[:n]...)
+				if len(batch) >= 8*1024 || time.Since(last) > 2*time.Second {
+					flush()
+				}
+				mu.Unlock()
 			}
-			mu.Unlock()
+			if rerr != nil {
+				return
+			}
 		}
 	}()
 	waitDone := make(chan error, 1)
@@ -214,7 +245,7 @@ func RunInWorker(ctx context.Context, dockerBin, name string, argv []string, emi
 	pr.Close()
 	mu.Lock()
 	flush()
-	text := out.String()
+	text := string(out)
 	mu.Unlock()
 	if len(text) > maxExecOutput {
 		text = text[len(text)-maxExecOutput:]

@@ -80,6 +80,7 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		env = append(env, "ANTHROPIC_BASE_URL="+spec.BrokerURL, "ANTHROPIC_AUTH_TOKEN="+spec.BrokerToken)
 		envNames = append(envNames, "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
 	}
+	defer reapWorkerProcesses(bin, spec.WorkerName)
 	prompt := spec.Prompt
 	var last string
 	for turn := 0; ; turn++ {
@@ -116,7 +117,10 @@ func (b DockerCLIBackend) runTurn(ctx context.Context, bin, name string, env, en
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("%w: docker exec: %v", ErrStartupEnv, err)
 	}
-	stop := context.AfterFunc(ctx, func() { killWorkerExec(bin, name, agentPIDFile) })
+	stop := context.AfterFunc(ctx, func() {
+		killWorkerExec(bin, name, agentPIDFile)
+		_ = cmd.Process.Kill()
+	})
 	defer stop()
 
 	var lastLine string

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
@@ -43,6 +44,9 @@ func (h *hostContainers) Run(ctx context.Context, name string, argv []string, em
 		emit(harnesses.Event{Kind: "verify_output", Text: string(out)})
 	}
 	res := harnesses.ExecResult{Output: string(out)}
+	if ctx.Err() != nil {
+		return res, ctx.Err() // like RunInWorker: a stopped run is an error
+	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		res.ExitCode = exitErr.ExitCode()
@@ -176,5 +180,68 @@ func TestStillFailingOpensWIPPullRequestWithoutMerging(t *testing.T) {
 	}
 	if len(forge.mergeReqs) != 0 {
 		t.Fatalf("failing PR was merged: %+v", forge.mergeReqs)
+	}
+}
+
+// errContainers fails every command, like a docker exec that cannot run.
+type errContainers struct{ *hostContainers }
+
+func (e errContainers) Run(context.Context, string, []string, func(harnesses.Event)) (harnesses.ExecResult, error) {
+	return harnesses.ExecResult{}, errors.New("docker exec: container gone")
+}
+
+// A verify run that cannot finish is never treated as a pass.
+func TestVerifyThatCannotRunOpensWIPPullRequest(t *testing.T) {
+	forgeRoot := newForgeWithVerify(t, "true")
+	forge := &fakePublishForge{}
+	d := &turnDriver{turns: []map[string]string{{"work.txt": "x\n"}}}
+	g := GitPipelineExecutor{ForgeURL: forgeRoot, Forge: forge, Driver: d, MaxRepairs: 2, Containers: errContainers{newHostContainers()}}
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r", PayloadJSON: `{"title":"T"}`,
+	})
+	if out.Phase != "verify_failed_pr_open" || len(forge.prTitles) != 1 || !strings.HasPrefix(forge.prTitles[0], "WIP: ") ||
+		!strings.Contains(forge.prBodies[0], "did not finish") || len(forge.mergeReqs) != 0 {
+		t.Fatalf("outcome = %+v titles=%q bodies=%q merges=%d", out, forge.prTitles, forge.prBodies, len(forge.mergeReqs))
+	}
+}
+
+// A hung test run is stopped at the idle limit and reported as incomplete.
+func TestHungVerifyStopsAtIdleLimit(t *testing.T) {
+	dir := t.TempDir()
+	h := newHostContainers()
+	_ = h.Start(context.Background(), harnesses.RunSpec{WorkerName: "w", WorkspaceDir: dir})
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"}} {
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git: %v %s", err, out)
+		}
+	}
+	v := &verifySession{g: GitPipelineExecutor{Containers: h}, worker: "w", repoDir: dir, baseCommand: []string{"sleep", "30"}}
+	done := make(chan struct{})
+	go func() { v.finalCheck(context.Background(), 200*time.Millisecond); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("hung verify was not stopped at the idle limit")
+	}
+	if v.state != verifyIncomplete {
+		t.Fatalf("state = %v, want incomplete", v.state)
+	}
+}
+
+// A repo without a verify command on its base branch gets the command the
+// worker adds: verify is detected at each check, not before the agent runs.
+func TestVerifyCommandAddedByTheWorkerIsUsed(t *testing.T) {
+	forgeRoot := newLocalForge(t)
+	forge := &fakePublishForge{}
+	d := &turnDriver{turns: []map[string]string{
+		{"go.mod": "module x\n", ".fleet.json": `{"verify_command": "test -f fixed.txt"}`},
+		{"fixed.txt": "ok\n"},
+	}}
+	g := GitPipelineExecutor{ForgeURL: forgeRoot, Forge: forge, Driver: d, MaxRepairs: 2, Containers: newHostContainers()}
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r", PayloadJSON: `{"title":"T"}`,
+	})
+	if out.Phase != "pr_opened" || len(d.prompts) != 2 || !strings.Contains(d.prompts[1], "test -f fixed.txt") {
+		t.Fatalf("outcome = %+v prompts = %q", out, d.prompts)
 	}
 }

@@ -45,10 +45,11 @@ func (g GitPipelineExecutor) containers() WorkerContainers {
 type verifyState int
 
 const (
-	verifyNotRun  verifyState = iota // no changes yet, or the repo has no verify command
-	verifyPassed                     // the last run passed
-	verifyFailing                    // the last run failed and no repairs are left
-	verifyOOM                        // the verify run was OOM-killed
+	verifyNotRun     verifyState = iota // no changes yet, or the repo has no verify command
+	verifyPassed                        // the last run passed
+	verifyFailing                       // the last run failed and no repairs are left
+	verifyOOM                           // the verify run was OOM-killed
+	verifyIncomplete                    // the verify run could not finish (stopped, or the workspace could not be committed)
 )
 
 // verifySession runs the verify command for one job and decides follow-ups.
@@ -59,8 +60,11 @@ type verifySession struct {
 	askpass    string
 	branch     string
 	baseBranch string
-	command    []string
-	maxRepairs int
+	// baseCommand is the verify command the base branch declares. It wins
+	// over what the worker's tree says, so the agent cannot weaken it; a repo
+	// without one has its command detected from the tree at each check.
+	baseCommand []string
+	maxRepairs  int
 
 	repairs     int
 	state       verifyState
@@ -75,15 +79,24 @@ func (g GitPipelineExecutor) newVerifySession(worker, repoDir, askpass, branch, 
 	cmd, _ := detectVerifyCommand(repoDir)
 	return &verifySession{
 		g: g, worker: worker, repoDir: repoDir, askpass: askpass, branch: branch,
-		baseBranch: baseBranch, command: cmd, maxRepairs: maxRepairs,
+		baseBranch: baseBranch, baseCommand: cmd, maxRepairs: maxRepairs,
 	}
+}
+
+// command is the verify command for the current tree, or nil if it has none.
+func (v *verifySession) command() []string {
+	if len(v.baseCommand) > 0 {
+		return v.baseCommand
+	}
+	cmd, _ := detectVerifyCommand(v.repoDir)
+	return cmd
 }
 
 // afterTurn is the harness's end-of-turn hook: with changes on disk it runs
 // the verify command and returns a repair prompt while repairs are left.
 func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event)) string {
 	hasDirty, hasCommits, _, err := collectChangedFiles(ctx, v.repoDir, v.askpass, v.baseBranch)
-	if err != nil || (!hasDirty && !hasCommits) || len(v.command) == 0 {
+	if err != nil || (!hasDirty && !hasCommits) || len(v.command()) == 0 {
 		return ""
 	}
 	if !v.check(ctx, emit) || ctx.Err() != nil {
@@ -106,13 +119,17 @@ func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event
 // (not ignored) files so build output never lands in the commit. It returns
 // true when the run failed and the agent should repair it.
 func (v *verifySession) check(ctx context.Context, emit func(harnesses.Event)) bool {
+	cmd := v.command()
 	if !v.commitWIP(ctx) {
+		v.state = verifyIncomplete
 		return false
 	}
-	res, err := v.g.containers().Run(ctx, v.worker, v.command, emit)
+	res, err := v.g.containers().Run(ctx, v.worker, cmd, emit)
 	v.cleanTree(ctx)
 	if err != nil {
-		v.state = verifyNotRun
+		// A run that did not finish is never a pass: a hung test stopped at
+		// the idle limit ends up here.
+		v.state, v.lastOutput, v.lastExit = verifyIncomplete, "the verify run did not finish: "+err.Error()+"\n"+res.Output, -1
 		return false
 	}
 	v.lastOutput, v.lastExit = res.Output, res.ExitCode
@@ -133,10 +150,13 @@ func (v *verifySession) check(ctx context.Context, emit func(harnesses.Event)) b
 // worker's change. It runs after the first failure, not before the worker
 // starts: by then the worker has installed what the command needs.
 func (v *verifySession) checkBase(ctx context.Context, emit func(harnesses.Event)) {
+	if len(v.baseCommand) == 0 {
+		return
+	}
 	if _, err := runGit(ctx, v.repoDir, v.askpass, "checkout", "-q", "--detach", "origin/"+v.baseBranch); err != nil {
 		return
 	}
-	res, err := v.g.containers().Run(ctx, v.worker, v.command, emit)
+	res, err := v.g.containers().Run(ctx, v.worker, v.baseCommand, emit)
 	v.cleanTree(ctx)
 	_, _ = runGit(context.WithoutCancel(ctx), v.repoDir, v.askpass, "checkout", "-q", v.branch)
 	switch {
@@ -150,7 +170,7 @@ func (v *verifySession) checkBase(ctx context.Context, emit func(harnesses.Event
 
 func (v *verifySession) commitWIP(ctx context.Context) bool {
 	if out, err := runGit(ctx, v.repoDir, v.askpass, "add", "-A"); err != nil {
-		v.lastOutput = "git add: " + out
+		v.lastOutput = "could not commit the workspace before verify: git add: " + out
 		return false
 	}
 	status, _ := runGit(ctx, v.repoDir, v.askpass, "status", "--porcelain")
@@ -158,7 +178,7 @@ func (v *verifySession) commitWIP(ctx context.Context) bool {
 		return true
 	}
 	if out, err := runGit(ctx, v.repoDir, v.askpass, "commit", "-q", "-m", "vapula: work in progress"); err != nil {
-		v.lastOutput = "git commit: " + out
+		v.lastOutput = "could not commit the workspace before verify: git commit: " + out
 		return false
 	}
 	return true
@@ -187,17 +207,20 @@ func (v *verifySession) repairPrompt() string {
 }
 
 func (v *verifySession) commandText() string {
-	if len(v.command) == 3 && v.command[0] == "sh" && v.command[1] == "-c" {
-		return v.command[2]
+	cmd := v.command()
+	if len(cmd) == 3 && cmd[0] == "sh" && cmd[1] == "-c" {
+		return cmd[2]
 	}
-	return strings.Join(v.command, " ")
+	return strings.Join(cmd, " ")
 }
 
 // finalCheck verifies a run that ended without its end-of-turn check (it was
 // stopped for inactivity, so no session is left to repair in). A test run
 // that prints nothing for idle is stopped too.
 func (v *verifySession) finalCheck(ctx context.Context, idle time.Duration) {
-	if len(v.command) == 0 {
+	if len(v.command()) == 0 || v.state == verifyIncomplete {
+		// An incomplete run was already stopped once; running it again would
+		// hang the same way.
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
@@ -230,10 +253,11 @@ func (v *verifySession) finalCheck(ctx context.Context, idle time.Duration) {
 
 // reverify runs the verify command after a rebase onto the updated base.
 func (v *verifySession) reverify(ctx context.Context) error {
-	if len(v.command) == 0 {
+	cmd := v.command()
+	if len(cmd) == 0 {
 		return nil
 	}
-	res, err := v.g.containers().Run(ctx, v.worker, v.command, nil)
+	res, err := v.g.containers().Run(ctx, v.worker, cmd, nil)
 	v.cleanTree(ctx)
 	if err != nil {
 		return err
@@ -250,4 +274,12 @@ func tailText(s string, n int) string {
 		return "…" + s[len(s)-n:]
 	}
 	return s
+}
+
+// failureSummary says in one line why the job's PR is marked WIP.
+func (v *verifySession) failureSummary() string {
+	if v.state == verifyIncomplete {
+		return fmt.Sprintf("The verify command `%s` did not finish", v.commandText())
+	}
+	return fmt.Sprintf("The verify command `%s` still fails after %d repair turns", v.commandText(), v.repairs)
 }

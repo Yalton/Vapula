@@ -112,10 +112,31 @@ func TestStoppedExecLeavesNothingRunning(t *testing.T) {
 		t.Fatalf("err = %v, want deadline exceeded", err)
 	}
 	out, _ := exec.Command("docker", "exec", name, "ps", "-o", "args").Output()
+	if !strings.Contains(string(out), "sleep infinity") {
+		t.Fatalf("ps did not list the container's processes, so the check proves nothing:\n%s", out)
+	}
 	if strings.Contains(string(out), "sleep 30") {
 		t.Fatalf("processes left running after cancel:\n%s", out)
 	}
 	if events == 0 {
 		t.Fatalf("no verify_output events were emitted")
+	}
+}
+
+// TestReapLeavesOnlyInitAndIdle kills processes an agent left in their own
+// session, which a process-group kill cannot reach.
+func TestReapLeavesOnlyInitAndIdle(t *testing.T) {
+	name := startTestWorker(t, dockerTestImage(t))
+	if out, err := exec.Command("docker", "exec", "-d", name, "sh", "-c", "setsid sleep 300 & sleep 301").CombinedOutput(); err != nil {
+		t.Fatalf("docker exec: %v %s", err, out)
+	}
+	time.Sleep(500 * time.Millisecond)
+	reapWorkerProcesses("docker", name)
+	out, _ := exec.Command("docker", "exec", name, "ps", "-o", "args").Output()
+	if !strings.Contains(string(out), "sleep infinity") {
+		t.Fatalf("ps did not list the container's processes:\n%s", out)
+	}
+	if strings.Contains(string(out), "sleep 30") {
+		t.Fatalf("processes left after reap:\n%s", out)
 	}
 }
