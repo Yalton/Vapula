@@ -164,6 +164,10 @@ func TestJobsMCPOverHTTPWithBearerAuth(t *testing.T) {
 	if p := proj["project"].(map[string]any); p["repo"] != "o/r" || p["state"] != "active" || p["agent"] != "local" {
 		t.Fatalf("handoff_project = %v", proj)
 	}
+	again, text, isErr := c.call("handoff_project", map[string]any{"repo": "o/r", "epics": []string{"r-1"}})
+	if isErr || again["existing"] != true || again["project"].(map[string]any)["id"] != proj["project"].(map[string]any)["id"] {
+		t.Fatalf("repeated handoff_project made a second project: %s", text)
+	}
 	enrolled := false
 	for _, er := range srv.EnrolledProjectRepos() {
 		if er.Repo == "o/r" && len(er.Epics) == 1 && er.Epics[0] == "r-1" {

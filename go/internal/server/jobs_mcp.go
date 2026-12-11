@@ -45,17 +45,16 @@ func jobsMCPTools() []map[string]any {
 				"Give repo as owner/name, or set new_repo true and give repo as the new repository's name (or leave it " +
 				"empty to name it from the task). Returns the job (see job_status).",
 			"inputSchema": obj(map[string]any{
-				"repo":            str("owner/name of an existing repository, or the new repository's name with new_repo"),
-				"new_repo":        map[string]any{"type": "boolean", "description": "Create a new repository for this job"},
-				"task":            str("What to do, in plain words"),
-				"contact":         str("Agent id to run it (default local); see GET /api/contacts"),
-				"past_usage_gate": map[string]any{"type": "string", "enum": []string{"inherit", "on", "off"}, "description": "Run past the fleet usage gate (default inherit)"},
+				"repo":     str("owner/name of an existing repository, or the new repository's name with new_repo"),
+				"new_repo": map[string]any{"type": "boolean", "description": "Create a new repository for this job"},
+				"task":     str("What to do, in plain words"),
+				"contact":  str("Agent id to run it (default local); see GET /api/contacts"),
 			}, "task"),
 		},
 		{
 			"name":        "job_status",
 			"title":       "Job status",
-			"description": "The job's state (queued, running, done, failed, stopped, needs-you), whether it is done, its branch, PR url and reason.",
+			"description": "The job's state (queued, running, done, failed, stopped, needs-you, ...), done (true once it is neither queued nor running), its branch, PR url and reason.",
 			"inputSchema": obj(map[string]any{"job_id": jobIDSchema}, "job_id"),
 		},
 		{
@@ -86,10 +85,9 @@ func jobsMCPTools() []map[string]any {
 			"description": "Enroll a repository whose beads live on the shared beads server as a fleet project: the fleet " +
 				"picks up the ready beads under the named epics (all epics when none are named) and works them.",
 			"inputSchema": obj(map[string]any{
-				"repo":            str("owner/name"),
-				"epics":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Epic bead ids; empty means every epic"},
-				"agent":           str("Agent id to work the beads (default local)"),
-				"past_usage_gate": map[string]any{"type": "string", "enum": []string{"inherit", "on", "off"}},
+				"repo":  str("owner/name"),
+				"epics": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Epic bead ids; empty means every epic"},
+				"agent": str("Agent id to work the beads (default local)"),
 			}, "repo"),
 		},
 	}
@@ -177,13 +175,9 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 		if err := s.checkContact(outer, contact); err != nil {
 			return nil, err
 		}
-		gate := str("past_usage_gate")
-		if gate == "" {
-			gate = "inherit"
-		}
 		var th map[string]any
 		if err := s.replay(outer, http.MethodPost, "/api/contacts/"+url.PathEscape(contact)+"/threads",
-			map[string]any{"repo": repo, "instruction": task, "past_usage_gate": gate}, &th); err != nil {
+			map[string]any{"repo": repo, "instruction": task, "past_usage_gate": "inherit"}, &th); err != nil {
 			return nil, err
 		}
 		return jobView(th), nil
@@ -260,9 +254,20 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 				}
 			}
 		}
+		var existing struct {
+			Projects []map[string]any `json:"projects"`
+		}
+		if err := s.replay(outer, http.MethodGet, "/api/projects?repo="+url.QueryEscape(repo), nil, &existing); err != nil {
+			return nil, err
+		}
+		for _, p := range existing.Projects {
+			if p["state"] == "active" {
+				return map[string]any{"project": p, "existing": true}, nil
+			}
+		}
 		var out map[string]any
 		if err := s.replay(outer, http.MethodPost, "/api/projects",
-			map[string]any{"repo": repo, "epics": epics, "agent": agent, "past_usage_gate": str("past_usage_gate")}, &out); err != nil {
+			map[string]any{"repo": repo, "epics": epics, "agent": agent, "past_usage_gate": "inherit"}, &out); err != nil {
 			return nil, err
 		}
 		return out, nil
@@ -335,11 +340,9 @@ func jobView(th map[string]any) map[string]any {
 	if th["kind"] == "direct" && id != "" {
 		branch = scheduler.BranchName(id)
 	}
-	done := false
-	switch state {
-	case "done", "merged", "failed", "stopped", "needs-you", "stalled":
-		done = true
-	}
+	// Done means no agent works on it now or will without a new message: the
+	// same rule as the web app's "deletable".
+	done := state != "" && state != "queued" && state != "running"
 	return map[string]any{
 		"job_id": id, "kind": th["kind"], "contact": th["contact"], "repo": th["repo"],
 		"title": th["title"], "state": state, "done": done, "reason": th["reason"],

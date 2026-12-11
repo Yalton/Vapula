@@ -280,14 +280,14 @@ Each tool replays the caller's request, with the caller's own `Authorization` an
 
 | Tool | Route | Arguments | Returns |
 | --- | --- | --- | --- |
-| `submit_job` | POST /api/contacts/{contact}/threads | `task`; `repo` as `owner/name`, or `new_repo: true` with `repo` as the new repository's name (or empty); optional `contact` (default `local`, must be a fleet agent) and `past_usage_gate` | The job: `job_id`, `kind`, `contact`, `repo`, `title`, `state`, `done`, `reason`, `branch` (`vapula/<job id>` for a direct job), `pr_number`, `pr_url`, `created_at`, `updated_at` |
+| `submit_job` | POST /api/contacts/{contact}/threads | `task`; `repo` as `owner/name`, or `new_repo: true` with `repo` as the new repository's name (or empty); optional `contact` (default `local`, must be a fleet agent) | The job: `job_id`, `kind`, `contact`, `repo`, `title`, `state`, `done`, `reason`, `branch` (`vapula/<job id>` for a direct job), `pr_number`, `pr_url`, `created_at`, `updated_at` |
 | `job_status` | GET /api/threads/{id} | `job_id` | The job |
 | `send_message` | POST /api/threads/{id}/messages | `job_id`, `text` | `{"ok": true, "result": "delivered" or "queued"}`: a running agent gets it at once, a finished job runs again with it |
 | `stop_job` | POST /api/threads/{id}/stop | `job_id` | The job, now `stopped` |
 | `list_jobs` | GET /api/threads | optional `repo`, `state`, `limit` (default 20, at most 200) | `{"jobs": [...]}`, most recently updated first |
-| `handoff_project` | POST /api/projects | `repo`, optional `epics` (ids; empty means every epic), `agent` (default `local`), `past_usage_gate` | `{"project": {...}}`. The repository is enrolled as an active project, and vapulad's intake loop queues its ready beads under those epics for the agent every 30 seconds |
+| `handoff_project` | POST /api/projects | `repo`, optional `epics` (ids; empty means every epic), `agent` (default `local`) | `{"project": {...}}`, or the repository's active project with `"existing": true` when it already has one. The repository is enrolled as an active project, and vapulad's intake loop queues its ready beads under those epics for the agent every 30 seconds |
 
-`done` is true for `done`, `merged`, `failed`, `stopped`, `needs-you` and `stalled`. A bare repository name without `new_repo: true` is refused, so a typo cannot create a repository.
+`done` is true once the job is neither `queued` nor `running`. Jobs always run with the agent's own usage-gate setting (`inherit`). A bare repository name without `new_repo: true` is refused, so a typo cannot create a repository.
 
 The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`) are a separate MCP server at `POST /mail-mcp`, with the same transport and auth. Workstation sessions reach mail through the coordination bridge's REST calls instead.
 
