@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -138,5 +139,34 @@ func TestReapLeavesOnlyInitAndIdle(t *testing.T) {
 	}
 	if strings.Contains(string(out), "sleep 30") {
 		t.Fatalf("processes left after reap:\n%s", out)
+	}
+}
+
+// TestVerifyExitStatusComesFromTheContainer checks that RunInWorker reports
+// the command's own exit status, recorded inside the container.
+func TestVerifyExitStatusComesFromTheContainer(t *testing.T) {
+	name := startTestWorker(t, dockerTestImage(t))
+	for _, want := range []int{0, 3} {
+		res, err := RunInWorker(context.Background(), "docker", name, []string{"sh", "-c", fmt.Sprintf("echo hi; exit %d", want)}, nil)
+		if err != nil || res.ExitCode != want || !strings.Contains(res.Output, "hi") {
+			t.Fatalf("RunInWorker = %+v, %v; want exit %d with output", res, err, want)
+		}
+	}
+}
+
+// TestVerifyClientStoppedBySIGTERMIsNotAPass reproduces a vapulad stop during
+// a verify run: systemd's SIGTERM makes the docker exec client exit 0 while
+// the command is still running. That must never count as a passing run.
+func TestVerifyClientStoppedBySIGTERMIsNotAPass(t *testing.T) {
+	dir := t.TempDir()
+	fake := filepath.Join(dir, "docker")
+	// The exec client "exits 0" at once; the container has no exit file.
+	script := "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = cat ] && exit 1; done\nexit 0\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := RunInWorker(context.Background(), fake, "fleet-worker-test", []string{"pytest"}, nil)
+	if err == nil {
+		t.Fatalf("RunInWorker = %+v, nil; a run with no recorded exit status must be an error", res)
 	}
 }
