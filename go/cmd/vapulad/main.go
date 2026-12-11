@@ -162,8 +162,11 @@ func runSchedulerLoop(ctx context.Context, sched *scheduler.Scheduler) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	// PRs left for the owner are checked far less often than jobs are started.
+	// They are also checked once on start: deploys restart vapulad often
+	// enough that a check only after the first 5 minutes could keep missing.
 	prTicker := time.NewTicker(5 * time.Minute)
 	defer prTicker.Stop()
+	followOwnerPRs(ctx, sched)
 	for {
 		select {
 		case <-ctx.Done():
@@ -171,10 +174,14 @@ func runSchedulerLoop(ctx context.Context, sched *scheduler.Scheduler) {
 		case <-ticker.C:
 			_, _ = sched.Tick(ctx, 4)
 		case <-prTicker.C:
-			if n, err := sched.FollowOwnerPRs(ctx); n > 0 || err != nil {
-				fmt.Printf("vapulad: owner PRs settled=%d err=%v\n", n, err)
-			}
+			followOwnerPRs(ctx, sched)
 		}
+	}
+}
+
+func followOwnerPRs(ctx context.Context, sched *scheduler.Scheduler) {
+	if n, err := sched.FollowOwnerPRs(ctx); n > 0 || err != nil {
+		fmt.Printf("vapulad: owner PRs settled=%d err=%v\n", n, err)
 	}
 }
 

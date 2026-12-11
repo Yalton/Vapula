@@ -104,11 +104,12 @@ func TestFollowOwnerPRsSettlesMergedAndClosedPRs(t *testing.T) {
 	add("merged", 1, "")
 	add("closed", 2, "")
 	add("open", 3, "")
-	add("old", 0, `{"thread_id":"th-old"}`)
-	if err := st.CreateThread(ctx, store.Thread{ID: "th-old", Repo: "org/r", Title: "old", State: "done"}); err != nil {
+	// Older bead items name no thread; their job reported to "bead-<id>".
+	add("old.1", 0, `{"title":"t","database":"db"}`)
+	if err := st.CreateThread(ctx, store.Thread{ID: "bead-old-1", Repo: "org/r", Title: "old", State: "done"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.UpdateThreadResult(ctx, "th-old", "done", "", 4, "u4"); err != nil {
+	if err := st.UpdateThreadResult(ctx, "bead-old-1", "done", "", 4, "u4"); err != nil {
 		t.Fatal(err)
 	}
 	fb := &notingBeads{}
@@ -123,7 +124,7 @@ func TestFollowOwnerPRsSettlesMergedAndClosedPRs(t *testing.T) {
 		t.Fatalf("settled = %d, %v; want 3", n, err)
 	}
 	slices.Sort(fb.closed)
-	if !slices.Equal(fb.closed, []string{"merged", "old"}) || !slices.Equal(fb.released, []string{"closed"}) {
+	if !slices.Equal(fb.closed, []string{"merged", "old.1"}) || !slices.Equal(fb.released, []string{"closed"}) {
 		t.Fatalf("closed=%v released=%v", fb.closed, fb.released)
 	}
 	if !slices.Contains(fb.labels["closed"], "needs-owner") {
