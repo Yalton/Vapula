@@ -1,0 +1,208 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
+)
+
+func (g GitPipelineExecutor) recordPromptEvent(ctx context.Context, threadID, runTag string, attempt int, prompt string) {
+	if g.Store == nil || threadID == "" {
+		return
+	}
+	id := fmt.Sprintf("prompt-%s-a%d", runTag, attempt)
+	payload := map[string]any{
+		"id":        id,
+		"type":      "fleet.prompt",
+		"text":      prompt,
+		"timestamp": time.Now().UTC().UnixMilli(),
+	}
+	body, _ := json.Marshal(payload)
+	seq, _ := g.Store.AddEvent(ctx, store.ThreadEvent{
+		ThreadID: threadID,
+		EventID:  id,
+		Role:     "",
+		BodyJSON: string(body),
+	})
+	if g.OnPublish != nil && seq > 0 {
+		g.OnPublish(threadID, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": payload})
+	}
+}
+
+func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, runTag string, ev harnesses.Event) {
+	if g.Store == nil || threadID == "" || ev.Kind == "acp_thought" {
+		return
+	}
+	var payload map[string]any
+	// Harness event ids are unique within a job and stable when its log is
+	// replayed after a restart, so a replayed event is not recorded twice.
+	evID := fmt.Sprintf("%s-%s", runTag, ev.ID)
+	switch ev.Kind {
+	case "acp_tool_call":
+		if err := json.Unmarshal([]byte(ev.Text), &payload); err != nil {
+			return
+		}
+	case "verify_output":
+		payload = map[string]any{
+			"id": evID, "type": "tool_call", "tool": "verify", "status": "running",
+			"output": ev.Text, "timestamp": ev.Timestamp.UTC().UnixMilli(),
+		}
+	case "acp_message":
+		if strings.TrimSpace(ev.Text) == "" {
+			return
+		}
+		payload = map[string]any{
+			"id":   evID,
+			"kind": "MessageEvent",
+			"llm_message": map[string]any{
+				"role":    "assistant",
+				"content": []map[string]string{{"type": "text", "text": ev.Text}},
+			},
+			"timestamp": ev.Timestamp.UTC().UnixMilli(),
+		}
+	default:
+		if strings.TrimSpace(ev.Text) == "" {
+			return
+		}
+		var ok bool
+		payload, ok = TranslateOpenCodeLine(ev.Text, evID, ev.Timestamp)
+		if !ok {
+			return
+		}
+	}
+	body, _ := json.Marshal(payload)
+	seq, _ := g.Store.AddEvent(ctx, store.ThreadEvent{
+		ThreadID: threadID,
+		EventID:  evID,
+		Role:     "",
+		BodyJSON: string(body),
+	})
+	if g.OnPublish != nil && seq > 0 {
+		g.OnPublish(threadID, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": payload})
+	}
+}
+
+// TranslateOpenCodeLine converts one line of `opencode run --format json` NDJSON
+// output into a ThreadView-compatible event (tool_call for collapsible Agent activity
+// blocks, MessageEvent for assistant prose, error for errors). Returns ok=false for
+// step boundary markers that should not be persisted.
+func TranslateOpenCodeLine(line, fallbackID string, ts time.Time) (map[string]any, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return nil, false
+	}
+	tsMs := ts.UTC().UnixMilli()
+	if ts.IsZero() {
+		tsMs = time.Now().UTC().UnixMilli()
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return map[string]any{
+			"id":        fallbackID,
+			"type":      "tool_call",
+			"tool":      "worker",
+			"status":    "completed",
+			"output":    trimmed,
+			"timestamp": tsMs,
+		}, true
+	}
+	var raw struct {
+		Type      string `json:"type"`
+		Timestamp int64  `json:"timestamp"`
+		Error     any    `json:"error"`
+		Part      struct {
+			ID        string `json:"id"`
+			MessageID string `json:"messageID"`
+			Tool      string `json:"tool"`
+			CallID    string `json:"callID"`
+			Text      string `json:"text"`
+			State     struct {
+				Status string         `json:"status"`
+				Input  map[string]any `json:"input"`
+				Output string         `json:"output"`
+				Title  string         `json:"title"`
+			} `json:"state"`
+		} `json:"part"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
+		return map[string]any{
+			"id":        fallbackID,
+			"type":      "tool_call",
+			"tool":      "worker",
+			"status":    "completed",
+			"output":    trimmed,
+			"timestamp": tsMs,
+		}, true
+	}
+	if raw.Timestamp > 0 {
+		tsMs = raw.Timestamp
+	}
+	id := raw.Part.ID
+	if id == "" {
+		id = fallbackID
+	}
+	switch raw.Type {
+	case "step_start", "step_finish":
+		return nil, false
+	case "tool_use":
+		status := raw.Part.State.Status
+		if status == "" {
+			status = "completed"
+		}
+		return map[string]any{
+			"id":        id,
+			"type":      "tool_call",
+			"tool":      raw.Part.Tool,
+			"callId":    raw.Part.CallID,
+			"messageId": raw.Part.MessageID,
+			"status":    status,
+			"args":      raw.Part.State.Input,
+			"output":    raw.Part.State.Output,
+			"title":     raw.Part.State.Title,
+			"timestamp": tsMs,
+		}, true
+	case "text":
+		if strings.TrimSpace(raw.Part.Text) == "" {
+			return nil, false
+		}
+		return map[string]any{
+			"id":   id,
+			"kind": "MessageEvent",
+			"llm_message": map[string]any{
+				"role":    "assistant",
+				"content": []map[string]string{{"type": "text", "text": raw.Part.Text}},
+			},
+			"timestamp": tsMs,
+		}, true
+	case "error":
+		return map[string]any{
+			"id":        id,
+			"type":      "error",
+			"error":     raw.Error,
+			"timestamp": tsMs,
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+// workerFailureOutcome maps a harness run that did not complete to the item's
+// outcome. An OOM kill is an infrastructure fault, not a model failure, so it
+// goes to the owner with the out-of-memory reason instead of failing the bead.
+func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
+	switch hRes.Outcome {
+	case harnesses.OutcomeStartupEnvError:
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	case harnesses.OutcomeOOM:
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_oom", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	case harnesses.OutcomeModelUnavailable:
+		// Infrastructure, not the job: requeue it to run again later.
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	default:
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	}
+}

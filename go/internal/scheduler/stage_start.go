@@ -1,0 +1,294 @@
+package scheduler
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
+	"vapula.dev/vapula/internal/verify"
+)
+
+// startJob clones the repo into a fresh job directory, starts the job's
+// worker container and saves the job's state.
+func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem, target adapters.RepoTarget,
+	forgeOwner, repoName, dir string) (*jobState, ExecutionOutcome, bool) {
+	envBlocked := func(detail string) (*jobState, ExecutionOutcome, bool) {
+		return nil, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: detail}, false
+	}
+	prompt, title, threadID := parseItemPrompt(item)
+	threadID = g.ensureBeadThread(ctx, item, title, prompt, threadID)
+	g.updateThread(ctx, threadID, "running", "", 0, "")
+
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return envBlocked(err.Error())
+	}
+	askpass, err := writeAskPass(dir, target.GitUser, target.GitToken)
+	if err != nil {
+		return envBlocked(err.Error())
+	}
+	var repoMeta adapters.RepoMeta
+	err = retryWhileForgeDown(ctx, g.startRetryWindow(), func() (e error) {
+		repoMeta, e = g.Forge.GetRepo(ctx, forgeOwner, repoName)
+		return e
+	})
+	if forgeDown(err) {
+		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "get repo: " + err.Error()}, false
+	}
+	if err != nil {
+		return envBlocked("get repo: " + err.Error())
+	}
+	baseBranch := repoMeta.DefaultBranch
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	repoDir := filepath.Join(dir, "repo")
+	err = retryWhileForgeDown(ctx, g.startRetryWindow(), func() error {
+		_ = os.RemoveAll(repoDir) // a clone cut off half way
+		return gitOp(runGit(ctx, dir, askpass, "clone", "--depth", "1", "--branch", baseBranch, target.CloneURL, repoDir))
+	})
+	if forgeDown(err) {
+		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "git clone failed: " + err.Error()}, false
+	}
+	if err != nil {
+		return envBlocked("git clone failed: " + err.Error())
+	}
+	branch := BranchName(item.ExternalID)
+	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
+		return envBlocked("git checkout failed: " + out)
+	}
+	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
+	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
+
+	image := g.WorkerImage
+	if image == "" {
+		image = "fleet-worker:latest"
+	}
+	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(ctx, item, image, repoDir, threadID)
+	if err != nil {
+		return envBlocked(err.Error())
+	}
+	js := &jobState{
+		Layout: jobStateLayout, WorkerName: rtCfg.workerName, RunTag: fmt.Sprintf("r%d", time.Now().Unix()),
+		Branch: branch, BaseBranch: baseBranch, ForgeOwner: forgeOwner, RepoName: repoName,
+		ThreadID: threadID, Title: title, Prompt: prompt, Engine: rtCfg.eng,
+		Runtime: rtCfg.runtimeName, Provider: rtCfg.provName, Model: rtCfg.modelName,
+		BrokerURL: rtCfg.brokerURL, BrokerToken: rtCfg.brokerToken, Env: rtCfg.workerEnv, IdleTimeout: rtCfg.idleTimeout,
+	}
+	spec := js.runSpec(dir)
+	spec.Image = image
+	// One container per job: the agent, its repair turns and the verify
+	// command all run in it.
+	if err := g.containers().Start(ctx, spec); err != nil {
+		cleanupGrant()
+		return nil, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(harnesses.OutcomeStartupEnvError), ErrorDetail: err.Error()}, false
+	}
+	if err := js.save(dir); err != nil {
+		cleanupGrant()
+		g.containers().Remove(js.WorkerName)
+		return envBlocked("save job state: " + err.Error())
+	}
+	return js, ExecutionOutcome{}, true
+}
+
+// runSpec is the harness spec for the job's agent.
+func (js *jobState) runSpec(dir string) harnesses.RunSpec {
+	return harnesses.RunSpec{
+		WorkerName:   js.WorkerName,
+		Runtime:      js.Runtime,
+		Model:        js.Model,
+		WorkspaceDir: filepath.Join(dir, "repo"),
+		ControlDir:   filepath.Join(dir, "ctl"),
+		Prompt:       js.Prompt,
+		BrokerURL:    js.BrokerURL,
+		BrokerToken:  js.BrokerToken,
+		Env:          js.Env,
+		IdleTimeout:  js.IdleTimeout,
+	}
+}
+
+// revokeGrant ends the job's broker grant, if it has one.
+func revokeGrant(js *jobState) {
+	if js.BrokerToken != "" {
+		harnesses.DefaultBrokerAdminClient("").Revoke(js.WorkerName)
+	}
+}
+
+type preparedRuntime struct {
+	eng         harnesses.AgentEngine
+	workerName  string
+	runtimeName string
+	provName    string
+	modelName   string
+	brokerURL   string
+	brokerToken string
+	workerEnv   map[string]string
+	idleTimeout time.Duration
+}
+
+// brokerGrantDeadlineSeconds is 30 days: workers have no wall-clock limit.
+const brokerGrantDeadlineSeconds = 30 * 24 * 60 * 60
+
+func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *store.WorkItem, image, repoDir, threadID string) (preparedRuntime, func(), error) {
+	brokerClient := harnesses.DefaultBrokerAdminClient("")
+	eng := harnesses.AgentEngine{AgentID: item.AgentID, Name: item.AgentID, Runtime: "opencode", Provider: "local", Model: g.DefaultModel}
+	if g.ResolveAgent != nil && item.AgentID != "" {
+		if resolved := g.ResolveAgent(item.AgentID); resolved.Runtime != "" || resolved.Provider != "" {
+			eng = resolved
+		}
+	}
+	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
+	if ok, smokeErr := verify.CheckRepoWorkerSmoke(ctx, g.SmokeExecutor, g.Store, item.Repo, rtName, image, repoDir); !ok {
+		return preparedRuntime{}, func() {}, fmt.Errorf("%s", smokeErr)
+	}
+	if provName == "local" && g.DefaultModel != "" {
+		modelName = g.DefaultModel
+	}
+	sum := sha256.Sum256([]byte(item.ExternalID))
+	workerName := "fleet-worker-" + hex.EncodeToString(sum[:8])
+	cleanup := func() {}
+	brokerURL, brokerToken := "", ""
+	if provName == "claude" || provName == "codex" {
+		// The grant is revoked when the run ends; its deadline only bounds a
+		// grant leaked by a crash, so it must not act as a run time limit.
+		tok, err := brokerClient.Register(workerName, provName, 500000, brokerGrantDeadlineSeconds)
+		if err != nil {
+			return preparedRuntime{}, cleanup, fmt.Errorf("broker grant failed: %w", err)
+		}
+		brokerURL = brokerClient.BrokerURL
+		brokerToken = tok
+		cleanup = func() { brokerClient.Revoke(workerName) }
+	}
+	env := map[string]string{
+		"VAPULA_THREAD_ID": threadID,
+		"VAPULA_AGENT_ID":  eng.Name,
+		"VAPULA_COORD_URL": g.CoordURL,
+	}
+	if rtName == "antigravity" {
+		if home, err := os.UserHomeDir(); err == nil {
+			agyAuth := filepath.Join(home, "agent-fleet", "antigravity", ".gemini")
+			if st, err := os.Stat(agyAuth); err == nil && st.IsDir() {
+				env["VAPULA_AGY_AUTH_DIR"] = agyAuth
+			}
+		}
+	}
+	defaultIdle := config.DefaultLimits().IdleTimeout
+	if g.IdleTimeout != nil {
+		defaultIdle = *g.IdleTimeout
+	}
+	idleTimeout := harnesses.ResolveIdleTimeout(eng, defaultIdle)
+	return preparedRuntime{
+		eng: eng, workerName: workerName, runtimeName: rtName, provName: provName,
+		modelName: modelName, brokerURL: brokerURL, brokerToken: brokerToken, workerEnv: env,
+		idleTimeout: idleTimeout,
+	}, cleanup, nil
+}
+
+func (g GitPipelineExecutor) startWorkerPresence(ctx context.Context, threadID string, eng harnesses.AgentEngine, runtimeName, provName, modelName string, item *store.WorkItem) func() {
+	if g.Store == nil || threadID == "" {
+		return func() {}
+	}
+	sessID := "worker-" + threadID
+	principal := eng.Name
+	if principal == "" {
+		principal = item.AgentID
+	}
+	if principal == "" {
+		principal = "worker"
+	}
+	upsert := func(status string, ttl time.Duration) {
+		now := time.Now()
+		_ = g.Store.UpsertCoordSession(context.Background(), store.CoordSession{
+			ID: sessID, PrincipalID: principal, InstanceID: sessID, Generation: 1,
+			TokenHash: sessID, Runtime: runtimeName, ModelProvider: provName, ModelID: modelName,
+			Repo: item.Repo, Status: status, BeadID: item.ExternalID,
+			StartedAt: now.Unix(), LastHeartbeatAt: now.Unix(), ExpiresAt: now.Add(ttl).Unix(),
+		})
+	}
+	upsert("working", 2*time.Minute)
+	hbCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-t.C:
+				upsert("working", 2*time.Minute)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		upsert("idle", -1*time.Second)
+	}
+}
+
+func (g GitPipelineExecutor) ensureBeadThread(ctx context.Context, item *store.WorkItem, title, prompt, threadID string) string {
+	if threadID != "" || item.SourceKind != "bead" || g.Store == nil {
+		return threadID
+	}
+	threadID = "bead-" + sanitizeName(item.ExternalID)
+	_ = g.Store.CreateThread(ctx, store.Thread{
+		ID:          threadID,
+		Kind:        "ticket",
+		Contact:     item.AgentID,
+		Repo:        item.Repo,
+		Title:       item.ExternalID + ": " + title,
+		Instruction: prompt,
+		State:       "running",
+	})
+	return threadID
+}
+
+func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
+	var m map[string]any
+	_ = json.Unmarshal([]byte(item.PayloadJSON), &m)
+	threadID, _ = m["thread_id"].(string)
+	instr, _ := m["instruction"].(string)
+	t, _ := m["title"].(string)
+	desc, _ := m["description"].(string)
+	if instr != "" {
+		prompt = instr
+		title = instr
+		if len(title) > 72 {
+			title = title[:72]
+		}
+	} else {
+		title = t
+		prompt = t + "\n\n" + desc
+		if strings.Contains(prompt, ".arch/registry.yaml") && !strings.Contains(strings.ToLower(prompt), "write a test") {
+			prompt += "\n\nNote: If your changes only touch .arch/registry.yaml, ARCHITECTURE.md, or architecture/*.c4, verify with `arc render && arc validate && arc gate` and finish immediately — do not run pip install or full pytest suites."
+		}
+	}
+	if title == "" {
+		title = "Vapula automated update"
+	}
+	return prompt, title, threadID
+}
+
+// itemThreadID is the thread a work item's job reports to: the one its
+// payload names, or for a bead without one, "bead-<id>".
+func itemThreadID(item *store.WorkItem) string {
+	_, _, threadID := parseItemPrompt(item)
+	if threadID == "" && item.SourceKind == "bead" {
+		threadID = "bead-" + sanitizeName(item.ExternalID)
+	}
+	return threadID
+}
+
+// BranchName is the work branch a job runs on: vapula/<sanitized job id>.
+func BranchName(externalID string) string {
+	return "vapula/" + sanitizeName(externalID)
+}
