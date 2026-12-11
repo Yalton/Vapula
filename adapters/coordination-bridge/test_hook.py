@@ -1,5 +1,6 @@
 """Real child-process lifecycle through the coordination HTTP protocol."""
 
+import datetime
 import fcntl
 import io
 import json
@@ -15,6 +16,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import agy_capture
 import bridge
 import hook
 
@@ -1065,6 +1067,125 @@ class AntigravityIdleLeaseTests(unittest.TestCase):
         with patch.object(hook, "live", return_value=True), \
                 patch("subprocess.run", return_value=unreachable):
             self.assertFalse(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+
+    def transcript(self, name, *steps):
+        """Write an Antigravity transcript of (source, created_at) steps and return its path."""
+        path = self.root / f"{name}.jsonl"
+        path.write_text("".join(json.dumps({"step_index": i, "source": source, "type": "USER_INPUT"
+                                            if source == "USER_EXPLICIT" else "SYSTEM_MESSAGE",
+                                            "created_at": at, "content": "x" * 50}) + "\n"
+                                for i, (source, at) in enumerate(steps)))
+        return path
+
+    @staticmethod
+    def at(stamp):
+        return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+
+    def conversation(self, digest, transcript, birth=456):
+        path = self.root / f"antigravity-{digest}-123.json"
+        path.write_text(json.dumps({**self.state, "ownerBirth": birth}))
+        path.with_suffix(".transcript").write_text(json.dumps({"path": str(transcript)}))
+        return path
+
+    def test_left_conversation_expires_once_the_owner_types_in_another_one(self):
+        """vap-91kw: agy keeps every conversation open, and mail pushed into a left one runs turns there.
+
+        Only turns the owner typed decide which conversation of one agy process is in use.
+        """
+        recent = time.time() - hook.ANTIGRAVITY_SUBAGENT_IDLE_SECONDS - 10
+        os.utime(self.status_path, (recent, recent))
+        left = self.transcript("left", ("USER_EXPLICIT", "2026-12-09T01:54:12Z"),
+                               ("SYSTEM", "2026-12-11T19:22:05Z"))  # Pushed mail, newer than any typed turn.
+        self.path.with_suffix(".transcript").write_text(json.dumps({"path": str(left)}))
+        current = self.transcript("current", ("USER_EXPLICIT", "2026-12-10T01:35:05Z"),
+                                  ("SYSTEM", "2026-12-11T19:22:06Z"))
+        other = self.conversation("def", current)
+        other.with_suffix(".push").write_text(self.path.with_suffix(".push").read_text())
+        other.with_suffix(".agy").write_text(self.path.with_suffix(".agy").read_text())
+        open_meta = subprocess.CompletedProcess([], 0, stdout=json.dumps(
+            {"response": {"conversationMetadata": {"metadata": {}}}}), stderr="")
+        with patch.object(hook, "live", return_value=True), patch("subprocess.run", return_value=open_meta):
+            self.assertTrue(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+            other.with_suffix(".status").write_text("idle")
+            os.utime(other.with_suffix(".status"), (recent, recent))
+            self.assertFalse(hook.antigravity_idle_expired(self.state, other, other.with_suffix(".status"), "idle"))
+
+    def test_conversation_stays_when_no_other_one_has_a_newer_typed_turn(self):
+        recent = time.time() - hook.ANTIGRAVITY_SUBAGENT_IDLE_SECONDS - 10
+        os.utime(self.status_path, (recent, recent))
+        mine = self.transcript("mine", ("USER_EXPLICIT", "2026-12-10T01:35:05Z"))
+        self.path.with_suffix(".transcript").write_text(json.dumps({"path": str(mine)}))
+        cases = {
+            "older typed turn": self.transcript("older", ("USER_EXPLICIT", "2026-12-09T01:54:12Z"),
+                                                ("SYSTEM", "2026-12-11T19:22:05Z")),
+            "transcript missing": self.root / "missing.jsonl",
+        }
+        open_meta = subprocess.CompletedProcess([], 0, stdout=json.dumps(
+            {"response": {"conversationMetadata": {"metadata": {}}}}), stderr="")
+        for label, transcript in cases.items():
+            with self.subTest(label):
+                hook._AGY_LIVENESS_CACHE.clear()
+                other = self.conversation("def", transcript)
+                with patch.object(hook, "live", return_value=True), patch("subprocess.run", return_value=open_meta):
+                    self.assertFalse(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+        with self.subTest("another agy process with the same pid"):
+            hook._AGY_LIVENESS_CACHE.clear()
+            self.conversation("def", self.transcript("newer", ("USER_EXPLICIT", "2026-12-11T20:00:00Z")), birth=999)
+            with patch.object(hook, "live", return_value=True), patch("subprocess.run", return_value=open_meta):
+                self.assertFalse(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+
+    def test_copy_made_by_mail_in_another_process_goes_and_the_one_on_screen_stays(self):
+        """Seen 2026-12-11: every agy process shares one language server, and mail pushed into
+        conversation B (open in another TUI) registered B under this process too. B's transcript has
+        newer typed turns than A's, but they were typed in the other TUI, before the copy registered.
+        """
+        recent = time.time() - hook.ANTIGRAVITY_SUBAGENT_IDLE_SECONDS - 10
+        on_screen = self.transcript("a", ("USER_EXPLICIT", "2026-12-08T01:54:12Z"), ("SYSTEM", "2026-12-11T19:22:05Z"))
+        elsewhere = self.transcript("b", ("USER_EXPLICIT", "2026-12-10T01:35:05Z"), ("SYSTEM", "2026-12-11T19:22:06Z"))
+        self.path.with_suffix(".transcript").write_text(json.dumps({"path": str(on_screen), "since": self.at("2026-12-06T04:49:00Z")}))
+        copy = self.conversation("def", elsewhere)
+        copy.with_suffix(".transcript").write_text(json.dumps({"path": str(elsewhere), "since": self.at("2026-12-11T15:50:45Z")}))
+        for path in (self.path, copy):
+            path.with_suffix(".push").write_text(json.dumps({"antigravityConversation": "0df6549f-9f7d-4796-a98b-0355df6931b1"}))
+            path.with_suffix(".agy").write_text(json.dumps({"address": "127.0.0.1:41234", "token": "tok"}))
+            path.with_suffix(".status").write_text("idle")
+            os.utime(path.with_suffix(".status"), (recent, recent))
+        open_meta = subprocess.CompletedProcess([], 0, stdout=json.dumps(
+            {"response": {"conversationMetadata": {"metadata": {}}}}), stderr="")
+        with patch.object(hook, "live", return_value=True), patch("subprocess.run", return_value=open_meta):
+            self.assertTrue(hook.antigravity_idle_expired(self.state, copy, copy.with_suffix(".status"), "idle"))
+            self.assertFalse(hook.antigravity_idle_expired(self.state, self.path, self.status_path, "idle"))
+        # Without a recorded start, the .lock file (made at registration) stands in.
+        copy.with_suffix(".transcript").write_text(json.dumps({"path": str(elsewhere)}))
+        copy.with_suffix(".lock").write_text("")
+        self.assertEqual(agy_capture.typed_here(copy, hook.read_json), 0.0)
+
+    def test_last_typed_at_reads_back_across_chunks_and_ignores_pushed_mail(self):
+        steps = [("USER_EXPLICIT", "2026-12-10T01:35:05Z")] + [("SYSTEM", "2026-12-11T19:22:05Z")] * 40
+        path = self.transcript("long", *steps)
+        expected = datetime.datetime(2026, 12, 10, 1, 35, 5, tzinfo=datetime.timezone.utc).timestamp()
+        agy_capture._TYPED_CACHE.clear()
+        self.assertEqual(agy_capture.last_typed_at(str(path), chunk=97), expected)
+        agy_capture._TYPED_CACHE.clear()
+        self.assertEqual(agy_capture.last_typed_at(str(path), chunk=97, limit=500), 0.0)
+        self.assertIsNone(agy_capture.last_typed_at(str(self.root / "missing.jsonl")))
+
+    def test_conversation_without_a_noted_transcript_uses_the_cli_one(self):
+        """Conversations running before this change have no .transcript until their next turn."""
+        transcript = Path(self.tmp.name) / "home/.gemini/antigravity-cli/brain/0df6549f-9f7d-4796-a98b-0355df6931b1"
+        with patch.object(Path, "home", return_value=Path(self.tmp.name) / "home"):
+            self.assertEqual(agy_capture.transcript_of(self.path, hook.read_json),
+                             str(transcript / ".system_generated/logs/transcript.jsonl"))
+            self.path.with_suffix(".push").write_text(json.dumps({"antigravityConversation": "../x"}))
+            self.assertIsNone(agy_capture.transcript_of(self.path, hook.read_json))
+
+    def test_turn_hooks_remember_the_transcript(self):
+        path = self.root / "antigravity-xyz-1.json"
+        agy_capture.note_transcript(path, {"transcriptPath": "/t/one.jsonl"}, bridge.save_state)
+        agy_capture.note_transcript(path, {"transcriptPath": "/t/two.jsonl"}, bridge.save_state)
+        agy_capture.note_transcript(self.root / "antigravity-q-1.json", {}, bridge.save_state)
+        self.assertEqual(hook.read_json(path.with_suffix(".transcript"))["path"], "/t/one.jsonl")
+        self.assertFalse((self.root / "antigravity-q-1.transcript").exists())
 
     def test_watch_cleanup_preserves_agy_while_owner_pid_lives_and_removes_when_dead(self):
         """vap-hoos: .agy LS credentials survive watcher exit while ownerPid is still alive."""

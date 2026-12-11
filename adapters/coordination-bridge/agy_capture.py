@@ -1,8 +1,13 @@
 """Antigravity language-server credential capture helpers for coordination-bridge."""
 
+import json
 import os
 import subprocess
+import time
+from datetime import datetime
 from pathlib import Path
+
+_TYPED_CACHE = {}  # transcript path: ((size, mtime_ns), time of the newest typed step)
 
 
 def capture_antigravity_env(agy_path, save_state, conv_id=None):
@@ -143,3 +148,163 @@ def capture_antigravity_proc(owner_pid, conv_id, agy_path, save_state):
         except OSError:
             return False
     return False
+
+
+def note_transcript(path, event, save_state):
+    """Remember where the conversation's transcript is: it shows which turns the owner typed (vap-91kw)."""
+    transcript = event.get("transcriptPath")
+    side = path.with_suffix(".transcript")
+    if isinstance(transcript, str) and transcript and not side.exists():
+        try:
+            save_state(side, {"path": transcript, "since": time.time()})
+        except OSError:
+            pass
+
+
+def _typed_time(line):
+    """The time of a transcript step the owner typed, or None for any other step."""
+    if b'"USER_EXPLICIT"' not in line:
+        return None
+    try:
+        step = json.loads(line)
+        if step.get("source") != "USER_EXPLICIT":
+            return None
+        return datetime.fromisoformat(step["created_at"].replace("Z", "+00:00")).timestamp()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def last_typed_at(transcript, chunk=1 << 20, limit=32 << 20):
+    """Unix time of the newest step the owner typed in an Antigravity transcript.
+
+    Steps the owner types have source USER_EXPLICIT; mail Vapula pushes into a
+    conversation arrives as a SYSTEM step, so it never counts. Returns 0.0 when
+    the last *limit* bytes hold no typed step, and None when the transcript
+    cannot be read.
+    """
+    try:
+        info = os.stat(transcript)
+    except (OSError, TypeError, ValueError):
+        return None
+    key = (info.st_size, info.st_mtime_ns)
+    cached = _TYPED_CACHE.get(transcript)
+    if cached and cached[0] == key:
+        return cached[1]
+    typed, end, carry = 0.0, info.st_size, b""
+    try:
+        with open(transcript, "rb") as stream:
+            while end > 0 and info.st_size - end < limit and not typed:
+                start = max(0, end - chunk)
+                stream.seek(start)
+                lines = (stream.read(end - start) + carry).split(b"\n")
+                carry = lines.pop(0) if start > 0 else b""
+                typed = next((t for t in map(_typed_time, reversed(lines)) if t), 0.0)
+                end = start
+    except OSError:
+        return None
+    _TYPED_CACHE[transcript] = (key, typed)
+    return typed
+
+
+def transcript_of(path, read_json):
+    """The transcript a turn hook recorded, else where Antigravity CLI keeps the conversation's one."""
+    noted = read_json(path.with_suffix(".transcript")).get("path")
+    if isinstance(noted, str) and noted:
+        return noted
+    conv = read_json(path.with_suffix(".push")).get("antigravityConversation")
+    if not isinstance(conv, str) or not conv or "/" in conv or conv.startswith("."):
+        return None
+    return str(Path.home() / ".gemini/antigravity-cli/brain" / conv / ".system_generated/logs/transcript.jsonl")
+
+
+def typed_here(path, read_json):
+    """The newest turn the owner typed in this conversation since it registered in this agy process.
+
+    Every agy process on the host shares one language server, so mail pushed into
+    a conversation can register it under a process that never showed it. Such a
+    copy reads the same transcript; only turns typed after it registered are its
+    own. Conversations registered before this record began use the .lock file,
+    which is created at registration and kept.
+    """
+    typed = last_typed_at(transcript_of(path, read_json))
+    since = read_json(path.with_suffix(".transcript")).get("since")
+    if not isinstance(since, (int, float)):
+        try:
+            since = path.with_suffix(".lock").stat().st_mtime
+        except OSError:
+            since = 0.0
+    return typed if typed is None or typed >= since else 0.0
+
+
+def superseded(path, state, read_json):
+    """True when another conversation of the same agy process has a newer turn the owner typed.
+
+    agy keeps every conversation it has run open for the life of the process,
+    so being open cannot tell the conversation the owner is using from one they
+    left; mail pushed into the old one runs turns there too, so recent activity
+    cannot either (vap-91kw). An unknown time never expires anything.
+    """
+    owner = state.get("ownerPid")
+    mine = typed_here(path, read_json)
+    if not isinstance(owner, int) or mine is None:
+        return False
+    try:
+        siblings = sorted(path.parent.glob(f"antigravity-*-{owner}.json"))
+    except OSError:
+        return False
+    for sibling in siblings:
+        if sibling == path or sibling.with_suffix(".stop").exists():
+            continue
+        if read_json(sibling).get("ownerBirth") != state.get("ownerBirth"):
+            continue
+        theirs = typed_here(sibling, read_json)
+        if theirs is not None and theirs > mine:
+            return True
+    return False
+
+
+def conversation_open(path, read_json, thread_id, agy_bin, timeout):
+    """Return True if the Antigravity conversation exists and is not archived, False if archived/deleted,
+    or None if the language server is unreachable or credentials are missing (vap-hoos)."""
+    target = read_json(path.with_suffix(".push"))
+    conv = target.get("antigravityConversation")
+    if not isinstance(conv, str) or not thread_id.fullmatch(conv):
+        return None
+    creds = read_json(path.with_suffix(".agy"))
+    address = creds.get("address")
+    token = creds.get("token")
+    if not isinstance(address, str) or not address or not isinstance(token, str) or not token:
+        return None
+    env = os.environ.copy()
+    env["ANTIGRAVITY_LS_ADDRESS"] = address
+    env["ANTIGRAVITY_CSRF_TOKEN"] = token
+    try:
+        done = subprocess.run(
+            [agy_bin(), "agentapi", "get-conversation-metadata", conv],
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=timeout, close_fds=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        err = (done.stderr or done.stdout or "").lower()
+        if any(phrase in err for phrase in ("not found", "does not exist", "unknown conversation")):
+            return False
+        return None
+    try:
+        data = json.loads(done.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    cm = (data.get("response") or {}).get("conversationMetadata")
+    if not isinstance(cm, dict):
+        return None
+    meta = cm.get("metadata") if isinstance(cm.get("metadata"), dict) else {}
+    if cm.get("archived") is True or cm.get("isArchived") is True or meta.get("archived") is True or meta.get("isArchived") is True:
+        return False
+    # Subagent conversations stay unarchived in the parent's language server after exiting (vap-aag9).
+    parent = cm.get("parentConversationId") or meta.get("parentConversationId")
+    if isinstance(parent, str) and parent.strip():
+        return False
+    return True
