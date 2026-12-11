@@ -142,7 +142,7 @@ prerequisites, and no host Node/Python/Beads setup required.
 | Entry point | What it does |
 | --- | --- |
 | Web app | Start direct, goal, or team jobs; monitor Projects, Maintained repos, Inbox, and Connected agents; steer runs and manage fleet settings. |
-| [Job API & MCP](controller/docs/job-api.md) | Submit, follow, message, and stop jobs with a scoped client token. The Streamable HTTP MCP endpoint is `POST /mcp` (`submit_job`, `job_status`, `wait_for_job`, `list_agents`, project handoff tools, etc.). |
+| [Job API & MCP](controller/docs/job-api.md) | Submit, follow, message, and stop jobs with a bearer token. The Streamable HTTP MCP endpoint is `POST /mcp` (`submit_job`, `job_status`, `send_message`, `stop_job`, `list_jobs`, `handoff_project`); the vapula-mail tools are at `POST /mail-mcp`. |
 | Repository scanner | Polls trusted issues marked `agent` and enrolled maintenance repos, projects work into the Beads queue, claims ready work, and launches isolated workers. |
 | [Shared Beads](docs/beads.md) (optional) | For explicitly enrolled repositories, the scanner claims ready Beads directly; labels can route work to a named agent or standing team. Without the shared server, the scanner keeps its own local queue. |
 | [Coordination API](controller/docs/coordination-api.md) | Registers external/workstation agent sessions, relays agent-to-agent mail and owner questions, and coordinates gated Bead delegation. |

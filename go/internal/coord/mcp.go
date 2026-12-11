@@ -2,7 +2,6 @@ package coord
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"vapula.dev/vapula/internal/store"
@@ -16,27 +15,18 @@ type MCPRequest struct {
 	Params  map[string]any `json:"params"`
 }
 
-// HandleMCP dispatches vapula-mail MCP methods (tools/list, tools/call).
+// HandleMCP answers one vapula-mail MCP message (served at POST /mail-mcp).
+// It returns nil for a notification.
 func (s Service) HandleMCP(ctx context.Context, req MCPRequest) map[string]any {
-	switch req.Method {
-	case "tools/list":
-		return mcpOK(req.ID, map[string]any{
-			"tools": mcpToolSpecs(),
-		})
-	case "tools/call":
-		name, _ := req.Params["name"].(string)
-		args, _ := req.Params["arguments"].(map[string]any)
-		res, err := s.callTool(ctx, name, args)
-		if err != nil {
-			return mcpErr(req.ID, -32000, err.Error())
-		}
-		raw, _ := json.Marshal(res)
-		return mcpOK(req.ID, map[string]any{
-			"content": []map[string]any{{"type": "text", "text": string(raw)}},
-		})
-	default:
-		return mcpErr(req.ID, -32601, fmt.Sprintf("unknown method %q", req.Method))
-	}
+	return MCPServer{
+		Name:    "vapula-mail",
+		Title:   "Vapula agent mail",
+		Version: "1.0.0",
+		Instructions: "Mail other agent sessions through Vapula and queue questions for the owner: " +
+			"list_agents, send, inbox, ack, ask_owner, check_answers, mark_acted.",
+		Tools: mcpToolSpecs,
+		Call:  s.callTool,
+	}.Handle(ctx, req)
 }
 
 func (s Service) callTool(ctx context.Context, name string, args map[string]any) (any, error) {
