@@ -89,12 +89,12 @@ func TestDockerOOMKillIsDetected(t *testing.T) {
 	if err != nil || !res.OOM || res.ExitCode != 137 {
 		t.Fatalf("RunInWorker = %+v, %v; want OOM with exit 137", res, err)
 	}
-	werr := workerExitError(io.EOF, errors.New("exit status 137"), "docker", name, "", before)
+	werr := workerExitError(io.EOF, agentExit{code: 137, known: true}, "docker", name, "", before)
 	if !errors.Is(werr, ErrWorkerOOM) || failedRunResult(werr).Outcome != OutcomeOOM {
 		t.Fatalf("error = %v, want ErrWorkerOOM", werr)
 	}
 	// A later failure in the same container is not blamed on that OOM.
-	if err := workerExitError(io.EOF, errors.New("exit status 1"), "docker", name, "", oomKillCount("docker", name)); errors.Is(err, ErrWorkerOOM) {
+	if err := workerExitError(io.EOF, agentExit{code: 1, known: true}, "docker", name, "", oomKillCount("docker", name)); errors.Is(err, ErrWorkerOOM) {
 		t.Fatalf("later failure reported as OOM: %v", err)
 	}
 }

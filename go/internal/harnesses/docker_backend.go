@@ -80,15 +80,34 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		env = append(env, "ANTHROPIC_BASE_URL="+spec.BrokerURL, "ANTHROPIC_AUTH_TOKEN="+spec.BrokerToken)
 		envNames = append(envNames, "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
 	}
+	if err := PrepareControlDir(spec.ControlDir); err != nil {
+		return "", err
+	}
 	defer reapWorkerProcesses(bin, spec.WorkerName)
+	// Each turn is its own CLI process with files turn-<n>.*. Turns already
+	// started (before vapulad last stopped) are not started again: the last
+	// one is followed to its end, the earlier ones are replayed for events.
+	turn := 0
+	for agentRunExists(spec.ControlDir, turn+1) {
+		turn++
+	}
+	for t := 0; t < turn; t++ {
+		replayTurn(agentRun{hostDir: spec.ControlDir, name: turnName(t)}, onEvent)
+	}
 	prompt := spec.Prompt
 	var last string
-	for turn := 0; ; turn++ {
-		argv := BuildRuntimeCommand(spec.Runtime, spec.Model, prompt)
-		if turn > 0 && (spec.Runtime == "claude-code" || spec.Runtime == "claude") {
-			argv = append(argv, "--continue")
+	for ; ; turn++ {
+		run := agentRun{hostDir: spec.ControlDir, name: turnName(turn)}
+		if !run.started() {
+			argv := BuildRuntimeCommand(spec.Runtime, spec.Model, prompt)
+			if turn > 0 && (spec.Runtime == "claude-code" || spec.Runtime == "claude") {
+				argv = append(argv, "--continue")
+			}
+			if err := startAgent(ctx, bin, spec.WorkerName, run, env, envNames, false, argv); err != nil {
+				return "", err
+			}
 		}
-		msg, err := b.runTurn(ctx, bin, spec.WorkerName, env, envNames, argv, onEvent)
+		msg, err := b.followTurn(ctx, bin, spec.WorkerName, run, onEvent)
 		if err != nil {
 			return msg, err
 		}
@@ -104,29 +123,50 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 	}
 }
 
-// runTurn runs one CLI process in the container and returns its last line.
-func (b DockerCLIBackend) runTurn(ctx context.Context, bin, name string, env, envNames, argv []string, onEvent func(Event)) (string, error) {
-	oomBefore := oomKillCount(bin, name)
-	cmd := exec.Command(bin, workerExecArgs(name, false, envNames, agentPIDFile, argv...)...)
-	cmd.Env = env
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", fmt.Errorf("%w: stdout pipe: %v", ErrStartupEnv, err)
+func turnName(n int) string { return fmt.Sprintf("turn-%d", n) }
+
+// agentRunExists reports whether turn n was ever started.
+func agentRunExists(dir string, n int) bool {
+	return agentRun{hostDir: dir, name: turnName(n)}.started()
+}
+
+// replayTurn re-emits a finished turn's events (their ids are stable, so
+// events recorded before are not recorded twice).
+func replayTurn(run agentRun, onEvent func(Event)) {
+	if onEvent == nil {
+		return
 	}
-	cmd.Stderr = cmd.Stdout
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("%w: docker exec: %v", ErrStartupEnv, err)
+	raw, _ := os.ReadFile(run.host("out"))
+	seq := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		for _, ev := range parseStreamJSONLine(line, &seq) {
+			ev.ID = prefixEventID(run.name, ev.ID)
+			onEvent(ev)
+		}
 	}
-	stop := context.AfterFunc(ctx, func() {
-		killWorkerExec(bin, name, agentPIDFile)
-		_ = cmd.Process.Kill()
-	})
+}
+
+func prefixEventID(run, id string) string {
+	if id == "" {
+		return ""
+	}
+	return run + "-" + id
+}
+
+// followTurn reads one CLI turn's output until the process exits.
+func (b DockerCLIBackend) followTurn(ctx context.Context, bin, name string, run agentRun, onEvent func(Event)) (string, error) {
+	stop := context.AfterFunc(ctx, func() { stopAgent(bin, name, run) })
 	defer stop()
+	out, err := newOutFollower(ctx, run, func() bool { return agentAlive(bin, name, run) })
+	if err != nil {
+		return "", err
+	}
+	defer out.Close()
 
 	var lastLine string
 	var tail []string
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	seq := 0
 	for sc.Scan() {
 		line := sc.Text()
@@ -137,37 +177,41 @@ func (b DockerCLIBackend) runTurn(ctx context.Context, bin, name string, env, en
 		}
 		if onEvent != nil {
 			for _, ev := range parseStreamJSONLine(line, &seq) {
+				ev.ID = prefixEventID(run.name, ev.ID)
 				onEvent(ev)
 			}
 		}
 	}
-	if err := cmd.Wait(); err != nil {
-		if ctx.Err() != nil {
-			return lastLine, ctx.Err()
-		}
+	if ctx.Err() != nil {
+		return lastLine, ctx.Err()
+	}
+	code, known := waitForExit(run, 10*time.Second)
+	if streamErr := sc.Err(); streamErr != nil || !known || code != 0 {
 		logTail := strings.Join(tail, "\n")
-		return logTail, workerExitError(errors.New("agent CLI failed"), err, bin, name, logTail, oomBefore)
+		if e := run.errTail(1000); e != "" {
+			logTail += "\nstderr: " + e
+		}
+		cause := errors.New("agent CLI failed")
+		if streamErr != nil {
+			cause = streamErr
+		}
+		return logTail, workerExitError(cause, agentExit{code: code, known: known}, bin, name, logTail, run.oomBaseline())
 	}
 	return lastLine, nil
 }
 
-// workerExitError wraps an agent exec's failure with why it ended: the docker
-// exec client's exit code in words, whether the memory cgroup killed a
-// process since oomBefore, the container's own state if it stopped, and the
-// last log lines. A memory-cgroup OOM kill is returned as ErrWorkerOOM so it
-// is reported as running out of memory instead of a bare "EOF".
-func workerExitError(err, clientErr error, dockerBin, workerName, logTail string, oomBefore int) error {
+// agentExit is an agent process's exit code, if it recorded one.
+type agentExit struct {
+	code  int
+	known bool
+}
+
+func workerExitError(err error, exit agentExit, dockerBin, workerName, logTail string, oomBefore int) error {
 	var parts []string
-	var exitErr *exec.ExitError
-	switch {
-	case clientErr == nil:
-		parts = append(parts, "the agent's output stream ended while its process was still running")
-	case errors.Is(clientErr, errClientExitedZero):
-		parts = append(parts, execExitReason(0))
-	case errors.As(clientErr, &exitErr):
-		parts = append(parts, execExitReason(exitErr.ExitCode()))
-	default:
-		parts = append(parts, "docker exec: "+clientErr.Error())
+	if exit.known {
+		parts = append(parts, execExitReason(exit.code))
+	} else {
+		parts = append(parts, "the agent recorded no exit code (its process is still running, or was killed with its wrapper)")
 	}
 	oom := false
 	if workerName != "" {
@@ -381,23 +425,5 @@ func CleanupOrphanWorkers(dockerBin string) {
 		for _, id := range strings.Fields(string(out)) {
 			_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", id).Run()
 		}
-	}
-}
-
-var errClientExitedZero = errors.New("docker exec client exited 0")
-
-// waitForClientExit waits up to d for the docker exec client to exit and
-// returns its error (errClientExitedZero for a clean exit), or nil when it is
-// still running.
-func waitForClientExit(waitCh chan error, d time.Duration) error {
-	select {
-	case err := <-waitCh:
-		waitCh <- err // the deferred cleanup still receives it
-		if err == nil {
-			return errClientExitedZero
-		}
-		return err
-	case <-time.After(d):
-		return nil
 	}
 }

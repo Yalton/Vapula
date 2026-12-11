@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,6 +104,12 @@ type ACPSession struct {
 	// afterTurn, when set, runs after a clean turn end with no steering
 	// queued; a non-empty result is sent as the next prompt in this session.
 	afterTurn func(ctx context.Context, emit func(Event)) string
+	// sent holds the requests already written to the agent before this
+	// session attached (its request log); RunPromptLoop continues from them.
+	sent []map[string]any
+	// lineOff is the byte offset of the agent output line being handled;
+	// event ids derive from it, so replaying the log records nothing twice.
+	lineOff, readOff int64
 }
 
 // NewACPSession constructs an ACPSession over raw reader/writer pipes.
@@ -205,50 +210,38 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		}
 	}
 
-	oomBefore := oomKillCount(bin, spec.WorkerName)
-	cmd := exec.Command(bin, workerExecArgs(spec.WorkerName, true, envNames, agentPIDFile,
-		BuildRuntimeCommand(spec.Runtime, spec.Model, spec.Prompt)...)...)
-	cmd.Env = env
-	stdin, err := cmd.StdinPipe()
+	run := agentRun{hostDir: spec.ControlDir, name: "agent"}
+	if err := PrepareControlDir(spec.ControlDir); err != nil {
+		return "", err
+	}
+	if !run.started() {
+		if err := startAgent(runCtx, bin, spec.WorkerName, run, env, envNames, true,
+			BuildRuntimeCommand(spec.Runtime, spec.Model, spec.Prompt)); err != nil {
+			return "", err
+		}
+	}
+	out, err := newOutFollower(runCtx, run, func() bool { return agentAlive(bin, spec.WorkerName, run) })
 	if err != nil {
-		return "", fmt.Errorf("%w: stdin pipe: %v", ErrStartupEnv, err)
+		return "", err
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", fmt.Errorf("%w: stdout pipe: %v", ErrStartupEnv, err)
-	}
-	var stderrBuf strings.Builder
-	cmd.Stderr = &stderrBuf
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("%w: docker exec: %v", ErrStartupEnv, err)
-	}
-	// Killing the exec client does not stop the agent inside the container,
-	// so a cancel or idle stop kills its process group directly.
-	stopKill := context.AfterFunc(runCtx, func() {
-		killWorkerExec(bin, spec.WorkerName, agentPIDFile)
-		// If the kill inside the container missed, ending the client still
-		// closes the stream so nothing here blocks.
-		_ = cmd.Process.Kill()
-	})
+	defer out.Close()
+	// Stopping the job ends the agent inside the container; no client
+	// process carries it.
+	stopKill := context.AfterFunc(runCtx, func() { stopAgent(bin, spec.WorkerName, run) })
 	defer stopKill()
 
-	sess := NewACPSession(stdout, stdin, cancel)
+	sess := NewACPSession(out, appendWriter{path: run.host("in")}, cancel)
 	sess.afterTurn = spec.AfterTurn
+	sess.sent = readSentRequests(run.host("in"))
 	regKey := spec.Env["VAPULA_THREAD_ID"]
 	if regKey == "" {
 		regKey = spec.WorkerName
 	}
 	b.Registry.Register(regKey, sess)
-	waitCh := make(chan error, 1)
-	go func() { waitCh <- cmd.Wait() }()
 	defer func() {
 		sess.closed.Store(true)
 		b.Registry.Unregister(regKey)
-		_ = stdin.Close()
-		killWorkerExec(bin, spec.WorkerName, agentPIDFile)
-		_ = cmd.Process.Kill()
-		<-waitCh
-		reapWorkerProcesses(bin, spec.WorkerName)
+		stopAgent(bin, spec.WorkerName, run)
 	}()
 
 	last, err := sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
@@ -256,10 +249,10 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		if runCtx.Err() != nil {
 			return last, err
 		}
-		// The stream ending usually means the agent is exiting; give the exec
-		// client a moment so its exit code is known.
-		clientErr := waitForClientExit(waitCh, 10*time.Second)
-		return last, workerExitError(err, clientErr, bin, spec.WorkerName, stderrBuf.String(), oomBefore)
+		// The stream ending usually means the agent is exiting; give it a
+		// moment to record its exit code.
+		code, known := waitForExit(run, 10*time.Second)
+		return last, workerExitError(err, agentExit{code: code, known: known}, bin, spec.WorkerName, run.errTail(2000), run.oomBaseline())
 	}
 	return last, nil
 }
@@ -270,35 +263,28 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 	sc := bufio.NewScanner(s.r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
-	initID := s.nextID.Add(1)
-	if err := s.sendJSON(map[string]any{
-		"jsonrpc": "2.0", "id": initID, "method": "initialize",
-		"params": map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}},
-	}); err != nil {
-		return "", fmt.Errorf("%w: acp initialize write: %v", ErrStartupEnv, err)
-	}
-	if _, err := s.waitForResponse(sc, initID, nil, nil); err != nil {
-		return "", fmt.Errorf("%w: acp initialize: %v", ErrStartupEnv, err)
+	// Requests sent before this session attached are not sent again: their
+	// answers are read from the agent's output log, from its start.
+	prior := recoverACPRequests(s.sent)
+	s.nextID.Store(prior.maxID)
+	answered := prior.answered
+	answerPermission := func(reqID any, method string) {
+		if method != "session/request_permission" || answered[fmt.Sprint(reqID)] {
+			return
+		}
+		answered[fmt.Sprint(reqID)] = true
+		_ = s.sendJSON(map[string]any{
+			"jsonrpc": "2.0", "id": reqID,
+			"result": map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"}},
+		})
 	}
 
-	newID := s.nextID.Add(1)
-	if err := s.sendJSON(map[string]any{
-		"jsonrpc": "2.0", "id": newID, "method": "session/new",
-		"params": map[string]any{"cwd": cwd, "mcpServers": []any{}},
-	}); err != nil {
-		return "", fmt.Errorf("%w: acp session/new write: %v", ErrStartupEnv, err)
+	if err := s.openSession(sc, cwd, prior); err != nil {
+		return "", err
 	}
-	res, err := s.waitForResponse(sc, newID, nil, nil)
-	if err != nil {
-		return "", fmt.Errorf("%w: acp session/new: %v", ErrStartupEnv, err)
-	}
-	sid, _ := res["sessionId"].(string)
-	if sid == "" {
-		return "", fmt.Errorf("%w: acp session/new missing sessionId", ErrStartupEnv)
-	}
-	s.sessionID = sid
 
 	curPrompt := initialPrompt
+	pendingPrompt := prior.promptID
 	var lastMsg string
 	var retryStart time.Time
 	retries := 0
@@ -306,15 +292,21 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 		if ctx.Err() != nil {
 			return lastMsg, ctx.Err()
 		}
-		pID := s.nextID.Add(1)
-		if err := s.sendJSON(map[string]any{
-			"jsonrpc": "2.0", "id": pID, "method": "session/prompt",
-			"params": map[string]any{
-				"sessionId": s.sessionID,
-				"prompt":    []map[string]string{{"type": "text", "text": curPrompt}},
-			},
-		}); err != nil {
-			return lastMsg, err
+		// The last prompt sent before attaching is still the turn in
+		// progress (or just finished): wait for its answer, do not resend.
+		pID := pendingPrompt
+		pendingPrompt = 0
+		if pID == 0 {
+			pID = s.nextID.Add(1)
+			if err := s.sendJSON(map[string]any{
+				"jsonrpc": "2.0", "id": pID, "method": "session/prompt",
+				"params": map[string]any{
+					"sessionId": s.sessionID,
+					"prompt":    []map[string]string{{"type": "text", "text": curPrompt}},
+				},
+			}); err != nil {
+				return lastMsg, err
+			}
 		}
 		var msgBuf strings.Builder
 		var msgID string
@@ -328,7 +320,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			if onEvent != nil {
 				id := msgID
 				if id == "" {
-					id = fmt.Sprintf("msg-%d", time.Now().UnixNano())
+					id = fmt.Sprintf("msg-o%d", s.lineOff)
 				}
 				onEvent(Event{ID: id, Kind: "acp_message", Text: txt, Timestamp: time.Now()})
 			}
@@ -341,14 +333,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			// later failure starts a fresh retry window.
 			retryStart, retries = time.Time{}, 0
 			s.handleSessionUpdate(u, &msgBuf, &msgID, flushMsg, onEvent)
-		}, func(reqID any, method string) {
-			if method == "session/request_permission" {
-				_ = s.sendJSON(map[string]any{
-					"jsonrpc": "2.0", "id": reqID,
-					"result": map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"}},
-				})
-			}
-		})
+		}, answerPermission)
 		flushMsg()
 		if err != nil {
 			// If steered mid-turn, session/cancel causes a cancelled response; drain steerCh.
@@ -404,6 +389,8 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 
 func (s *ACPSession) waitForResponse(sc *bufio.Scanner, wantID int64, onUpdate func(map[string]any), onRequest func(any, string)) (map[string]any, error) {
 	for sc.Scan() {
+		s.lineOff = s.readOff
+		s.readOff += int64(len(sc.Bytes())) + 1
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || !strings.HasPrefix(line, "{") {
 			continue
@@ -443,7 +430,7 @@ func (s *ACPSession) handleSessionUpdate(u map[string]any, msgBuf *strings.Build
 	switch kind {
 	case "agent_thought_chunk":
 		if onEvent != nil {
-			onEvent(Event{ID: fmt.Sprintf("th-%d", time.Now().UnixNano()), Kind: "acp_thought", Timestamp: time.Now()})
+			onEvent(Event{ID: fmt.Sprintf("th-o%d", s.lineOff), Kind: "acp_thought", Timestamp: time.Now()})
 		}
 	case "agent_message_chunk":
 		if id, _ := u["messageId"].(string); id != "" && *msgID != "" && id != *msgID {
@@ -509,4 +496,91 @@ func extractACPContent(v any) string {
 		}
 	}
 	return b.String()
+}
+
+// openSession runs initialize and session/new, or, when the request log
+// shows they were sent before this session attached, reads their answers.
+func (s *ACPSession) openSession(sc *bufio.Scanner, cwd string, prior acpPrior) error {
+	initID := prior.initID
+	if initID == 0 {
+		initID = s.nextID.Add(1)
+		if err := s.sendJSON(map[string]any{
+			"jsonrpc": "2.0", "id": initID, "method": "initialize",
+			"params": map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}},
+		}); err != nil {
+			return fmt.Errorf("%w: acp initialize write: %v", ErrStartupEnv, err)
+		}
+	}
+	if _, err := s.waitForResponse(sc, initID, nil, nil); err != nil {
+		return fmt.Errorf("%w: acp initialize: %v", ErrStartupEnv, err)
+	}
+
+	newID := prior.newID
+	if newID == 0 {
+		newID = s.nextID.Add(1)
+		if err := s.sendJSON(map[string]any{
+			"jsonrpc": "2.0", "id": newID, "method": "session/new",
+			"params": map[string]any{"cwd": cwd, "mcpServers": []any{}},
+		}); err != nil {
+			return fmt.Errorf("%w: acp session/new write: %v", ErrStartupEnv, err)
+		}
+	}
+	res, err := s.waitForResponse(sc, newID, nil, nil)
+	if err != nil {
+		return fmt.Errorf("%w: acp session/new: %v", ErrStartupEnv, err)
+	}
+	sid, _ := res["sessionId"].(string)
+	if sid == "" {
+		return fmt.Errorf("%w: acp session/new missing sessionId", ErrStartupEnv)
+	}
+	s.sessionID = sid
+	return nil
+}
+
+// acpPrior is what an agent's request log says was already sent to it.
+type acpPrior struct {
+	maxID, initID, newID, promptID int64
+	answered                       map[string]bool // agent requests already answered
+}
+
+// recoverACPRequests reads a request log in order.
+func recoverACPRequests(sent []map[string]any) acpPrior {
+	p := acpPrior{answered: map[string]bool{}}
+	for _, m := range sent {
+		idf, _ := m["id"].(float64)
+		method, _ := m["method"].(string)
+		if method == "" {
+			if id, ok := m["id"]; ok {
+				p.answered[fmt.Sprint(id)] = true // a reply to the agent's request
+			}
+			continue
+		}
+		id := int64(idf)
+		p.maxID = max(p.maxID, id)
+		switch method {
+		case "initialize":
+			p.initID = id
+		case "session/new":
+			p.newID = id
+		case "session/prompt":
+			p.promptID = id
+		}
+	}
+	return p
+}
+
+// readSentRequests parses a request log; a torn last line is skipped.
+func readSentRequests(path string) []map[string]any {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(string(raw), "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &m) == nil {
+			out = append(out, m)
+		}
+	}
+	return out
 }

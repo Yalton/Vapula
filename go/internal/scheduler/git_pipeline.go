@@ -116,6 +116,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		Model:        rtCfg.modelName,
 		Image:        image,
 		WorkspaceDir: repoDir,
+		ControlDir:   filepath.Join(wsRoot, "ctl"),
 		Prompt:       prompt,
 		BrokerURL:    rtCfg.brokerURL,
 		BrokerToken:  rtCfg.brokerToken,

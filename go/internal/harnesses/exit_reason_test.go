@@ -1,7 +1,6 @@
 package harnesses
 
 import (
-	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -18,17 +17,17 @@ func TestExecExitReason(t *testing.T) {
 
 // A worker whose container cannot be inspected still gets a recorded reason.
 func TestUninspectableContainerIsStillExplained(t *testing.T) {
-	err := workerExitError(io.EOF, errors.New("exit status 125"), "false", "fleet-worker-gone", "", 0)
+	err := workerExitError(io.EOF, agentExit{code: 3, known: true}, "false", "fleet-worker-gone", "", 0)
 	msg := err.Error()
-	if !strings.Contains(msg, "container state unavailable") || !strings.Contains(msg, "docker exec: exit status 125") {
-		t.Fatalf("diagnostics = %q, want the inspect failure and the docker exec exit", msg)
+	if !strings.Contains(msg, "container state unavailable") || !strings.Contains(msg, "status 3") {
+		t.Fatalf("diagnostics = %q, want the inspect failure and the agent's exit", msg)
 	}
 }
 
-// A stream that ends while the exec client is still running says so.
-func TestStreamEndWithLiveClientIsExplained(t *testing.T) {
-	msg := workerExitError(io.EOF, nil, "false", "fleet-worker-gone", "", 0).Error()
-	if !strings.Contains(msg, "still running") {
+// A stream that ends with no exit code recorded says so.
+func TestStreamEndWithoutExitCodeIsExplained(t *testing.T) {
+	msg := workerExitError(io.EOF, agentExit{}, "false", "fleet-worker-gone", "", 0).Error()
+	if !strings.Contains(msg, "no exit code") {
 		t.Fatalf("diagnostics = %q", msg)
 	}
 }

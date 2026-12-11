@@ -46,6 +46,9 @@ func WorkerContainerArgs(spec RunSpec) []string {
 		"--env", "HOME=/tmp",
 		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
 	}
+	if spec.ControlDir != "" {
+		args = append(args, "--mount", fmt.Sprintf("type=bind,src=%s,dst=%s", spec.ControlDir, ControlMount))
+	}
 	if spec.Runtime == "opencode" || spec.Runtime == "" {
 		args = append(args,
 			"--env", "OPENCODE_DISABLE_PROJECT_CONFIG=1",
@@ -71,6 +74,11 @@ func WorkerContainerArgs(spec RunSpec) []string {
 func StartWorkerContainer(ctx context.Context, dockerBin string, spec RunSpec) error {
 	dockerBin = dockerOrDefault(dockerBin)
 	forceRemoveContainer(dockerBin, spec.WorkerName)
+	if spec.ControlDir != "" {
+		if err := PrepareControlDir(spec.ControlDir); err != nil {
+			return err
+		}
+	}
 	out, err := exec.CommandContext(ctx, dockerBin, WorkerContainerArgs(spec)...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: docker run: %v: %s", ErrStartupEnv, err, strings.TrimSpace(string(out)))
@@ -156,8 +164,23 @@ exit 0`
 func oomKillCount(dockerBin, name string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, _ := exec.CommandContext(ctx, dockerOrDefault(dockerBin), "exec", name, "cat", "/sys/fs/cgroup/memory.events").Output()
-	return parseOOMKills(string(out))
+	// The host's view of the container's cgroup needs nothing from the
+	// container, which right after an OOM kill may be too starved to run
+	// even cat.
+	if id, err := exec.CommandContext(ctx, dockerOrDefault(dockerBin), "inspect", "-f", "{{.Id}}", name).Output(); err == nil {
+		path := "/sys/fs/cgroup/system.slice/docker-" + strings.TrimSpace(string(id)) + ".scope/memory.events"
+		if raw, err := os.ReadFile(path); err == nil {
+			return parseOOMKills(string(raw))
+		}
+	}
+	for try := 0; try < 3; try++ {
+		out, err := exec.CommandContext(ctx, dockerOrDefault(dockerBin), "exec", name, "cat", "/sys/fs/cgroup/memory.events").Output()
+		if err == nil {
+			return parseOOMKills(string(out))
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return 0
 }
 
 // ExecResult is the outcome of a command run inside a worker container.

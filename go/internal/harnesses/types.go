@@ -47,12 +47,15 @@ type EventSink func(Event)
 
 // RunSpec configures one container harness run for a bead, direct task, or team piece.
 type RunSpec struct {
-	WorkerName     string
-	Runtime        string // "opencode" | "claude" | "antigravity" | "cli"
-	Provider       string
-	Model          string
-	Image          string
-	WorkspaceDir   string
+	WorkerName   string
+	Runtime      string // "opencode" | "claude" | "antigravity" | "cli"
+	Provider     string
+	Model        string
+	Image        string
+	WorkspaceDir string
+	// ControlDir is the job's control directory on the host, outside the
+	// workspace: the agent's request and output logs (see agent_files.go).
+	ControlDir     string
 	Prompt         string
 	BrokerURL      string
 	BrokerToken    string
