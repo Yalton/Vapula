@@ -41,6 +41,9 @@ type GitPipelineExecutor struct {
 	MaxRepairs     int
 	CIPollInterval time.Duration
 	CIWaitTimeout  time.Duration
+	// ForgeRetryWindow is how long a job retries a forge that is down before
+	// it is requeued (DefaultForgeRetryWindow when zero; negative: no retry).
+	ForgeRetryWindow time.Duration
 	// JobsDir holds one directory per job (see job_state.go); a job keeps
 	// it across vapulad restarts.
 	JobsDir string
@@ -76,12 +79,24 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 			return g.finish(ctx, item, out)
 		}
 	}
-	// A vapulad restart ends this process without running these, so the
-	// container, the job directory and the broker grant stay for the next one.
-	defer os.RemoveAll(dir)
-	defer g.containers().Remove(js.WorkerName)
-	defer revokeGrant(js)
-	return g.finish(ctx, item, g.runJob(ctx, item, js, dir, target))
+	// The container, the job directory and the broker grant stay until the
+	// scheduler has recorded the outcome (Cleanup): a vapulad restart before
+	// then finds them, with the outcome saved, and runs nothing again.
+	var out ExecutionOutcome
+	if js.Stage == stageFinished && js.Outcome != nil {
+		out = g.finish(ctx, item, *js.Outcome)
+	} else {
+		out = g.finish(ctx, item, g.runJob(ctx, item, js, dir, target))
+		saved := out
+		js.Stage, js.Outcome = stageFinished, &saved
+		_ = js.save(dir)
+	}
+	out.Cleanup = func() {
+		revokeGrant(js)
+		g.containers().Remove(js.WorkerName)
+		_ = os.RemoveAll(dir)
+	}
+	return out
 }
 
 // startJob clones the repo into a fresh job directory, starts the job's
@@ -103,7 +118,10 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err != nil {
 		return envBlocked(err.Error())
 	}
-	repoMeta, err := g.Forge.GetRepo(ctx, forgeOwner, repoName)
+	repoMeta, err := g.getRepo(ctx, forgeOwner, repoName)
+	if adapters.IsTransient(err) {
+		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "get repo: " + err.Error()}, false
+	}
 	if err != nil {
 		return envBlocked("get repo: " + err.Error())
 	}
@@ -865,4 +883,35 @@ func TranslateOpenCodeLine(line, fallbackID string, ts time.Time) (map[string]an
 // BranchName is the work branch a job runs on: vapula/<sanitized job id>.
 func BranchName(externalID string) string {
 	return "vapula/" + sanitizeName(externalID)
+}
+
+// PhaseForgeUnavailable requeues a job the forge was down for; the scheduler
+// caps these requeues like model_unavailable ones.
+const PhaseForgeUnavailable = "forge_unavailable"
+
+// DefaultForgeRetryWindow is how long a job keeps retrying a forge that is
+// down before it is requeued.
+const DefaultForgeRetryWindow = 2 * time.Minute
+
+// getRepo reads the repo, retrying while the forge is down (5xx, timeouts,
+// refused connections) for up to ForgeRetryWindow.
+func (g GitPipelineExecutor) getRepo(ctx context.Context, owner, name string) (adapters.RepoMeta, error) {
+	window := g.ForgeRetryWindow
+	if window == 0 {
+		window = DefaultForgeRetryWindow
+	}
+	deadline := time.Now().Add(window)
+	pause := 5 * time.Second
+	for {
+		repo, err := g.Forge.GetRepo(ctx, owner, name)
+		if !adapters.IsTransient(err) || time.Now().Add(pause).After(deadline) {
+			return repo, err
+		}
+		select {
+		case <-ctx.Done():
+			return repo, err
+		case <-time.After(pause):
+		}
+		pause = min(2*pause, 30*time.Second)
+	}
 }

@@ -289,3 +289,27 @@ func TestStateSavedDuringBaseComparisonKeepsTheRepair(t *testing.T) {
 		t.Fatalf("item = %s/%s %s, want done", got.State, got.Phase, got.ErrorDetail)
 	}
 }
+
+// vapulad stopped after the job ended but before its outcome was recorded:
+// the next vapulad records the saved outcome and runs nothing again.
+func TestRestartAfterTheJobEndedRecordsItsOutcome(t *testing.T) {
+	d := &turnDriver{}
+	f := newRestartFixture(t, "true", d)
+	f.js.Stage = stageFinished
+	f.js.Outcome = &ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "ci_wait_failed", PRNumber: 9, PRURL: "u"}
+	if err := f.js.save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	f.ctrs.Remove(f.js.WorkerName) // the outcome is applied even when the worker is gone
+
+	f.restart(t)
+	if len(d.prompts) != 0 || len(f.forge.prTitles) != 0 {
+		t.Fatalf("job ran again: prompts %q, PRs %v", d.prompts, f.forge.prTitles)
+	}
+	if got := f.state(t); got.State != store.WorkStateNeedsOwner || got.Phase != "ci_wait_failed" {
+		t.Fatalf("item = %s/%s; want the saved outcome", got.State, got.Phase)
+	}
+	if _, err := os.Stat(f.dir); !os.IsNotExist(err) {
+		t.Fatalf("job dir left after the outcome was recorded: %v", err)
+	}
+}

@@ -26,6 +26,10 @@ type ExecutionOutcome struct {
 	ErrorDetail string
 	PRNumber    int
 	PRURL       string
+	// Cleanup removes what the job kept for a restart (its directory,
+	// container and grant). The scheduler calls it once the outcome is
+	// recorded, so a vapulad stopped before then finds the job's outcome.
+	Cleanup func() `json:"-"`
 }
 
 const DefaultMaxLaunchFailures = 3
@@ -221,6 +225,15 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
+	if outcome.Phase == PhaseForgeUnavailable {
+		n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
+		if err == nil && n >= DefaultMaxModelRequeues {
+			outcome.FinalState = store.WorkStateNeedsOwner
+			outcome.Phase = "forge_unavailable_exhausted"
+			outcome.ErrorDetail = fmt.Sprintf("forge kept failing across %d attempts: %s", n, outcome.ErrorDetail)
+		}
+	}
+
 	if outcome.Phase == "model_unavailable" {
 		// Counted apart from item.Attempts, which also counts restart requeues.
 		n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
@@ -256,7 +269,9 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
-	_ = s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail, nowFn())
+	if err := s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail, nowFn()); err == nil && outcome.Cleanup != nil {
+		outcome.Cleanup()
+	}
 }
 
 // failureNote is the bead note recorded when a work item stops without
