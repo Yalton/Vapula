@@ -106,11 +106,9 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 			return
 		}
-		idBytes := make([]byte, 8)
 		tokBytes := make([]byte, 24)
-		_, _ = rand.Read(idBytes)
 		_, _ = rand.Read(tokBytes)
-		sid := "cs-" + hex.EncodeToString(idBytes)
+		sid := coordSessionID(p.ID, strings.TrimSpace(body.InstanceID))
 		tok := "st-" + hex.EncodeToString(tokBytes)
 		agent := strings.TrimSpace(body.AgentID)
 		if agent == "" {
@@ -127,6 +125,11 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 			Repository: body.Repository, Status: status, BeadID: body.BeadID, Token: tok, ExpiresAt: exp,
 		}
 		cv.mu.Lock()
+		if old := cv.sessionsByID[sid]; old != nil {
+			// The same client registering again (after a vapulad restart, or after its
+			// heartbeat failed) takes its session back; its old token stops working.
+			delete(cv.byToken, old.Token)
+		}
 		cv.sessionsByID[sid] = sess
 		cv.byToken[tok] = sess
 		cv.mu.Unlock()
@@ -475,4 +478,19 @@ func approvalBatchView(b store.ApprovalBatch) map[string]any {
 		"id": b.ID, "repository": b.Repo, "answered": answered, "items": items,
 		"withdrawn": b.WithdrawnAt > 0, "expired": b.ExpiredAt > 0,
 	}
+}
+
+// coordSessionID names a coordination session. A client that sends an instanceId gets the
+// same id every time it registers under the same principal, so its name (runtime plus the
+// id's first hex digits) and its inbox survive a vapulad restart or a dropped heartbeat
+// (vap-ojuw). The principal is part of the hash, so one principal cannot take another's
+// session by sending its instanceId. A client that sends none gets a random id.
+func coordSessionID(principalID, instanceID string) string {
+	if instanceID == "" {
+		b := make([]byte, 8)
+		_, _ = rand.Read(b)
+		return "cs-" + hex.EncodeToString(b)
+	}
+	sum := sha256.Sum256([]byte(principalID + "\x00" + instanceID))
+	return "cs-" + hex.EncodeToString(sum[:8])
 }
