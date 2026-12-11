@@ -119,11 +119,17 @@ func (d *turnDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harne
 // newForgeWithVerify seeds the local forge with a .fleet.json verify command.
 func newForgeWithVerify(t *testing.T, verifyCmd string) string {
 	t.Helper()
+	return newForgeWithFleet(t, `{"verify_command": "`+verifyCmd+`"}`)
+}
+
+// newForgeWithFleet seeds the local forge with the given .fleet.json.
+func newForgeWithFleet(t *testing.T, fleetJSON string) string {
+	t.Helper()
 	root := t.TempDir()
 	bare := filepath.Join(root, "org", "r.git")
 	seed := filepath.Join(root, "seed")
 	_ = os.MkdirAll(seed, 0o755)
-	_ = os.WriteFile(filepath.Join(seed, ".fleet.json"), []byte(`{"verify_command": "`+verifyCmd+`"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(seed, ".fleet.json"), []byte(fleetJSON), 0o644)
 	_ = os.WriteFile(filepath.Join(seed, ".gitignore"), []byte("deps/\n"), 0o644)
 	for _, args := range [][]string{
 		{"init", "-q", "--bare", "-b", "main", bare},

@@ -495,7 +495,8 @@ func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, o
 	case out.PRNumber > 0:
 		st = "pr"
 	}
-	g.updateThread(ctx, threadID, st, out.ErrorDetail, out.PRNumber, out.PRURL)
+	// A stopped job's context is cancelled; its record must still be written.
+	g.updateThread(context.WithoutCancel(ctx), threadID, st, out.ErrorDetail, out.PRNumber, out.PRURL)
 	fmt.Printf("vapulad work_item=%s repo=%s state=%s phase=%s pr=%d url=%s err=%s\n",
 		item.ID, item.Repo, out.FinalState, out.Phase, out.PRNumber, out.PRURL, out.ErrorDetail)
 	return out
