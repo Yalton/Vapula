@@ -7,11 +7,6 @@ import (
 	"time"
 )
 
-// DefaultModelRetryWindow is how long a worker keeps retrying turns that the
-// model server fails before the job is handed back to the queue. It is shorter
-// than the default idle stop; each retry is reported as activity.
-const DefaultModelRetryWindow = 20 * time.Minute
-
 var defaultModelRetryBackoff = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second, 2 * time.Minute}
 
 // modelRetryPrompt is sent into the same session after the model server failed

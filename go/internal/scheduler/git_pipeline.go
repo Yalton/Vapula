@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/runner"
@@ -43,8 +44,18 @@ type GitPipelineExecutor struct {
 	CIPollInterval time.Duration
 	CIWaitTimeout  time.Duration
 	// ForgeRetryWindow is how long a job retries a forge that is down before
-	// it is requeued (DefaultForgeRetryWindow when zero; negative: no retry).
+	// it is requeued (config.DefaultLimits() when zero; negative: no retry,
+	// here or when publishing).
 	ForgeRetryWindow time.Duration
+	// PublishRetryWindow is the same once only publishing remains (default
+	// when zero).
+	PublishRetryWindow time.Duration
+	// MaxRebases is how many times a PR is rebased after a merge conflict
+	// (default when zero).
+	MaxRebases int
+	// IdleTimeout stops a worker with no activity for this long when its
+	// agent sets no idle_minutes; nil means the default, 0 never stops.
+	IdleTimeout *time.Duration
 	// JobsDir holds one directory per job (see job_state.go); a job keeps
 	// it across vapulad restarts.
 	JobsDir string
@@ -221,7 +232,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 
 	maxRepairs := g.MaxRepairs
 	if maxRepairs <= 0 {
-		maxRepairs = 2
+		maxRepairs = config.DefaultLimits().MaxRepairs
 	}
 	vs := g.newVerifySession(js.WorkerName, repoDir, askpass, js.Branch, js.BaseBranch, maxRepairs)
 	if js.Stage != "" {
@@ -542,7 +553,11 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 			}
 		}
 	}
-	idleTimeout := harnesses.ResolveIdleTimeout(eng)
+	defaultIdle := config.DefaultLimits().IdleTimeout
+	if g.IdleTimeout != nil {
+		defaultIdle = *g.IdleTimeout
+	}
+	idleTimeout := harnesses.ResolveIdleTimeout(eng, defaultIdle)
 	return preparedRuntime{
 		eng: eng, workerName: workerName, runtimeName: rtName, provName: provName,
 		modelName: modelName, brokerURL: brokerURL, brokerToken: brokerToken, workerEnv: env,
@@ -886,7 +901,6 @@ func TranslateOpenCodeLine(line, fallbackID string, ts time.Time) (map[string]an
 func BranchName(externalID string) string {
 	return "vapula/" + sanitizeName(externalID)
 }
-
 
 // itemThreadID is the thread a work item's job reports to: the one its
 // payload names, or for a bead without one, "bead-<id>".

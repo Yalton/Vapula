@@ -29,6 +29,12 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapulad config error: %v\n", err)
 		os.Exit(1)
 	}
+	limits, err := config.LoadLimits(config.DefaultVapulaConfigPath())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vapulad config error: %v\n", err)
+		os.Exit(1)
+	}
+	lim := limits.Limits
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vapulad store error: %v\n", err)
@@ -64,6 +70,8 @@ func main() {
 			ModelID:      cfg.ModelID,
 			ModelAPIKey:  cfg.ModelAPIKey,
 			Registry:     sessions,
+			// The scheduler's limits are set below and by executorWithLimits.
+			ModelRetryWindow: lim.ModelRetryWindow,
 		},
 	}
 	var smokeExec runner.Executor = runner.DockerExecutor{}
@@ -83,7 +91,7 @@ func main() {
 		OwnerID: "vapulad",
 		Store:   st,
 		Beads:   adapters.CLIBeadsClient{},
-		Executor: scheduler.GitPipelineExecutor{
+		Executor: executorWithLimits(scheduler.GitPipelineExecutor{
 			ForgeURL:      cfg.ForgeURL,
 			ForgeToken:    forgeToken,
 			GitHubToken:   ghToken,
@@ -98,11 +106,12 @@ func main() {
 			Store:         st,
 			OnPublish:     srv.Hub().Publish,
 			JobsDir:       filepath.Join(cfg.StateDir, "jobs"),
-		},
+		}, lim),
 		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
 		ResolveSlots: srv.AgentSlots,
-		LeaseTTL:     5 * time.Minute,
+		LeaseTTL:     lim.LeaseTTL,
 	}
+	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	if prs, ok := forge.(adapters.PRReader); ok {
 		sched.PRs = prs
 	}
@@ -136,7 +145,7 @@ func main() {
 		}
 	}()
 
-	go runSchedulerLoop(ctx, sched)
+	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 
 	go func() {
 		<-ctx.Done()
@@ -158,7 +167,18 @@ func main() {
 	}
 }
 
-func runSchedulerLoop(ctx context.Context, sched *scheduler.Scheduler) {
+// executorWithLimits sets the pipeline limits from config.json on g.
+func executorWithLimits(g scheduler.GitPipelineExecutor, lim config.Limits) scheduler.GitPipelineExecutor {
+	g.MaxRepairs = lim.MaxRepairs
+	g.CIPollInterval, g.CIWaitTimeout = lim.CIPollInterval, lim.CIWaitTimeout
+	g.MaxRebases = lim.MaxRebases
+	g.ForgeRetryWindow, g.PublishRetryWindow = lim.ForgeRetryWindow, lim.PublishRetryWindow
+	idle := lim.IdleTimeout
+	g.IdleTimeout = &idle
+	return g
+}
+
+func runSchedulerLoop(ctx context.Context, sched *scheduler.Scheduler, maxBatch int) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	// PRs left for the owner are checked far less often than jobs are started.
@@ -172,7 +192,7 @@ func runSchedulerLoop(ctx context.Context, sched *scheduler.Scheduler) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = sched.Tick(ctx, 4)
+			_, _ = sched.Tick(ctx, maxBatch)
 		case <-prTicker.C:
 			followOwnerPRs(ctx, sched)
 		}

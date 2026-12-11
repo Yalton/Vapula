@@ -17,15 +17,12 @@ type AgentEngine struct {
 	IdleMinutes   *int
 }
 
-// DefaultIdleMinutes is how long a worker may go without any activity (no
-// message, no tool call) before it is stopped. There is no wall-clock limit.
-const DefaultIdleMinutes = 30
-
-// ResolveIdleTimeout returns the idle timeout from AgentEngine settings,
-// defaulting to DefaultIdleMinutes when unset and honoring 0 as unlimited.
-func ResolveIdleTimeout(eng AgentEngine) time.Duration {
+// ResolveIdleTimeout returns how long a worker may go without any activity
+// (no message, no tool call) before it is stopped: the agent's idle_minutes
+// when set (0: never), otherwise def. There is no wall-clock limit.
+func ResolveIdleTimeout(eng AgentEngine, def time.Duration) time.Duration {
 	if eng.IdleMinutes == nil {
-		return DefaultIdleMinutes * time.Minute
+		return def
 	}
 	if *eng.IdleMinutes <= 0 {
 		return 0

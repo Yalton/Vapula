@@ -224,6 +224,37 @@ reach. `vapula-firewall` (`/usr/local/sbin`, from
 at boot without a login. Check with `loginctl show-user <fleet account>
 --property=Linger`.
 
+## Fleet limits
+
+How long a job waits, retries and repairs before it gives up is set in the
+optional `limits` section of `~/.config/vapula/config.json`. A key that is not
+set keeps the default below. Durations are Go durations (`90s`, `15m`, `2h`);
+counts are whole numbers of at least 1. vapulad refuses to start on an unknown
+key or a bad value, so a typo cannot silently leave a default in place. Restart
+`vapula.service` after editing.
+
+```json
+{"limits": {"ci_wait_timeout": "30m", "max_repairs": 3}}
+```
+
+| Key | Default | What it bounds |
+| --- | --- | --- |
+| `lease_ttl` | `5m` | how long a claimed work item's lease lasts |
+| `max_batch` | `4` | most work items one scheduler tick (every 3 s) claims |
+| `max_launch_failures` | `3` | failed worker launches before the item goes to the owner |
+| `max_infra_requeues` | `3` | requeues for a model server or forge that stays down before the owner is told |
+| `model_retry_window` | `20m` | how long a turn retries a failing model server; keep it below `idle_timeout` |
+| `max_repairs` | `2` | repair turns for a failing verify command |
+| `idle_timeout` | `30m` | stop a worker idle this long, unless its agent sets `idle_minutes`; `0s` never stops |
+| `ci_poll_interval` | `15s` | how often a PR's CI is checked |
+| `ci_wait_timeout` | `15m` | how long to wait for a PR's CI |
+| `max_rebases` | `2` | rebases of a PR after a merge conflict |
+| `forge_retry_window` | `2m` | how long a starting job retries a forge that is down before it is requeued |
+| `publish_retry_window` | `15m` | the same, once the work is committed and only publishing remains |
+
+Per-agent slots (`max_concurrent`) and `idle_minutes` stay in the agent
+settings; a repository's `.fleet.json` cannot change these limits.
+
 ## Agent backends
 
 A bead carries `tier:local` or `tier:frontier`. Frontier resolves at launch to
