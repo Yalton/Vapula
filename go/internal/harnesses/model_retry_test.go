@@ -130,3 +130,49 @@ func TestModelServerDownPastWindowIsUnavailable(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 }
+
+// A turn that makes progress after a retry starts a fresh window: a later
+// error is retried again, not treated as the old outage continuing.
+func TestRetryWindowResetsAfterProgress(t *testing.T) {
+	srvR, cliW := io.Pipe()
+	cliR, srvW := io.Pipe()
+	t.Cleanup(func() { srvR.Close(); cliW.Close(); cliR.Close(); srvW.Close() })
+	prompts := 0
+	go func() {
+		sc := bufio.NewScanner(srvR)
+		enc := json.NewEncoder(srvW)
+		for sc.Scan() {
+			var req map[string]any
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				continue
+			}
+			id := req["id"]
+			switch req["method"] {
+			case "initialize":
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+			case "session/new":
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "ses_1"}})
+			case "session/prompt":
+				prompts++
+				switch prompts {
+				case 1:
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": shuttingDown})
+				case 2:
+					// Long productive turn (longer than the window), then a new failure.
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk", "messageId": "m", "content": map[string]any{"type": "text", "text": "working"}}}})
+					time.Sleep(60 * time.Millisecond)
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": shuttingDown})
+				default:
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
+				}
+			}
+		}
+	}()
+	s := NewACPSession(cliR, cliW, nil)
+	s.modelRetryWindow = 40 * time.Millisecond
+	s.modelRetryBackoff = []time.Duration{time.Millisecond}
+	if _, err := s.RunPromptLoop(context.Background(), "/workspace", "task", nil); err != nil {
+		t.Fatalf("run failed: %v (window did not reset after progress)", err)
+	}
+}

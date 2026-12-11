@@ -312,6 +312,9 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 		}
 
 		_, err := s.waitForResponse(sc, pID, func(u map[string]any) {
+			// Any output means the model server is answering again, so a
+			// later failure starts a fresh retry window.
+			retryStart, retries = time.Time{}, 0
 			s.handleSessionUpdate(u, &msgBuf, &msgID, flushMsg, onEvent)
 		}, func(reqID any, method string) {
 			if method == "session/request_permission" {

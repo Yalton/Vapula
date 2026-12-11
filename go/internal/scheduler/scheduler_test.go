@@ -189,3 +189,49 @@ func TestSchedulerStopsRetryingAfterMaxLaunchFailures(t *testing.T) {
 		t.Fatalf("final items = (%+v, %v), want needs_owner / launch_failed_exhausted", items, err)
 	}
 }
+
+func TestSchedulerStopsRequeuingWhenModelStaysDown(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{
+		ID: "b-model", SourceKind: "bead", ExternalID: "b-model", Repo: "org/r", EpicID: "ep-model", AgentID: "local", Priority: 1,
+	}, time.Now()); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	exec := &stubWorkExecutor{fn: func(_ *store.WorkItem) ExecutionOutcome {
+		return ExecutionOutcome{
+			FinalState:  store.WorkStateQueued,
+			Phase:       "model_unavailable",
+			ErrorKind:   "model_unavailable",
+			ErrorDetail: "model server unavailable: model server kept failing for 20m0s",
+		}
+	}}
+	sched := &Scheduler{
+		OwnerID:           "vapulad-1",
+		Store:             st,
+		Executor:          exec,
+		AgentSlots:        map[string]int{"local": 1},
+		LeaseTTL:          time.Minute,
+		MaxLaunchFailures: 3,
+	}
+	for i := 1; i <= 3; i++ {
+		n, err := sched.Tick(ctx, 1)
+		if err != nil || n != 1 {
+			t.Fatalf("tick %d = (%d, %v), want 1", i, n, err)
+		}
+		sched.Wait()
+	}
+	// 4th tick must NOT re-claim because 3 model-unavailable requeues transitioned it to needs_owner.
+	n4, err := sched.Tick(ctx, 1)
+	if err != nil || n4 != 0 {
+		t.Fatalf("tick 4 = (%d, %v), want 0 (stopped retrying)", n4, err)
+	}
+	items, err := st.ListWorkItemsByEpic(ctx, "ep-model")
+	if err != nil || len(items) != 1 || items[0].State != store.WorkStateNeedsOwner || items[0].Phase != "model_unavailable_exhausted" {
+		t.Fatalf("final items = (%+v, %v), want needs_owner / model_unavailable_exhausted", items, err)
+	}
+}

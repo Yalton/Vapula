@@ -31,6 +31,11 @@ type ExecutionOutcome struct {
 
 const DefaultMaxLaunchFailures = 3
 
+// DefaultMaxModelRequeues bounds how many times an item is requeued because
+// the model server stayed down; each requeue already retried for
+// harnesses.DefaultModelRetryWindow. Past it, the owner is told.
+const DefaultMaxModelRequeues = 3
+
 // Scheduler dispatches queued WorkItems asynchronously under unified per-agent
 // slot limits and per-file resource locks without ever blocking on verification.
 type Scheduler struct {
@@ -145,6 +150,12 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		} else {
 			outcome.ErrorDetail = fmt.Sprintf("launch failed after %d attempts: %s", item.Attempts, outcome.ErrorDetail)
 		}
+	}
+
+	if outcome.Phase == "model_unavailable" && item.Attempts >= DefaultMaxModelRequeues {
+		outcome.FinalState = store.WorkStateNeedsOwner
+		outcome.Phase = "model_unavailable_exhausted"
+		outcome.ErrorDetail = fmt.Sprintf("model server kept failing across %d attempts: %s", item.Attempts, outcome.ErrorDetail)
 	}
 
 	if item.SourceKind == "bead" && s.Beads != nil {
