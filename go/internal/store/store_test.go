@@ -99,21 +99,6 @@ func TestClaimRespectsAgentSlotsAndDependencies(t *testing.T) {
 	}
 }
 
-func TestRepoVerifyTimeoutDoublesAndCapsAt3600(t *testing.T) {
-	ctx := context.Background()
-	st := openTestStore(t)
-	now := time.Unix(1700000000, 0)
-
-	lim, err := st.RecordRepoVerifyTimeout(ctx, "org/slow", 300, now)
-	if err != nil || lim != 600 {
-		t.Fatalf("first timeout = (%d, %v), want 600", lim, err)
-	}
-	lim, err = st.RecordRepoVerifyTimeout(ctx, "org/slow", 2500, now.Add(time.Minute))
-	if err != nil || lim != MaxLearnedVerifySeconds {
-		t.Fatalf("capped timeout = (%d, %v), want %d", lim, err, MaxLearnedVerifySeconds)
-	}
-}
-
 func TestThreadsEventsAndCoordSessions(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

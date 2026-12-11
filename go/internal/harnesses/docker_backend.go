@@ -64,42 +64,60 @@ type DockerCLIBackend struct {
 	ModelAPIKey  string
 }
 
-// RunCLI executes the containerized agent CLI, streaming output lines to onEvent
-// so every emitted log line resets the idle-activity timer.
+// RunCLI runs the agent CLI inside the job's worker container, streaming
+// output lines to onEvent so every line resets the idle-activity timer. A
+// one-shot CLI ends its turn by exiting; when spec.AfterTurn returns a
+// follow-up prompt, the CLI runs again in the same container (Claude Code
+// with --continue, so it keeps its conversation).
 func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event)) (string, error) {
-	bin := b.DockerBin
-	if bin == "" {
-		bin = "docker"
+	bin := dockerOrDefault(b.DockerBin)
+	if err := EnsureWorkerContainer(ctx, bin, spec); err != nil {
+		return "", err
 	}
-	cmd := exec.CommandContext(ctx, bin, BuildWorkerDockerArgs(spec, false)...)
-	cmd.Env = os.Environ()
+	env := os.Environ()
+	var envNames []string
 	if (spec.Runtime == "claude-code" || spec.Runtime == "claude") && spec.BrokerURL != "" && spec.BrokerToken != "" {
-		cmd.Env = append(cmd.Env,
-			"ANTHROPIC_BASE_URL="+spec.BrokerURL,
-			"ANTHROPIC_AUTH_TOKEN="+spec.BrokerToken,
-		)
+		env = append(env, "ANTHROPIC_BASE_URL="+spec.BrokerURL, "ANTHROPIC_AUTH_TOKEN="+spec.BrokerToken)
+		envNames = append(envNames, "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
 	}
-	if (spec.Runtime == "opencode" || spec.Runtime == "") && b.ModelBaseURL != "" {
-		modelID := spec.Model
-		if modelID == "" {
-			modelID = b.ModelID
+	prompt := spec.Prompt
+	var last string
+	for turn := 0; ; turn++ {
+		argv := BuildRuntimeCommand(spec.Runtime, spec.Model, prompt)
+		if turn > 0 && (spec.Runtime == "claude-code" || spec.Runtime == "claude") {
+			argv = append(argv, "--continue")
 		}
-		if modelID == "" {
-			modelID = "deep"
+		msg, err := b.runTurn(ctx, bin, spec.WorkerName, env, envNames, argv, onEvent)
+		if err != nil {
+			return msg, err
 		}
-		cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildOpenCodeConfig(modelID, b.ModelBaseURL, b.ModelAPIKey))
+		last = msg
+		if spec.AfterTurn == nil {
+			return last, nil
+		}
+		next := spec.AfterTurn(ctx, onEvent)
+		if next == "" || ctx.Err() != nil {
+			return last, ctx.Err()
+		}
+		prompt = next
 	}
+}
 
+// runTurn runs one CLI process in the container and returns its last line.
+func (b DockerCLIBackend) runTurn(ctx context.Context, bin, name string, env, envNames, argv []string, onEvent func(Event)) (string, error) {
+	oomBefore := oomKillCount(bin, name)
+	cmd := exec.Command(bin, workerExecArgs(name, false, envNames, agentPIDFile, argv...)...)
+	cmd.Env = env
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", fmt.Errorf("%w: stdout pipe: %v", ErrStartupEnv, err)
 	}
 	cmd.Stderr = cmd.Stdout
-	forceRemoveContainer(bin, spec.WorkerName)
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("%w: docker start: %v", ErrStartupEnv, err)
+		return "", fmt.Errorf("%w: docker exec: %v", ErrStartupEnv, err)
 	}
-	defer forceRemoveContainer(bin, spec.WorkerName)
+	stop := context.AfterFunc(ctx, func() { killWorkerExec(bin, name, agentPIDFile) })
+	defer stop()
 
 	var lastLine string
 	var tail []string
@@ -120,55 +138,53 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		}
 	}
 	if err := cmd.Wait(); err != nil {
-		return strings.Join(tail, "\n"), workerExitError(err, bin, spec.WorkerName, strings.Join(tail, "\n"))
+		if ctx.Err() != nil {
+			return lastLine, ctx.Err()
+		}
+		logTail := strings.Join(tail, "\n")
+		return logTail, workerExitError(errors.New("agent CLI failed"), err, bin, name, logTail, oomBefore)
 	}
 	return lastLine, nil
 }
 
-// workerExitError wraps a worker's failure with the container's exit state.
-// A memory-cgroup OOM kill is returned as ErrWorkerOOM so callers report it
-// as running out of memory instead of a bare "EOF" or exit status.
-func workerExitError(err error, dockerBin, workerName, logTail string) error {
-	diag, oom := collectContainerDiagnostics(dockerBin, workerName, logTail)
-	if oom {
-		return fmt.Errorf("%w: the kernel killed the agent process at the container's %s memory limit (%v; %s)", ErrWorkerOOM, WorkerMemoryLimit, err, diag)
-	}
-	if diag != "" {
-		return fmt.Errorf("%w (%s)", err, diag)
-	}
-	return err
-}
-
-// collectContainerDiagnostics inspects a failed worker container before teardown
-// and combines its exit state with the bounded tail of its log output. oom is
-// true when docker saw the container OOM-killed or, for a container that is
-// still running, its memory cgroup recorded an OOM kill of a process inside it.
-func collectContainerDiagnostics(dockerBin, workerName, logTail string) (diag string, oom bool) {
+// workerExitError wraps an agent exec's failure with why it ended: the docker
+// exec client's exit code in words, whether the memory cgroup killed a
+// process since oomBefore, the container's own state if it stopped, and the
+// last log lines. A memory-cgroup OOM kill is returned as ErrWorkerOOM so it
+// is reported as running out of memory instead of a bare "EOF".
+func workerExitError(err, clientErr error, dockerBin, workerName, logTail string, oomBefore int) error {
 	var parts []string
-	if workerName != "" && dockerBin != "" {
+	var exitErr *exec.ExitError
+	switch {
+	case clientErr == nil:
+		parts = append(parts, "the agent's output stream ended while its process was still running")
+	case errors.Is(clientErr, errClientExitedZero):
+		parts = append(parts, execExitReason(0))
+	case errors.As(clientErr, &exitErr):
+		parts = append(parts, execExitReason(exitErr.ExitCode()))
+	default:
+		parts = append(parts, "docker exec: "+clientErr.Error())
+	}
+	oom := false
+	if workerName != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		out, err := exec.CommandContext(ctx, dockerBin, "inspect", "--format",
+		out, ierr := exec.CommandContext(ctx, dockerOrDefault(dockerBin), "inspect", "--format",
 			"status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}} finished={{.State.FinishedAt}}",
 			workerName).CombinedOutput()
-		if err != nil {
+		state := strings.TrimSpace(string(out))
+		switch {
+		case ierr != nil:
 			// Never leave an exit unexplained: say that the state was unreadable.
-			parts = append(parts, fmt.Sprintf("container state unavailable: %v %s", err, strings.TrimSpace(string(out))))
-		} else {
-			if s := strings.TrimSpace(string(out)); s != "" {
-				parts = append(parts, "container: "+s)
-				if reason := exitCodeReason(s); reason != "" {
-					parts = append(parts, reason)
-				}
-				oom = strings.Contains(s, "oom=true")
-				if strings.Contains(s, "status=running") {
-					events, _ := exec.CommandContext(ctx, dockerBin, "exec", workerName, "cat", "/sys/fs/cgroup/memory.events").Output()
-					if n := parseOOMKills(string(events)); n > 0 {
-						oom = true
-						parts = append(parts, fmt.Sprintf("memory cgroup oom_kill=%d", n))
-					}
-				}
+			parts = append(parts, fmt.Sprintf("container state unavailable: %v %s", ierr, state))
+		case strings.Contains(state, "status=running"):
+			if n := oomKillCount(dockerBin, workerName) - oomBefore; n > 0 {
+				oom = true
+				parts = append(parts, fmt.Sprintf("memory cgroup oom_kill +%d during this run", n))
 			}
+		default:
+			parts = append(parts, "the worker container itself stopped: "+state)
+			oom = strings.Contains(state, "oom=true")
 		}
 	}
 	if tail := strings.TrimSpace(logTail); tail != "" {
@@ -177,7 +193,11 @@ func collectContainerDiagnostics(dockerBin, workerName, logTail string) (diag st
 		}
 		parts = append(parts, "log: "+tail)
 	}
-	return strings.Join(parts, "; "), oom
+	diag := strings.Join(parts, "; ")
+	if oom {
+		return fmt.Errorf("%w: the kernel killed a process at the container's %s memory limit (%v; %s)", ErrWorkerOOM, WorkerMemoryLimit, err, diag)
+	}
+	return fmt.Errorf("%w (%s)", err, diag)
 }
 
 // parseOOMKills reads the oom_kill counter from a cgroup v2 memory.events file.
@@ -360,43 +380,20 @@ func CleanupOrphanWorkers(dockerBin string) {
 	}
 }
 
-// exitCodeReason explains a docker inspect state line's exit code in words.
-func exitCodeReason(state string) string {
-	if strings.Contains(state, "status=running") {
-		return "the agent closed its stream while its container was still running"
-	}
-	switch {
-	case strings.Contains(state, "exit=137"):
-		return "the agent was killed with SIGKILL (exit 137: out of memory or killed from outside)"
-	case strings.Contains(state, "exit=143"):
-		return "the agent was stopped with SIGTERM (exit 143)"
-	case strings.Contains(state, "exit=139"):
-		return "the agent crashed with a segmentation fault (exit 139)"
-	case strings.Contains(state, "exit=0 "):
-		return "the agent process exited normally before finishing its turn"
-	}
-	return ""
-}
+var errClientExitedZero = errors.New("docker exec client exited 0")
 
-// waitForClientExit waits up to d for the docker client to exit and returns
-// its error, or nil when it is still running.
+// waitForClientExit waits up to d for the docker exec client to exit and
+// returns its error (errClientExitedZero for a clean exit), or nil when it is
+// still running.
 func waitForClientExit(waitCh chan error, d time.Duration) error {
 	select {
 	case err := <-waitCh:
 		waitCh <- err // the deferred cleanup still receives it
 		if err == nil {
-			return errors.New("docker client exited 0")
+			return errClientExitedZero
 		}
 		return err
 	case <-time.After(d):
 		return nil
 	}
-}
-
-// withClientExit adds the docker client's exit to a stream error.
-func withClientExit(err, clientErr error) error {
-	if clientErr == nil {
-		return err
-	}
-	return fmt.Errorf("%w (docker client: %v)", err, clientErr)
 }

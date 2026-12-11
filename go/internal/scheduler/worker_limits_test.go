@@ -50,7 +50,7 @@ func newLocalForge(t *testing.T) string {
 func runLimitPipeline(t *testing.T, d limitDriver) (ExecutionOutcome, string) {
 	t.Helper()
 	forgeRoot := newLocalForge(t)
-	g := GitPipelineExecutor{ForgeURL: forgeRoot, Forge: &fakePublishForge{}, Driver: d, MaxRepairs: 1}
+	g := GitPipelineExecutor{ForgeURL: forgeRoot, Forge: &fakePublishForge{}, Driver: d, MaxRepairs: 1, Containers: newHostContainers()}
 	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
 		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r",
 		PayloadJSON: `{"title":"Do the thing","description":"x"}`,

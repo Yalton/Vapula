@@ -59,6 +59,11 @@ type RunSpec struct {
 	StartupTimeout time.Duration
 	IdleTimeout    time.Duration
 	Env            map[string]string
+	// AfterTurn runs each time the agent ends a turn with nothing queued. It
+	// may run checks in the worker container, sending their output through
+	// emit (which keeps the idle timer alive), and returns a follow-up prompt
+	// for the same session, or "" to end the run.
+	AfterTurn func(ctx context.Context, emit func(Event)) string
 }
 
 // RunResult summarizes a completed or terminated harness run.

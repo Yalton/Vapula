@@ -18,8 +18,6 @@ const (
 	WorkStateNeedsOwner = "needs_owner"
 	WorkStateFailed     = "failed"
 	WorkStateDone       = "done"
-
-	MaxLearnedVerifySeconds = 3600
 )
 
 // WorkItem is a single unit of work scheduled by Vapula regardless of producer
@@ -373,43 +371,6 @@ func (s *Store) ListWorkItemsByEpic(ctx context.Context, epicID string) ([]WorkI
 		out = append(out, w)
 	}
 	return out, rows.Err()
-}
-
-// GetRepoVerifyTimeout returns the learned verify limit in seconds (0 if none learned).
-func (s *Store) GetRepoVerifyTimeout(ctx context.Context, repo string) (int, error) {
-	var sec int
-	err := s.db.QueryRowContext(ctx, `SELECT learned_timeout_seconds FROM repo_verify_state WHERE repo = ?`, repo).Scan(&sec)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	return sec, err
-}
-
-// RecordRepoVerifyTimeout doubles the repo's verify timeout after a timeout, capped at 3600s.
-func (s *Store) RecordRepoVerifyTimeout(ctx context.Context, repo string, timedOutSeconds int, now time.Time) (int, error) {
-	if timedOutSeconds <= 0 {
-		return 0, nil
-	}
-	cur, err := s.GetRepoVerifyTimeout(ctx, repo)
-	if err != nil {
-		return 0, err
-	}
-	next := timedOutSeconds * 2
-	if cur > next {
-		next = cur
-	}
-	if next > MaxLearnedVerifySeconds {
-		next = MaxLearnedVerifySeconds
-	}
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO repo_verify_state (repo, learned_timeout_seconds, timeouts, updated_at)
-		VALUES (?, ?, 1, ?)
-		ON CONFLICT (repo) DO UPDATE SET
-			learned_timeout_seconds = excluded.learned_timeout_seconds,
-			timeouts = repo_verify_state.timeouts + 1,
-			updated_at = excluded.updated_at
-	`, repo, next, now.Unix())
-	return next, err
 }
 
 func expireStaleLeasesTx(ctx context.Context, tx *sql.Tx, nowUnix int64) (int, error) {

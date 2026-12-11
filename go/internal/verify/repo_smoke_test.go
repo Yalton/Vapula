@@ -95,3 +95,18 @@ func TestRepoWorkerSmokeSerializesConcurrentSiblings(t *testing.T) {
 		t.Fatalf("expected exactly 1 smoke container run for 3 concurrent siblings, got %d", got)
 	}
 }
+
+// recordingRunner records each smoke run and returns scripted results.
+type recordingRunner struct {
+	specs   []runner.ExecSpec
+	results []runner.ExecResult
+}
+
+func (r *recordingRunner) Execute(_ context.Context, spec runner.ExecSpec, _, _ io.Writer) runner.ExecResult {
+	idx := len(r.specs)
+	r.specs = append(r.specs, spec)
+	if idx < len(r.results) {
+		return r.results[idx]
+	}
+	return runner.ExecResult{ExitCode: 0, Outcome: "exited"}
+}

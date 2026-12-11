@@ -157,3 +157,17 @@ func smokeCommandForRuntime(runtime string) ([]string, map[string]string) {
 		}
 	}
 }
+
+// firstLine returns the first non-blank line of s (at most 200 bytes), or
+// fallback when s has none.
+func firstLine(s, fallback string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			if len(t) > 200 {
+				t = t[:200]
+			}
+			return t
+		}
+	}
+	return fallback
+}

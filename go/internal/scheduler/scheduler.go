@@ -11,7 +11,6 @@ import (
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
-	"vapula.dev/vapula/internal/verify"
 )
 
 // WorkExecutor runs one claimed WorkItem through harness -> verify -> PR/merge.
@@ -213,63 +212,6 @@ func failureNote(outcome ExecutionOutcome, now time.Time) string {
 		note += ": " + detail
 	}
 	return note
-}
-
-// PipelineExecutor wires Driver + Verifier + Forge into a standard WorkExecutor
-// with bounded code-failure repairs and zero repair burn on infra errors.
-type PipelineExecutor struct {
-	Driver     harnesses.Driver
-	Verifier   verify.Verifier
-	Forge      adapters.Forge
-	MaxRepairs int
-}
-
-// ExecuteWorkItem runs harness -> verify (with bounded repairs only on CodeFail).
-func (p PipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.WorkItem) ExecutionOutcome {
-	maxRepairs := p.MaxRepairs
-	if maxRepairs <= 0 {
-		maxRepairs = 2
-	}
-	for attempt := 0; attempt <= maxRepairs; attempt++ {
-		hRes := p.Driver.Run(ctx, harnesses.RunSpec{
-			WorkerName: "vapula-worker-" + item.ExternalID,
-			Runtime:    p.Driver.Runtime(),
-			Prompt:     item.PayloadJSON,
-		}, nil)
-		switch hRes.Outcome {
-		case harnesses.OutcomeStartupEnvError:
-			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: hRes.ErrorDetail}
-		case harnesses.OutcomeOOM:
-			return workerFailureOutcome(hRes)
-		case harnesses.OutcomeIdleTimeout, harnesses.OutcomeFailed:
-			return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
-		case harnesses.OutcomeCancelled:
-			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "cancelled"}
-		}
-
-		vRes := p.Verifier.Verify(ctx, verify.Candidate{
-			RunID:                  item.ExternalID,
-			Repo:                   item.Repo,
-			Requires:               "go",
-			VerifyCommand:          []string{"true"},
-			AllowStaticArcFastPath: true,
-		})
-		switch vRes.Outcome {
-		case verify.OutcomePass:
-			return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "verified"}
-		case verify.OutcomeEnvError:
-			// Never burn repair loops on missing dependencies or toolchains.
-			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: vRes.Detail}
-		case verify.OutcomeTimeout:
-			// Limit was doubled in store; requeue without charging candidate.
-			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "timeout_requeue", ErrorKind: "timeout", ErrorDetail: vRes.Detail}
-		case verify.OutcomeCodeFail:
-			if attempt == maxRepairs {
-				return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: vRes.Detail}
-			}
-		}
-	}
-	return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"}
 }
 
 func extractDatabase(payloadJSON string) string {

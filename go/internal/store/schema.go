@@ -47,13 +47,8 @@ CREATE TABLE IF NOT EXISTS resource_locks (
 );
 CREATE INDEX IF NOT EXISTS idx_resource_locks_item ON resource_locks (work_item_id);
 
-CREATE TABLE IF NOT EXISTS repo_verify_state (
-	repo TEXT PRIMARY KEY,
-	learned_timeout_seconds INTEGER NOT NULL DEFAULT 0,
-	env_hash TEXT NOT NULL DEFAULT '',
-	timeouts INTEGER NOT NULL DEFAULT 0,
-	updated_at INTEGER NOT NULL
-);
+-- repo_verify_state held learned timeouts for the removed offline verifier.
+DROP TABLE IF EXISTS repo_verify_state;
 
 CREATE TABLE IF NOT EXISTS repo_smoke_state (
 	repo TEXT NOT NULL,

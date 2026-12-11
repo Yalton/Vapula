@@ -18,6 +18,8 @@ type fakePublishForge struct {
 	ciCalls     int
 	mergeErrors []error
 	mergeReqs   []adapters.MergeRequest
+	prTitles    []string
+	prBodies    []string
 }
 
 func (f *fakePublishForge) GetRepo(context.Context, string, string) (adapters.RepoMeta, error) {
@@ -29,8 +31,10 @@ func (f *fakePublishForge) HasCIWorkflows(context.Context, string, string, strin
 func (f *fakePublishForge) FastForwardBranch(context.Context, string, string, string, string) (bool, error) {
 	return false, nil
 }
-func (f *fakePublishForge) OpenOrUpdatePR(context.Context, string, string, string, string, string, string) (adapters.PullRequest, error) {
-	return adapters.PullRequest{}, nil
+func (f *fakePublishForge) OpenOrUpdatePR(_ context.Context, _, _, _, _, title, body string) (adapters.PullRequest, error) {
+	f.prTitles = append(f.prTitles, title)
+	f.prBodies = append(f.prBodies, body)
+	return adapters.PullRequest{Number: 7, URL: "https://forge.example/pulls/7"}, nil
 }
 func (f *fakePublishForge) GetCIStatus(context.Context, string, string, string) (adapters.CIState, error) {
 	idx := f.ciCalls
@@ -73,6 +77,7 @@ func TestPublishAndMergePRWaitsForCIAndMergesWhenAuthorized(t *testing.T) {
 		&store.WorkItem{ExternalID: "b-1", Repo: "ancilla/hermes-ancilla"},
 		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-1", "main",
 		adapters.PullRequest{Number: 330, URL: "https://forge.example/pulls/330", HeadSHA: "abc123"},
+		nil,
 	)
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" || out.PRNumber != 330 {
 		t.Fatalf("outcome = %+v, want done/merged PR #330", out)
@@ -93,6 +98,7 @@ func TestPublishAndMergePRSkipsAutoMergeForOwnerPolicy(t *testing.T) {
 		&store.WorkItem{ExternalID: "b-2", Repo: "yalt/map"},
 		repoDir, "", "yalt", "map", "vapula/b-2", "main",
 		adapters.PullRequest{Number: 165, URL: "https://forge.example/pulls/165", HeadSHA: "def456"},
+		nil,
 	)
 	if out.FinalState != store.WorkStateDone || out.Phase != "pr_opened" || len(forge.mergeReqs) != 0 {
 		t.Fatalf("expected pr_opened with 0 merges for merge=pr repo, got out=%+v merges=%d", out, len(forge.mergeReqs))
@@ -110,6 +116,7 @@ func TestPublishAndMergePRReturnsFailedOnCIFailure(t *testing.T) {
 		&store.WorkItem{ExternalID: "b-3", Repo: "ancilla/hermes-ancilla"},
 		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-3", "main",
 		adapters.PullRequest{Number: 331, URL: "https://forge.example/pulls/331", HeadSHA: "bad123"},
+		nil,
 	)
 	if out.FinalState != store.WorkStateFailed || out.Phase != "ci_failed" || len(forge.mergeReqs) != 0 {
 		t.Fatalf("expected failed/ci_failed with 0 merges, got out=%+v merges=%d", out, len(forge.mergeReqs))

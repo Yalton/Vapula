@@ -1,8 +1,6 @@
 package harnesses
 
 import (
-	"fmt"
-	"os"
 	"strings"
 	"time"
 )
@@ -89,62 +87,4 @@ func BuildRuntimeCommand(runtime, model, prompt string) []string {
 		// OpenCode speaks native ACP over stdio.
 		return []string{"opencode", "acp"}
 	}
-}
-
-// BuildWorkerDockerArgs builds hardened docker run args for any agent runtime.
-// The container is not started with --rm: callers remove it themselves after
-// reading its exit state, so an OOM kill of the agent (PID 1) stays visible to
-// docker inspect instead of vanishing with the container.
-func BuildWorkerDockerArgs(spec RunSpec, interactive bool) []string {
-	image := spec.Image
-	if image == "" {
-		image = "fleet-worker:latest"
-	}
-	args := []string{"run"}
-	if interactive {
-		args = append(args, "-i")
-	}
-	args = append(args,
-		"--name", spec.WorkerName,
-		"--add-host=host.docker.internal:host-gateway",
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-		"--cap-drop=ALL",
-		"--security-opt=no-new-privileges",
-		"--memory="+WorkerMemoryLimit,
-		"--cpus=2",
-		"--pids-limit=512",
-		"--workdir", "/workspace",
-		"--env", "HOME=/tmp",
-		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
-	)
-	if spec.BrokerURL != "" {
-		args = append(args, "--env", "VAPULA_BROKER_URL="+spec.BrokerURL)
-	}
-	if spec.BrokerToken != "" {
-		args = append(args, "--env", "VAPULA_BROKER_TOKEN="+spec.BrokerToken)
-	}
-	if spec.Runtime == "opencode" || spec.Runtime == "" {
-		args = append(args,
-			"-e", "OPENCODE_CONFIG_CONTENT",
-			"--env", "OPENCODE_DISABLE_PROJECT_CONFIG=1",
-			"--env", "OPENCODE_DISABLE_DEFAULT_PLUGINS=1",
-			"--env", "OPENCODE_DISABLE_AUTOUPDATE=1",
-		)
-	}
-	if spec.Runtime == "claude-code" || spec.Runtime == "claude" {
-		args = append(args, "-e", "ANTHROPIC_BASE_URL", "-e", "ANTHROPIC_AUTH_TOKEN")
-	}
-	if spec.Runtime == "antigravity" {
-		if authSrc := spec.Env["VAPULA_AGY_AUTH_DIR"]; authSrc != "" {
-			args = append(args, "--mount", fmt.Sprintf("type=bind,src=%s,dst=/tmp/.gemini", authSrc))
-		}
-	}
-	for k, v := range spec.Env {
-		if k != "" && k != "VAPULA_AGY_AUTH_DIR" && !strings.Contains(k, "=") {
-			args = append(args, "--env", k+"="+v)
-		}
-	}
-	args = append(args, image)
-	args = append(args, BuildRuntimeCommand(spec.Runtime, spec.Model, spec.Prompt)...)
-	return args
 }
