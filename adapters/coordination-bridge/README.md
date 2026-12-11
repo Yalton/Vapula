@@ -96,8 +96,11 @@ an idle conversation also disconnects after a minute once the owner has typed
 in another conversation of that process more recently. Only turns the owner
 typed count: mail pushed into a conversation shows in its transcript as a
 `SYSTEM` step, not `USER_EXPLICIT`, so it cannot keep a left conversation
-online. A conversation whose transcript cannot be read is never disconnected
-this way.
+online. All agy processes share one language server, and mail pushed into a
+conversation can register it under a process that never showed it; such a
+copy reads the same transcript, so a turn counts only if it was typed after
+the conversation registered in that process. A conversation whose transcript
+cannot be read is never disconnected this way.
 A lost connection retries, and a crash falls back to Vapula's session lease.
 Existing sessions need a new start
 or resume event after installation. Claude Code leaves `model` out of

@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -155,7 +156,7 @@ def note_transcript(path, event, save_state):
     side = path.with_suffix(".transcript")
     if isinstance(transcript, str) and transcript and not side.exists():
         try:
-            save_state(side, {"path": transcript})
+            save_state(side, {"path": transcript, "since": time.time()})
         except OSError:
             pass
 
@@ -216,6 +217,25 @@ def transcript_of(path, read_json):
     return str(Path.home() / ".gemini/antigravity-cli/brain" / conv / ".system_generated/logs/transcript.jsonl")
 
 
+def typed_here(path, read_json):
+    """The newest turn the owner typed in this conversation since it registered in this agy process.
+
+    Every agy process on the host shares one language server, so mail pushed into
+    a conversation can register it under a process that never showed it. Such a
+    copy reads the same transcript; only turns typed after it registered are its
+    own. Conversations registered before this record began use the .lock file,
+    which is created at registration and kept.
+    """
+    typed = last_typed_at(transcript_of(path, read_json))
+    since = read_json(path.with_suffix(".transcript")).get("since")
+    if not isinstance(since, (int, float)):
+        try:
+            since = path.with_suffix(".lock").stat().st_mtime
+        except OSError:
+            since = 0.0
+    return typed if typed is None or typed >= since else 0.0
+
+
 def superseded(path, state, read_json):
     """True when another conversation of the same agy process has a newer turn the owner typed.
 
@@ -225,7 +245,7 @@ def superseded(path, state, read_json):
     cannot either (vap-91kw). An unknown time never expires anything.
     """
     owner = state.get("ownerPid")
-    mine = last_typed_at(transcript_of(path, read_json))
+    mine = typed_here(path, read_json)
     if not isinstance(owner, int) or mine is None:
         return False
     try:
@@ -237,7 +257,7 @@ def superseded(path, state, read_json):
             continue
         if read_json(sibling).get("ownerBirth") != state.get("ownerBirth"):
             continue
-        theirs = last_typed_at(transcript_of(sibling, read_json))
+        theirs = typed_here(sibling, read_json)
         if theirs is not None and theirs > mine:
             return True
     return False

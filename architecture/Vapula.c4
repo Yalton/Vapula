@@ -13,7 +13,7 @@ model {
     }
     coordination_bridge = component 'Coordination bridge' {
       description 'Standard-library CLI and hook that let a harness without a native adapter register, message peers and read its inbox via the coordination API.'
-      technology '5 files, 130 symbols'
+      technology '5 files, 131 symbols'
     }
     opencode_adapter = component 'OpenCode adapter' {
       description 'OpenCode plugin providing presence, mailbox, approvals, bead claiming and handoff against the Vapula API.'
