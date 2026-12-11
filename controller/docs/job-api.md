@@ -2,9 +2,7 @@
 
 Vapula takes coding jobs from other services over HTTP and reports back when they finish. A job is an ordinary direct thread. It shows in the Vapula UI under its contact, marked "via <client>", and the owner can steer or retry it like any other thread.
 
-The same API is also an MCP server at `POST /mcp`, so a Claude Code session on another machine can submit and follow jobs as tools. See [MCP server](#mcp-server).
-
-Code: `vapula/server.py` (routes), `vapula/mcp.py` (the MCP endpoint), `vapula/jobs.py` (the job body), `vapula/callbacks.py` (signed delivery), `vapula/apitoken.py` (tokens). Tests: `test_vapula_jobapi.py`, `test_vapula_mcp.py`, `test_vapula_callbacks.py`.
+> **Go vapulad (since the cutover, vap-gtqq).** The `/api/v1/jobs` routes, per-client scopes, callbacks and `python3 -m vapula.apitoken` described below belong to the removed Python controller and are not served by the Go `vapulad`. What the Go server offers today is the jobs MCP at `POST /mcp`, documented in [MCP server](#mcp-server); it wraps the web app's own `/api/contacts/{contact}/threads`, `/api/threads/...` and `/api/projects` routes.
 
 ## Clients and tokens
 
@@ -271,70 +269,43 @@ Direct jobs and team jobs can enter `stopped` after Stop. Team jobs may temporar
 
 ## MCP server
 
-`POST /mcp` on Vapula's own port (8800) speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-11-25) over the Streamable HTTP transport. There is no new service or port.
+`POST /mcp` on vapulad's port (8800) is the jobs MCP server (`vapula-jobs`): other agents (desk sessions, Hermes, Waygate's `vapula` namespace) use it to dispatch work to the fleet. Code: `go/internal/server/jobs_mcp.go` (tools), `go/internal/coord/mcp_protocol.go` (the protocol).
 
-- **Transport.** Stateless and JSON only. Each POST carries one JSON-RPC 2.0 message and gets one `application/json` reply, or `202 Accepted` with no body for a notification. There are no sessions (`Mcp-Session-Id`) and no SSE stream, so `GET` and `DELETE` get 405. Batches are refused, as the spec has dropped them. Supported protocol versions are `2025-11-25`, `2025-06-18` and `2025-03-26`. `initialize` echoes the client's version when it is one of these, and otherwise answers with the newest. A request whose `MCP-Protocol-Version` header names another version gets 400.
-- **Auth.** The same bearer token and scopes as `/api/v1/`. A missing or wrong token gets 401 with `WWW-Authenticate: Bearer`, before the body is read as JSON-RPC.
-- **Origin.** A request with an `Origin` header must come from `public_url`'s origin or one of `mcp_origins`. Anything else gets 403, which blocks DNS rebinding from a browser. A request without the header passes; Claude Code sends none.
-- **Errors.** A refusal by the job API (scope, validation, `max_open_jobs`, a job that is not yours) is a tool result with `isError: true` whose text is the route's error and HTTP status, for example `this client may not work in other/repo (HTTP 403)`. An unknown tool or method is a JSON-RPC error.
+- **Transport.** Stateless Streamable HTTP, JSON only. Each POST carries one JSON-RPC 2.0 message and gets one `application/json` reply, or `202 Accepted` with no body for a notification such as `notifications/initialized`. There is no `Mcp-Session-Id` and no SSE stream, so `GET` and `DELETE` get 405. `initialize`, `ping`, `tools/list` and `tools/call` are answered. Supported protocol versions are `2025-11-25`, `2025-06-18` and `2025-03-26`; `initialize` echoes the client's version when it is one of these and otherwise answers with the newest.
+- **Auth.** Any credential `requireAuth` accepts: a bearer token whose SHA-256 is listed under `api_clients` in `~/.config/vapula/config.json`, or the web app's session cookie. A missing or wrong one gets 401. There is no per-token scoping yet: every token can submit to any agent and repository, and can see, steer and stop every job.
+- **Origin.** A request carrying an `Origin` header whose host is not the request's own `Host` gets 403 (DNS rebinding). A request without the header passes; Claude Code and Waygate send none.
+- **Errors.** A refusal (validation, an unknown agent, a route's error) is a tool result with `isError: true` whose text is the reason, including the route's HTTP status. An unknown method is a JSON-RPC error.
 
-Every tool calls the same code as the matching route, so its checks and results are the route's own. A successful result carries the data as `structuredContent` and as JSON text, and a job-shaped result starts with a one-line summary.
+Each tool replays the caller's request, with the caller's own `Authorization` and `Cookie` headers, onto the web app's route in-process, so the route's checks and side effects apply unchanged.
 
 | Tool | Route | Arguments | Returns |
 | --- | --- | --- | --- |
-| `submit_job` | POST /api/v1/jobs | Direct: `task`, `repo` or `new_repo: true`, and `contact` or `tier`; optional `base_branch` and `past_usage_gate`. Team: `kind: "team"`, `task`, and `repos`; optional `team`, `epic_mode`, `standing_team_id`, `merge_review`, `client_ref`, `callback_url` | `{"created": bool, "job": <job body>}`. `created` is false when `client_ref` named an existing job. Team job bodies include `branches`, one entry per piece with its `name`, `branch`, `pr_url`, and `state`. |
-| `job_status` | GET /api/v1/jobs/{id} | `job_id` | The job body: `state`, `done`, `reason`, `summary`, `url` (the thread link), `branch`, `pr_url`, `pr_state`, `prs`; team jobs include per-piece `branches` |
-| `wait_for_job` | GET /api/v1/jobs/{id} | `job_id`, `timeout_seconds` (default 60, at most 300) | The job body plus `timed_out` |
-| `send_message` | POST /api/v1/jobs/{id}/messages | `job_id`, `text` | `{"job_id", "result": "delivered" or "queued"}` |
-| `stop_job` | POST /api/v1/jobs/{id}/stop | `job_id` | The job body |
-| `list_agents` | GET /api/v1/agents | optional `include_archived` | `{"agents": [...], "free_workers": n}`, this token's agents only |
-| `list_my_jobs` | GET /api/v1/jobs | optional `done`, `limit` | `{"jobs": [...]}`, this token's jobs only |
-| `handoff_project` | POST /api/projects (the Projects page's start) | `repo`, `epics` (ids or `"all"`), `agent`, optional `replace`, `past_usage_gate`, `confirm` | without `confirm: true`: `{"done": false, "plan": {...}, "next": ...}`, nothing written; with it: `{"done": true, "project": {...}}` |
-| `project_status` | GET /api/projects/repo | `repo` | the repository's epics, beads (state, phase, pull request), what waits on the owner, the open review pull request, and its projects: each with `state` (the stored record: `active` until it is released, whatever its beads did), and `run`, `complete` and `lifecycle_stage` for its own epics (`finished`, `true` and `checking_results` once every one is closed, `accepted` after `accept_project`) |
+| `submit_job` | POST /api/contacts/{contact}/threads | `task`; `repo` as `owner/name`, or `new_repo: true` with `repo` as the new repository's name (or empty); optional `contact` (default `local`, must be a fleet agent) | The job: `job_id`, `kind`, `contact`, `repo`, `title`, `state`, `done`, `reason`, `branch` (`vapula/<job id>` for a direct job), `pr_number`, `pr_url`, `created_at`, `updated_at` |
+| `job_status` | GET /api/threads/{id} | `job_id` | The job |
+| `send_message` | POST /api/threads/{id}/messages | `job_id`, `text` | `{"ok": true, "result": "delivered" or "queued"}`: a running agent gets it at once, a finished job runs again with it |
+| `stop_job` | POST /api/threads/{id}/stop | `job_id` | The job, now `stopped` |
+| `list_jobs` | GET /api/threads | optional `repo`, `state`, `limit` (default 20, at most 200) | `{"jobs": [...]}`, most recently updated first |
+| `handoff_project` | POST /api/projects | `repo`, optional `epics` (ids; empty means every epic), `agent` (default `local`) | `{"project": {...}}`, or the repository's active project with `"existing": true` when it already has one. The repository is enrolled as an active project, and vapulad's intake loop queues its ready beads under those epics for the agent every 30 seconds |
 
-`handoff_project` and `project_status` need `may_hand_off_projects` (vap-uxa7). The owner grants it to an existing client with `python3 -m vapula.apitoken --grant-project-handoff NAME`, which rotates nothing, then restarts `vapula.service`. The repository must be in the token's `repos` and the agent in its `contacts`. `past_usage_gate: "on"` also needs `may_pass_usage_gate`. `handoff_project` pins open top-level epics on the shared beads server to one agent, as the Projects page's start does: the plan lists each epic, the pins to other agents it would take over (`needs_replace` when that needs `replace: true`), and beads pinned elsewhere that stay as they are. `serial` lists, per epic and file, the open beads that name the same file and have no dependency between them (`{"epic", "path", "beads"}`, at most 20, `serial_more` counting the rest), with `serial_note` saying in one line that the scanner will run them one after another; it is information, not part of `warning`. Teams are handed off from the Projects page or with `bin/fleet-handoff`. A repository not on the beads server yet is refused with what to run: enroll the clone with `bin/beads-enroll NAME` (and `bin/beads-migrate` for local beads), push the `.fleet.json` it writes, then hand it off again. Vapula does not enroll a repository itself, since the beads to push live in the local clone.
+`done` is true once the job is neither `queued` nor `running`. Jobs always run with the agent's own usage-gate setting (`inherit`). A bare repository name without `new_repo: true` is refused, so a typo cannot create a repository.
 
-A `title` becomes the first line of the instruction, and the engine titles the PR with that line.
-
-`wait_for_job` is a long poll. It returns as soon as the job is done (`merged`, `failed`, `stopped`) or needs input (`stalled`, or `needs-you` for a team job), or when the timeout passes. Either way it returns the current status, so call it again to keep waiting. The request's own server thread sleeps until the store commits a write that changes some thread, then checks the job again. It also rechecks every 5 seconds. The engine thread is never involved. Each client may have 4 waits running at once.
+The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`) are a separate MCP server at `POST /mail-mcp`, with the same transport and auth. Workstation sessions reach mail through the coordination bridge's REST calls instead.
 
 ### Client setup
 
-1. On the host, mint a token for the client (see [Clients and tokens](#clients-and-tokens)) and restart Vapula:
+1. Give the client a bearer token: put the SHA-256 hex of a random token under `api_clients` (`{"name": "...", "token_sha256": "..."}`) in `~/.config/vapula/config.json` on the host and restart `vapula.service`.
 
-   ```bash
-   cd ~/agent-fleet/controller
-   python3 -m vapula.apitoken ci-bot --contact local --contact claude --repo 'example-owner/*'
-   systemctl --user restart vapula.service
-   ```
-
-   The last line printed is the token. Store it on the client machine, for example in `~/.config/vapula/token` with mode 0600, and export it as `VAPULA_TOKEN` in the shell that starts Claude Code.
-
-2. Add the server to the client's `.mcp.json` (project scope), or run `claude mcp add --transport http vapula https://vapula.example.net/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`:
-
-   ```json
-   {
-     "mcpServers": {
-       "vapula": {
-         "type": "http",
-         "url": "https://vapula.example.net/mcp",
-         "headers": {"Authorization": "Bearer ${VAPULA_TOKEN}"}
-       }
-     }
-   }
-   ```
-
-   Claude Code expands `${VAPULA_TOKEN}` from its environment, so the token stays out of the file. Inside the session, `/mcp` should list `vapula` as connected with seven tools.
+2. Add the server, for example `claude mcp add --transport http vapula http://192.168.50.154:8800/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`. Inside the session, `/mcp` should list `vapula` as connected with six tools.
 
 3. Check the endpoint by hand:
 
    ```bash
-   curl -sS https://vapula.example.net/mcp -H "Authorization: Bearer $VAPULA_TOKEN" \
+   curl -sS http://192.168.50.154:8800/mcp -H "Authorization: Bearer $VAPULA_TOKEN" \
      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
    ```
 
-`https://vapula.example.net` stands for your `VAPULA_PUBLIC_ORIGIN` behind the HTTPS proxy profile ([Browser access](../README.md#browser-access)); a client on the host itself can use `http://127.0.0.1:8800`. Over plain HTTP the token travels in clear text, as it does for `/api/v1/`.
+Over plain HTTP the token travels in clear text; keep the port LAN-only.
 
 ## Callbacks
 

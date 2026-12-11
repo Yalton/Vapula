@@ -103,12 +103,5 @@ func (s *Server) registerCoordRoutes() {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})))
 
-	s.mux.Handle("POST /mcp", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req coord.MCPRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid MCP JSON-RPC request", "", nil)
-			return
-		}
-		writeJSON(w, http.StatusOK, svc.HandleMCP(r.Context(), req))
-	})))
+	s.registerMCPRoutes(svc)
 }

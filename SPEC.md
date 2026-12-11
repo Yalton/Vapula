@@ -43,7 +43,9 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `POST /api/v1/coordination/approvals/items/{id}/acted` — mark an answered approval item as acted on.
 - `GET /api/inbox` — list threads waiting on owner and open/answered approval batches.
 - `POST /api/approvals/items/{id}/answer` — record an owner answer or dismissal on an approval item.
-- `POST /mcp` — JSON-RPC 2.0 MCP endpoint (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`).
+- `POST /mcp` — jobs MCP server `vapula-jobs` (`submit_job`, `job_status`, `send_message`, `stop_job`, `list_jobs`, `handoff_project`); see `controller/docs/job-api.md`.
+- `POST /mail-mcp` — vapula-mail MCP server (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`).
+- Both MCP endpoints are stateless Streamable HTTP: `initialize`, `ping`, `tools/list`, `tools/call`; notifications get 202; `GET`/`DELETE` get 405.
 
 ## Direct Jobs, Teams, Projects, Compute & Maintenance Routes (`vap-f9m4.14`–`.17`)
 

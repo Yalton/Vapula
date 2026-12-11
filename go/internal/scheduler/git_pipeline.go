@@ -115,7 +115,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if out, err := runGit(ctx, dir, askpass, "clone", "--depth", "1", "--branch", baseBranch, target.CloneURL, repoDir); err != nil {
 		return envBlocked("git clone failed: " + out)
 	}
-	branch := "vapula/" + sanitizeName(item.ExternalID)
+	branch := BranchName(item.ExternalID)
 	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
 		return envBlocked("git checkout failed: " + out)
 	}
@@ -860,4 +860,9 @@ func TranslateOpenCodeLine(line, fallbackID string, ts time.Time) (map[string]an
 	default:
 		return nil, false
 	}
+}
+
+// BranchName is the work branch a job runs on: vapula/<sanitized job id>.
+func BranchName(externalID string) string {
+	return "vapula/" + sanitizeName(externalID)
 }
