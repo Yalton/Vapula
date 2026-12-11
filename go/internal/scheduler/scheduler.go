@@ -51,6 +51,8 @@ type Scheduler struct {
 	LeaseTTL          time.Duration
 	MaxLaunchFailures int
 	Now               func() time.Time
+	// PRs reads pull requests left for the owner to merge (FollowOwnerPRs).
+	PRs adapters.PRReader
 
 	wg     sync.WaitGroup
 	active atomic.Int64
@@ -244,10 +246,19 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
+	if outcome.PRNumber > 0 {
+		_ = s.Store.SetWorkItemPR(ctx, item.ID, outcome.PRNumber, outcome.PRURL, nowFn())
+	}
 	if item.SourceKind == "bead" && s.Beads != nil {
 		db := extractDatabase(item.PayloadJSON)
-		switch outcome.FinalState {
-		case store.WorkStateDone:
+		switch {
+		case outcome.FinalState == store.WorkStateDone && outcome.Phase == store.PhasePROpened:
+			// The owner merges this PR: the bead stays claimed until then, and
+			// FollowOwnerPRs closes or releases it.
+			if noter, ok := s.Beads.(adapters.BeadNoter); ok {
+				_ = noter.Note(ctx, db, item.ExternalID, fmt.Sprintf("PR #%d (%s) is open for the owner to merge; the bead closes when it is merged.", outcome.PRNumber, outcome.PRURL))
+			}
+		case outcome.FinalState == store.WorkStateDone:
 			reason := "Merged"
 			if outcome.PRNumber > 0 && outcome.PRURL != "" {
 				reason = fmt.Sprintf("Merged in PR #%d (%s)", outcome.PRNumber, outcome.PRURL)
@@ -257,7 +268,8 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 			if cerr := s.Beads.Close(ctx, db, item.ExternalID, reason); cerr != nil {
 				fmt.Printf("vapulad bead close failed bead=%s db=%s err=%v\n", item.ExternalID, db, cerr)
 			}
-		case store.WorkStateQueued, store.WorkStateHeld, store.WorkStateFailed, store.WorkStateNeedsOwner:
+		case outcome.FinalState == store.WorkStateQueued, outcome.FinalState == store.WorkStateHeld,
+			outcome.FinalState == store.WorkStateFailed, outcome.FinalState == store.WorkStateNeedsOwner:
 			_ = s.Beads.Release(ctx, db, item.ExternalID)
 		}
 		if note := failureNote(outcome, nowFn()); note != "" {

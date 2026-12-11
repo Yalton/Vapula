@@ -77,7 +77,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	if !canAutoMerge(auth) {
 		return ExecutionOutcome{
 			FinalState: store.WorkStateDone,
-			Phase:      "pr_opened",
+			Phase:      store.PhasePROpened,
 			PRNumber:   pr.Number,
 			PRURL:      pr.URL,
 		}

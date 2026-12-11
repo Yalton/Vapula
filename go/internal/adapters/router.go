@@ -180,3 +180,16 @@ func (r *ForgeRouter) CreateRepo(ctx context.Context, owner, name, description s
 	}
 	return creator.CreateRepo(ctx, realOwner, name, description, private)
 }
+
+// GetPR reads one pull request by number on the forge that owns owner.
+func (r *ForgeRouter) GetPR(ctx context.Context, owner, repo string, number int) (PullRequest, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	pr, ok := f.(PRReader)
+	if !ok {
+		return PullRequest{}, fmt.Errorf("forge for %s cannot read pull requests", owner)
+	}
+	return pr.GetPR(ctx, realOwner, repo, number)
+}

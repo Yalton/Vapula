@@ -543,3 +543,40 @@ func (s *Store) BumpInfraAttempts(ctx context.Context, id string) (int, error) {
 	err := s.db.QueryRowContext(ctx, `SELECT infra_attempts FROM work_items WHERE id = ?`, id).Scan(&n)
 	return n, err
 }
+
+// PhasePROpened marks a finished work item whose pull request waits for the
+// owner to merge it. Its source bead stays claimed until the PR is merged or
+// closed (scheduler.FollowOwnerPRs).
+const PhasePROpened = "pr_opened"
+
+// SetWorkItemPR records the pull request a work item opened.
+func (s *Store) SetWorkItemPR(ctx context.Context, id string, number int, url string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE work_items SET pr_number = ?, pr_url = ?, updated_at = ? WHERE id = ?`,
+		number, url, now.Unix(), id)
+	return err
+}
+
+// ListAwaitingOwnerMerge returns bead work items that finished with a pull
+// request left for the owner to merge.
+func (s *Store) ListAwaitingOwnerMerge(ctx context.Context) ([]WorkItem, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, source_kind, repo, external_id, state, phase, payload_json, pr_number, pr_url
+		FROM work_items
+		WHERE state = ? AND phase = ? AND source_kind = 'bead'
+		ORDER BY updated_at ASC, id ASC
+	`, WorkStateDone, PhasePROpened)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkItem
+	for rows.Next() {
+		var w WorkItem
+		if err := rows.Scan(&w.ID, &w.SourceKind, &w.Repo, &w.ExternalID, &w.State, &w.Phase,
+			&w.PayloadJSON, &w.PRNumber, &w.PRURL); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}

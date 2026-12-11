@@ -329,3 +329,12 @@ func (p forgejoPR) toPullRequest() PullRequest {
 		Mergeable: p.Mergeable,
 	}
 }
+
+// GetPR reads one pull request by number.
+func (f *ForgejoClient) GetPR(ctx context.Context, owner, repo string, number int) (PullRequest, error) {
+	var pr forgejoPR
+	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, repo, number), nil, &pr); err != nil {
+		return PullRequest{}, err
+	}
+	return pr.toPullRequest(), nil
+}

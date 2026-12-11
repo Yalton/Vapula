@@ -103,6 +103,9 @@ func main() {
 		ResolveSlots: srv.AgentSlots,
 		LeaseTTL:     5 * time.Minute,
 	}
+	if prs, ok := forge.(adapters.PRReader); ok {
+		sched.PRs = prs
+	}
 	// Jobs the previous vapulad was running carry on; their containers are
 	// spared from orphan cleanup, everything else is requeued.
 	resumed, err := sched.ReattachInterrupted(ctx)
@@ -158,12 +161,19 @@ func main() {
 func runSchedulerLoop(ctx context.Context, sched *scheduler.Scheduler) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
+	// PRs left for the owner are checked far less often than jobs are started.
+	prTicker := time.NewTicker(5 * time.Minute)
+	defer prTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			_, _ = sched.Tick(ctx, 4)
+		case <-prTicker.C:
+			if n, err := sched.FollowOwnerPRs(ctx); n > 0 || err != nil {
+				fmt.Printf("vapulad: owner PRs settled=%d err=%v\n", n, err)
+			}
 		}
 	}
 }
