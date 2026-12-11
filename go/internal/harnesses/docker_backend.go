@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -148,11 +149,17 @@ func collectContainerDiagnostics(dockerBin, workerName, logTail string) (diag st
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		out, err := exec.CommandContext(ctx, dockerBin, "inspect", "--format",
-			"status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}}",
+			"status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} err={{.State.Error}} finished={{.State.FinishedAt}}",
 			workerName).CombinedOutput()
-		if err == nil {
+		if err != nil {
+			// Never leave an exit unexplained: say that the state was unreadable.
+			parts = append(parts, fmt.Sprintf("container state unavailable: %v %s", err, strings.TrimSpace(string(out))))
+		} else {
 			if s := strings.TrimSpace(string(out)); s != "" {
 				parts = append(parts, "container: "+s)
+				if reason := exitCodeReason(s); reason != "" {
+					parts = append(parts, reason)
+				}
 				oom = strings.Contains(s, "oom=true")
 				if strings.Contains(s, "status=running") {
 					events, _ := exec.CommandContext(ctx, dockerBin, "exec", workerName, "cat", "/sys/fs/cgroup/memory.events").Output()
@@ -351,4 +358,45 @@ func CleanupOrphanWorkers(dockerBin string) {
 			_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", id).Run()
 		}
 	}
+}
+
+// exitCodeReason explains a docker inspect state line's exit code in words.
+func exitCodeReason(state string) string {
+	if strings.Contains(state, "status=running") {
+		return "the agent closed its stream while its container was still running"
+	}
+	switch {
+	case strings.Contains(state, "exit=137"):
+		return "the agent was killed with SIGKILL (exit 137: out of memory or killed from outside)"
+	case strings.Contains(state, "exit=143"):
+		return "the agent was stopped with SIGTERM (exit 143)"
+	case strings.Contains(state, "exit=139"):
+		return "the agent crashed with a segmentation fault (exit 139)"
+	case strings.Contains(state, "exit=0 "):
+		return "the agent process exited normally before finishing its turn"
+	}
+	return ""
+}
+
+// waitForClientExit waits up to d for the docker client to exit and returns
+// its error, or nil when it is still running.
+func waitForClientExit(waitCh chan error, d time.Duration) error {
+	select {
+	case err := <-waitCh:
+		waitCh <- err // the deferred cleanup still receives it
+		if err == nil {
+			return errors.New("docker client exited 0")
+		}
+		return err
+	case <-time.After(d):
+		return nil
+	}
+}
+
+// withClientExit adds the docker client's exit to a stream error.
+func withClientExit(err, clientErr error) error {
+	if clientErr == nil {
+		return err
+	}
+	return fmt.Errorf("%w (docker client: %v)", err, clientErr)
 }
