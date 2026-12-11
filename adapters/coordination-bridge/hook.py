@@ -91,6 +91,7 @@ OLD_WATCHER_RETRY_SECONDS = 600  # An old watcher that outlived SIGTERM is not s
 DAEMON_CHECK_SECONDS = 15  # How often a Codex daemon thread's watcher looks for connected front ends.
 ANTIGRAVITY_IDLE_SECONDS = 3600  # Fallback idle timeout when Antigravity LS is unreachable.
 ANTIGRAVITY_SUBAGENT_IDLE_SECONDS = 60  # Grace period before checking/expiring idle subagent or archived conversations.
+SIDE_FILES = (".push", ".mail", ".seen", ".watcher", ".queued", ".stopfail", ".model", ".transcript")
 ANTIGRAVITY_LIVENESS_INTERVAL = 60  # Throttle GetConversation liveness probes while idle.
 _AGY_LIVENESS_CACHE = {}  # state path -> (checked_monotonic, open_bool_or_none)
 DAEMON_ORPHAN_SECONDS = 60  # No client on the daemon this long, while idle: presence ends.
@@ -367,6 +368,7 @@ def begin(runtime, event):
     if runtime == "antigravity":
         agy_path = path.with_suffix(".agy")
         capture_antigravity_env(agy_path, conv_id=session) or capture_antigravity_sibling(pid, agy_path)
+        agy_capture.note_transcript(path, event, bridge.save_state)
     try:
         replace_old_watcher(path)  # Otherwise it keeps the lock and the new watcher exits at once.
     except Exception:  # noqa: BLE001 - SessionStart must start a watcher whatever happens here.
@@ -477,6 +479,7 @@ def mark(runtime, event, status):
         bridge.save_state(path.with_suffix(".status"), {"status": status})
         if runtime == "antigravity":
             agy_path = path.with_suffix(".agy")
+            agy_capture.note_transcript(path, event, bridge.save_state)
             if not agy_path.exists():
                 conv = session_id(runtime, event)
                 owner = harness_process(runtime)
@@ -577,50 +580,7 @@ def live(state):
 
 
 def antigravity_conversation_open(path):
-    """Return True if the Antigravity conversation exists and is not archived, False if archived/deleted,
-    or None if the language server is unreachable or credentials are missing (vap-hoos)."""
-    target = read_json(path.with_suffix(".push"))
-    conv = target.get("antigravityConversation")
-    if not isinstance(conv, str) or not THREAD_ID.fullmatch(conv):
-        return None
-    creds = read_json(path.with_suffix(".agy"))
-    address = creds.get("address")
-    token = creds.get("token")
-    if not isinstance(address, str) or not address or not isinstance(token, str) or not token:
-        return None
-    env = os.environ.copy()
-    env["ANTIGRAVITY_LS_ADDRESS"] = address
-    env["ANTIGRAVITY_CSRF_TOKEN"] = token
-    try:
-        done = subprocess.run(
-            [agy_bin(), "agentapi", "get-conversation-metadata", conv],
-            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            timeout=CODEX_QUEUE_TIMEOUT, close_fds=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if done.returncode != 0:
-        err = (done.stderr or done.stdout or "").lower()
-        if any(phrase in err for phrase in ("not found", "does not exist", "unknown conversation")):
-            return False
-        return None
-    try:
-        data = json.loads(done.stdout)
-    except ValueError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    cm = (data.get("response") or {}).get("conversationMetadata")
-    if not isinstance(cm, dict):
-        return None
-    meta = cm.get("metadata") if isinstance(cm.get("metadata"), dict) else {}
-    if cm.get("archived") is True or cm.get("isArchived") is True or meta.get("archived") is True or meta.get("isArchived") is True:
-        return False
-    # Subagent conversations stay unarchived in the parent's language server after exiting (vap-aag9).
-    parent = cm.get("parentConversationId") or meta.get("parentConversationId")
-    if isinstance(parent, str) and parent.strip():
-        return False
-    return True
+    return agy_capture.conversation_open(path, read_json, THREAD_ID, agy_bin, CODEX_QUEUE_TIMEOUT)
 
 
 def antigravity_idle_expired(state, path, status_path, status):
@@ -646,6 +606,8 @@ def antigravity_idle_expired(state, path, status_path, status):
         is_open = cached[1]
     else:
         is_open = antigravity_conversation_open(path)
+        if is_open is True and agy_capture.superseded(path, state, read_json):
+            is_open = False  # The owner typed in another conversation of this agy since (vap-91kw).
         _AGY_LIVENESS_CACHE[key] = (now, is_open)
     if is_open is False:
         return True
@@ -1970,7 +1932,7 @@ def watch(path):
             log_path.unlink(missing_ok=True)
             # .maillock stays, like .lock: a hook may still hold it, and a new
             # file would let a second delivery start beside that one.
-            for suffix in (".push", ".mail", ".seen", ".watcher", ".queued", ".stopfail", ".model"):
+            for suffix in SIDE_FILES:
                 path.with_suffix(suffix).unlink(missing_ok=True)
             # Keep .agy while ownerPid is still alive: if the conversation resumes without
             # running a shell command, capture_antigravity_api cannot recapture LS credentials (vap-hoos).
