@@ -91,8 +91,8 @@ files from their content hash; a failed upload holds publication for retry.
 
 ### Try it before shipping (vap-i59i)
 
-Tests a worker writes run against fakes under `--network none`, so they can
-pass while the program is broken. A fake model that echoes back the outcome it
+Tests a worker writes can run against fakes, so they can pass while the
+program is broken. A fake model that echoes back the outcome it
 was given is one example (Allstotle-4ta). Every worker prompt therefore carries
 a try-it step from `fleet/try_it.py`. This covers direct, bead and goal runs on
 every tier, scanner issue and bead runs, team builders, and both review-repair

@@ -116,21 +116,36 @@ func TestClaudeDriverPropagatesStartupEnvError(t *testing.T) {
 	}
 }
 
-func TestBuildWorkerDockerArgsHardeningAndPrintTimeoutZero(t *testing.T) {
-	args := BuildWorkerDockerArgs(RunSpec{
-		WorkerName:   "vapula-worker-test",
+func TestWorkerContainerArgsHardening(t *testing.T) {
+	args := WorkerContainerArgs(RunSpec{
+		WorkerName:   "fleet-worker-test",
 		Runtime:      "antigravity",
 		WorkspaceDir: "/tmp/ws",
 		Prompt:       "fix lint",
-		BrokerURL:    "http://127.0.0.1:8790",
-	}, false)
+		BrokerToken:  "secret-token",
+	})
 	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "--cap-drop=ALL") || !strings.Contains(joined, "--print-timeout 0s") || !strings.Contains(joined, "--output-format stream-json") {
-		t.Fatalf("unexpected docker harness args: %s", joined)
+	for _, want := range []string{"--detach", "--init", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512", "sleep infinity"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("worker container args missing %q: %s", want, joined)
+		}
 	}
-	// The worker must outlive its process so docker inspect can report an OOM kill.
-	if strings.Contains(joined, "--rm") {
-		t.Fatalf("worker containers must not use --rm: %s", joined)
+	// The prompt goes to the agent exec, and secrets never sit on the
+	// container's command line or environment.
+	if strings.Contains(joined, "fix lint") || strings.Contains(joined, "secret-token") || strings.Contains(joined, "--rm") {
+		t.Fatalf("unexpected worker container args: %s", joined)
+	}
+}
+
+func TestAgentExecArgsKeepSecretsOffTheCommandLine(t *testing.T) {
+	args := workerExecArgs("fleet-worker-test", true, []string{"OPENCODE_CONFIG_CONTENT"}, agentPIDFile,
+		BuildRuntimeCommand("antigravity", "", "fix lint")...)
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-e OPENCODE_CONFIG_CONTENT fleet") && !strings.Contains(joined, "-e OPENCODE_CONFIG_CONTENT -w") {
+		t.Fatalf("env must be passed by name only: %s", joined)
+	}
+	if !strings.Contains(joined, "sh -c echo $$") || !strings.Contains(joined, "--print-timeout 0s") {
+		t.Fatalf("unexpected agent exec args: %s", joined)
 	}
 }
 

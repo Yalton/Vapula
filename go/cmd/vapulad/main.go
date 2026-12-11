@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -22,7 +21,6 @@ import (
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/server"
 	"vapula.dev/vapula/internal/store"
-	"vapula.dev/vapula/internal/verify"
 )
 
 func main() {
@@ -68,9 +66,9 @@ func main() {
 			Registry:     sessions,
 		},
 	}
-	var verifyExec runner.Executor = runner.DockerExecutor{}
+	var smokeExec runner.Executor = runner.DockerExecutor{}
 	if cfg.WorkerImage != "" {
-		verifyExec = fixedImageExecutor{image: cfg.WorkerImage}
+		smokeExec = fixedImageExecutor{image: cfg.WorkerImage}
 	}
 
 	harnesses.CleanupOrphanWorkers("docker")
@@ -88,19 +86,19 @@ func main() {
 		Store:   st,
 		Beads:   adapters.CLIBeadsClient{},
 		Executor: scheduler.GitPipelineExecutor{
-			ForgeURL:     cfg.ForgeURL,
-			ForgeToken:   forgeToken,
-			GitHubToken:  ghToken,
-			WorkerImage:  cfg.WorkerImage,
-			DefaultModel: cfg.ModelID,
-			CoordURL:     coordURL,
-			BrokerURL:    cfg.BrokerListen,
-			ResolveAgent: srv.ResolveAgent,
-			Driver:       driver,
-			Verifier:     verify.Verifier{Executor: verifyExec, Store: st, EnvCacheRoot: filepath.Join(cfg.StateDir, "verify-envs")},
-			Forge:        forge,
-			Store:        st,
-			OnPublish:    srv.Hub().Publish,
+			ForgeURL:      cfg.ForgeURL,
+			ForgeToken:    forgeToken,
+			GitHubToken:   ghToken,
+			WorkerImage:   cfg.WorkerImage,
+			DefaultModel:  cfg.ModelID,
+			CoordURL:      coordURL,
+			BrokerURL:     cfg.BrokerListen,
+			ResolveAgent:  srv.ResolveAgent,
+			Driver:        driver,
+			SmokeExecutor: smokeExec,
+			Forge:         forge,
+			Store:         st,
+			OnPublish:     srv.Hub().Publish,
 		},
 		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
 		ResolveSlots: srv.AgentSlots,

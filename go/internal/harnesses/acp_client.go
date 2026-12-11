@@ -102,6 +102,9 @@ type ACPSession struct {
 	// model server rejected is retried in the same session (tests shorten them).
 	modelRetryWindow  time.Duration
 	modelRetryBackoff []time.Duration
+	// afterTurn, when set, runs after a clean turn end with no steering
+	// queued; a non-empty result is sent as the next prompt in this session.
+	afterTurn func(ctx context.Context, emit func(Event)) string
 }
 
 // NewACPSession constructs an ACPSession over raw reader/writer pipes.
@@ -174,15 +177,14 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 			ModelAPIKey:  b.ModelAPIKey,
 		}).RunCLI(ctx, spec, onEvent)
 	}
-	bin := b.DockerBin
-	if bin == "" {
-		bin = "docker"
-	}
+	bin := dockerOrDefault(b.DockerBin)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if err := EnsureWorkerContainer(runCtx, bin, spec); err != nil {
+		return "", err
+	}
 
-	cmd := exec.CommandContext(runCtx, bin, BuildWorkerDockerArgs(spec, true)...)
-	cmd.Env = os.Environ()
+	env, envNames := os.Environ(), []string(nil)
 	if spec.Runtime == "opencode" || spec.Runtime == "" {
 		modelID := spec.Model
 		if modelID == "" {
@@ -191,14 +193,22 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		if modelID == "" {
 			modelID = "deep"
 		}
+		cfg := ""
 		if spec.BrokerURL != "" && spec.BrokerToken != "" {
-			cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildCodexOpenCodeConfig(modelID, spec.BrokerURL, spec.BrokerToken))
+			cfg = BuildCodexOpenCodeConfig(modelID, spec.BrokerURL, spec.BrokerToken)
 		} else if b.ModelBaseURL != "" {
-			cmd.Env = append(cmd.Env, "OPENCODE_CONFIG_CONTENT="+BuildOpenCodeConfig(modelID, b.ModelBaseURL, b.ModelAPIKey))
+			cfg = BuildOpenCodeConfig(modelID, b.ModelBaseURL, b.ModelAPIKey)
+		}
+		if cfg != "" {
+			env = append(env, "OPENCODE_CONFIG_CONTENT="+cfg)
+			envNames = append(envNames, "OPENCODE_CONFIG_CONTENT")
 		}
 	}
 
-	forceRemoveContainer(bin, spec.WorkerName)
+	oomBefore := oomKillCount(bin, spec.WorkerName)
+	cmd := exec.Command(bin, workerExecArgs(spec.WorkerName, true, envNames, agentPIDFile,
+		BuildRuntimeCommand(spec.Runtime, spec.Model, spec.Prompt)...)...)
+	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return "", fmt.Errorf("%w: stdin pipe: %v", ErrStartupEnv, err)
@@ -210,10 +220,20 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 	var stderrBuf strings.Builder
 	cmd.Stderr = &stderrBuf
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("%w: docker start: %v", ErrStartupEnv, err)
+		return "", fmt.Errorf("%w: docker exec: %v", ErrStartupEnv, err)
 	}
+	// Killing the exec client does not stop the agent inside the container,
+	// so a cancel or idle stop kills its process group directly.
+	stopKill := context.AfterFunc(runCtx, func() {
+		killWorkerExec(bin, spec.WorkerName, agentPIDFile)
+		// If the kill inside the container missed, ending the client still
+		// closes the stream so nothing here blocks.
+		_ = cmd.Process.Kill()
+	})
+	defer stopKill()
 
 	sess := NewACPSession(stdout, stdin, cancel)
+	sess.afterTurn = spec.AfterTurn
 	regKey := spec.Env["VAPULA_THREAD_ID"]
 	if regKey == "" {
 		regKey = spec.WorkerName
@@ -225,16 +245,21 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		sess.closed.Store(true)
 		b.Registry.Unregister(regKey)
 		_ = stdin.Close()
-		forceRemoveContainer(bin, spec.WorkerName)
+		killWorkerExec(bin, spec.WorkerName, agentPIDFile)
+		_ = cmd.Process.Kill()
 		<-waitCh
+		reapWorkerProcesses(bin, spec.WorkerName)
 	}()
 
 	last, err := sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
 	if err != nil {
-		// The stream ending usually means the container is exiting; give it a
-		// moment so docker records its exit code before it is inspected.
+		if runCtx.Err() != nil {
+			return last, err
+		}
+		// The stream ending usually means the agent is exiting; give the exec
+		// client a moment so its exit code is known.
 		clientErr := waitForClientExit(waitCh, 10*time.Second)
-		return last, workerExitError(withClientExit(err, clientErr), bin, spec.WorkerName, stderrBuf.String())
+		return last, workerExitError(err, clientErr, bin, spec.WorkerName, stderrBuf.String(), oomBefore)
 	}
 	return last, nil
 }
@@ -366,8 +391,14 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			curPrompt = next
 			continue
 		default:
-			return lastMsg, nil
 		}
+		if s.afterTurn != nil {
+			if next := s.afterTurn(ctx, onEvent); next != "" && ctx.Err() == nil {
+				curPrompt = next
+				continue
+			}
+		}
+		return lastMsg, ctx.Err()
 	}
 }
 

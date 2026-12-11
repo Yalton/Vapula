@@ -11,7 +11,6 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/store"
-	"vapula.dev/vapula/internal/verify"
 )
 
 const (
@@ -63,6 +62,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	item *store.WorkItem,
 	repoDir, askpass, owner, repoName, branch, baseBranch string,
 	pr adapters.PullRequest,
+	reverify func(context.Context) error,
 ) ExecutionOutcome {
 	auth := loadGitAuthority(repoDir)
 	if auth.Merge == "" && strings.EqualFold(strings.TrimSpace(owner), "vapula-bot") {
@@ -151,7 +151,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			}
 		}
 
-		newSHA, rerr := g.rebaseAndReverify(ctx, item, repoDir, askpass, branch, baseBranch)
+		newSHA, rerr := g.rebaseAndReverify(ctx, repoDir, askpass, branch, baseBranch, reverify)
 		if rerr != nil {
 			return ExecutionOutcome{
 				FinalState:  store.WorkStateNeedsOwner,
@@ -214,8 +214,8 @@ func (g GitPipelineExecutor) waitForCI(
 
 func (g GitPipelineExecutor) rebaseAndReverify(
 	ctx context.Context,
-	item *store.WorkItem,
 	repoDir, askpass, branch, baseBranch string,
+	reverify func(context.Context) error,
 ) (string, error) {
 	if out, err := runGit(ctx, repoDir, askpass, "fetch", "origin", baseBranch); err != nil {
 		return "", fmt.Errorf("git fetch origin %s: %s", baseBranch, out)
@@ -224,26 +224,9 @@ func (g GitPipelineExecutor) rebaseAndReverify(
 		_, _ = runGit(ctx, repoDir, askpass, "rebase", "--abort")
 		return "", fmt.Errorf("git rebase onto origin/%s conflicted: %s", baseBranch, out)
 	}
-	changedOut, _ := runGit(ctx, repoDir, askpass, "diff", "--name-only", "origin/"+baseBranch+"..HEAD")
-	var changed []string
-	for _, f := range strings.Split(changedOut, "\n") {
-		if t := strings.TrimSpace(f); t != "" {
-			changed = append(changed, t)
-		}
-	}
-	verifyCmd, requires := detectVerifyCommand(repoDir)
-	if len(verifyCmd) > 0 && g.Verifier.Executor != nil {
-		vRes := g.Verifier.Verify(ctx, verify.Candidate{
-			RunID:                  sanitizeName(item.ExternalID) + "-rebase",
-			Repo:                   item.Repo,
-			WorkspaceDir:           repoDir,
-			VerifyCommand:          verifyCmd,
-			Requires:               requires,
-			ChangedFiles:           changed,
-			AllowStaticArcFastPath: true,
-		})
-		if vRes.Outcome != verify.OutcomePass {
-			return "", fmt.Errorf("post-rebase verify failed (%s): %s", vRes.Outcome, vRes.Detail)
+	if reverify != nil {
+		if err := reverify(ctx); err != nil {
+			return "", fmt.Errorf("post-rebase %v", err)
 		}
 	}
 	if out, err := runGit(ctx, repoDir, askpass, "push", "--force-with-lease", "origin", branch); err != nil {

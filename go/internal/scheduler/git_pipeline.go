@@ -14,23 +14,27 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/store"
 	"vapula.dev/vapula/internal/verify"
 )
 
 // GitPipelineExecutor executes a WorkItem end-to-end:
-// clone -> branch -> container harness -> offline verify -> commit/push -> Forge PR.
+// clone -> branch -> worker container (agent turns, verify, repairs) -> commit/push -> Forge PR.
 type GitPipelineExecutor struct {
-	ForgeURL       string
-	ForgeToken     string
-	GitHubToken    string
-	WorkerImage    string
-	DefaultModel   string
-	CoordURL       string
-	BrokerURL      string
-	ResolveAgent   func(agentID string) harnesses.AgentEngine
-	Driver         harnesses.Driver
-	Verifier       verify.Verifier
+	ForgeURL     string
+	ForgeToken   string
+	GitHubToken  string
+	WorkerImage  string
+	DefaultModel string
+	CoordURL     string
+	BrokerURL    string
+	ResolveAgent func(agentID string) harnesses.AgentEngine
+	Driver       harnesses.Driver
+	// Containers runs the job's worker container; nil means docker.
+	Containers WorkerContainers
+	// SmokeExecutor runs the per-repo worker smoke check.
+	SmokeExecutor  runner.Executor
 	Forge          adapters.Forge
 	Store          *store.Store
 	OnPublish      func(threadID string, payload any)
@@ -106,81 +110,110 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	stopPresence := g.startWorkerPresence(ctx, threadID, rtCfg.eng, rtCfg.runtimeName, rtCfg.provName, rtCfg.modelName, item)
 	defer stopPresence()
 
+	runSpec := harnesses.RunSpec{
+		WorkerName:   rtCfg.workerName,
+		Runtime:      rtCfg.runtimeName,
+		Model:        rtCfg.modelName,
+		Image:        image,
+		WorkspaceDir: repoDir,
+		Prompt:       prompt,
+		BrokerURL:    rtCfg.brokerURL,
+		BrokerToken:  rtCfg.brokerToken,
+		Env:          rtCfg.workerEnv,
+		IdleTimeout:  rtCfg.idleTimeout,
+	}
+	// One container per job: the agent, its repair turns and the verify
+	// command all run in it with docker exec.
+	ctrs := g.containers()
+	if err := ctrs.Start(ctx, runSpec); err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(harnesses.OutcomeStartupEnvError), ErrorDetail: err.Error()})
+	}
+	defer ctrs.Remove(rtCfg.workerName)
+
 	runTag := fmt.Sprintf("r%d", time.Now().Unix())
-	curPrompt := prompt
-	verifyNote := ""
-	for attempt := 0; attempt <= maxRepairs; attempt++ {
-		g.recordPromptEvent(ctx, threadID, runTag, attempt, curPrompt)
-		hRes := g.Driver.Run(ctx, harnesses.RunSpec{
-			WorkerName:   rtCfg.workerName,
-			Runtime:      rtCfg.runtimeName,
-			Model:        rtCfg.modelName,
-			Image:        image,
-			WorkspaceDir: repoDir,
-			Prompt:       curPrompt,
-			BrokerURL:    rtCfg.brokerURL,
-			BrokerToken:  rtCfg.brokerToken,
-			Env:          rtCfg.workerEnv,
-			IdleTimeout:  rtCfg.idleTimeout,
-		}, func(ev harnesses.Event) {
-			g.recordWorkerEvent(ctx, threadID, runTag, attempt, ev)
-		})
-		// An idle stop still has the worker's changes on disk: collect and
-		// verify them like a completed run.
-		stoppedByLimit := hRes.Outcome == harnesses.OutcomeIdleTimeout
-		if hRes.Outcome != harnesses.OutcomeCompleted && !stoppedByLimit {
+	vs := g.newVerifySession(rtCfg.workerName, repoDir, askpass, branch, baseBranch, maxRepairs)
+	runSpec.AfterTurn = func(turnCtx context.Context, emit func(harnesses.Event)) string {
+		next := vs.afterTurn(turnCtx, emit)
+		if next != "" {
+			g.recordPromptEvent(ctx, threadID, runTag, vs.repairs, next)
+		}
+		return next
+	}
+	g.recordPromptEvent(ctx, threadID, runTag, 0, prompt)
+	hRes := g.Driver.Run(ctx, runSpec, func(ev harnesses.Event) {
+		g.recordWorkerEvent(ctx, threadID, runTag, vs.repairs, ev)
+	})
+	// An idle stop still has the worker's changes on disk: collect and
+	// verify them like a completed run.
+	stoppedByLimit := hRes.Outcome == harnesses.OutcomeIdleTimeout
+	if hRes.Outcome != harnesses.OutcomeCompleted && !stoppedByLimit {
+		return g.finish(ctx, item, workerFailureOutcome(hRes))
+	}
+
+	hasDirty, hasCommits, _, gerr := collectChangedFiles(ctx, repoDir, askpass, baseBranch)
+	if gerr != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "git", ErrorDetail: gerr.Error()})
+	}
+	if !hasDirty && !hasCommits {
+		if stoppedByLimit {
 			return g.finish(ctx, item, workerFailureOutcome(hRes))
 		}
-
-		hasDirty, hasCommits, changedFiles, gerr := collectChangedFiles(ctx, repoDir, askpass, baseBranch)
-		if gerr != nil {
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "git", ErrorDetail: gerr.Error()})
-		}
-		if !hasDirty && !hasCommits {
-			if stoppedByLimit {
-				return g.finish(ctx, item, workerFailureOutcome(hRes))
-			}
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"})
-		}
-
-		if vRes, ok := g.verifyCandidate(ctx, item, repoDir, baseBranch, changedFiles); ok {
-			switch vRes.Outcome {
-			case verify.OutcomePass:
-				// Passing with a detail means only tests that already fail on
-				// the base branch failed; say so on the PR.
-				verifyNote = vRes.Detail
-			case verify.OutcomeEnvError:
-				return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: vRes.Detail})
-			case verify.OutcomeTimeout:
-				return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "timeout_requeue", ErrorKind: "timeout", ErrorDetail: vRes.Detail})
-			case verify.OutcomeCodeFail:
-				if attempt == maxRepairs {
-					return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: vRes.Detail})
-				}
-				curPrompt = buildVerifyRepairPrompt(vRes)
-				continue
-			}
-		}
-
-		commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)
-		if phase, errKind, detail := commitAndPushBranch(ctx, repoDir, askpass, branch, commitMsg, hasDirty); phase != "" {
-			state := store.WorkStateFailed
-			if errKind == "env_error" {
-				state = store.WorkStateNeedsOwner
-			}
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: state, Phase: phase, ErrorKind: errKind, ErrorDetail: detail})
-		}
-
-		pr, err := g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, commitMsg, prBody(verifyNote))
-		if err != nil {
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()})
-		}
-		if smokeErr := g.runPostPRSmoke(ctx, repoDir, threadID); smokeErr != "" {
-			return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL})
-		}
-		return g.finish(ctx, item, g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, pr))
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"})
 	}
-	return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "exhausted"})
+	if stoppedByLimit || vs.state == verifyNotRun {
+		vs.finalCheck(ctx, rtCfg.idleTimeout)
+	}
+	if vs.state == verifyOOM {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_oom", ErrorKind: string(harnesses.OutcomeOOM),
+			ErrorDetail: "the verify command was killed at the worker container's " + harnesses.WorkerMemoryLimit + " memory limit"})
+	}
+
+	return g.finish(ctx, item, g.publishWork(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, title, threadID))
+}
+
+// publishWork squashes the job's work into one commit, pushes its branch and
+// opens the PR: through the normal CI and merge path when verify passed, or
+// as an unmergeable WIP PR for the owner when it still fails.
+func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkItem, vs *verifySession,
+	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, title, threadID string) ExecutionOutcome {
+	// The verify turns left work-in-progress commits; publish one commit.
+	if out, err := runGit(ctx, repoDir, askpass, "reset", "-q", "--soft", "origin/"+baseBranch); err != nil {
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_commit", ErrorKind: "git", ErrorDetail: out}
+	}
+	if st, _ := runGit(ctx, repoDir, askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "the worker's changes cancel out against the base branch"}
+	}
+	commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)
+	if phase, errKind, detail := commitAndPushBranch(ctx, repoDir, askpass, branch, commitMsg, true); phase != "" {
+		state := store.WorkStateFailed
+		if errKind == "env_error" {
+			state = store.WorkStateNeedsOwner
+		}
+		return ExecutionOutcome{FinalState: state, Phase: phase, ErrorKind: errKind, ErrorDetail: detail}
+	}
+
+	failing := vs.state == verifyFailing || vs.state == verifyIncomplete
+	prTitle := commitMsg
+	if failing {
+		// Forgejo and Gitea refuse to merge a PR whose title starts with WIP:.
+		prTitle = "WIP: " + commitMsg
+	}
+	pr, err := g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, prTitle, prBody(vs))
+	if err != nil {
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()}
+	}
+	if failing {
+		return ExecutionOutcome{
+			FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed_pr_open", ErrorKind: "code_fail",
+			ErrorDetail: fmt.Sprintf("%s; PR #%d is open and will not be merged: %s",
+				vs.failureSummary(), pr.Number, tailText(vs.lastOutput, 1500)),
+			PRNumber: pr.Number, PRURL: pr.URL,
+		}
+	}
+	if smokeErr := g.runPostPRSmoke(ctx, repoDir, threadID); smokeErr != "" {
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL}
+	}
+	return g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, pr, vs.reverify)
 }
 
 // workerFailureOutcome maps a harness run that did not complete to the item's
@@ -200,45 +233,18 @@ func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
 	}
 }
 
-// verifyCandidate runs the repo's verify command on the worker's changes; ok
-// is false when the repo has no verify command. BaseRef lets the verifier
-// tell tests that already fail on the base branch from new failures.
-func (g GitPipelineExecutor) verifyCandidate(ctx context.Context, item *store.WorkItem, repoDir, baseBranch string, changedFiles []string) (verify.Result, bool) {
-	verifyCmd, requires := detectVerifyCommand(repoDir)
-	if len(verifyCmd) == 0 {
-		return verify.Result{}, false
-	}
-	return g.Verifier.Verify(ctx, verify.Candidate{
-		RunID:                  sanitizeName(item.ExternalID),
-		Repo:                   item.Repo,
-		WorkspaceDir:           repoDir,
-		VerifyCommand:          verifyCmd,
-		Requires:               requires,
-		ChangedFiles:           changedFiles,
-		AllowStaticArcFastPath: true,
-		BaseRef:                "origin/" + baseBranch,
-	}), true
-}
-
-// prBody is the PR description; a verify note (tests that only fail on the
-// base branch too) is added so the reviewer sees it.
-func prBody(verifyNote string) string {
+// prBody is the PR description. A failing PR says why it is marked WIP.
+func prBody(vs *verifySession) string {
 	body := "Automated PR created by Vapula Go core (`vapulad`)."
-	if verifyNote != "" {
-		body += "\n\nVerify: " + verifyNote
+	if vs == nil || (vs.state != verifyFailing && vs.state != verifyIncomplete) {
+		return body
+	}
+	body += fmt.Sprintf("\n\n**%s.** This PR is marked WIP and Vapula will not merge it.\n\n```\n%s\n```",
+		vs.failureSummary(), tailText(vs.lastOutput, 3000))
+	if vs.baseOutput != "" {
+		body += fmt.Sprintf("\n\nThe same command also fails on `%s` without this change:\n\n```\n%s\n```", vs.baseBranch, tailText(vs.baseOutput, 1500))
 	}
 	return body
-}
-
-func buildVerifyRepairPrompt(vRes verify.Result) string {
-	out := strings.TrimSpace(vRes.Output)
-	if out == "" {
-		out = vRes.Detail
-	}
-	if len(out) > 3000 {
-		out = out[len(out)-3000:]
-	}
-	return fmt.Sprintf("Verification failed:\n%s\n\nFix the issue and keep changes minimal.", out)
 }
 
 func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMsg string, hasDirty bool) (phase, errKind, detail string) {
@@ -252,7 +258,8 @@ func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMs
 	}
 	var lastOut string
 	for attempt := 0; attempt < 3; attempt++ {
-		out, err := runGit(ctx, repoDir, askpass, "push", "-u", "origin", branch)
+		// Force: a rerun of the bead replaces the branch an earlier run pushed.
+		out, err := runGit(ctx, repoDir, askpass, "push", "--force", "-u", "origin", branch)
 		if err == nil {
 			return "", "", ""
 		}
@@ -380,7 +387,7 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 		}
 	}
 	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
-	if ok, smokeErr := verify.CheckRepoWorkerSmoke(ctx, g.Verifier.Executor, g.Store, item.Repo, rtName, image, repoDir); !ok {
+	if ok, smokeErr := verify.CheckRepoWorkerSmoke(ctx, g.SmokeExecutor, g.Store, item.Repo, rtName, image, repoDir); !ok {
 		return preparedRuntime{}, func() {}, fmt.Errorf("%s", smokeErr)
 	}
 	if provName == "local" && g.DefaultModel != "" {
@@ -496,6 +503,11 @@ func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, ru
 	case "acp_tool_call":
 		if err := json.Unmarshal([]byte(ev.Text), &payload); err != nil {
 			return
+		}
+	case "verify_output":
+		payload = map[string]any{
+			"id": evID, "type": "tool_call", "tool": "verify", "status": "running",
+			"output": ev.Text, "timestamp": ev.Timestamp.UTC().UnixMilli(),
 		}
 	case "acp_message":
 		if strings.TrimSpace(ev.Text) == "" {

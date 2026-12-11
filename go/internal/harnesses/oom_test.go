@@ -46,11 +46,8 @@ func TestParseOOMKills(t *testing.T) {
 	}
 }
 
-// TestDockerOOMKillIsDetected runs real memory-limited containers whose
-// process is OOM-killed, the two ways a worker dies: the agent itself as
-// PID 1 (container exits) and a child process while the container keeps
-// running. Both must come back as ErrWorkerOOM, not a bare EOF.
-func TestDockerOOMKillIsDetected(t *testing.T) {
+func dockerTestImage(t *testing.T) string {
+	t.Helper()
 	image := os.Getenv("VAPULA_TEST_DOCKER_IMAGE")
 	if image == "" {
 		image = "alpine:3.22"
@@ -61,34 +58,85 @@ func TestDockerOOMKillIsDetected(t *testing.T) {
 	if err := exec.Command("docker", "image", "inspect", image).Run(); err != nil {
 		t.Skipf("image %s not present locally", image)
 	}
-	cases := map[string][]string{
-		"pid1":  {"tail", "/dev/zero"},
-		"child": {"sh", "-c", "tail /dev/zero; sleep 60"},
+	return image
+}
+
+// startTestWorker starts a real worker container with a small memory cap.
+func startTestWorker(t *testing.T, image string) string {
+	t.Helper()
+	name := fmt.Sprintf("fleet-worker-test-%d", time.Now().UnixNano())
+	args := WorkerContainerArgs(RunSpec{WorkerName: name, Image: image, WorkspaceDir: t.TempDir(), Runtime: "cli"})
+	for i, a := range args {
+		if a == "--memory="+WorkerMemoryLimit {
+			args[i] = "--memory=64m"
+		}
 	}
-	for name, cmdline := range cases {
-		t.Run(name, func(t *testing.T) {
-			worker := fmt.Sprintf("vapula-worker-oomtest-%s-%d", name, time.Now().UnixNano())
-			defer forceRemoveContainer("docker", worker)
-			args := append([]string{"run", "-d", "--name", worker, "--memory=64m", "--memory-swap=64m", "--entrypoint", ""}, image)
-			if out, err := exec.Command("docker", append(args, cmdline...)...).CombinedOutput(); err != nil {
-				t.Fatalf("docker run: %v %s", err, out)
-			}
-			// Wait for the kernel to OOM-kill the process.
-			deadline := time.Now().Add(30 * time.Second)
-			for time.Now().Before(deadline) {
-				_, oom := collectContainerDiagnostics("docker", worker, "")
-				if oom {
-					break
-				}
-				time.Sleep(300 * time.Millisecond)
-			}
-			err := workerExitError(io.EOF, "docker", worker, "")
-			if !errors.Is(err, ErrWorkerOOM) {
-				t.Fatalf("error = %v, want ErrWorkerOOM", err)
-			}
-			if res := failedRunResult(err); res.Outcome != OutcomeOOM {
-				t.Fatalf("outcome = %q, want oom", res.Outcome)
-			}
-		})
+	args = append(args[:2], append([]string{"--memory-swap=64m"}, args[2:]...)...)
+	if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
+		t.Fatalf("docker run: %v %s", err, out)
+	}
+	t.Cleanup(func() { RemoveWorkerContainer("docker", name) })
+	return name
+}
+
+// TestDockerOOMKillIsDetected OOM-kills a process run with docker exec in a
+// real memory-limited worker container, which keeps running: the kill must
+// be reported as out of memory, not a bare EOF or exit 137.
+func TestDockerOOMKillIsDetected(t *testing.T) {
+	name := startTestWorker(t, dockerTestImage(t))
+	before := oomKillCount("docker", name)
+	res, err := RunInWorker(context.Background(), "docker", name, []string{"sh", "-c", "tail /dev/zero"}, nil)
+	if err != nil || !res.OOM || res.ExitCode != 137 {
+		t.Fatalf("RunInWorker = %+v, %v; want OOM with exit 137", res, err)
+	}
+	werr := workerExitError(io.EOF, errors.New("exit status 137"), "docker", name, "", before)
+	if !errors.Is(werr, ErrWorkerOOM) || failedRunResult(werr).Outcome != OutcomeOOM {
+		t.Fatalf("error = %v, want ErrWorkerOOM", werr)
+	}
+	// A later failure in the same container is not blamed on that OOM.
+	if err := workerExitError(io.EOF, errors.New("exit status 1"), "docker", name, "", oomKillCount("docker", name)); errors.Is(err, ErrWorkerOOM) {
+		t.Fatalf("later failure reported as OOM: %v", err)
+	}
+}
+
+// TestStoppedExecLeavesNothingRunning stops a command (and the child it
+// started) on cancel: killing the docker exec client alone would leave both
+// running inside the container.
+func TestStoppedExecLeavesNothingRunning(t *testing.T) {
+	name := startTestWorker(t, dockerTestImage(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var events int
+	_, err := RunInWorker(ctx, "docker", name, []string{"sh", "-c", "echo started; sleep 300 & sleep 301"}, func(Event) { events++ })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want deadline exceeded", err)
+	}
+	out, _ := exec.Command("docker", "exec", name, "ps", "-o", "args").Output()
+	if !strings.Contains(string(out), "sleep infinity") {
+		t.Fatalf("ps did not list the container's processes, so the check proves nothing:\n%s", out)
+	}
+	if strings.Contains(string(out), "sleep 30") {
+		t.Fatalf("processes left running after cancel:\n%s", out)
+	}
+	if events == 0 {
+		t.Fatalf("no verify_output events were emitted")
+	}
+}
+
+// TestReapLeavesOnlyInitAndIdle kills processes an agent left in their own
+// session, which a process-group kill cannot reach.
+func TestReapLeavesOnlyInitAndIdle(t *testing.T) {
+	name := startTestWorker(t, dockerTestImage(t))
+	if out, err := exec.Command("docker", "exec", "-d", name, "sh", "-c", "setsid sleep 300 & sleep 301").CombinedOutput(); err != nil {
+		t.Fatalf("docker exec: %v %s", err, out)
+	}
+	time.Sleep(500 * time.Millisecond)
+	reapWorkerProcesses("docker", name)
+	out, _ := exec.Command("docker", "exec", name, "ps", "-o", "args").Output()
+	if !strings.Contains(string(out), "sleep infinity") {
+		t.Fatalf("ps did not list the container's processes:\n%s", out)
+	}
+	if strings.Contains(string(out), "sleep 30") {
+		t.Fatalf("processes left after reap:\n%s", out)
 	}
 }

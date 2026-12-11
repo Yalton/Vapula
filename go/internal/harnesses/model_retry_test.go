@@ -176,3 +176,37 @@ func TestRetryWindowResetsAfterProgress(t *testing.T) {
 		t.Fatalf("run failed: %v (window did not reset after progress)", err)
 	}
 }
+
+// A failing check after a turn goes back into the same session as the next
+// prompt, and the run ends once the check passes.
+func TestAfterTurnFollowUpUsesTheSameSession(t *testing.T) {
+	srvR, cliW := io.Pipe()
+	cliR, srvW := io.Pipe()
+	t.Cleanup(func() { srvR.Close(); cliW.Close(); cliR.Close(); srvW.Close() })
+	f := &fakeACPServer{}
+	go f.serve(srvR, srvW, []map[string]any{nil})
+	s := NewACPSession(cliR, cliW, nil)
+	checks := 0
+	s.afterTurn = func(_ context.Context, emit func(Event)) string {
+		checks++
+		emit(Event{Kind: "verify_output", Text: "1 failed"})
+		if checks == 1 {
+			return "Tests failed: 1 failed. Fix them."
+		}
+		return ""
+	}
+	var verifyEvents int
+	if _, err := s.RunPromptLoop(context.Background(), "/workspace", "do the task", func(ev Event) {
+		if ev.Kind == "verify_output" {
+			verifyEvents++
+		}
+	}); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if checks != 2 || verifyEvents != 2 {
+		t.Fatalf("checks=%d verifyEvents=%d, want 2 and 2", checks, verifyEvents)
+	}
+	if len(f.prompts) != 2 || f.prompts[1] != "Tests failed: 1 failed. Fix them." || f.sessions[1] != "ses_1" {
+		t.Fatalf("prompts=%q sessions=%q", f.prompts, f.sessions)
+	}
+}

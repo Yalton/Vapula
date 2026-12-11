@@ -24,7 +24,7 @@ start at boot without a login), plus Docker containers.
 | Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 3 minutes: a light pass, or a full sweep every 15 minutes) |
 | Watchdog | `agent-fleet-watchdog.timer` (every 5 minutes); files incidents in `FLEET_OPS_REPO` |
 | Broker | `fleet-broker` user unit, `172.17.0.1:8790`; sole holder of the frontier logins |
-| Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; containers `fleet-worker-*`, verifiers `fleet-verifier-*` |
+| Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; one container `fleet-worker-*` per job, which also runs the job's tests |
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
 | Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at `172.17.0.1:8792` |
 | Shared Beads server | `beads-dolt.service` and `beads-backup.timer`; optional ([beads.md](beads.md#shared-server)) |
@@ -45,9 +45,10 @@ Vapula (:8800)          agent-fleet-scan.timer
 
 The worker image is plain `python:3.13-slim-trixie` with Node 22 copied in,
 plus `opencode-ai` and `@anthropic-ai/claude-code` at pinned versions. Every
-worker and verifier runs as uid 10001 with no capabilities, a tmpfs home and
-only its own checkout mounted (`fleet/isolation.py`). Workers sit on the
-`fleet-workers` bridge; verifiers have no network.
+worker runs as the controller's uid with no capabilities, `HOME=/tmp` and only
+its own checkout mounted, on the default bridge with internet access. The
+job's tests run in that same container (see
+[How a job's tests run](#how-a-jobs-tests-run)).
 
 Controller code is deployed from `controller/` to `~/agent-fleet/controller`
 by `controller/deploy.sh`, which also builds the worker image and pins the
@@ -99,11 +100,15 @@ is lost; each retry shows on the thread as a `model_retry` event. After 20
 minutes of failures the job goes back to the queue as `model_unavailable`,
 uncharged. A wrong model name or key fails at once, since a retry cannot fix it.
 
-**Every worker exit says why.** When a worker's stream ends early, Vapula waits
-for its container to exit, then records the docker exit code in words (SIGKILL,
-SIGTERM, crash, normal exit, or still running), the OOM flag, the docker client's
-exit and the last log lines. If the container cannot be inspected, that is
-recorded too.
+**Every worker exit says why.** When an agent's stream ends early, Vapula
+waits for its `docker exec` to exit and records the exit code in words
+(SIGKILL, SIGTERM, crash, normal exit, or still running), whether the memory
+cgroup OOM-killed a process during that exec (the `oom_kill` count before and
+after, so an earlier OOM in the same container is not blamed), the container's
+own state if it stopped, and the last log lines. If the container cannot be
+inspected, that is recorded too. Stopping an agent or a test run kills its
+whole process group in the container, since killing the exec client alone
+leaves it running.
 
 **Headroom, if it is your model proxy.** The broker is written against how the
 Headroom proxy routes requests. Three things matter:
@@ -547,7 +552,8 @@ A worker has no time limit: one that keeps working runs until it finishes.
 The only automatic stop is **Stop when quiet for** (Settings, Agents;
 `idle_minutes`, default 30), which stops a worker with no output or tool
 activity for that long as hung; 0 turns it off. After an idle stop Vapula
-still collects and verifies whatever the worker changed. The bead's
+still collects whatever the worker changed and runs the verify command on it
+once (no session is left to repair in). The bead's
 hand-back comment says when the idle stop fired. A frontier worker's
 credential grant lasts 30 days and is revoked when the run ends, so it never
 cuts a run short. An older settings file that still has `max_runtime_minutes`
@@ -714,20 +720,37 @@ cannot be saved is reported as `transcript not saved (...)` and the stop goes
 ahead. Workers Vapula runs for jobs are not covered; their conversations are
 in Vapula's own store.
 
-### A repository's verify environment
+### How a job's tests run
 
-The verifier installs each repository's declared dependencies itself and
-keeps them in `~/agent-fleet/verify-env/<owner>--<repo>/` on devBox (see
-[design.md](design.md), vap-4vqk.8). `record.json` there lists what it
-installed (`python`, `python_extra` for modules it had to add after a failure,
-`steps`, `warmups`). A bead stuck with "verification kept failing on its
-environment" names what was missing. To start a repository's environment over,
-remove its directory; the next verify rebuilds it. Files in it belong to uid
-10001, so remove it through Docker:
+Each job gets one worker container (`fleet-worker-<hash>`). It starts with an
+idle process under `--init`, and the agent, its repair turns and the repo's
+verify command run inside it with `docker exec`. The tests therefore see what
+the agent installed, inside `/workspace` and outside it, with the same
+network. There is no second, offline test environment and no classifier
+sorting failures into kinds: CI and the pull request are the independent check.
 
-```bash
-docker run --rm -v ~/agent-fleet/verify-env:/e alpine rm -rf /e/<owner>--<repo>
-```
+When the agent ends a turn with changes on disk, Vapula commits them as a
+work-in-progress commit and runs the verify command (`verify_command` in
+`.fleet.json`, else `pytest` for a `tests/` folder or `go test ./...` for a
+`go.mod`). Its output streams to the thread as `verify` tool events, so a test
+run that prints keeps the idle timer alive and one that hangs silently ends at
+the idle stop. Tracked and untracked files the run left are then removed
+(`git checkout -- .` and `git clean -fd`); ignored files such as installed
+dependencies stay.
+
+- **It passes:** the work-in-progress commits are squashed into one commit,
+  force-pushed to `vapula/<bead>`, and the PR goes through the normal CI and
+  merge path.
+- **It fails:** the output goes back into the agent's same session as its next
+  prompt (up to two repairs). On the first failure Vapula also runs the
+  command on the base branch in the same container and tells the agent
+  whether those failures already happen without its change; the agent decides
+  which failures are its own and says which already existed.
+- **It still fails after the repairs:** the PR is opened with a `WIP:` title,
+  which Forgejo and Gitea refuse to merge, and its body quotes the failing
+  output. Vapula never merges it, the bead stays open, and the item goes to
+  the owner as `verify_failed_pr_open`. A later run that passes rewrites the
+  title without `WIP:`.
 
 ### Resuming a stuck bead
 

@@ -145,7 +145,6 @@ concepts:
     paths: ["go/internal/**", "go/go.*"]
     storage:
       - repo_smoke_state
-      - repo_verify_state
       - resource_locks
       - vap_alerts
       - vap_approval_batches
