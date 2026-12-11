@@ -484,7 +484,8 @@ func (g GitPipelineExecutor) runPostPRSmoke(ctx context.Context, repoDir, thread
 }
 
 func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, out ExecutionOutcome) ExecutionOutcome {
-	if stopped(ctx) && out.Phase != PhaseStopped {
+	// A job that already merged stays merged, even if the stop came after.
+	if stopped(ctx) && out.Phase != PhaseStopped && out.FinalState != store.WorkStateDone {
 		out = stoppedOutcome(out)
 	}
 	threadID := itemThreadID(item)

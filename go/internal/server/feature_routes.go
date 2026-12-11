@@ -152,20 +152,30 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 
 	s.mux.Handle("POST /api/threads/{id}/stop", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
-		if s.sessions != nil {
-			s.sessions.Cancel(id)
+		th, err := s.store.GetThread(r.Context(), id)
+		if err != nil || th == nil {
+			writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
+			return
 		}
-		if s.jobStops != nil {
-			// Ends the job at any stage (verify, publish, CI wait); the job
-			// records the stop itself, and is not reattached after a restart.
-			s.jobStops.Stop(id)
-		}
-		if err := s.store.UpdateThreadResult(r.Context(), id, "stopped", "stopped by operator", 0, ""); err != nil {
+		// Record the stop first: a running job then writes its own end over
+		// it, keeping its PR if it opened one.
+		if err := s.store.UpdateThreadResult(r.Context(), id, "stopped", "stopped by operator", th.PRNumber, th.PRURL); err != nil {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 			return
 		}
-		th, err := s.store.GetThread(r.Context(), id)
-		if err != nil || th == nil {
+		if s.sessions != nil {
+			s.sessions.Cancel(id)
+		}
+		// A running job ends at whatever stage it is in (verify, publish, CI
+		// wait) and is not reattached after a restart; a job still waiting
+		// for a slot never launches.
+		if s.jobStops == nil || !s.jobStops.Stop(id) {
+			if _, err := s.store.StopQueuedWorkItemForThread(r.Context(), id, th.Repo, threadExternalID(*th), time.Now()); err != nil {
+				writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+				return
+			}
+		}
+		if th, err = s.store.GetThread(r.Context(), id); err != nil || th == nil {
 			writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
 			return
 		}
@@ -268,10 +278,7 @@ func (s *Server) handleThreadRetry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
 		return
 	}
-	extID := strings.TrimPrefix(id, "bead-")
-	if prefix, _, ok := strings.Cut(th.Title, ": "); ok && strings.TrimSpace(prefix) != "" {
-		extID = strings.TrimSpace(prefix)
-	}
+	extID := threadExternalID(*th)
 	now := time.Now()
 	requeued, err := s.store.RequeueWorkItemForThread(r.Context(), id, th.Repo, extID, now)
 	if err != nil {
@@ -510,4 +517,14 @@ func (s *Server) buildTeamUI(th store.Thread) (map[string]any, []map[string]any)
 		"max_parallel":   2,
 	}
 	return teamObj, pieces
+}
+
+// threadExternalID is the work item external id of a thread: a bead
+// thread's bead id (from its "<id>: title"), else the thread id less any
+// "bead-" prefix.
+func threadExternalID(th store.Thread) string {
+	if prefix, _, ok := strings.Cut(th.Title, ": "); ok && strings.TrimSpace(prefix) != "" {
+		return strings.TrimSpace(prefix)
+	}
+	return strings.TrimPrefix(th.ID, "bead-")
 }

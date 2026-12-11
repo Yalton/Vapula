@@ -109,6 +109,30 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 	return n > 0, nil
 }
 
+// StopQueuedWorkItemForThread hands a work item matching threadID or (repo,
+// externalID) that is still waiting for a slot back to the owner as stopped,
+// so it never launches. A running item is stopped through its job instead.
+// Returns true if an item was stopped.
+func (s *Store) StopQueuedWorkItemForThread(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE work_items
+		SET state = ?, phase = 'stopped', error_kind = 'stopped', error_detail = 'stopped by operator',
+		    lease_owner = '', leased_until = 0, updated_at = ?
+		WHERE state = ?
+		  AND (
+		    external_id = ?
+		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
+		    OR payload_json LIKE ?
+		  )
+	`, WorkStateNeedsOwner, now.Unix(), WorkStateQueued,
+		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 // ReassignWorkItemForThread moves a non-done work item matching threadID or
 // (repo, externalID) to newAgentID and requeues it under normal slot limits.
 func (s *Store) ReassignWorkItemForThread(ctx context.Context, threadID, repo, externalID, newAgentID string, now time.Time) (bool, error) {
