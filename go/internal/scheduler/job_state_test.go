@@ -30,8 +30,15 @@ type restartFixture struct {
 
 func newRestartFixture(t *testing.T, verifyCmd string, d *turnDriver) *restartFixture {
 	t.Helper()
+	return newRestartFixtureWithFleet(t, `{"verify_command": "`+verifyCmd+`"}`, d)
+}
+
+// newRestartFixtureWithFleet is newRestartFixture for a repo with the given
+// .fleet.json.
+func newRestartFixtureWithFleet(t *testing.T, fleetJSON string, d *turnDriver) *restartFixture {
+	t.Helper()
 	ctx := context.Background()
-	f := &restartFixture{ctrs: newHostContainers(), forge: &fakePublishForge{}, forgeRoot: newForgeWithVerify(t, verifyCmd)}
+	f := &restartFixture{ctrs: newHostContainers(), forge: &fakePublishForge{}, forgeRoot: newForgeWithFleet(t, fleetJSON)}
 	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)

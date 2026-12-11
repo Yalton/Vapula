@@ -52,6 +52,10 @@ type Scheduler struct {
 	// It, LeaseTTL and MaxLaunchFailures use config.DefaultLimits() when zero.
 	MaxInfraRequeues int
 
+	// Stops lets the operator stop a running job by its thread (POST
+	// /api/threads/{id}/stop).
+	Stops *JobStops
+
 	wg     sync.WaitGroup
 	active atomic.Int64
 }
@@ -207,7 +211,9 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}()
 
-	outcome := s.Executor.ExecuteWorkItem(ctx, item)
+	jobCtx, untrack := s.Stops.track(ctx, itemThreadID(item))
+	outcome := s.Executor.ExecuteWorkItem(jobCtx, item)
+	untrack()
 	hbCancel()
 
 	maxLaunch := s.MaxLaunchFailures

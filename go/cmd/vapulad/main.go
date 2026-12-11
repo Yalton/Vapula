@@ -45,8 +45,10 @@ func main() {
 	forge, forgeToken, ghToken := buildForges(cfg)
 
 	sessions := harnesses.NewSessionRegistry()
+	jobStops := scheduler.NewJobStops()
 	srvOpts := []server.Option{
 		server.WithSessions(sessions),
+		server.WithJobStopper(jobStops),
 		server.WithForge(forge),
 		server.WithForgeToken(forgeToken),
 		server.WithGitHubToken(ghToken),
@@ -90,6 +92,7 @@ func main() {
 
 	sched := &scheduler.Scheduler{
 		OwnerID: "vapulad",
+		Stops:   jobStops,
 		Store:   st,
 		Beads:   adapters.CLIBeadsClient{},
 		Executor: executorWithLimits(scheduler.GitPipelineExecutor{

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -42,6 +43,13 @@ func (h *hostContainers) Run(ctx context.Context, name string, argv []string, em
 	h.mu.Unlock()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
+	// A real stop removes the worker container and everything in it. Here
+	// the command runs on the host, so kill its whole process group: a
+	// shell that forks its last command (dash does) would otherwise leave
+	// the child holding the output pipe open until it exits.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if emit != nil {
 		emit(harnesses.Event{Kind: "verify_output", Text: string(out)})
@@ -119,11 +127,17 @@ func (d *turnDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harne
 // newForgeWithVerify seeds the local forge with a .fleet.json verify command.
 func newForgeWithVerify(t *testing.T, verifyCmd string) string {
 	t.Helper()
+	return newForgeWithFleet(t, `{"verify_command": "`+verifyCmd+`"}`)
+}
+
+// newForgeWithFleet seeds the local forge with the given .fleet.json.
+func newForgeWithFleet(t *testing.T, fleetJSON string) string {
+	t.Helper()
 	root := t.TempDir()
 	bare := filepath.Join(root, "org", "r.git")
 	seed := filepath.Join(root, "seed")
 	_ = os.MkdirAll(seed, 0o755)
-	_ = os.WriteFile(filepath.Join(seed, ".fleet.json"), []byte(`{"verify_command": "`+verifyCmd+`"}`), 0o644)
+	_ = os.WriteFile(filepath.Join(seed, ".fleet.json"), []byte(fleetJSON), 0o644)
 	_ = os.WriteFile(filepath.Join(seed, ".gitignore"), []byte("deps/\n"), 0o644)
 	for _, args := range [][]string{
 		{"init", "-q", "--bare", "-b", "main", bare},

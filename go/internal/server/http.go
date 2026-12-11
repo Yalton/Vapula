@@ -18,13 +18,14 @@ import (
 
 // Server serves the Vapula HTTP/SSE API and the React Web UI bundle.
 type Server struct {
-	cfg        config.Config
-	vapulaCfg  VapulaConfig
-	store      *store.Store
-	settings   *SettingsStore
-	auth       *AuthManager
-	hub        *SSEHub
-	sessions   *harnesses.SessionRegistry
+	cfg         config.Config
+	vapulaCfg   VapulaConfig
+	store       *store.Store
+	settings    *SettingsStore
+	auth        *AuthManager
+	hub         *SSEHub
+	sessions    *harnesses.SessionRegistry
+	jobStops    JobStopper
 	forge       adapters.Forge
 	forgeToken  string
 	githubToken string
@@ -71,6 +72,17 @@ func WithSessions(reg *harnesses.SessionRegistry) Option {
 	return func(s *Server) {
 		s.sessions = reg
 	}
+}
+
+// JobStopper stops a running job by its thread (the scheduler's JobStops).
+type JobStopper interface {
+	Stop(threadID string) bool
+}
+
+// WithJobStopper lets POST /api/threads/{id}/stop end the thread's running
+// job at any stage, not only a live agent session.
+func WithJobStopper(j JobStopper) Option {
+	return func(s *Server) { s.jobStops = j }
 }
 
 // WithForge binds a Forgejo/Gitea adapter for repository preview and metadata queries.
