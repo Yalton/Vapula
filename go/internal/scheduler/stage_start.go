@@ -53,10 +53,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		baseBranch = "main"
 	}
 	repoDir := filepath.Join(dir, "repo")
-	err = retryWhileForgeDown(ctx, g.startRetryWindow(), func() error {
-		_ = os.RemoveAll(repoDir) // a clone cut off half way
-		return gitOp(runGit(ctx, dir, askpass, "clone", "--depth", "1", "--branch", baseBranch, target.CloneURL, repoDir))
-	})
+	err = g.cloneBase(ctx, dir, askpass, target.CloneURL, baseBranch, repoDir)
 	if forgeDown(err) {
 		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "git clone failed: " + err.Error()}, false
 	}
@@ -99,6 +96,16 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		return envBlocked("save job state: " + err.Error())
 	}
 	return js, ExecutionOutcome{}, true
+}
+
+// cloneBase makes the job's checkout: the tip of baseBranch at depth 1, in
+// repoDir. It is the one place a checkout is made, retried while the forge is
+// down.
+func (g GitPipelineExecutor) cloneBase(ctx context.Context, dir, askpass, cloneURL, baseBranch, repoDir string) error {
+	return retryWhileForgeDown(ctx, g.startRetryWindow(), func() error {
+		_ = os.RemoveAll(repoDir) // a clone cut off half way
+		return gitOp(runGit(ctx, dir, askpass, "clone", "--depth", "1", "--branch", baseBranch, cloneURL, repoDir))
+	})
 }
 
 // runSpec is the harness spec for the job's agent.

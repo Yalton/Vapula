@@ -12,6 +12,13 @@ import (
 	"vapula.dev/vapula/internal/verify"
 )
 
+// publishStage is the one way into publishing: the check stage, and a
+// restart at stagePublish whether or not the PR is open yet, both come here.
+func (g GitPipelineExecutor) publishStage(ctx context.Context, run *jobRun) ExecutionOutcome {
+	js := run.js
+	return g.publishWork(ctx, run.item, run.vs, run.repoDir, run.askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, js.ThreadID)
+}
+
 // publishWork squashes the job's work into one commit, pushes its branch and
 // opens the PR: through the normal CI and merge path when verify passed, or
 // as an unmergeable WIP PR for the owner when it still fails.

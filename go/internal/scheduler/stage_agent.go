@@ -206,3 +206,24 @@ func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
 	}
 }
+
+// agentStage runs (or runs again) the job's agent, with verify after each
+// turn, and then checks its work.
+func (g GitPipelineExecutor) agentStage(ctx context.Context, run *jobRun) ExecutionOutcome {
+	js, vs := run.js, run.vs
+	runSpec := js.runSpec(run.dir)
+	runSpec.AfterTurn = func(turnCtx context.Context, emit func(harnesses.Event)) string {
+		next := vs.afterTurn(turnCtx, emit)
+		if next != "" {
+			g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, vs.repairs, next)
+		}
+		return next
+	}
+	g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, 0, js.Prompt)
+	hRes := g.Driver.Run(ctx, runSpec, func(ev harnesses.Event) {
+		g.recordWorkerEvent(ctx, js.ThreadID, js.RunTag, ev)
+	})
+	js.AgentResult = &hRes
+	vs.setStage(stageAgentDone)
+	return g.checkStage(ctx, run)
+}

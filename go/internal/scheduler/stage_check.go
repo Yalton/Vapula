@@ -12,10 +12,11 @@ import (
 	"vapula.dev/vapula/internal/store"
 )
 
-// checkAndPublish collects what the agent's run left, checks it once more if
-// needed, and publishes it.
-func (g GitPipelineExecutor) checkAndPublish(ctx context.Context, item *store.WorkItem, js *jobState, vs *verifySession,
-	repoDir, askpass string, hRes harnesses.RunResult) ExecutionOutcome {
+// checkStage collects what the agent's run (js.AgentResult) left, checks it
+// once more if needed, and publishes it.
+func (g GitPipelineExecutor) checkStage(ctx context.Context, run *jobRun) ExecutionOutcome {
+	item, js, vs, repoDir, askpass := run.item, run.js, run.vs, run.repoDir, run.askpass
+	hRes := *js.AgentResult
 	if stopped(ctx) {
 		return stoppedOutcome(ExecutionOutcome{})
 	}
@@ -44,7 +45,7 @@ func (g GitPipelineExecutor) checkAndPublish(ctx context.Context, item *store.Wo
 			ErrorDetail: "the verify command was killed at the worker container's " + harnesses.WorkerMemoryLimit + " memory limit"}
 	}
 	vs.setStage(stagePublish)
-	return g.publishWork(ctx, item, vs, repoDir, askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, js.ThreadID)
+	return g.publishStage(ctx, run)
 }
 
 func collectChangedFiles(ctx context.Context, repoDir, askpass, baseBranch string) (hasDirty, hasCommits bool, changed []string, err error) {

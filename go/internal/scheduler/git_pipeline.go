@@ -112,9 +112,8 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	if err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()}
 	}
-	threadID := js.ThreadID
-	g.updateThread(ctx, threadID, "running", "", 0, "")
-	stopPresence := g.startWorkerPresence(ctx, threadID, js.Engine, js.Runtime, js.Provider, js.Model, item)
+	g.updateThread(ctx, js.ThreadID, "running", "", 0, "")
+	stopPresence := g.startWorkerPresence(ctx, js.ThreadID, js.Engine, js.Runtime, js.Provider, js.Model, item)
 	defer stopPresence()
 
 	maxRepairs := g.MaxRepairs
@@ -143,29 +142,67 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		vs.recoverInterruptedRun(ctx, js.VerifyFrom)
 	}
 	vs.setStage(js.Stage)
-	switch {
-	case js.Stage == stagePublish:
-		return g.publishWork(ctx, item, vs, repoDir, askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, threadID)
-	case js.Stage == stageAgentDone && js.AgentResult != nil:
-		// The agent finished before the restart; only the checks remain.
-		return g.checkAndPublish(ctx, item, js, vs, repoDir, askpass, *js.AgentResult)
-	}
+	run := &jobRun{item: item, js: js, vs: vs, dir: dir, repoDir: repoDir, askpass: askpass}
+	return resumeHandler(js)(g, ctx, run)
+}
 
-	runSpec := js.runSpec(dir)
-	runSpec.AfterTurn = func(turnCtx context.Context, emit func(harnesses.Event)) string {
-		next := vs.afterTurn(turnCtx, emit)
-		if next != "" {
-			g.recordPromptEvent(ctx, threadID, js.RunTag, vs.repairs, next)
-		}
-		return next
+// jobRun is what every stage handler of one job works with.
+type jobRun struct {
+	item    *store.WorkItem
+	js      *jobState
+	vs      *verifySession
+	dir     string
+	repoDir string
+	askpass string
+}
+
+// A stageHandler carries a job on from one stage to its end and returns how
+// the job ended. Each stage runs the next one itself. Every handler keeps one
+// contract:
+//
+//   - State: it reads what it needs from run.js and records its progress
+//     with run.vs.setStage, which saves job.json. A step that must not run
+//     twice is recorded before vapulad moves past it.
+//   - Restart: vapulad may stop at any point. On start it reattaches the job
+//     and calls the handler for the stage job.json records (resumeHandler),
+//     which carries on from there.
+//   - Forge: a step it repeats finds what an earlier attempt left on the
+//     forge (OpenOrUpdatePR; the PR saved in verifySnapshot.PR) instead of
+//     making it again.
+//   - Errors: transient ones are retried, and other errors end the job. A
+//     forge that is down is retried (retryWhileForgeDown); before any work
+//     exists the item is then requeued (PhaseForgeUnavailable), and once the
+//     work is committed it waits longer (publishRetryWindow) and goes to the
+//     owner, because a requeue would throw the work away. A model server
+//     that is down requeues the item (model_unavailable). In the CI and
+//     merge stage only the CI poll rides out a forge that is down; the merge,
+//     the rebase push and the PR reads do not retry yet (vap-poba).
+//
+// Stages, in order: start (stage_start.go: clone, worker, saved state), agent
+// (stage_agent.go), check and repair (stage_check.go with worker_verify.go),
+// publish (stage_publish.go), CI and merge (stage_merge.go).
+type stageHandler func(g GitPipelineExecutor, ctx context.Context, run *jobRun) ExecutionOutcome
+
+// stageHandlers maps each saved stage to the handler that continues from it.
+// stageVerify is not here: runJob has already turned an interrupted verify
+// run back into the stage it started from (recoverInterruptedRun).
+var stageHandlers = map[string]stageHandler{
+	stageAgent:     GitPipelineExecutor.agentStage,
+	stageAgentDone: GitPipelineExecutor.checkStage,
+	stagePublish:   GitPipelineExecutor.publishStage,
+}
+
+// resumeHandler is the handler for the job's saved stage. A job without a
+// known stage, or whose agent finished without a saved result, runs the
+// agent.
+func resumeHandler(js *jobState) stageHandler {
+	if js.Stage == stageAgentDone && js.AgentResult == nil {
+		return GitPipelineExecutor.agentStage
 	}
-	g.recordPromptEvent(ctx, threadID, js.RunTag, 0, js.Prompt)
-	hRes := g.Driver.Run(ctx, runSpec, func(ev harnesses.Event) {
-		g.recordWorkerEvent(ctx, threadID, js.RunTag, ev)
-	})
-	js.AgentResult = &hRes
-	vs.setStage(stageAgentDone)
-	return g.checkAndPublish(ctx, item, js, vs, repoDir, askpass, hRes)
+	if h, ok := stageHandlers[js.Stage]; ok {
+		return h
+	}
+	return GitPipelineExecutor.agentStage
 }
 
 func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, out ExecutionOutcome) ExecutionOutcome {
