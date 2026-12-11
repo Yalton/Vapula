@@ -3,6 +3,7 @@ package harnesses
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestResolveRuntimeAllFiveAgents(t *testing.T) {
@@ -48,14 +49,17 @@ func TestResolveRuntimeAllFiveAgents(t *testing.T) {
 }
 
 func TestResolveIdleTimeout(t *testing.T) {
-	if idle := ResolveIdleTimeout(AgentEngine{}); idle.Minutes() != 30 {
+	if idle := ResolveIdleTimeout(AgentEngine{}, 30*time.Minute); idle.Minutes() != 30 {
 		t.Fatalf("default idle timeout = %v, want 30m", idle)
 	}
+	if idle := ResolveIdleTimeout(AgentEngine{}, 0); idle != 0 {
+		t.Fatalf("default 0 = %v, want 0 (no idle stop)", idle)
+	}
 	zero, custom := 0, 45
-	if idle := ResolveIdleTimeout(AgentEngine{IdleMinutes: &zero}); idle != 0 {
+	if idle := ResolveIdleTimeout(AgentEngine{IdleMinutes: &zero}, 30*time.Minute); idle != 0 {
 		t.Fatalf("idle_minutes 0 = %v, want 0 (no idle stop)", idle)
 	}
-	if idle := ResolveIdleTimeout(AgentEngine{IdleMinutes: &custom}); idle.Minutes() != 45 {
+	if idle := ResolveIdleTimeout(AgentEngine{IdleMinutes: &custom}, 30*time.Minute); idle.Minutes() != 45 {
 		t.Fatalf("idle_minutes 45 = %v, want 45m", idle)
 	}
 }

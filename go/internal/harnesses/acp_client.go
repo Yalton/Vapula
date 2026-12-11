@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"vapula.dev/vapula/internal/config"
 )
 
 // ACPBackend runs containerized coding agents over Agent Client Protocol (ACP)
@@ -23,6 +25,11 @@ type ACPBackend struct {
 	ModelID      string
 	ModelAPIKey  string
 	Registry     *SessionRegistry
+	// ModelRetryWindow is how long a turn the model server fails is retried
+	// before the job is handed back to the queue (default when zero). Each
+	// retry is reported as activity, so it should be shorter than the idle
+	// stop.
+	ModelRetryWindow time.Duration
 }
 
 // SessionRegistry tracks live ACP sessions keyed by thread/run ID so the HTTP
@@ -120,7 +127,7 @@ func NewACPSession(r io.Reader, w io.Writer, cancel context.CancelFunc) *ACPSess
 		steerCh:  make(chan string, 8),
 		cancelFn: cancel,
 
-		modelRetryWindow:  DefaultModelRetryWindow,
+		modelRetryWindow:  config.DefaultLimits().ModelRetryWindow,
 		modelRetryBackoff: defaultModelRetryBackoff,
 	}
 }
@@ -232,6 +239,9 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 
 	sess := NewACPSession(out, appendWriter{path: run.host("in")}, cancel)
 	sess.afterTurn = spec.AfterTurn
+	if b.ModelRetryWindow > 0 {
+		sess.modelRetryWindow = b.ModelRetryWindow
+	}
 	sess.sent = readSentRequests(run.host("in"))
 	regKey := spec.Env["VAPULA_THREAD_ID"]
 	if regKey == "" {

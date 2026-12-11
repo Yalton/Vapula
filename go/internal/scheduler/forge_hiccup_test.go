@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -123,7 +124,7 @@ func TestSchedulerStopsRequeuingWhenForgeStaysDown(t *testing.T) {
 		Executor: &stubWorkExecutor{fn: func(*store.WorkItem) ExecutionOutcome {
 			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorDetail: "get repo: 502"}
 		}}}
-	for i := 0; i < DefaultMaxModelRequeues; i++ {
+	for i := 0; i < config.DefaultLimits().MaxInfraRequeues; i++ {
 		if n, err := sched.Tick(ctx, 1); n != 1 || err != nil {
 			t.Fatalf("tick %d = %d, %v", i, n, err)
 		}
@@ -132,5 +133,40 @@ func TestSchedulerStopsRequeuingWhenForgeStaysDown(t *testing.T) {
 	items, _ := st.ListWorkItemsByEpic(ctx, "ep")
 	if len(items) != 1 || items[0].State != store.WorkStateNeedsOwner || items[0].Phase != "forge_unavailable_exhausted" {
 		t.Fatalf("items = %+v; want needs_owner/forge_unavailable_exhausted", items)
+	}
+}
+
+// max_infra_requeues in config.json sets the cap: with 1, the first requeue
+// for a forge that is down already goes to the owner.
+func TestConfiguredInfraRequeueCapApplies(t *testing.T) {
+	ctx := context.Background()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"limits":{"max_infra_requeues":1}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	limits, err := config.LoadLimits(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "b", SourceKind: "bead", ExternalID: "b", Repo: "o/r", EpicID: "ep", AgentID: "local"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sched := &Scheduler{OwnerID: "v", Store: st, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute,
+		MaxInfraRequeues: limits.Limits.MaxInfraRequeues,
+		Executor: &stubWorkExecutor{fn: func(*store.WorkItem) ExecutionOutcome {
+			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorDetail: "get repo: 502"}
+		}}}
+	if n, err := sched.Tick(ctx, 1); n != 1 || err != nil {
+		t.Fatalf("tick = %d, %v", n, err)
+	}
+	sched.Wait()
+	items, _ := st.ListWorkItemsByEpic(ctx, "ep")
+	if len(items) != 1 || items[0].State != store.WorkStateNeedsOwner || items[0].Phase != "forge_unavailable_exhausted" {
+		t.Fatalf("items = %+v; want needs_owner/forge_unavailable_exhausted after one requeue", items)
 	}
 }

@@ -10,13 +10,8 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/store"
-)
-
-const (
-	defaultCIPollInterval = 15 * time.Second
-	defaultCIWaitTimeout  = 15 * time.Minute
-	defaultMaxRebases     = 2
 )
 
 func loadGitAuthority(repoDir string) adapters.GitAuthority {
@@ -85,11 +80,11 @@ func (g GitPipelineExecutor) publishAndMergePR(
 
 	pollInterval := g.CIPollInterval
 	if pollInterval <= 0 {
-		pollInterval = defaultCIPollInterval
+		pollInterval = config.DefaultLimits().CIPollInterval
 	}
 	waitTimeout := g.CIWaitTimeout
 	if waitTimeout <= 0 {
-		waitTimeout = defaultCIWaitTimeout
+		waitTimeout = config.DefaultLimits().CIWaitTimeout
 	}
 
 	headSHA := pr.HeadSHA
@@ -99,8 +94,12 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		}
 	}
 
+	maxRebases := g.MaxRebases
+	if maxRebases <= 0 {
+		maxRebases = config.DefaultLimits().MaxRebases
+	}
 	hasCI, _ := g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
-	for rebaseAttempt := 0; rebaseAttempt <= defaultMaxRebases; rebaseAttempt++ {
+	for rebaseAttempt := 0; rebaseAttempt <= maxRebases; rebaseAttempt++ {
 		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI, pollInterval, waitTimeout)
 		if ciErr != nil {
 			return ExecutionOutcome{
@@ -143,7 +142,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 				PRURL:      pr.URL,
 			}
 		}
-		if !isMergeConflictErr(mergeErr) || rebaseAttempt == defaultMaxRebases {
+		if !isMergeConflictErr(mergeErr) || rebaseAttempt == maxRebases {
 			return ExecutionOutcome{
 				FinalState:  store.WorkStateNeedsOwner,
 				Phase:       "merge_failed",

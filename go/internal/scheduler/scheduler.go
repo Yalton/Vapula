@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
@@ -32,13 +33,6 @@ type ExecutionOutcome struct {
 	Cleanup func() `json:"-"`
 }
 
-const DefaultMaxLaunchFailures = 3
-
-// DefaultMaxModelRequeues bounds how many times an item is requeued because
-// the model server stayed down; each requeue already retried for
-// harnesses.DefaultModelRetryWindow. Past it, the owner is told.
-const DefaultMaxModelRequeues = 3
-
 // Scheduler dispatches queued WorkItems asynchronously under unified per-agent
 // slot limits and per-file resource locks without ever blocking on verification.
 type Scheduler struct {
@@ -53,6 +47,10 @@ type Scheduler struct {
 	Now               func() time.Time
 	// PRs reads pull requests left for the owner to merge (FollowOwnerPRs).
 	PRs adapters.PRReader
+	// MaxInfraRequeues bounds how many times an item is requeued because the
+	// model server or the forge stayed down; past it, the owner is told.
+	// It, LeaseTTL and MaxLaunchFailures use config.DefaultLimits() when zero.
+	MaxInfraRequeues int
 
 	wg     sync.WaitGroup
 	active atomic.Int64
@@ -67,11 +65,11 @@ func (s *Scheduler) ActiveCount() int64 {
 // Source Dolt beads are claimed ONLY after store slot + resource locks are reserved.
 func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 	if maxBatch <= 0 {
-		maxBatch = 8
+		maxBatch = config.DefaultLimits().MaxBatch
 	}
 	leaseTTL := s.LeaseTTL
 	if leaseTTL <= 0 {
-		leaseTTL = 5 * time.Minute
+		leaseTTL = config.DefaultLimits().LeaseTTL
 	}
 	nowFn := s.Now
 	if nowFn == nil {
@@ -139,7 +137,7 @@ func (s *Scheduler) ReattachInterrupted(ctx context.Context) ([]string, error) {
 	}
 	leaseTTL := s.LeaseTTL
 	if leaseTTL <= 0 {
-		leaseTTL = 5 * time.Minute
+		leaseTTL = config.DefaultLimits().LeaseTTL
 	}
 	items, err := s.Store.ListInterruptedWorkItems(ctx, s.OwnerID)
 	if err != nil {
@@ -214,7 +212,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 
 	maxLaunch := s.MaxLaunchFailures
 	if maxLaunch <= 0 {
-		maxLaunch = DefaultMaxLaunchFailures
+		maxLaunch = config.DefaultLimits().MaxLaunchFailures
 	}
 	isLaunchFailure := outcome.ErrorKind == string(harnesses.OutcomeStartupEnvError) || outcome.Phase == "launch_failed"
 	if isLaunchFailure && item.Attempts >= maxLaunch {
@@ -227,9 +225,13 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
+	maxInfra := s.MaxInfraRequeues
+	if maxInfra <= 0 {
+		maxInfra = config.DefaultLimits().MaxInfraRequeues
+	}
 	if outcome.Phase == PhaseForgeUnavailable {
 		n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
-		if err == nil && n >= DefaultMaxModelRequeues {
+		if err == nil && n >= maxInfra {
 			outcome.FinalState = store.WorkStateNeedsOwner
 			outcome.Phase = "forge_unavailable_exhausted"
 			outcome.ErrorDetail = fmt.Sprintf("forge kept failing across %d attempts: %s", n, outcome.ErrorDetail)
@@ -239,7 +241,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if outcome.Phase == "model_unavailable" {
 		// Counted apart from item.Attempts, which also counts restart requeues.
 		n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
-		if err == nil && n >= DefaultMaxModelRequeues {
+		if err == nil && n >= maxInfra {
 			outcome.FinalState = store.WorkStateNeedsOwner
 			outcome.Phase = "model_unavailable_exhausted"
 			outcome.ErrorDetail = fmt.Sprintf("model server kept failing across %d attempts: %s", n, outcome.ErrorDetail)

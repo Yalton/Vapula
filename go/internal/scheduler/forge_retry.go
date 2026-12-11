@@ -7,36 +7,36 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/config"
 )
 
 // PhaseForgeUnavailable requeues a job the forge was down for; the scheduler
 // caps these requeues like model_unavailable ones.
 const PhaseForgeUnavailable = "forge_unavailable"
 
-// DefaultForgeRetryWindow is how long a starting job retries a forge that is
-// down before it is requeued.
-const DefaultForgeRetryWindow = 2 * time.Minute
-
-// DefaultPublishRetryWindow is how long a job whose work is done retries
-// pushing it and opening its PR while the forge is down. Requeuing then
-// would throw the work away, so it waits longer than a starting job.
-const DefaultPublishRetryWindow = 15 * time.Minute
-
 // forgeRetryPause is the first pause between retries; it doubles up to 30s.
 var forgeRetryPause = 5 * time.Second
 
 func (g GitPipelineExecutor) startRetryWindow() time.Duration {
 	if g.ForgeRetryWindow == 0 {
-		return DefaultForgeRetryWindow
+		return config.DefaultLimits().ForgeRetryWindow
 	}
 	return g.ForgeRetryWindow
 }
+
+// publishRetryWindow is how long a job whose work is done retries pushing it
+// and opening its PR while the forge is down. Requeuing then would throw the
+// work away, so it waits longer than a starting job. A negative
+// ForgeRetryWindow turns both retries off.
 
 func (g GitPipelineExecutor) publishRetryWindow() time.Duration {
 	if g.ForgeRetryWindow < 0 {
 		return g.ForgeRetryWindow
 	}
-	return DefaultPublishRetryWindow
+	if g.PublishRetryWindow > 0 {
+		return g.PublishRetryWindow
+	}
+	return config.DefaultLimits().PublishRetryWindow
 }
 
 // gitError is a failed git command and its output.
