@@ -20,6 +20,9 @@ const (
 	// OutcomeOOM means the kernel's memory-cgroup OOM killer killed the agent
 	// (or a process it ran) inside the worker container.
 	OutcomeOOM RunOutcome = "oom"
+	// OutcomeModelUnavailable means the model server kept failing turns past
+	// the retry window; the job goes back to the queue, uncharged.
+	OutcomeModelUnavailable RunOutcome = "model_unavailable"
 )
 
 // ErrStartupEnv marks a container/plugin/auth boot failure (never charged to the model).
@@ -150,6 +153,8 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeStartupEnvError, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrWorkerOOM):
 		return RunResult{Outcome: OutcomeOOM, ErrorDetail: err.Error()}
+	case errors.Is(err, ErrModelUnavailable):
+		return RunResult{Outcome: OutcomeModelUnavailable, ErrorDetail: err.Error()}
 	default:
 		return RunResult{Outcome: OutcomeFailed, ErrorDetail: err.Error()}
 	}

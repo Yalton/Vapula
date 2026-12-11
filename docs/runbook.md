@@ -91,6 +91,20 @@ than errors. Give the local model a window comfortably larger than a task
 needs, and check after any context change that the model still fits in GPU
 memory: a server that spills onto the CPU reports no warning, only slows down.
 
+**Model server errors do not end a job.** When the model server fails a turn
+(a restart, an overload, an upstream error, or a malformed history such as two
+assistant messages in a row), the worker waits (5 s, then up to 2 minutes
+between tries) and sends "continue" into the same OpenCode session, so no work
+is lost; each retry shows on the thread as a `model_retry` event. After 20
+minutes of failures the job goes back to the queue as `model_unavailable`,
+uncharged. A wrong model name or key fails at once, since a retry cannot fix it.
+
+**Every worker exit says why.** When a worker's stream ends early, Vapula waits
+for its container to exit, then records the docker exit code in words (SIGKILL,
+SIGTERM, crash, normal exit, or still running), the OOM flag, the docker client's
+exit and the last log lines. If the container cannot be inspected, that is
+recorded too.
+
 **Headroom, if it is your model proxy.** The broker is written against how the
 Headroom proxy routes requests. Three things matter:
 

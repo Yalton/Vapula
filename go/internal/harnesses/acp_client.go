@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -97,6 +98,10 @@ type ACPSession struct {
 	steerCh   chan string
 	cancelFn  context.CancelFunc
 	closed    atomic.Bool
+	// modelRetryWindow and modelRetryBackoff bound how long a turn that the
+	// model server rejected is retried in the same session (tests shorten them).
+	modelRetryWindow  time.Duration
+	modelRetryBackoff []time.Duration
 }
 
 // NewACPSession constructs an ACPSession over raw reader/writer pipes.
@@ -106,6 +111,9 @@ func NewACPSession(r io.Reader, w io.Writer, cancel context.CancelFunc) *ACPSess
 		w:        w,
 		steerCh:  make(chan string, 8),
 		cancelFn: cancel,
+
+		modelRetryWindow:  DefaultModelRetryWindow,
+		modelRetryBackoff: defaultModelRetryBackoff,
 	}
 }
 
@@ -211,17 +219,22 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 		regKey = spec.WorkerName
 	}
 	b.Registry.Register(regKey, sess)
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
 	defer func() {
 		sess.closed.Store(true)
 		b.Registry.Unregister(regKey)
 		_ = stdin.Close()
 		forceRemoveContainer(bin, spec.WorkerName)
-		_ = cmd.Wait()
+		<-waitCh
 	}()
 
 	last, err := sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
 	if err != nil {
-		return last, workerExitError(err, bin, spec.WorkerName, stderrBuf.String())
+		// The stream ending usually means the container is exiting; give it a
+		// moment so docker records its exit code before it is inspected.
+		clientErr := waitForClientExit(waitCh, 10*time.Second)
+		return last, workerExitError(withClientExit(err, clientErr), bin, spec.WorkerName, stderrBuf.String())
 	}
 	return last, nil
 }
@@ -262,6 +275,8 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 
 	curPrompt := initialPrompt
 	var lastMsg string
+	var retryStart time.Time
+	retries := 0
 	for {
 		if ctx.Err() != nil {
 			return lastMsg, ctx.Err()
@@ -297,6 +312,9 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 		}
 
 		_, err := s.waitForResponse(sc, pID, func(u map[string]any) {
+			// Any output means the model server is answering again, so a
+			// later failure starts a fresh retry window.
+			retryStart, retries = time.Time{}, 0
 			s.handleSessionUpdate(u, &msgBuf, &msgID, flushMsg, onEvent)
 		}, func(reqID any, method string) {
 			if method == "session/request_permission" {
@@ -314,9 +332,35 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 				curPrompt = next
 				continue
 			default:
-				return lastMsg, err
 			}
+			// The model server failed the turn (restart, overload, malformed
+			// history). The session and the work in it are intact: wait and
+			// ask the model to carry on, as a person would in a live session.
+			var rpcErr *acpRPCError
+			if errors.As(err, &rpcErr) && !rpcErr.permanent() {
+				if retryStart.IsZero() {
+					retryStart = time.Now()
+				}
+				if time.Since(retryStart) >= s.modelRetryWindow {
+					return lastMsg, fmt.Errorf("%w: model server kept failing for %s: %v", ErrModelUnavailable, s.modelRetryWindow, err)
+				}
+				wait := s.modelRetryBackoff[min(retries, len(s.modelRetryBackoff)-1)]
+				retries++
+				if onEvent != nil {
+					onEvent(Event{ID: fmt.Sprintf("model-retry-%d", time.Now().UnixNano()), Kind: "model_retry",
+						Text: fmt.Sprintf("model server error, continuing the same session in %s (retry %d): %s", wait, retries, rpcErr.Message), Timestamp: time.Now()})
+				}
+				select {
+				case <-ctx.Done():
+					return lastMsg, ctx.Err()
+				case <-time.After(wait):
+				}
+				curPrompt = modelRetryPrompt
+				continue
+			}
+			return lastMsg, err
 		}
+		retryStart, retries = time.Time{}, 0
 		select {
 		case next := <-s.steerCh:
 			curPrompt = next
@@ -351,7 +395,7 @@ func (s *ACPSession) waitForResponse(sc *bufio.Scanner, wantID int64, onUpdate f
 		}
 		if idFloat, ok := msg["id"].(float64); ok && int64(idFloat) == wantID {
 			if errObj, hasErr := msg["error"]; hasErr && errObj != nil {
-				return nil, fmt.Errorf("acp error: %v", errObj)
+				return nil, newACPRPCError(errObj)
 			}
 			res, _ := msg["result"].(map[string]any)
 			return res, nil

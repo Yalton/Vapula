@@ -88,3 +88,10 @@ func TestOOMHandsBackToOwnerNotModelFailure(t *testing.T) {
 		t.Fatalf("partial work of an OOM-killed worker must not be pushed: %q", branches)
 	}
 }
+
+func TestModelUnavailableRequeuesInsteadOfFailing(t *testing.T) {
+	out, _ := runLimitPipeline(t, limitDriver{outcome: harnesses.OutcomeModelUnavailable})
+	if out.FinalState != store.WorkStateQueued || out.Phase != "model_unavailable" {
+		t.Fatalf("outcome = %+v, want queued/model_unavailable", out)
+	}
+}
