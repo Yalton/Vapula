@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,12 @@ const agentPIDFile = "/tmp/.vapula-agent.pid"
 
 // verifyPIDFile records the process group of the running verify exec.
 const verifyPIDFile = "/tmp/.vapula-verify.pid"
+
+// verifyExitFile holds the exit status of the last verify exec, written
+// inside the container when the command ends. The docker exec client's own
+// exit status is not trusted: a client stopped by SIGTERM (vapulad's service
+// being stopped) exits 0 although the command never finished.
+const verifyExitFile = "/tmp/.vapula-verify.exit"
 
 // WorkerContainerArgs builds the hardened `docker run` arguments for a job's
 // worker container. Its command only idles; work arrives through docker exec.
@@ -202,7 +209,7 @@ const maxExecOutput = 64 * 1024
 func RunInWorker(ctx context.Context, dockerBin, name string, argv []string, emit func(Event)) (ExecResult, error) {
 	dockerBin = dockerOrDefault(dockerBin)
 	oomBefore := oomKillCount(dockerBin, name)
-	cmd := exec.Command(dockerBin, workerExecArgs(name, false, nil, verifyPIDFile, argv...)...)
+	cmd := exec.Command(dockerBin, verifyExecArgs(name, argv...)...)
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return ExecResult{}, err
@@ -278,14 +285,46 @@ func RunInWorker(ctx context.Context, dockerBin, name string, argv []string, emi
 		return res, ctx.Err()
 	}
 	var exitErr *exec.ExitError
-	switch {
-	case waitErr == nil:
-	case errors.As(waitErr, &exitErr):
-		res.ExitCode = exitErr.ExitCode()
-	default:
+	if waitErr != nil && !errors.As(waitErr, &exitErr) {
 		return res, waitErr
 	}
+	code, ok := readVerifyExit(dockerBin, name)
+	if !ok {
+		return res, fmt.Errorf("the verify command ended without recording its exit status (docker exec client: %v); it did not finish", clientExit(waitErr))
+	}
+	res.ExitCode = code
 	return res, nil
+}
+
+// verifyExecArgs runs argv like workerExecArgs, but the shell stays the
+// group leader and records argv's exit status in verifyExitFile. A run that
+// is killed records nothing.
+func verifyExecArgs(name string, argv ...string) []string {
+	return append([]string{"exec", "-w", "/workspace", name,
+		"sh", "-c", `x=$1; echo $$ > "$0"; rm -f "$x"; shift 2; "$@"; echo $? > "$x.tmp" && mv "$x.tmp" "$x"`,
+		verifyPIDFile, verifyExitFile, "--"}, argv...)
+}
+
+// readVerifyExit reads the exit status the last verify exec recorded.
+func readVerifyExit(dockerBin, name string) (int, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, dockerBin, "exec", name, "cat", verifyExitFile).Output()
+	if err != nil {
+		return 0, false
+	}
+	code, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+func clientExit(err error) string {
+	if err == nil {
+		return "exit 0"
+	}
+	return err.Error()
 }
 
 // execExitReason explains a docker exec client's exit code in words.

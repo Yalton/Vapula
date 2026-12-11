@@ -14,6 +14,13 @@ EnvironmentFile=-%h/.config/agent-fleet/vapulad-go.env
 # The firewall comes first: without it a fleet worker could reach port 8800.
 ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/vapula-firewall
 ExecStart=%h/agent-fleet/current/bin/vapulad
+# Stopping vapulad must not stop the processes it runs: jobs keep running
+# and the next vapulad reattaches them. With the default control-group mode
+# systemd would SIGTERM every docker exec and git client too, and vapulad,
+# still alive for a moment, would read a killed test run (the docker exec
+# client exits 0 on SIGTERM) as a pass. mixed signals only vapulad; whatever
+# is left is killed once it has exited.
+KillMode=mixed
 Restart=on-failure
 RestartSec=3
 StandardOutput=journal
