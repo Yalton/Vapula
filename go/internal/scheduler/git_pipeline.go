@@ -306,6 +306,14 @@ func (g GitPipelineExecutor) checkAndPublish(ctx context.Context, item *store.Wo
 // as an unmergeable WIP PR for the owner when it still fails.
 func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkItem, vs *verifySession,
 	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, title, threadID string) ExecutionOutcome {
+	if vs.pr != nil {
+		// A restart after the PR was opened: carry on from that PR.
+		pr, out, settled := g.resumeOpenedPR(ctx, *vs.pr, forgeOwner, repoName)
+		if settled {
+			return out
+		}
+		return g.afterPROpened(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID, pr)
+	}
 	// The verify turns left work-in-progress commits; publish one commit.
 	if out, err := runGit(ctx, repoDir, askpass, "reset", "-q", "--soft", "origin/"+baseBranch); err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_commit", ErrorKind: "git", ErrorDetail: out}
@@ -337,7 +345,16 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	if err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()}
 	}
-	if failing {
+	vs.pr = &pr
+	vs.setStage(stagePublish) // saves the PR
+	return g.afterPROpened(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID, pr)
+}
+
+// afterPROpened takes a job's open PR through the WIP, smoke, CI and merge
+// steps.
+func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.WorkItem, vs *verifySession,
+	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID string, pr adapters.PullRequest) ExecutionOutcome {
+	if vs.state == verifyFailing || vs.state == verifyIncomplete {
 		return ExecutionOutcome{
 			FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed_pr_open", ErrorKind: "code_fail",
 			ErrorDetail: fmt.Sprintf("%s; PR #%d is open and will not be merged: %s",

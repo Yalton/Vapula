@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"vapula.dev/vapula/internal/adapters"
 
 	"vapula.dev/vapula/internal/harnesses"
 )
@@ -81,8 +82,9 @@ type verifySession struct {
 	lastOutput  string
 	lastExit    int
 	baseChecked bool
-	basePasses  bool   // the base branch ran and passed
-	baseOutput  string // the base branch's failing output, if it failed
+	basePasses  bool                  // the base branch ran and passed
+	baseOutput  string                // the base branch's failing output, if it failed
+	pr          *adapters.PullRequest // the job's PR once it is open
 
 	// onStage, when set, records the job's stage and this session's state
 	// (job.json), so a vapulad restart resumes where the job was.
@@ -100,13 +102,14 @@ func (v *verifySession) setStage(stage string) {
 func (v *verifySession) snapshot() verifySnapshot {
 	return verifySnapshot{
 		BaseCommand: v.baseCommand, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit,
-		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput,
+		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, PR: v.pr,
 	}
 }
 
 func (v *verifySession) restore(s verifySnapshot) {
 	v.baseCommand, v.repairs, v.state, v.lastOutput, v.lastExit = s.BaseCommand, s.Repairs, s.State, s.LastOutput, s.LastExit
 	v.baseChecked, v.basePasses, v.baseOutput = s.BaseChecked, s.BasePasses, s.BaseOutput
+	v.pr = s.PR
 }
 
 func (g GitPipelineExecutor) newVerifySession(worker, repoDir, askpass, branch, baseBranch string, maxRepairs int) *verifySession {
