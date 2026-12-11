@@ -39,8 +39,10 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/v1/coordination/inbox` — fetch unread inter-agent mail for a coordination-bridge session.
 - `POST /api/v1/coordination/messages/{id}/ack` — acknowledge an inter-agent mail message.
 - `POST /api/v1/coordination/approvals` — create an owner approval batch from a coordination-bridge session.
-- `GET /api/v1/coordination/approvals` — poll owner approval answers for a coordination-bridge session.
-- `POST /api/v1/coordination/approvals/items/{id}/acted` — mark an answered approval item as acted on.
+- `GET /api/v1/coordination/approvals` — poll owner approval answers for a coordination-bridge session: its open batches, and those of the same agent in the same repository.
+- `GET /api/v1/coordination/approvals/{id}` — one batch, withdrawn or expired included, for the session that asked or a later session of the same agent in the same repository; 404 otherwise.
+- `POST /api/v1/coordination/approvals/{id}/withdraw` — take a batch out of the owner's Inbox; same owner rule.
+- `POST /api/v1/coordination/approvals/items/{id}/acted` — mark an answered approval item as acted on; same owner rule. Question ids are `ai-` and hex digits.
 - `GET /api/inbox` — list threads waiting on owner and open/answered approval batches.
 - `POST /api/approvals/items/{id}/answer` — record an owner answer or dismissal on an approval item.
 - `POST /mcp` — jobs MCP server `vapula-jobs` (`submit_job`, `job_status`, `send_message`, `stop_job`, `list_jobs`, `handoff_project`); see `controller/docs/job-api.md`.

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"encoding/json"
 	"time"
 )
@@ -48,6 +50,8 @@ type ApprovalBatch struct {
 	Repo         string         `json:"repo"`
 	SessionLabel string         `json:"session_label"`
 	CreatedAt    int64          `json:"created_at"`
+	WithdrawnAt  int64          `json:"withdrawn_at"`
+	ExpiredAt    int64          `json:"expired_at"`
 	Items        []ApprovalItem `json:"items"`
 }
 
@@ -220,12 +224,40 @@ func (s *Store) MarkApprovalActed(ctx context.Context, itemID, acted string) err
 
 // ListApprovalBatches returns all non-withdrawn, non-expired batches with their items.
 func (s *Store) ListApprovalBatches(ctx context.Context) ([]ApprovalBatch, error) {
+	return s.queryApprovalBatches(ctx, `WHERE withdrawn_at = 0 AND expired_at = 0 ORDER BY created_at DESC`)
+}
+
+// GetApprovalBatch returns one batch with its items, withdrawn or expired ones included.
+// ok is false when no batch has that id.
+func (s *Store) GetApprovalBatch(ctx context.Context, id string) (ApprovalBatch, bool, error) {
+	batches, err := s.queryApprovalBatches(ctx, `WHERE id = ?`, id)
+	if err != nil || len(batches) == 0 {
+		return ApprovalBatch{}, false, err
+	}
+	return batches[0], true, nil
+}
+
+// ApprovalItemBatchID returns the id of the batch that holds an item; ok is false for an unknown item.
+func (s *Store) ApprovalItemBatchID(ctx context.Context, itemID string) (string, bool, error) {
+	var batchID string
+	err := s.db.QueryRowContext(ctx, `SELECT batch_id FROM vap_approval_items WHERE id = ?`, itemID).Scan(&batchID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return batchID, err == nil, err
+}
+
+// WithdrawApprovalBatch takes a batch out of the owner's Inbox. Withdrawing twice keeps the first time.
+func (s *Store) WithdrawApprovalBatch(ctx context.Context, id string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE vap_approval_batches SET withdrawn_at = ? WHERE id = ? AND withdrawn_at = 0`,
+		now.Unix(), id)
+	return err
+}
+
+func (s *Store) queryApprovalBatches(ctx context.Context, where string, args ...any) ([]ApprovalBatch, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, session_id, principal_id, repo, session_label, created_at
-		FROM vap_approval_batches
-		WHERE withdrawn_at = 0 AND expired_at = 0
-		ORDER BY created_at DESC
-	`)
+		SELECT id, session_id, principal_id, repo, session_label, created_at, withdrawn_at, expired_at
+		FROM vap_approval_batches `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +265,8 @@ func (s *Store) ListApprovalBatches(ctx context.Context) ([]ApprovalBatch, error
 	var batches []ApprovalBatch
 	for rows.Next() {
 		var b ApprovalBatch
-		if err := rows.Scan(&b.ID, &b.SessionID, &b.PrincipalID, &b.Repo, &b.SessionLabel, &b.CreatedAt); err != nil {
+		if err := rows.Scan(&b.ID, &b.SessionID, &b.PrincipalID, &b.Repo, &b.SessionLabel, &b.CreatedAt,
+			&b.WithdrawnAt, &b.ExpiredAt); err != nil {
 			return nil, err
 		}
 		batches = append(batches, b)
