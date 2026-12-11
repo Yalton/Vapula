@@ -285,6 +285,9 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 // needed, and publishes it.
 func (g GitPipelineExecutor) checkAndPublish(ctx context.Context, item *store.WorkItem, js *jobState, vs *verifySession,
 	repoDir, askpass string, hRes harnesses.RunResult) ExecutionOutcome {
+	if stopped(ctx) {
+		return stoppedOutcome(ExecutionOutcome{})
+	}
 	// An idle stop still has the worker's changes on disk: collect and
 	// verify them like a completed run.
 	stoppedByLimit := hRes.Outcome == harnesses.OutcomeIdleTimeout
@@ -318,6 +321,9 @@ func (g GitPipelineExecutor) checkAndPublish(ctx context.Context, item *store.Wo
 // as an unmergeable WIP PR for the owner when it still fails.
 func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkItem, vs *verifySession,
 	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, title, threadID string) ExecutionOutcome {
+	if stopped(ctx) {
+		return stoppedOutcome(ExecutionOutcome{})
+	}
 	if vs.pr != nil {
 		// A restart after the PR was opened: carry on from that PR.
 		pr, out, settled := g.resumeOpenedPR(ctx, *vs.pr, forgeOwner, repoName)
@@ -478,9 +484,15 @@ func (g GitPipelineExecutor) runPostPRSmoke(ctx context.Context, repoDir, thread
 }
 
 func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, out ExecutionOutcome) ExecutionOutcome {
+	if stopped(ctx) && out.Phase != PhaseStopped {
+		out = stoppedOutcome(out)
+	}
 	threadID := itemThreadID(item)
 	st := out.FinalState
-	if out.PRNumber > 0 {
+	switch {
+	case out.Phase == PhaseStopped:
+		st = "stopped"
+	case out.PRNumber > 0:
 		st = "pr"
 	}
 	g.updateThread(ctx, threadID, st, out.ErrorDetail, out.PRNumber, out.PRURL)

@@ -155,6 +155,11 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		if s.sessions != nil {
 			s.sessions.Cancel(id)
 		}
+		if s.jobStops != nil {
+			// Ends the job at any stage (verify, publish, CI wait); the job
+			// records the stop itself, and is not reattached after a restart.
+			s.jobStops.Stop(id)
+		}
 		if err := s.store.UpdateThreadResult(r.Context(), id, "stopped", "stopped by operator", 0, ""); err != nil {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 			return
