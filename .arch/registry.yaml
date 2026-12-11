@@ -157,6 +157,7 @@ concepts:
       - vap_events
       - vap_meta
       - vap_threads
+      - vap_thread_clients  # which API client submitted each thread, for per-token job scoping (vap-g83q)
       - work_items
     env:
       - FLEET_OPENCODE_CONTEXT

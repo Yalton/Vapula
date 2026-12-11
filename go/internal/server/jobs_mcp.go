@@ -24,7 +24,8 @@ const jobsMCPInstructions = "Dispatch coding jobs to the Vapula agent fleet and 
 	"submit_job queues a task in one repository (or a new one with new_repo); job_status shows its state, " +
 	"branch and PR; send_message steers it (a running job gets the text at once, a finished one runs again); " +
 	"stop_job stops it; list_jobs lists recent jobs. handoff_project enrolls a repository's beads epics so the " +
-	"fleet works them in order. Every token sees and can stop every job."
+	"fleet works them in order. A client token sees and acts only on the jobs it submitted, within the agents and " +
+	"repositories its api_clients entry allows; the owner sees every job."
 
 var jobIDSchema = map[string]any{"type": "string", "description": "The job id submit_job returned, e.g. d-3f2a9c"}
 

@@ -19,7 +19,7 @@ func TestDirectSubmitGoalKeepBestAndComputeRouterWarmAffinity(t *testing.T) {
 	defer st.Close()
 
 	svc := DirectService{Store: st}
-	th, err := svc.SubmitDirect(ctx, "local", "org/app", "fix bug", "inherit")
+	th, err := svc.SubmitDirect(ctx, "local", "org/app", "fix bug", "inherit", "")
 	if err != nil || th.ID == "" {
 		t.Fatalf("SubmitDirect = (%+v, %v)", th, err)
 	}
