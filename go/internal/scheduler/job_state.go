@@ -32,6 +32,7 @@ const (
 	stageAgentDone = "agent_done" // the agent's run ended (AgentResult); the work is being checked
 	stageVerify    = "verify"     // a verify run (or the base comparison) is in progress
 	stagePublish   = "publish"    // the work is checked; the PR is being opened or merged
+	stageFinished  = "finished"   // the job ended with Outcome; vapulad is recording it
 )
 
 type jobState struct {
@@ -58,7 +59,10 @@ type jobState struct {
 	// interrupted run returns to.
 	VerifyFrom  string               `json:"verify_from,omitempty"`
 	AgentResult *harnesses.RunResult `json:"agent_result,omitempty"`
-	Verify      verifySnapshot       `json:"verify"`
+	// Outcome is how the job ended (stage finished). A vapulad stopped before
+	// recording it applies it on start instead of running the job again.
+	Outcome *ExecutionOutcome `json:"outcome,omitempty"`
+	Verify  verifySnapshot    `json:"verify"`
 }
 
 // verifySnapshot is the saved part of a verifySession.
@@ -123,6 +127,10 @@ func (g GitPipelineExecutor) reattachable(ctx context.Context, item *store.WorkI
 	js, err := loadJobState(dir)
 	if err != nil || js.Layout != jobStateLayout || js.WorkerName == "" {
 		return nil
+	}
+	if js.Stage == stageFinished && js.Outcome != nil {
+		// Nothing runs any more: only the outcome is left to record.
+		return js
 	}
 	if harnesses.PrepareControlDir(filepath.Join(dir, "ctl")) != nil {
 		return nil

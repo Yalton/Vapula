@@ -20,9 +20,17 @@ type fakePublishForge struct {
 	mergeReqs   []adapters.MergeRequest
 	prTitles    []string
 	prBodies    []string
+	ciErrors    []error // returned by the matching GetCIStatus call when not nil
+	repoErrors  []error // returned by the matching GetRepo call when not nil
+	repoCalls   int
 }
 
 func (f *fakePublishForge) GetRepo(context.Context, string, string) (adapters.RepoMeta, error) {
+	idx := f.repoCalls
+	f.repoCalls++
+	if idx < len(f.repoErrors) && f.repoErrors[idx] != nil {
+		return adapters.RepoMeta{}, f.repoErrors[idx]
+	}
 	return adapters.RepoMeta{DefaultBranch: "main"}, nil
 }
 func (f *fakePublishForge) HasCIWorkflows(context.Context, string, string, string) (bool, error) {
@@ -39,6 +47,9 @@ func (f *fakePublishForge) OpenOrUpdatePR(_ context.Context, _, _, _, _, title, 
 func (f *fakePublishForge) GetCIStatus(context.Context, string, string, string) (adapters.CIState, error) {
 	idx := f.ciCalls
 	f.ciCalls++
+	if idx < len(f.ciErrors) && f.ciErrors[idx] != nil {
+		return adapters.CINone, f.ciErrors[idx]
+	}
 	if idx < len(f.ciStates) {
 		return f.ciStates[idx], nil
 	}

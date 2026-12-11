@@ -1,0 +1,105 @@
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/store"
+)
+
+func forge502() error {
+	return &adapters.StatusError{Forge: "forgejo", Method: "GET", Path: "/repos/o/r", Code: http.StatusBadGateway, Body: "<html>502 Bad Gateway</html>"}
+}
+
+// One failed CI poll (the forge timing out or a proxy 502) does not end the
+// wait: the job keeps polling and merges once CI passes.
+func TestCIWaitRidesOutForgeHiccups(t *testing.T) {
+	repoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoDir, ".fleet.json"), []byte(`{"git_authority":{"merge":"agent","default_branch":"main"}}`), 0o644)
+	forge := &fakePublishForge{
+		hasCI:    true,
+		ciErrors: []error{fmt.Errorf("get status: %w", context.DeadlineExceeded), forge502()},
+		ciStates: []adapters.CIState{adapters.CIPending, adapters.CIPending, adapters.CISuccess},
+	}
+	g := GitPipelineExecutor{Forge: forge, CIPollInterval: 5 * time.Millisecond, CIWaitTimeout: time.Second}
+	out := g.publishAndMergePR(context.Background(), &store.WorkItem{ExternalID: "b-1", Repo: "o/r"},
+		repoDir, "", "o", "r", "vapula/b-1", "main",
+		adapters.PullRequest{Number: 3, URL: "u", HeadSHA: "abc"}, nil)
+	if out.FinalState != store.WorkStateDone || out.Phase != "merged" {
+		t.Fatalf("outcome = %+v; want merged after the forge came back", out)
+	}
+}
+
+// A CI poll the forge rejects (not a hiccup) still ends the wait.
+func TestCIWaitStopsOnARejectedPoll(t *testing.T) {
+	repoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoDir, ".fleet.json"), []byte(`{"git_authority":{"merge":"agent","default_branch":"main"}}`), 0o644)
+	forge := &fakePublishForge{hasCI: true, ciErrors: []error{&adapters.StatusError{Code: http.StatusNotFound}}}
+	g := GitPipelineExecutor{Forge: forge, CIPollInterval: 5 * time.Millisecond, CIWaitTimeout: time.Second}
+	out := g.publishAndMergePR(context.Background(), &store.WorkItem{ExternalID: "b-1", Repo: "o/r"},
+		repoDir, "", "o", "r", "vapula/b-1", "main",
+		adapters.PullRequest{Number: 3, URL: "u", HeadSHA: "abc"}, nil)
+	if out.Phase != "ci_wait_failed" {
+		t.Fatalf("outcome = %+v; want ci_wait_failed", out)
+	}
+}
+
+// getRepo retries a forge that is down and succeeds when it comes back.
+func TestGetRepoRetriesAForgeThatIsDown(t *testing.T) {
+	forge := &fakePublishForge{repoErrors: []error{forge502()}}
+	g := GitPipelineExecutor{Forge: forge, ForgeRetryWindow: time.Minute}
+	if _, err := g.getRepo(context.Background(), "o", "r"); err != nil || forge.repoCalls != 2 {
+		t.Fatalf("err = %v after %d calls; want success on the second", err, forge.repoCalls)
+	}
+}
+
+// A forge still down when the job starts requeues the job instead of ending
+// it with needs_owner.
+func TestJobRequeuesWhenTheForgeIsDown(t *testing.T) {
+	forge := &fakePublishForge{repoErrors: []error{forge502()}}
+	g := GitPipelineExecutor{Forge: forge, ForgeRetryWindow: -1, Containers: newHostContainers(), JobsDir: t.TempDir()}
+	item := &store.WorkItem{ID: "bead:o/r:b-1", SourceKind: "bead", ExternalID: "b-1", Repo: "o/r", AgentID: "local",
+		PayloadJSON: `{"title":"t","description":"d"}`}
+	target, err := adapters.ParseRepoTarget(item.Repo, "http://forge.invalid", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := g.jobDir(item)
+	_, out, ok := g.startJob(context.Background(), item, target, target.ForgeOwner(), target.Name, dir)
+	if ok || out.FinalState != store.WorkStateQueued || out.Phase != PhaseForgeUnavailable {
+		t.Fatalf("outcome = %+v (ok %v); want queued/%s", out, ok, PhaseForgeUnavailable)
+	}
+}
+
+// Requeues for a forge that stays down are capped like model ones.
+func TestSchedulerStopsRequeuingWhenForgeStaysDown(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "b", SourceKind: "bead", ExternalID: "b", Repo: "o/r", EpicID: "ep", AgentID: "local"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sched := &Scheduler{OwnerID: "v", Store: st, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute,
+		Executor: &stubWorkExecutor{fn: func(*store.WorkItem) ExecutionOutcome {
+			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorDetail: "get repo: 502"}
+		}}}
+	for i := 0; i < DefaultMaxModelRequeues; i++ {
+		if n, err := sched.Tick(ctx, 1); n != 1 || err != nil {
+			t.Fatalf("tick %d = %d, %v", i, n, err)
+		}
+		sched.Wait()
+	}
+	items, _ := st.ListWorkItemsByEpic(ctx, "ep")
+	if len(items) != 1 || items[0].State != store.WorkStateNeedsOwner || items[0].Phase != "forge_unavailable_exhausted" {
+		t.Fatalf("items = %+v; want needs_owner/forge_unavailable_exhausted", items)
+	}
+}

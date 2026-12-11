@@ -54,7 +54,7 @@ func (f *ForgejoClient) doJSON(ctx context.Context, method, path string, payload
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return resp.StatusCode, fmt.Errorf("forgejo %s %s: status %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return resp.StatusCode, newStatusError("forgejo", method, path, resp.StatusCode, msg)
 	}
 	if out != nil && resp.StatusCode != http.StatusNoContent {
 		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
