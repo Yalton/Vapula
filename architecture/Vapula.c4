@@ -9,7 +9,7 @@ model {
     }
     runner = component 'Compute runner' {
       description 'Daemon on a pool host that runs `vapula run` tickets in hardened containers and speaks the data-port protocol.'
-      technology '18 files, 89 symbols'
+      technology '19 files, 89 symbols'
     }
     coordination_bridge = component 'Coordination bridge' {
       description 'Standard-library CLI and hook that let a harness without a native adapter register, message peers and read its inbox via the coordination API.'
@@ -60,7 +60,7 @@ views {
 
   view Vapula_runner of Vapula.runner {
     title 'Compute runner — Component Focus'
-    description 'Focused view for runner (18 files, 89 symbols)'
+    description 'Focused view for runner (19 files, 89 symbols)'
     include Vapula.runner
     autoLayout LeftRight
   }

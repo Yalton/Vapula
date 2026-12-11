@@ -225,7 +225,7 @@ default file; a name is lower-case letters, digits, `-` and `_` (64 otherwise).
 Vapula keeps a small set of general run images, one per toolchain, built
 from Dockerfiles under `runner/images/` (owner decision, 2026-11-13). The
 first are `run-dotnet8`, `run-godot47` (Godot 4.7 mono, headless, with the
-.NET 8 SDK) and `run-python`. A repository names one of them; it does not
+.NET 8 SDK), `run-python` and `run-go` (Go 1.26, with gcc for `go test -race`). A repository names one of them; it does not
 supply its own Dockerfile. The repository file still takes any image on
 the controller's allowlist, so per-repository images can be allowed later
 without changing the format.
