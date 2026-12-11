@@ -86,7 +86,8 @@ test("check_answers reads one batch or all, and mark_acted records what was done
     { id: "ai-01", title: "Keep the flash?", answer: "keep", answerLabel: "Keep", note: "obviously", acted: null },
     { id: "ai-02", title: "Boss name?", answer: null, note: "", acted: null }] }
   const { tokens, calls, tools } = fixture({ "GET /approvals/ab-0a": [200, batch],
-    "GET /approvals": [200, { batches: [] }], "POST /approvals/items/ai-01/acted": [200, {}] })
+    "GET /approvals": [200, { batches: [] }], "POST /approvals/items/ai-01/acted": [200, {}],
+    "POST /approvals/items/ai-3c950010763d-0/acted": [200, {}] })
   tokens.set("ses-root", "http://vapula.test", { sessionToken: "vcs-one" })
   const context = { sessionID: "ses-root" }
   const one = await tools.check_answers.execute({ batch_id: "ab-0a" }, context)
@@ -100,6 +101,10 @@ test("check_answers reads one batch or all, and mark_acted records what was done
   assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "kept it" })
   await assert.rejects(tools.mark_acted.execute({ item_id: "ai-01", text: " " }, context), /what you did/)
   await assert.rejects(tools.mark_acted.execute({ item_id: "ab-0a", text: "x" }, context), /question id/)
+  // Ids from before vap-fc8t carry a one-digit suffix; batches asked then still hold them.
+  const old = await tools.mark_acted.execute({ item_id: "ai-3c950010763d-0", text: "done" }, context)
+  assert.equal(old.content, "Recorded for the owner on ai-3c950010763d-0: done")
+  await assert.rejects(tools.mark_acted.execute({ item_id: "ai-3c950010763d-12", text: "x" }, context), /question id/)
 })
 
 test("expired and dismissed questions read plainly, and withdraw_questions takes a batch back", async () => {
