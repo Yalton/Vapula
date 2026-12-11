@@ -22,7 +22,7 @@ jobs:
           go-version: stable
           cache: false
       - name: Install arc
-        run: go install github.com/Yalton/arc/cmd/arc@v0.3.5
+        run: go install github.com/Yalton/arc/cmd/arc@v0.3.8
       - name: arc gate (pull request)
         env:
           BASE_REF: ${{ github.base_ref }}

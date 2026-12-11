@@ -9,8 +9,9 @@ does not supply its own Dockerfile.
 | `run-dotnet8` | .NET 8 SDK 8.0.428 on Debian 12 |
 | `run-godot47` | Godot 4.7-stable .NET ("mono") build for headless use, .NET 8 SDK 8.0.428, on Debian 12 |
 | `run-python` | Python 3.13 on Debian 13, with uv, pytest and pytest-xdist |
+| `run-go` | Go 1.26.12 on Debian 13, with gcc for `go test -race`; `GOTOOLCHAIN=local`, module and build caches in the worker home |
 
-All three are x86_64 only.
+All four are x86_64 only.
 
 ## The user
 
@@ -25,7 +26,7 @@ only.
 
 The cache directories a repository is likely to name under `[cache]`
 (`/home/worker/.nuget/packages`, `/home/worker/.cache/pip`,
-`/home/worker/.cache/uv`) exist in the image and belong to `worker`, so a
+`/home/worker/.cache/uv`, `/home/worker/.cache/go-build`, `/home/worker/go/pkg/mod`) exist in the image and belong to `worker`, so a
 new named volume mounted directly there starts owned by `worker`. That
 alone is not enough for parent directories under the `/home/worker` tmpfs
 (which Docker would create root-owned when mounting a nested cache path) or
@@ -45,6 +46,7 @@ REGISTRY=gitea.example/fleet
 docker build -t "$REGISTRY/run-dotnet8:latest" runner/images/run-dotnet8
 docker build -t "$REGISTRY/run-godot47:latest" runner/images/run-godot47
 docker build -t "$REGISTRY/run-python:latest"  runner/images/run-python
+docker build -t "$REGISTRY/run-go:latest"      runner/images/run-go
 ```
 
 ## Check
@@ -56,6 +58,7 @@ docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-dotnet8:latest" 
 docker run --rm --user 10001:1000 --cap-drop ALL --read-only --tmpfs /home/worker:uid=10001,gid=10001 --tmpfs /tmp "$REGISTRY/run-dotnet8:latest" dotnet workload --info
 docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-godot47:latest" godot --headless --version
 docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-python:latest"  python3 --version
+docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-go:latest"      go version
 ```
 
 Expected: `8.0.428`, no `verifying workloads` warning from `dotnet workload --info` (silenced via `DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK=1` for read-only non-root containers), `4.7.stable.mono.official.5b4e0cb0f`, `Python 3.13.x`.
@@ -67,6 +70,7 @@ docker login "${REGISTRY%%/*}"
 docker push "$REGISTRY/run-dotnet8:latest"
 docker push "$REGISTRY/run-godot47:latest"
 docker push "$REGISTRY/run-python:latest"
+docker push "$REGISTRY/run-go:latest"
 ```
 
 A pool host pulls an image the first time a run names it. After pushing a
