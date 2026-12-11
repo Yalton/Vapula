@@ -100,15 +100,36 @@ is lost; each retry shows on the thread as a `model_retry` event. After 20
 minutes of failures the job goes back to the queue as `model_unavailable`,
 uncharged. A wrong model name or key fails at once, since a retry cannot fix it.
 
-**Every worker exit says why.** When an agent's stream ends early, Vapula
-waits for its `docker exec` to exit and records the exit code in words
-(SIGKILL, SIGTERM, crash, normal exit, or still running), whether the memory
-cgroup OOM-killed a process during that exec (the `oom_kill` count before and
-after, so an earlier OOM in the same container is not blamed), the container's
-own state if it stopped, and the last log lines. If the container cannot be
-inspected, that is recorded too. Stopping an agent or a test run kills its
-whole process group in the container, since killing the exec client alone
-leaves it running.
+**How vapulad talks to an agent.** No pipe connects vapulad to an agent. The
+agent runs detached in its worker container (`docker exec -d`). Its stdin,
+stdout and stderr, its pid and its exit code are files in the job's control
+directory: `<workspace>/ctl` on the host, mounted at `/vapula-ctl`.
+
+- vapulad appends each request to `agent.in`; the agent follows that file.
+- vapulad reads `agent.out` from the start.
+- Claude Code and Antigravity get one set of files per turn (`turn-<n>.*`).
+
+When vapulad attaches to an agent that is already running, it sends nothing
+that is already in the request log. It answers only the agent's questions
+that have no answer yet, and waits for the reply to the prompt in progress.
+Thread event ids come from positions in the log, so replaying it records
+nothing twice. A `layout` file marks the directory's format. A directory with
+another layout is refused, not reused.
+
+**Every worker exit says why.** When an agent's output ends early, Vapula
+waits up to 10 s for its exit file and records why it stopped:
+
+- the exit code in words: SIGKILL, SIGTERM, crash, normal exit, or none recorded;
+- whether the memory cgroup OOM-killed a process since the agent started (the
+  host's `oom_kill` count is compared with the count saved in `<run>.oom0`, so
+  an earlier OOM in the same container is not blamed);
+- the container's own state, if it stopped;
+- the end of the agent's stderr.
+
+If the container cannot be inspected, that is recorded too. Stopping an agent
+or a test run kills its process group, then every other process in the
+container except init and its idle process. OpenCode runs its server and its
+shell tools in process groups of their own.
 
 **Headroom, if it is your model proxy.** The broker is written against how the
 Headroom proxy routes requests. Three things matter:
