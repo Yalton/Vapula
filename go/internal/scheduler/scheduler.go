@@ -226,7 +226,7 @@ func (p PipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.WorkI
 			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: hRes.ErrorDetail}
 		case harnesses.OutcomeOOM:
 			return workerFailureOutcome(hRes)
-		case harnesses.OutcomeIdleTimeout, harnesses.OutcomeMaxRuntime, harnesses.OutcomeFailed:
+		case harnesses.OutcomeIdleTimeout, harnesses.OutcomeFailed:
 			return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
 		case harnesses.OutcomeCancelled:
 			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "cancelled"}

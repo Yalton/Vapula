@@ -32,7 +32,7 @@ func (d OpenCodeDriver) Run(ctx context.Context, spec RunSpec, sink EventSink) R
 		startupTimeout = 30 * time.Second
 	}
 
-	return RunWithLimits(ctx, spec.IdleTimeout, spec.MaxRuntime, func(runCtx context.Context, touch func()) RunResult {
+	return RunWithLimits(ctx, spec.IdleTimeout, func(runCtx context.Context, touch func()) RunResult {
 		bootCtx, bootCancel := context.WithTimeout(runCtx, startupTimeout)
 		endpoint, cleanup, err := d.Backend.StartContainer(bootCtx, spec)
 		if err != nil {

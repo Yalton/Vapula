@@ -75,7 +75,6 @@ func TestIdleTimeoutResetByActivityAndEnforcedWhenQuiet(t *testing.T) {
 	active := &fakeOpenCodeBackend{runDelay: 180 * time.Millisecond, emitEvery: 15 * time.Millisecond}
 	res := (OpenCodeDriver{Backend: active}).Run(context.Background(), RunSpec{
 		IdleTimeout: 120 * time.Millisecond,
-		MaxRuntime:  1 * time.Second,
 	}, nil)
 	if res.Outcome != OutcomeCompleted {
 		t.Fatalf("active worker outcome = %q, want completed (%s)", res.Outcome, res.ErrorDetail)
@@ -90,14 +89,15 @@ func TestIdleTimeoutResetByActivityAndEnforcedWhenQuiet(t *testing.T) {
 		t.Fatalf("quiet worker outcome = %q, want idle_timeout", res2.Outcome)
 	}
 
-	// MaxRuntime stops long worker even with activity.
+	// There is no wall-clock limit: a worker that keeps working for many idle
+	// windows runs to completion.
 	res3 := (OpenCodeDriver{Backend: &fakeOpenCodeBackend{runDelay: 250 * time.Millisecond, emitEvery: 10 * time.Millisecond}}).Run(
 		context.Background(),
-		RunSpec{IdleTimeout: 100 * time.Millisecond, MaxRuntime: 40 * time.Millisecond},
+		RunSpec{IdleTimeout: 40 * time.Millisecond},
 		nil,
 	)
-	if res3.Outcome != OutcomeMaxRuntime {
-		t.Fatalf("max-runtime worker outcome = %q, want max_runtime", res3.Outcome)
+	if res3.Outcome != OutcomeCompleted {
+		t.Fatalf("long active worker outcome = %q, want completed (%s)", res3.Outcome, res3.ErrorDetail)
 	}
 }
 

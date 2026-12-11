@@ -24,17 +24,16 @@ type EngineSettings struct {
 
 // AgentSettings mirrors controller/vapula-ui/src/api.ts AgentSettings plus idle/runtime limits.
 type AgentSettings struct {
-	ID                string         `json:"id"`
-	Name              string         `json:"name"`
-	Handle            string         `json:"handle"`
-	Avatar            string         `json:"avatar"`
-	Engine            EngineSettings `json:"engine"`
-	Modes             []string       `json:"modes"`
-	Archived          bool           `json:"archived"`
-	MaxConcurrent     int            `json:"max_concurrent,omitempty"`
-	IdleMinutes       *int           `json:"idle_minutes,omitempty"`
-	MaxRuntimeMinutes *int           `json:"max_runtime_minutes,omitempty"`
-	PastUsageGate     bool           `json:"past_usage_gate,omitempty"`
+	ID            string         `json:"id"`
+	Name          string         `json:"name"`
+	Handle        string         `json:"handle"`
+	Avatar        string         `json:"avatar"`
+	Engine        EngineSettings `json:"engine"`
+	Modes         []string       `json:"modes"`
+	Archived      bool           `json:"archived"`
+	MaxConcurrent int            `json:"max_concurrent,omitempty"`
+	IdleMinutes   *int           `json:"idle_minutes,omitempty"`
+	PastUsageGate bool           `json:"past_usage_gate,omitempty"`
 }
 
 // FleetLimits mirrors controller/vapula-ui/src/api.ts FleetLimits.
@@ -397,15 +396,14 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 	for _, a := range cfg.Agents {
 		if a.ID == agentID || a.Handle == agentID {
 			return harnesses.AgentEngine{
-				AgentID:           a.ID,
-				Name:              a.Name,
-				Runtime:           a.Engine.Runtime,
-				Provider:          a.Engine.Provider,
-				Model:             a.Engine.Model,
-				Models:            a.Engine.Models,
-				FallbackModel:     a.Engine.FallbackModel,
-				IdleMinutes:       a.IdleMinutes,
-				MaxRuntimeMinutes: a.MaxRuntimeMinutes,
+				AgentID:       a.ID,
+				Name:          a.Name,
+				Runtime:       a.Engine.Runtime,
+				Provider:      a.Engine.Provider,
+				Model:         a.Engine.Model,
+				Models:        a.Engine.Models,
+				FallbackModel: a.Engine.FallbackModel,
+				IdleMinutes:   a.IdleMinutes,
 			}
 		}
 	}

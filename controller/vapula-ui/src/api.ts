@@ -312,10 +312,8 @@ export type AgentSettings = {
   max_concurrent?: number;
   /** Omitted when off. */
   past_usage_gate?: boolean;
-  /** Minutes a worker may show no output or tool activity before it is stopped as hung; 0 never. Omitted: 90. */
+  /** Minutes a worker may show no output or tool activity before it is stopped as hung; 0 never. Omitted: 30. Workers have no wall-clock limit. */
   idle_minutes?: number;
-  /** Minutes after its start a worker is stopped; null: no limit. Omitted: 120 for Claude, Codex and frontier agents, else none. */
-  max_runtime_minutes?: number | null;
 };
 export type FleetLimits = {
   usage_threshold: number; local_endpoint: string;

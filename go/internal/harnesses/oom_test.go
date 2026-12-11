@@ -21,16 +21,6 @@ func (eofOnCancelCLI) RunCLI(ctx context.Context, _ RunSpec, _ func(Event)) (str
 	return "", fmt.Errorf("%w (container: status=running exit=0 oom=false err=)", io.EOF)
 }
 
-func TestMaxRuntimeStopIsReportedAsTheLimitNotEOF(t *testing.T) {
-	res := (ClaudeDriver{Backend: eofOnCancelCLI{}}).Run(context.Background(), RunSpec{MaxRuntime: 30 * time.Millisecond}, nil)
-	if res.Outcome != OutcomeMaxRuntime {
-		t.Fatalf("outcome = %q, want max_runtime", res.Outcome)
-	}
-	if !strings.HasPrefix(res.ErrorDetail, "worker was stopped at the 30ms max runtime limit") {
-		t.Fatalf("detail must lead with the limit, got %q", res.ErrorDetail)
-	}
-}
-
 func TestIdleStopIsReportedAsTheLimitNotEOF(t *testing.T) {
 	res := (ClaudeDriver{Backend: eofOnCancelCLI{}}).Run(context.Background(), RunSpec{IdleTimeout: 30 * time.Millisecond}, nil)
 	if res.Outcome != OutcomeIdleTimeout || !strings.HasPrefix(res.ErrorDetail, "worker was stopped after 30ms with no activity") {

@@ -47,14 +47,15 @@ func TestResolveRuntimeAllFiveAgents(t *testing.T) {
 	}
 }
 
-func TestResolveWorkerTimeouts(t *testing.T) {
-	idle, max := ResolveWorkerTimeouts(AgentEngine{})
-	if idle.Minutes() != 15 || max.Minutes() != 60 {
-		t.Fatalf("default timeouts = (%v, %v), want (15m, 60m)", idle, max)
+func TestResolveIdleTimeout(t *testing.T) {
+	if idle := ResolveIdleTimeout(AgentEngine{}); idle.Minutes() != 30 {
+		t.Fatalf("default idle timeout = %v, want 30m", idle)
 	}
-	zero, custom := 0, 120
-	idle, max = ResolveWorkerTimeouts(AgentEngine{IdleMinutes: &zero, MaxRuntimeMinutes: &custom})
-	if idle != 0 || max.Minutes() != 120 {
-		t.Fatalf("custom timeouts = (%v, %v), want (0, 120m)", idle, max)
+	zero, custom := 0, 45
+	if idle := ResolveIdleTimeout(AgentEngine{IdleMinutes: &zero}); idle != 0 {
+		t.Fatalf("idle_minutes 0 = %v, want 0 (no idle stop)", idle)
+	}
+	if idle := ResolveIdleTimeout(AgentEngine{IdleMinutes: &custom}); idle.Minutes() != 45 {
+		t.Fatalf("idle_minutes 45 = %v, want 45m", idle)
 	}
 }

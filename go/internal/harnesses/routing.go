@@ -9,37 +9,30 @@ import (
 
 // AgentEngine describes the resolved runtime/provider/model and timeout limits for a configured agent.
 type AgentEngine struct {
-	AgentID           string
-	Name              string
-	Runtime           string // "opencode" | "claude-code" | "antigravity" | "auto"
-	Provider          string // "local" | "claude" | "codex" | "antigravity" | "frontier"
-	Model             string
-	Models            map[string]string
-	FallbackModel     string
-	IdleMinutes       *int
-	MaxRuntimeMinutes *int
+	AgentID       string
+	Name          string
+	Runtime       string // "opencode" | "claude-code" | "antigravity" | "auto"
+	Provider      string // "local" | "claude" | "codex" | "antigravity" | "frontier"
+	Model         string
+	Models        map[string]string
+	FallbackModel string
+	IdleMinutes   *int
 }
 
-// ResolveWorkerTimeouts returns idle and max-runtime durations from AgentEngine settings,
-// defaulting to 15m idle / 60m max when unset and honoring 0 as unlimited.
-func ResolveWorkerTimeouts(eng AgentEngine) (idle, maxRuntime time.Duration) {
-	idle = 15 * time.Minute
-	if eng.IdleMinutes != nil {
-		if *eng.IdleMinutes <= 0 {
-			idle = 0
-		} else {
-			idle = time.Duration(*eng.IdleMinutes) * time.Minute
-		}
+// DefaultIdleMinutes is how long a worker may go without any activity (no
+// message, no tool call) before it is stopped. There is no wall-clock limit.
+const DefaultIdleMinutes = 30
+
+// ResolveIdleTimeout returns the idle timeout from AgentEngine settings,
+// defaulting to DefaultIdleMinutes when unset and honoring 0 as unlimited.
+func ResolveIdleTimeout(eng AgentEngine) time.Duration {
+	if eng.IdleMinutes == nil {
+		return DefaultIdleMinutes * time.Minute
 	}
-	maxRuntime = 60 * time.Minute
-	if eng.MaxRuntimeMinutes != nil {
-		if *eng.MaxRuntimeMinutes <= 0 {
-			maxRuntime = 0
-		} else {
-			maxRuntime = time.Duration(*eng.MaxRuntimeMinutes) * time.Minute
-		}
+	if *eng.IdleMinutes <= 0 {
+		return 0
 	}
-	return idle, maxRuntime
+	return time.Duration(*eng.IdleMinutes) * time.Minute
 }
 
 // ResolveRuntime maps an AgentEngine (including "auto"/"frontier") to a concrete

@@ -14,7 +14,6 @@ type RunOutcome string
 const (
 	OutcomeCompleted       RunOutcome = "completed"
 	OutcomeIdleTimeout     RunOutcome = "idle_timeout"
-	OutcomeMaxRuntime      RunOutcome = "max_runtime"
 	OutcomeStartupEnvError RunOutcome = "startup_env_error"
 	OutcomeCancelled       RunOutcome = "cancelled"
 	OutcomeFailed          RunOutcome = "failed"
@@ -56,7 +55,6 @@ type RunSpec struct {
 	BrokerToken    string
 	StartupTimeout time.Duration
 	IdleTimeout    time.Duration
-	MaxRuntime     time.Duration
 	Env            map[string]string
 }
 
@@ -74,26 +72,18 @@ type Driver interface {
 	Run(ctx context.Context, spec RunSpec, sink EventSink) RunResult
 }
 
-// RunWithLimits executes fn under explicit idle-activity and max-runtime context bounds
-// (replacing fixed 1-hour wall clocks and SIGALRM completely).
+// RunWithLimits executes fn under an idle-activity bound. There is no
+// wall-clock limit: a worker that keeps working runs until it finishes.
 func RunWithLimits(
 	parent context.Context,
 	idleTimeout time.Duration,
-	maxRuntime time.Duration,
 	fn func(ctx context.Context, touch func()) RunResult,
 ) RunResult {
 	start := time.Now()
 	runCtx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	var maxFired, idleFired atomic.Bool
-	if maxRuntime > 0 {
-		maxTimer := time.AfterFunc(maxRuntime, func() {
-			maxFired.Store(true)
-			cancel()
-		})
-		defer maxTimer.Stop()
-	}
+	var idleFired atomic.Bool
 
 	activityCh := make(chan struct{}, 1)
 	touch := func() {
@@ -133,15 +123,12 @@ func RunWithLimits(
 	close(doneCh)
 	res.Duration = time.Since(start)
 
-	// A limit stop kills the container, so the agent's stream ends with a bare
+	// An idle stop kills the container, so the agent's stream ends with a bare
 	// EOF; name the limit first so the stop is not mistaken for a crash.
 	if res.Outcome == "" || res.Outcome == OutcomeCancelled || res.Outcome == OutcomeFailed {
 		if idleFired.Load() {
 			res.Outcome = OutcomeIdleTimeout
 			res.ErrorDetail = limitDetail(fmt.Sprintf("worker was stopped after %s with no activity (idle timeout)", idleTimeout), res.ErrorDetail)
-		} else if maxFired.Load() {
-			res.Outcome = OutcomeMaxRuntime
-			res.ErrorDetail = limitDetail(fmt.Sprintf("worker was stopped at the %s max runtime limit", maxRuntime), res.ErrorDetail)
 		} else if parent.Err() != nil {
 			res.Outcome = OutcomeCancelled
 		}
