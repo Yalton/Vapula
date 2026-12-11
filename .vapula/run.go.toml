@@ -1,7 +1,7 @@
 # Go runs on the compute pool: vapula run --profile go -- sh -c 'cd go && go test -race ./...'
 image    = "run-go:local"
 requires = ["go"]
-cpus     = 8
+cpus     = 4
 timeout  = 1800
 
 [cache]
