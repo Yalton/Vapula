@@ -125,8 +125,21 @@ if [ -n "$new_image" ]; then
   echo "fleet-worker:latest is now ${new_image} (rollback: docker tag fleet-worker:previous fleet-worker:latest)"
 fi
 
-# 1b. Build and atomically deploy Go binaries via release symlink swap.
-"$ROOT/scripts/deploy-go.sh" --host "$HOST"
+# 1b. Build and atomically deploy Go binaries via release symlink swap, but
+# only when what vapulad runs changed: the Go sources (go/) or its unit. The UI
+# is read from disk on every request and the worker image is taken when a job
+# starts, so neither needs a restart. A merge that touches only docs, the
+# runner or the worker image leaves vapulad and its running jobs alone.
+vapulad_hash="$(git -C "$ROOT" rev-parse HEAD:go HEAD:controller/systemd/vapula.service | sha256sum | cut -c1-12)"
+remote_vapulad_hash="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/vapulad.sha256 2>/dev/null || true")"
+restart_vapulad=yes
+if [ "$force" != yes ] && [ "$first_install" != yes ] && [ "$vapulad_hash" = "$remote_vapulad_hash" ] \
+  && ssh "$HOST" "systemctl --user is-active --quiet vapula.service"; then
+  restart_vapulad=no
+fi
+if [ "$restart_vapulad" = yes ]; then
+  "$ROOT/scripts/deploy-go.sh" --host "$HOST"
+fi
 
 # 2. Build and deploy Vapula UI when its source tree hash changed (or --force).
 ui_dir="$SRC/vapula-ui"
@@ -156,7 +169,11 @@ if [ -f "$ui_dir/package.json" ]; then
   fi
 fi
 
-# 4. Install Go vapula.service unit and restart it.
+# 4. Install Go vapula.service unit and restart it, when step 1b deployed.
+if [ "$restart_vapulad" = no ]; then
+  echo "vapulad: unchanged (${vapulad_hash}), not restarted"
+  exit 0
+fi
 scp -q "$SRC/systemd/vapula.service" "$HOST:/tmp/vapula.service"
 ssh "$HOST" "mkdir -p \$HOME/.config/systemd/user \
   && install -m 0644 /tmp/vapula.service \$HOME/.config/systemd/user/vapula.service \
@@ -192,4 +209,5 @@ if [ "$http_code" != "200" ]; then
   exit 1
 fi
 write_deployed_json "active" "[]"
+ssh "$HOST" "printf '%s\n' '${vapulad_hash}' > \$HOME/.config/agent-fleet/vapulad.sha256"
 echo "vapula: deployed and healthy on ${HOST} (HTTP 200)"

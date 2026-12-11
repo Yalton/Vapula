@@ -63,6 +63,14 @@ replaces stays tagged as `fleet-worker:previous`. To roll back, run
 already running keep their image. `deploy.sh --force` rebuilds even when
 nothing changed.
 
+It deploys the Go binaries and restarts `vapula.service` only when `go/` or
+`controller/systemd/vapula.service` changed. The hash of those two trees is
+kept in `~/.config/agent-fleet/vapulad.sha256` on the host and written after
+a healthy restart. A merge that touches only docs, the runner, the UI or the
+worker image prints `vapulad: unchanged (<hash>), not restarted` and leaves
+running jobs alone. The UI is read from disk on every request, so it needs no
+restart. `--force`, `--first-install`, or a stopped service always redeploys.
+
 | Installed path on the host | Repo copy |
 |---|---|
 | `~/agent-fleet/controller/` | `controller/` (scanner, `fleet/`, `broker/`, `catalog/`, `vapula/`) |
