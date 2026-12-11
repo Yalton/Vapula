@@ -1,0 +1,169 @@
+package scheduler
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+
+	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
+)
+
+// A job keeps running in its worker container while vapulad restarts. What
+// vapulad needs to carry on (the container, branch, run tag, broker grant,
+// how far verify got) is in job.json in the job's directory:
+//
+//	<JobsDir>/<job>/job.json   this state (not mounted into the worker)
+//	<JobsDir>/<job>/repo       the checkout, mounted at /workspace
+//	<JobsDir>/<job>/ctl        the agent's control files, at /vapula-ctl
+//
+// On startup vapulad reattaches every job whose state and container are
+// intact (Scheduler.ReattachInterrupted) and requeues the rest.
+
+const jobStateLayout = 1
+
+// Job stages, saved so a restart resumes at the right place.
+const (
+	stageAgent     = "agent"      // the agent is working, or its turn just ended
+	stageAgentDone = "agent_done" // the agent's run ended (AgentResult); the work is being checked
+	stageVerify    = "verify"     // a verify run (or the base comparison) is in progress
+	stagePublish   = "publish"    // the work is checked; the PR is being opened or merged
+)
+
+type jobState struct {
+	Layout      int                   `json:"layout"`
+	WorkerName  string                `json:"worker_name"`
+	RunTag      string                `json:"run_tag"`
+	Branch      string                `json:"branch"`
+	BaseBranch  string                `json:"base_branch"`
+	ForgeOwner  string                `json:"forge_owner"`
+	RepoName    string                `json:"repo_name"`
+	ThreadID    string                `json:"thread_id"`
+	Title       string                `json:"title"`
+	Prompt      string                `json:"prompt"`
+	Engine      harnesses.AgentEngine `json:"engine"`
+	Runtime     string                `json:"runtime"`
+	Provider    string                `json:"provider"`
+	Model       string                `json:"model"`
+	BrokerURL   string                `json:"broker_url,omitempty"`
+	BrokerToken string                `json:"broker_token,omitempty"`
+	Env         map[string]string     `json:"env"`
+	IdleTimeout time.Duration         `json:"idle_timeout"`
+	Stage       string                `json:"stage"`
+	// VerifyFrom is the stage a verify run started from, where an
+	// interrupted run returns to.
+	VerifyFrom  string               `json:"verify_from,omitempty"`
+	AgentResult *harnesses.RunResult `json:"agent_result,omitempty"`
+	Verify      verifySnapshot       `json:"verify"`
+}
+
+// verifySnapshot is the saved part of a verifySession.
+type verifySnapshot struct {
+	BaseCommand []string    `json:"base_command"`
+	Repairs     int         `json:"repairs"`
+	State       verifyState `json:"state"`
+	LastOutput  string      `json:"last_output"`
+	LastExit    int         `json:"last_exit"`
+	BaseChecked bool        `json:"base_checked"`
+	BasePasses  bool        `json:"base_passes"`
+	BaseOutput  string      `json:"base_output"`
+}
+
+// jobDir is the item's job directory; the same item always gets the same
+// one. Without a JobsDir every run gets a fresh temporary directory and a
+// job cannot outlive its vapulad.
+func (g GitPipelineExecutor) jobDir(item *store.WorkItem) (string, error) {
+	if g.JobsDir == "" {
+		return os.MkdirTemp("", "vapula-job-")
+	}
+	return g.namedJobDir(item), nil
+}
+
+func (g GitPipelineExecutor) namedJobDir(item *store.WorkItem) string {
+	sum := sha256.Sum256([]byte(item.ID))
+	return filepath.Join(g.JobsDir, sanitizeName(item.ExternalID)+"-"+hex.EncodeToString(sum[:6]))
+}
+
+// save writes the state atomically; it holds a broker token, so 0600.
+func (js *jobState) save(dir string) error {
+	raw, err := json.MarshalIndent(js, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, "job.json.tmp")
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, "job.json"))
+}
+
+func loadJobState(dir string) (*jobState, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "job.json"))
+	if err != nil {
+		return nil, err
+	}
+	var js jobState
+	if err := json.Unmarshal(raw, &js); err != nil {
+		return nil, err
+	}
+	return &js, nil
+}
+
+// reattachable returns the saved state of item's job when the job can carry
+// on: its state has this layout and its worker container still runs.
+func (g GitPipelineExecutor) reattachable(ctx context.Context, item *store.WorkItem) *jobState {
+	if g.JobsDir == "" {
+		return nil
+	}
+	dir := g.namedJobDir(item)
+	js, err := loadJobState(dir)
+	if err != nil || js.Layout != jobStateLayout || js.WorkerName == "" {
+		return nil
+	}
+	if harnesses.PrepareControlDir(filepath.Join(dir, "ctl")) != nil {
+		return nil
+	}
+	if !g.containers().Running(ctx, js.WorkerName) {
+		return nil
+	}
+	return js
+}
+
+// ResumableWorker reports whether item's job survived a vapulad restart, and
+// the name of its worker container.
+func (g GitPipelineExecutor) ResumableWorker(ctx context.Context, item *store.WorkItem) (string, bool) {
+	if js := g.reattachable(ctx, item); js != nil {
+		return js.WorkerName, true
+	}
+	return "", false
+}
+
+// CleanupJobs removes every job directory except those of keep.
+func (g GitPipelineExecutor) CleanupJobs(keep []*store.WorkItem) {
+	if g.JobsDir == "" {
+		return
+	}
+	spare := map[string]bool{}
+	for _, it := range keep {
+		spare[filepath.Base(g.namedJobDir(it))] = true
+	}
+	entries, _ := os.ReadDir(g.JobsDir)
+	for _, e := range entries {
+		if !spare[e.Name()] {
+			_ = os.RemoveAll(filepath.Join(g.JobsDir, e.Name()))
+		}
+	}
+}
+
+type resumeKey struct{}
+
+// withResume marks ctx as continuing an interrupted job.
+func withResume(ctx context.Context) context.Context {
+	return context.WithValue(ctx, resumeKey{}, true)
+}
+
+func isResume(ctx context.Context) bool { v, _ := ctx.Value(resumeKey{}).(bool); return v }

@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -71,9 +71,7 @@ func main() {
 		smokeExec = fixedImageExecutor{image: cfg.WorkerImage}
 	}
 
-	harnesses.CleanupOrphanWorkers("docker")
 	_ = st.ReconcileInterruptedThreads(ctx)
-	_, _ = st.ReconcileInterruptedWorkItems(ctx, "vapulad", time.Now())
 
 	_, listenPort, _ := net.SplitHostPort(cfg.ListenAddr)
 	if listenPort == "" {
@@ -99,11 +97,19 @@ func main() {
 			Forge:         forge,
 			Store:         st,
 			OnPublish:     srv.Hub().Publish,
+			JobsDir:       filepath.Join(cfg.StateDir, "jobs"),
 		},
 		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
 		ResolveSlots: srv.AgentSlots,
 		LeaseTTL:     5 * time.Minute,
 	}
+	// Jobs the previous vapulad was running carry on; their containers are
+	// spared from orphan cleanup, everything else is requeued.
+	resumed, err := sched.ReattachInterrupted(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vapulad: reattach interrupted jobs: %v\n", err)
+	}
+	harnesses.CleanupOrphanWorkers("docker", resumed...)
 	watcher := intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now}
 	pollOnce := func() {
 		if repos := srv.EnrolledProjectRepos(); len(repos) > 0 {
@@ -127,10 +133,7 @@ func main() {
 		}
 	}()
 
-	exePath, _ := os.Executable()
-	binWatcher := scheduler.NewStagedBinaryWatcher(exePath)
-	var restartForUpgrade atomic.Bool
-	go runSchedulerLoop(ctx, stop, sched, binWatcher, &restartForUpgrade)
+	go runSchedulerLoop(ctx, sched)
 
 	go func() {
 		<-ctx.Done()
@@ -145,34 +148,21 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapulad serve error: %v\n", err)
 		os.Exit(1)
 	}
-	sched.Wait()
-	if restartForUpgrade.Load() {
-		fmt.Println("vapulad: exiting with code 75 so systemd restarts onto staged binary")
-		os.Exit(75)
+	// No waiting for jobs: they keep running in their worker containers and
+	// the next vapulad reattaches them.
+	if n := sched.ActiveCount(); n > 0 {
+		fmt.Printf("vapulad: stopping; %d job(s) keep running and are reattached on start\n", n)
 	}
 }
 
-func runSchedulerLoop(ctx context.Context, stop context.CancelFunc, sched *scheduler.Scheduler, watcher *scheduler.StagedBinaryWatcher, restartFlag *atomic.Bool) {
+func runSchedulerLoop(ctx context.Context, sched *scheduler.Scheduler) {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
-	draining := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if !draining && watcher.HasNewerBinary() {
-				draining = true
-				fmt.Printf("vapulad: newer binary staged; draining %d active worker(s) before restart\n", sched.ActiveCount())
-			}
-			if draining {
-				if sched.ActiveCount() == 0 {
-					restartFlag.Store(true)
-					stop()
-					return
-				}
-				continue
-			}
 			_, _ = sched.Tick(ctx, 4)
 		}
 	}

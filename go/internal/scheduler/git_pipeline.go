@@ -41,6 +41,9 @@ type GitPipelineExecutor struct {
 	MaxRepairs     int
 	CIPollInterval time.Duration
 	CIWaitTimeout  time.Duration
+	// JobsDir holds one directory per job (see job_state.go); a job keeps
+	// it across vapulad restarts.
+	JobsDir string
 }
 
 // ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.
@@ -57,38 +60,64 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	}
 	forgeOwner, repoName := target.ForgeOwner(), target.Name
 
+	var js *jobState
+	if isResume(ctx) {
+		js = g.reattachable(ctx, item)
+	}
+	dir, err := g.jobDir(item)
+	if err != nil {
+		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
+	}
+	if js == nil {
+		var out ExecutionOutcome
+		var ok bool
+		if js, out, ok = g.startJob(ctx, item, target, forgeOwner, repoName, dir); !ok {
+			_ = os.RemoveAll(dir)
+			return g.finish(ctx, item, out)
+		}
+	}
+	// A vapulad restart ends this process without running these, so the
+	// container, the job directory and the broker grant stay for the next one.
+	defer os.RemoveAll(dir)
+	defer g.containers().Remove(js.WorkerName)
+	defer revokeGrant(js)
+	return g.finish(ctx, item, g.runJob(ctx, item, js, dir, target))
+}
+
+// startJob clones the repo into a fresh job directory, starts the job's
+// worker container and saves the job's state.
+func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem, target adapters.RepoTarget,
+	forgeOwner, repoName, dir string) (*jobState, ExecutionOutcome, bool) {
+	envBlocked := func(detail string) (*jobState, ExecutionOutcome, bool) {
+		return nil, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: detail}, false
+	}
 	prompt, title, threadID := parseItemPrompt(item)
 	threadID = g.ensureBeadThread(ctx, item, title, prompt, threadID)
 	g.updateThread(ctx, threadID, "running", "", 0, "")
 
-	wsRoot, err := os.MkdirTemp("", "vapula-ws-"+item.ExternalID+"-")
-	if err != nil {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return envBlocked(err.Error())
 	}
-	defer os.RemoveAll(wsRoot)
-
-	askpass, err := writeAskPass(wsRoot, target.GitUser, target.GitToken)
+	askpass, err := writeAskPass(dir, target.GitUser, target.GitToken)
 	if err != nil {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
+		return envBlocked(err.Error())
 	}
-
 	repoMeta, err := g.Forge.GetRepo(ctx, forgeOwner, repoName)
 	if err != nil {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "get repo: " + err.Error()})
+		return envBlocked("get repo: " + err.Error())
 	}
 	baseBranch := repoMeta.DefaultBranch
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
-
-	repoDir := filepath.Join(wsRoot, "repo")
-	if out, err := runGit(ctx, wsRoot, askpass, "clone", "--depth", "1", "--branch", baseBranch, target.CloneURL, repoDir); err != nil {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "git clone failed: " + out})
+	repoDir := filepath.Join(dir, "repo")
+	if out, err := runGit(ctx, dir, askpass, "clone", "--depth", "1", "--branch", baseBranch, target.CloneURL, repoDir); err != nil {
+		return envBlocked("git clone failed: " + out)
 	}
-
 	branch := "vapula/" + sanitizeName(item.ExternalID)
 	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: "git checkout failed: " + out})
+		return envBlocked("git checkout failed: " + out)
 	}
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
@@ -97,79 +126,150 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	if image == "" {
 		image = "fleet-worker:latest"
 	}
+	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(ctx, item, image, repoDir, threadID)
+	if err != nil {
+		return envBlocked(err.Error())
+	}
+	js := &jobState{
+		Layout: jobStateLayout, WorkerName: rtCfg.workerName, RunTag: fmt.Sprintf("r%d", time.Now().Unix()),
+		Branch: branch, BaseBranch: baseBranch, ForgeOwner: forgeOwner, RepoName: repoName,
+		ThreadID: threadID, Title: title, Prompt: prompt, Engine: rtCfg.eng,
+		Runtime: rtCfg.runtimeName, Provider: rtCfg.provName, Model: rtCfg.modelName,
+		BrokerURL: rtCfg.brokerURL, BrokerToken: rtCfg.brokerToken, Env: rtCfg.workerEnv, IdleTimeout: rtCfg.idleTimeout,
+	}
+	spec := js.runSpec(dir)
+	spec.Image = image
+	// One container per job: the agent, its repair turns and the verify
+	// command all run in it.
+	if err := g.containers().Start(ctx, spec); err != nil {
+		cleanupGrant()
+		return nil, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(harnesses.OutcomeStartupEnvError), ErrorDetail: err.Error()}, false
+	}
+	if err := js.save(dir); err != nil {
+		cleanupGrant()
+		g.containers().Remove(js.WorkerName)
+		return envBlocked("save job state: " + err.Error())
+	}
+	return js, ExecutionOutcome{}, true
+}
+
+// runSpec is the harness spec for the job's agent.
+func (js *jobState) runSpec(dir string) harnesses.RunSpec {
+	return harnesses.RunSpec{
+		WorkerName:   js.WorkerName,
+		Runtime:      js.Runtime,
+		Model:        js.Model,
+		WorkspaceDir: filepath.Join(dir, "repo"),
+		ControlDir:   filepath.Join(dir, "ctl"),
+		Prompt:       js.Prompt,
+		BrokerURL:    js.BrokerURL,
+		BrokerToken:  js.BrokerToken,
+		Env:          js.Env,
+		IdleTimeout:  js.IdleTimeout,
+	}
+}
+
+// revokeGrant ends the job's broker grant, if it has one.
+func revokeGrant(js *jobState) {
+	if js.BrokerToken != "" {
+		harnesses.DefaultBrokerAdminClient("").Revoke(js.WorkerName)
+	}
+}
+
+// runJob runs (or continues) the agent with verify after each turn, then
+// publishes the result.
+func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget) ExecutionOutcome {
+	repoDir := filepath.Join(dir, "repo")
+	askpass, err := writeAskPass(dir, target.GitUser, target.GitToken)
+	if err != nil {
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()}
+	}
+	threadID := js.ThreadID
+	g.updateThread(ctx, threadID, "running", "", 0, "")
+	stopPresence := g.startWorkerPresence(ctx, threadID, js.Engine, js.Runtime, js.Provider, js.Model, item)
+	defer stopPresence()
+
 	maxRepairs := g.MaxRepairs
 	if maxRepairs <= 0 {
 		maxRepairs = 2
 	}
-
-	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(ctx, item, image, repoDir, threadID)
-	if err != nil {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: err.Error()})
+	vs := g.newVerifySession(js.WorkerName, repoDir, askpass, js.Branch, js.BaseBranch, maxRepairs)
+	if js.Stage != "" {
+		vs.restore(js.Verify)
+	} else {
+		js.Stage = stageAgent
 	}
-	defer cleanupGrant()
-	stopPresence := g.startWorkerPresence(ctx, threadID, rtCfg.eng, rtCfg.runtimeName, rtCfg.provName, rtCfg.modelName, item)
-	defer stopPresence()
-
-	runSpec := harnesses.RunSpec{
-		WorkerName:   rtCfg.workerName,
-		Runtime:      rtCfg.runtimeName,
-		Model:        rtCfg.modelName,
-		Image:        image,
-		WorkspaceDir: repoDir,
-		ControlDir:   filepath.Join(wsRoot, "ctl"),
-		Prompt:       prompt,
-		BrokerURL:    rtCfg.brokerURL,
-		BrokerToken:  rtCfg.brokerToken,
-		Env:          rtCfg.workerEnv,
-		IdleTimeout:  rtCfg.idleTimeout,
+	vs.onStage = func(stage string) {
+		if stage == stageVerify && js.Stage != stageVerify {
+			js.VerifyFrom = js.Stage
+		}
+		js.Stage, js.Verify = stage, vs.snapshot()
+		_ = js.save(dir)
 	}
-	// One container per job: the agent, its repair turns and the verify
-	// command all run in it with docker exec.
-	ctrs := g.containers()
-	if err := ctrs.Start(ctx, runSpec); err != nil {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(harnesses.OutcomeStartupEnvError), ErrorDetail: err.Error()})
+	if js.Stage != "" && js.Stage != stageAgent {
+		// vapulad's own git may have been killed mid-command; the agent is
+		// not working at these stages, so no lock is held legitimately.
+		_ = os.Remove(filepath.Join(repoDir, ".git", "index.lock"))
 	}
-	defer ctrs.Remove(rtCfg.workerName)
+	if js.Stage == stageVerify {
+		vs.recoverInterruptedRun(ctx, js.VerifyFrom)
+	}
+	vs.setStage(js.Stage)
+	switch {
+	case js.Stage == stagePublish:
+		return g.publishWork(ctx, item, vs, repoDir, askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, threadID)
+	case js.Stage == stageAgentDone && js.AgentResult != nil:
+		// The agent finished before the restart; only the checks remain.
+		return g.checkAndPublish(ctx, item, js, vs, repoDir, askpass, *js.AgentResult)
+	}
 
-	runTag := fmt.Sprintf("r%d", time.Now().Unix())
-	vs := g.newVerifySession(rtCfg.workerName, repoDir, askpass, branch, baseBranch, maxRepairs)
+	runSpec := js.runSpec(dir)
 	runSpec.AfterTurn = func(turnCtx context.Context, emit func(harnesses.Event)) string {
 		next := vs.afterTurn(turnCtx, emit)
 		if next != "" {
-			g.recordPromptEvent(ctx, threadID, runTag, vs.repairs, next)
+			g.recordPromptEvent(ctx, threadID, js.RunTag, vs.repairs, next)
 		}
 		return next
 	}
-	g.recordPromptEvent(ctx, threadID, runTag, 0, prompt)
+	g.recordPromptEvent(ctx, threadID, js.RunTag, 0, js.Prompt)
 	hRes := g.Driver.Run(ctx, runSpec, func(ev harnesses.Event) {
-		g.recordWorkerEvent(ctx, threadID, runTag, vs.repairs, ev)
+		g.recordWorkerEvent(ctx, threadID, js.RunTag, ev)
 	})
+	js.AgentResult = &hRes
+	vs.setStage(stageAgentDone)
+	return g.checkAndPublish(ctx, item, js, vs, repoDir, askpass, hRes)
+}
+
+// checkAndPublish collects what the agent's run left, checks it once more if
+// needed, and publishes it.
+func (g GitPipelineExecutor) checkAndPublish(ctx context.Context, item *store.WorkItem, js *jobState, vs *verifySession,
+	repoDir, askpass string, hRes harnesses.RunResult) ExecutionOutcome {
 	// An idle stop still has the worker's changes on disk: collect and
 	// verify them like a completed run.
 	stoppedByLimit := hRes.Outcome == harnesses.OutcomeIdleTimeout
 	if hRes.Outcome != harnesses.OutcomeCompleted && !stoppedByLimit {
-		return g.finish(ctx, item, workerFailureOutcome(hRes))
+		return workerFailureOutcome(hRes)
 	}
 
-	hasDirty, hasCommits, _, gerr := collectChangedFiles(ctx, repoDir, askpass, baseBranch)
+	hasDirty, hasCommits, _, gerr := collectChangedFiles(ctx, repoDir, askpass, js.BaseBranch)
 	if gerr != nil {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "git", ErrorDetail: gerr.Error()})
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "git", ErrorDetail: gerr.Error()}
 	}
 	if !hasDirty && !hasCommits {
 		if stoppedByLimit {
-			return g.finish(ctx, item, workerFailureOutcome(hRes))
+			return workerFailureOutcome(hRes)
 		}
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"})
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"}
 	}
 	if stoppedByLimit || vs.state == verifyNotRun {
-		vs.finalCheck(ctx, rtCfg.idleTimeout)
+		vs.finalCheck(ctx, js.IdleTimeout)
 	}
 	if vs.state == verifyOOM {
-		return g.finish(ctx, item, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_oom", ErrorKind: string(harnesses.OutcomeOOM),
-			ErrorDetail: "the verify command was killed at the worker container's " + harnesses.WorkerMemoryLimit + " memory limit"})
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_oom", ErrorKind: string(harnesses.OutcomeOOM),
+			ErrorDetail: "the verify command was killed at the worker container's " + harnesses.WorkerMemoryLimit + " memory limit"}
 	}
-
-	return g.finish(ctx, item, g.publishWork(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, title, threadID))
+	vs.setStage(stagePublish)
+	return g.publishWork(ctx, item, vs, repoDir, askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, js.ThreadID)
 }
 
 // publishWork squashes the job's work into one commit, pushes its branch and
@@ -494,12 +594,14 @@ func (g GitPipelineExecutor) recordPromptEvent(ctx context.Context, threadID, ru
 	}
 }
 
-func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, runTag string, attempt int, ev harnesses.Event) {
+func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, runTag string, ev harnesses.Event) {
 	if g.Store == nil || threadID == "" || ev.Kind == "acp_thought" {
 		return
 	}
 	var payload map[string]any
-	evID := fmt.Sprintf("%s-a%d-%s", runTag, attempt, ev.ID)
+	// Harness event ids are unique within a job and stable when its log is
+	// replayed after a restart, so a replayed event is not recorded twice.
+	evID := fmt.Sprintf("%s-%s", runTag, ev.ID)
 	switch ev.Kind {
 	case "acp_tool_call":
 		if err := json.Unmarshal([]byte(ev.Text), &payload); err != nil {

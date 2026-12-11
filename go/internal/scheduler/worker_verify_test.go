@@ -21,6 +21,9 @@ type hostContainers struct {
 	mu   sync.Mutex
 	dirs map[string]string
 	runs [][]string
+	// removed lists containers removed; stops counts StopRun calls.
+	removed []string
+	stops   int
 }
 
 func newHostContainers() *hostContainers { return &hostContainers{dirs: map[string]string{}} }
@@ -56,7 +59,27 @@ func (h *hostContainers) Run(ctx context.Context, name string, argv []string, em
 	return res, nil
 }
 
-func (h *hostContainers) Remove(string) {}
+func (h *hostContainers) Remove(name string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.dirs[name]; ok {
+		delete(h.dirs, name)
+		h.removed = append(h.removed, name)
+	}
+}
+
+func (h *hostContainers) Running(_ context.Context, name string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.dirs[name]
+	return ok
+}
+
+func (h *hostContainers) StopRun(string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stops++
+}
 
 // turnDriver plays an agent: each turn writes the files of turns[i], then
 // asks the end-of-turn hook for a follow-up, like the real harness.

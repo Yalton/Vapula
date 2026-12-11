@@ -156,7 +156,7 @@ if [ -f "$ui_dir/package.json" ]; then
   fi
 fi
 
-# 4. Install Go vapula.service unit and restart when no worker containers are active (or --force).
+# 4. Install Go vapula.service unit and restart it.
 scp -q "$SRC/systemd/vapula.service" "$HOST:/tmp/vapula.service"
 ssh "$HOST" "mkdir -p \$HOME/.config/systemd/user \
   && install -m 0644 /tmp/vapula.service \$HOME/.config/systemd/user/vapula.service \
@@ -176,14 +176,8 @@ write_deployed_json() {
   ssh "$HOST" "mkdir -p \$HOME/agent-fleet/controller && printf '%s\n' '${payload}' > \$HOME/agent-fleet/controller/DEPLOYED.json && printf '%s\n' '${payload}' > \$HOME/agent-fleet/current/DEPLOYED.json"
 }
 
-active_workers="$(ssh "$HOST" "docker ps --format '{{.Names}}' | grep -E '^(fleet-worker-|vapula-run-)' || true")"
-if [ -n "$active_workers" ] && [ "$force" != yes ]; then
-  write_deployed_json "pending_restart" '["vapula.service"]'
-  echo "vapula: active workers running; binary staged in ~/agent-fleet/current — restart vapula.service once idle:"
-  printf '  %s\n' $active_workers
-  exit 0
-fi
-
+# Running jobs are not waited for: their agents keep working in their worker
+# containers and the restarted vapulad reattaches them.
 ssh "$HOST" "systemctl --user restart vapula.service && sleep 2 && systemctl --user is-active vapula.service"
 http_code="000"
 for _ in $(seq 1 15); do

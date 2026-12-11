@@ -95,15 +95,85 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 			}
 		}
 		launched++
-		s.active.Add(1)
-		s.wg.Add(1)
-		go func(w *store.WorkItem) {
-			defer s.wg.Done()
-			defer s.active.Add(-1)
-			s.runAsync(ctx, w, leaseTTL, nowFn)
-		}(item)
+		s.launch(ctx, item, leaseTTL, nowFn)
 	}
 	return launched, nil
+}
+
+// launch runs item in the background. A job is never cancelled by vapulad
+// stopping: vapulad exits without waiting, the job's agent keeps working in
+// its container, and the next vapulad reattaches it (ReattachInterrupted).
+func (s *Scheduler) launch(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time) {
+	s.active.Add(1)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer s.active.Add(-1)
+		s.runAsync(context.WithoutCancel(ctx), item, leaseTTL, nowFn)
+	}()
+}
+
+// Resumer is an executor whose jobs can outlive a vapulad process.
+type Resumer interface {
+	// ResumableWorker reports whether item's job is intact (its state and
+	// its worker container), and the container's name.
+	ResumableWorker(ctx context.Context, item *store.WorkItem) (string, bool)
+	// CleanupJobs removes the job directories of every job not in keep.
+	CleanupJobs(keep []*store.WorkItem)
+}
+
+// ReattachInterrupted runs at startup, before the first Tick. Items the last
+// vapulad was running continue where they are when their job is intact; the
+// others go back to the queue. It returns the worker containers in use, which
+// orphan cleanup must spare.
+func (s *Scheduler) ReattachInterrupted(ctx context.Context) ([]string, error) {
+	nowFn := s.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	leaseTTL := s.LeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = 5 * time.Minute
+	}
+	items, err := s.Store.ListInterruptedWorkItems(ctx, s.OwnerID)
+	if err != nil {
+		return nil, err
+	}
+	res, canResume := s.Executor.(Resumer)
+	var keep []*store.WorkItem
+	var ids, workers []string
+	for i := range items {
+		it := &items[i]
+		if !canResume {
+			continue
+		}
+		if w, ok := res.ResumableWorker(ctx, it); ok {
+			keep, ids, workers = append(keep, it), append(ids, it.ID), append(workers, w)
+		}
+	}
+	if _, err := s.Store.ReconcileInterruptedWorkItems(ctx, s.OwnerID, nowFn(), ids...); err != nil {
+		return nil, err
+	}
+	if canResume {
+		res.CleanupJobs(keep)
+	}
+	for _, it := range keep {
+		// Renew the lease first: it may have run out while vapulad was down,
+		// and the first Tick would otherwise expire it.
+		_ = s.Store.HeartbeatWorkItem(ctx, it.ID, s.OwnerID, leaseTTL, nowFn())
+		fmt.Printf("vapulad: reattaching %s (worker %s)\n", it.ID, workerOf(workers, keep, it))
+		s.launch(withResume(ctx), it, leaseTTL, nowFn)
+	}
+	return workers, nil
+}
+
+func workerOf(workers []string, keep []*store.WorkItem, it *store.WorkItem) string {
+	for i, k := range keep {
+		if k == it {
+			return workers[i]
+		}
+	}
+	return ""
 }
 
 // Wait blocks until all launched worker goroutines have settled.

@@ -313,3 +313,15 @@ func dockerOrDefault(bin string) string {
 	}
 	return bin
 }
+
+// WorkerRunning reports whether a job's worker container is running.
+func WorkerRunning(ctx context.Context, dockerBin, name string) bool {
+	out, err := exec.CommandContext(ctx, dockerOrDefault(dockerBin), "inspect", "-f", "{{.State.Running}}", name).Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+// StopWorkerRun stops a verify run left behind in the container, as when
+// vapulad stopped while it ran (its docker exec client died, not the run).
+func StopWorkerRun(dockerBin, name string) {
+	killWorkerExec(dockerOrDefault(dockerBin), name, verifyPIDFile)
+}
