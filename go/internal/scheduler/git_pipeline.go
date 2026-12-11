@@ -449,10 +449,7 @@ func (g GitPipelineExecutor) runPostPRSmoke(ctx context.Context, repoDir, thread
 }
 
 func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, out ExecutionOutcome) ExecutionOutcome {
-	_, _, threadID := parseItemPrompt(item)
-	if threadID == "" && item.SourceKind == "bead" {
-		threadID = "bead-" + sanitizeName(item.ExternalID)
-	}
+	threadID := itemThreadID(item)
 	st := out.FinalState
 	if out.PRNumber > 0 {
 		st = "pr"
@@ -872,3 +869,13 @@ func BranchName(externalID string) string {
 	return "vapula/" + sanitizeName(externalID)
 }
 
+
+// itemThreadID is the thread a work item's job reports to: the one its
+// payload names, or for a bead without one, "bead-<id>".
+func itemThreadID(item *store.WorkItem) string {
+	_, _, threadID := parseItemPrompt(item)
+	if threadID == "" && item.SourceKind == "bead" {
+		threadID = "bead-" + sanitizeName(item.ExternalID)
+	}
+	return threadID
+}

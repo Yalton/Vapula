@@ -38,7 +38,7 @@ func (s *Scheduler) FollowOwnerPRs(ctx context.Context) (settled int, err error)
 		number, url := item.PRNumber, item.PRURL
 		if number == 0 {
 			// Items finished before the work item carried its PR: the thread has it.
-			if _, _, threadID := parseItemPrompt(item); threadID != "" {
+			if threadID := itemThreadID(item); threadID != "" {
 				if th, terr := s.Store.GetThread(ctx, threadID); terr == nil && th != nil {
 					number, url = th.PRNumber, th.PRURL
 				}
@@ -50,10 +50,12 @@ func (s *Scheduler) FollowOwnerPRs(ctx context.Context) (settled int, err error)
 		}
 		target, terr := adapters.ParseRepoTarget(item.Repo, "", "", "")
 		if terr != nil {
+			fmt.Printf("vapulad: owner PR check failed item=%s repo=%s err=%v\n", item.ID, item.Repo, terr)
 			continue
 		}
 		pr, perr := s.PRs.GetPR(ctx, target.ForgeOwner(), target.Name, number)
 		if perr != nil {
+			fmt.Printf("vapulad: owner PR check failed item=%s pr=%d err=%v\n", item.ID, number, perr)
 			continue
 		}
 		db := extractDatabase(item.PayloadJSON)
