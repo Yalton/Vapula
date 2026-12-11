@@ -53,39 +53,10 @@ if [ "$finish_broker" = yes ]; then
   exit 0
 fi
 
-# 1. Build and atomically deploy Go binaries via release symlink swap.
-"$ROOT/scripts/deploy-go.sh" --host "$HOST"
-
-# 2. Build and deploy Vapula UI when its source tree hash changed (or --force).
-ui_dir="$SRC/vapula-ui"
-if [ -f "$ui_dir/package.json" ]; then
-  ui_hash="$(git -C "$ROOT" rev-parse HEAD:controller/vapula-ui 2>/dev/null || echo unknown)"
-  remote_ui_hash="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/vapula-ui.sha256 2>/dev/null || true")"
-  if [ "$force" = yes ] || [ "$first_install" = yes ] || [ "$ui_hash" != "$remote_ui_hash" ]; then
-    echo "building Vapula UI (${ui_hash:0:12})..."
-    if command -v npm >/dev/null 2>&1; then
-      (cd "$ui_dir" && npm ci --silent && npm run build)
-      ssh "$HOST" "mkdir -p \$HOME/agent-fleet/vapula-ui"
-      tar -C "$ui_dir/dist" -cf - . | ssh "$HOST" "tar -C \$HOME/agent-fleet/vapula-ui -xf -"
-    else
-      remote_ui_src="/tmp/vapula-ui-src-${ui_hash:0:12}"
-      ssh "$HOST" "rm -rf ${remote_ui_src} && mkdir -p ${remote_ui_src} \$HOME/agent-fleet/vapula-ui"
-      tar -C "$ui_dir" --exclude=node_modules --exclude=dist -cf - . | ssh "$HOST" "tar -C ${remote_ui_src} -xf -"
-      ssh "$HOST" "docker run --rm --user \$(id -u):\$(id -g) \
-        -v ${remote_ui_src}:/ui -w /ui -e HOME=/tmp \
-        fleet-worker:latest sh -c 'npm ci --silent && npm run build' \
-        && cp -a ${remote_ui_src}/dist/. \$HOME/agent-fleet/vapula-ui/ \
-        && rm -rf ${remote_ui_src}"
-    fi
-    ssh "$HOST" "mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${ui_hash}' > \$HOME/.config/agent-fleet/vapula-ui.sha256"
-    echo "vapula-ui: updated (${ui_hash:0:12})"
-  else
-    echo "vapula-ui: unchanged (${ui_hash:0:12}), skipping build"
-  fi
-fi
-
-# 3. Rebuild the worker image when its inputs changed (or --force), smoke it,
-# then retag it as fleet-worker:latest. The previous image stays tagged
+# 1. Rebuild the worker image when its inputs changed (or --force), smoke it,
+# then retag it as fleet-worker:latest. Done before the binaries flip, so a
+# failed build leaves both the old binaries and the old image in place.
+# The previous image stays tagged
 # fleet-worker:previous for rollback (docker tag fleet-worker:previous
 # fleet-worker:latest). Containers already running keep the image they
 # started with. Inputs: controller/worker-image, bin/vapula and the pinned
@@ -144,10 +115,45 @@ else
   echo "warning: ${smoke_image} not present on ${HOST}" >&2
 fi
 if [ -n "$new_image" ]; then
-  ssh "$HOST" "{ docker image inspect fleet-worker:latest >/dev/null 2>&1 && docker tag fleet-worker:latest fleet-worker:previous; } ; \
-    docker tag ${new_image} fleet-worker:latest \
+  # Keep the replaced image as previous, unless a forced rebuild produced the
+  # same image; the build tag is dropped so only latest and previous remain.
+  ssh "$HOST" "old=\$(docker image inspect -f '{{.Id}}' fleet-worker:latest 2>/dev/null || true); \
+    new=\$(docker image inspect -f '{{.Id}}' ${new_image}); \
+    { [ -z \"\$old\" ] || [ \"\$old\" = \"\$new\" ] || docker tag fleet-worker:latest fleet-worker:previous; } \
+    && docker tag ${new_image} fleet-worker:latest && docker rmi ${new_image} >/dev/null \
     && mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${image_hash}' > \$HOME/.config/agent-fleet/worker-image.sha256"
   echo "fleet-worker:latest is now ${new_image} (rollback: docker tag fleet-worker:previous fleet-worker:latest)"
+fi
+
+# 1b. Build and atomically deploy Go binaries via release symlink swap.
+"$ROOT/scripts/deploy-go.sh" --host "$HOST"
+
+# 2. Build and deploy Vapula UI when its source tree hash changed (or --force).
+ui_dir="$SRC/vapula-ui"
+if [ -f "$ui_dir/package.json" ]; then
+  ui_hash="$(git -C "$ROOT" rev-parse HEAD:controller/vapula-ui 2>/dev/null || echo unknown)"
+  remote_ui_hash="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/vapula-ui.sha256 2>/dev/null || true")"
+  if [ "$force" = yes ] || [ "$first_install" = yes ] || [ "$ui_hash" != "$remote_ui_hash" ]; then
+    echo "building Vapula UI (${ui_hash:0:12})..."
+    if command -v npm >/dev/null 2>&1; then
+      (cd "$ui_dir" && npm ci --silent && npm run build)
+      ssh "$HOST" "mkdir -p \$HOME/agent-fleet/vapula-ui"
+      tar -C "$ui_dir/dist" -cf - . | ssh "$HOST" "tar -C \$HOME/agent-fleet/vapula-ui -xf -"
+    else
+      remote_ui_src="/tmp/vapula-ui-src-${ui_hash:0:12}"
+      ssh "$HOST" "rm -rf ${remote_ui_src} && mkdir -p ${remote_ui_src} \$HOME/agent-fleet/vapula-ui"
+      tar -C "$ui_dir" --exclude=node_modules --exclude=dist -cf - . | ssh "$HOST" "tar -C ${remote_ui_src} -xf -"
+      ssh "$HOST" "docker run --rm --user \$(id -u):\$(id -g) \
+        -v ${remote_ui_src}:/ui -w /ui -e HOME=/tmp \
+        fleet-worker:latest sh -c 'npm ci --silent && npm run build' \
+        && cp -a ${remote_ui_src}/dist/. \$HOME/agent-fleet/vapula-ui/ \
+        && rm -rf ${remote_ui_src}"
+    fi
+    ssh "$HOST" "mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${ui_hash}' > \$HOME/.config/agent-fleet/vapula-ui.sha256"
+    echo "vapula-ui: updated (${ui_hash:0:12})"
+  else
+    echo "vapula-ui: unchanged (${ui_hash:0:12}), skipping build"
+  fi
 fi
 
 # 4. Install Go vapula.service unit and restart when no worker containers are active (or --force).
