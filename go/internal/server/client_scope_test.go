@@ -89,6 +89,7 @@ func TestScopedClientSeesOnlyItsOwnThreads(t *testing.T) {
 		{"GET", "/api/contacts/local/threads"}, {"POST", "/api/threads"},
 		{"GET", "/api/projects"}, {"POST", "/api/projects"}, {"DELETE", "/api/projects/p-1"},
 		{"GET", "/api/v1/bench/suites"}, {"GET", "/api/v1/bench/runs"}, {"POST", "/api/v1/bench/runs"},
+		{"GET", "/api/inbox"}, {"POST", "/api/approvals/items/a-1/answer"},
 	} {
 		if code := doReq(t, rt.method, url+rt.path, "tok-pc", `{"repo":"vapula-bot/a"}`); code != http.StatusForbidden {
 			t.Errorf("paperclip %s %s = %d, want 403", rt.method, rt.path, code)

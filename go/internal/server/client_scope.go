@@ -97,6 +97,9 @@ func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
 		// The handler filters the list, or checks the submission.
 	case route == "/api/threads", strings.HasPrefix(route, "/api/contacts/{contact}/threads"):
 		return http.StatusForbidden, "this token may use only its own jobs"
+	case route == "/api/inbox", strings.HasPrefix(route, "/api/approvals"):
+		// The owner's inbox shows every job's questions and approvals.
+		return http.StatusForbidden, "this token may use only its own jobs"
 	case route == "/api/projects" && c.MayHandOffProjects:
 		// handoff_project: GET to find an active project, POST checked in the handler.
 	case strings.HasPrefix(route, "/api/projects"):
