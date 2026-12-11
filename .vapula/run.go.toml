@@ -1,0 +1,9 @@
+# Go runs on the compute pool: vapula run --profile go -- sh -c 'cd go && go test -race ./...'
+image    = "run-go:local"
+requires = ["go"]
+cpus     = 8
+timeout  = 1800
+
+[cache]
+gomod   = "/home/worker/go/pkg/mod"
+gobuild = "/home/worker/.cache/go-build"
