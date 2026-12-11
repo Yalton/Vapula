@@ -140,7 +140,7 @@ concepts:
     env: [BEADS_INIT_TIMEOUT, BEADS_CREDENTIALS_FILE, BEADS_DOLT_PASSWORD]  # bin/beads_server_stub.py, shared by beads-enroll, beads-doctor and beads-migrate
   - id: go-core
     name: Go core packages
-    summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient).
+    summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).
     reason: Side-by-side Go core libraries developed cleanly without coupling to legacy Python concepts until cutover (epic vap-f9m4).
     paths: ["go/internal/**", "go/go.*"]
     storage:
