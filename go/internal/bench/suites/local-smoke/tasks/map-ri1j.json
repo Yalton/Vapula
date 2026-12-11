@@ -1,0 +1,42 @@
+{
+  "id": "map-ri1j",
+  "source": "bead map-ri1j, PR yalt/map#159",
+  "repo": "yalt/map",
+  "base_sha": "fe381e8b3b1d761968c7523fe4c1658315548b37",
+  "reference_sha": "a9ca48a19d73ea1e3553e23bd9b6091fd3d85a3f",
+  "prompt": "Board runner re-edits the same cards every cycle (edit_card title=true description=true)\n\nProduction board-service logs show the runner calling edit_card with title=true description=true on the same cards (e.g. 2094, 2115, 2206, 2207, 2209, 2208) every 10-minute cycle, though nothing changed. prepare_update in engine/adapters/vikunja_board.py likely misjudges the stored title or description as different (the board appends 'ancilla:opmodel<hash>' and truncates descriptions). Reproduce with tests/test_vikunja_board.py: run reconcile twice against a stored card shaped as production returns it and assert no second edit. Test: uv run pytest -q -p no:cacheprovider tests/test_vikunja_board.py",
+  "tags": [
+    "python",
+    "bug",
+    "small"
+  ],
+  "test_files": [
+    "tests/test_vikunja_board.py"
+  ],
+  "test_command": "uv run pytest -q -p no:cacheprovider {tests}",
+  "fail_to_pass": [
+    "tests/test_vikunja_board.py::test_markdown_escaped_card_from_the_board_is_not_re_edited"
+  ],
+  "pass_to_pass": [
+    "tests/test_vikunja_board.py::test_past_due_item_without_card_is_not_created",
+    "tests/test_vikunja_board.py::test_open_past_due_card_is_moved_to_today",
+    "tests/test_vikunja_board.py::test_done_past_due_card_is_untouched",
+    "tests/test_vikunja_board.py::test_rescheduled_card_only_moves_once_with_same_past_due_item",
+    "tests/test_vikunja_board.py::test_projects_board_changes_and_rerun_is_a_noop",
+    "tests/test_vikunja_board.py::test_board_reconcile_uses_chicago_week_with_no_second_cycle_writes",
+    "tests/test_vikunja_board.py::test_board_skips_cards_missing_title_or_id",
+    "tests/test_vikunja_board.py::test_dispatch_continues_calendar_when_board_read_fails",
+    "tests/test_vikunja_board.py::test_cli_watch_keeps_probing_when_board_read_fails",
+    "tests/test_vikunja_board.py::test_mcp_skips_empty_events_and_reads_response_batch",
+    "tests/test_vikunja_board.py::test_mcp_stream_without_matching_response_raises_mcp_error",
+    "tests/test_vikunja_board.py::test_mcp_initialize_requires_protocol_version",
+    "tests/test_vikunja_board.py::test_mcp_rejects_malformed_rpc_error",
+    "tests/test_vikunja_board.py::test_mcp_closes_http_error_responses",
+    "tests/test_vikunja_board.py::test_truncated_board_descriptions_reconcile_changes_once",
+    "tests/test_vikunja_board.py::test_same_day_manual_card_blocks_create_without_adoption",
+    "tests/test_vikunja_board.py::test_dispatch_sends_through_sunday_only",
+    "tests/test_vikunja_board.py::test_card_errors_are_counted_and_other_cards_continue",
+    "tests/test_vikunja_board.py::test_live_board_wiring",
+    "tests/test_vikunja_board.py::test_card_the_owner_deleted_is_skipped_not_failed"
+  ]
+}

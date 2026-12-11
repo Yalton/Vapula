@@ -1,0 +1,13 @@
+{
+  "name": "local-smoke",
+  "description": "Small tasks from past fleet beads, for checking the local model setups. Each task is pinned to the commit before its accepted fix.",
+  "tasks": [
+    "map-ri1j"
+  ],
+  "configurations": [
+    {
+      "name": "local-opencode",
+      "agent": "local"
+    }
+  ]
+}

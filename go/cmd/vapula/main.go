@@ -13,7 +13,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: vapula <run|submit|status|stop> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: vapula <run|submit|status|stop|bench> [flags]")
 		os.Exit(2)
 	}
 	cfg, err := config.LoadFromOS()
@@ -60,6 +60,8 @@ func main() {
 		}
 		out, err := cli.NewJobClient(baseURL, "").Stop(ctx, os.Args[2])
 		printJSONOrDie(out, err)
+	case "bench":
+		os.Exit(benchCommand(ctx, cfg.ForgeURL, os.Args[2:]))
 	default:
 		fmt.Fprintf(os.Stderr, "unknown subcommand %q\n", os.Args[1])
 		os.Exit(2)
