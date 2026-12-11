@@ -229,3 +229,12 @@ func (g *GitHubClient) ListAgentIssues(ctx context.Context, owner, repo, label s
 	}
 	return out, nil
 }
+
+// GetPR reads one pull request by number.
+func (g *GitHubClient) GetPR(ctx context.Context, owner, repo string, number int) (PullRequest, error) {
+	var pr forgejoPR
+	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls/%d", owner, repo, number), nil, &pr); err != nil {
+		return PullRequest{}, err
+	}
+	return pr.toPullRequest(), nil
+}

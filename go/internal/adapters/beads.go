@@ -48,6 +48,11 @@ type BeadNoter interface {
 	Note(ctx context.Context, database, beadID, text string) error
 }
 
+// BeadLabeler is implemented by bead sources that can add a label to a bead.
+type BeadLabeler interface {
+	AddLabel(ctx context.Context, database, beadID, label string) error
+}
+
 // CLIBeadsClient implements BeadsSource using bounded context calls to the bd CLI.
 type CLIBeadsClient struct {
 	Bin     string
@@ -167,5 +172,11 @@ func (c CLIBeadsClient) ReclaimExpired(ctx context.Context, database string, old
 // Note appends text to the bead's notes field.
 func (c CLIBeadsClient) Note(ctx context.Context, database, beadID, text string) error {
 	_, err := c.run(ctx, database, "update", beadID, "--append-notes", text)
+	return err
+}
+
+// AddLabel adds label to the bead.
+func (c CLIBeadsClient) AddLabel(ctx context.Context, database, beadID, label string) error {
+	_, err := c.run(ctx, database, "label", "add", beadID, label)
 	return err
 }

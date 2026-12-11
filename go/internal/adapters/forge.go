@@ -92,6 +92,13 @@ type Forge interface {
 	ListAgentIssues(ctx context.Context, owner, repo, label string) ([]ForgeIssue, error)
 }
 
+// PRReader is an optional capability on Forge implementations that reads one
+// pull request by number, so a PR left for the owner can be followed after
+// the job that opened it has ended.
+type PRReader interface {
+	GetPR(ctx context.Context, owner, repo string, number int) (PullRequest, error)
+}
+
 // RepoCreator is an optional capability on Forge implementations that can
 // provision brand-new repositories for greenfield projects and direct tasks.
 type RepoCreator interface {
