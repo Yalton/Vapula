@@ -44,7 +44,7 @@ POLL = 0.25
 SESSION_ID = re.compile(r"cs-[0-9a-f]+")
 MESSAGE_ID = re.compile(r"cm-[0-9a-f]+")
 BATCH_ID = re.compile(r"ab-[0-9a-f]+")
-ITEM_ID = re.compile(r"ai-[0-9a-f]+")
+ITEM_ID = re.compile(r"ai-[0-9a-f]+(?:-[0-9])?")   # the suffix: ids from before vap-fc8t
 MAX_IMAGE = 4 * 1024 * 1024
 UPLOAD_TIMEOUT = 60
 

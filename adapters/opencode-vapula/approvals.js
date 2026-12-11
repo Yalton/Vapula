@@ -13,7 +13,7 @@ import { BeadStore } from "./bead-claim.js"
 
 const MAX_IMAGE = 4 * 1024 * 1024
 const BATCH_ID = /^ab-[0-9a-f]+$/
-const ITEM_ID = /^ai-[0-9a-f]+$/
+const ITEM_ID = /^ai-[0-9a-f]+(?:-[0-9])?$/ // the suffix: ids from before vap-fc8t
 
 /** Each visible OpenCode session's coordination token, written by the TUI and read by the tools. */
 export class SessionTokens {

@@ -555,6 +555,19 @@ class MailTests(unittest.TestCase):
         self.assertTrue(self.call("check_answers", batch_id="nope")[0])
         self.assertTrue(self.call("check_answers", batch_id="ab-" + "f" * 24)[0])
 
+    def test_mark_acted_takes_ids_from_before_vap_fc8t(self):
+        # The Go coordinator gave question ids as ai-<hex>-<digit> until vap-fc8t; batches asked
+        # then still carry them, and mark_acted must take what check_answers shows.
+        self.write_state()
+        _, _, data = self.call("ask_owner", questions=[{"title": "Old?"}])
+        item = self.coordinator.batches[data["batchId"]]["items"][0]
+        item.update(id="ai-3c950010763d-0", answer="yes")
+        self.assertIn("[ai-3c950010763d-0] Old?", self.call("check_answers")[1])
+        error, text, _ = self.call("mark_acted", item_id="ai-3c950010763d-0", text="done")
+        self.assertFalse(error, text)
+        self.assertEqual(item["acted"], "done")
+        self.assertTrue(self.call("mark_acted", item_id="ai-3c950010763d-12", text="x")[0])
+
     def test_expired_and_dismissed_questions_read_plainly(self):
         self.write_state()
         _, _, data = self.call("ask_owner", questions=[{"title": "One?"}, {"title": "Two?"}, {"title": "Three?"}])

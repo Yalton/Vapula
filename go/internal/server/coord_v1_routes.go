@@ -338,7 +338,10 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 		items := make([]store.ApprovalItem, 0, len(body.Items))
 		itemIDs := make([]string, 0, len(body.Items))
 		for idx, it := range body.Items {
-			id := "ai-" + hex.EncodeToString(b) + "-" + string(rune('0'+idx%10))
+			// The clients take a question id as "ai-" and hex digits only (vap-fc8t).
+			ib := make([]byte, 6)
+			_, _ = rand.Read(ib)
+			id := "ai-" + hex.EncodeToString(ib)
 			items = append(items, store.ApprovalItem{
 				ID: id, BatchID: batchID, Position: idx, Title: it.Title, Body: it.Body, Options: it.Options,
 			})
@@ -360,28 +363,59 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 		batches, _ := s.store.ListApprovalBatches(r.Context())
 		out := make([]map[string]any, 0)
 		for _, b := range batches {
-			if b.SessionID != sess.SessionID && b.PrincipalID != sess.AgentID {
-				continue
+			if ownsApprovalBatch(sess, b) {
+				out = append(out, approvalBatchView(b))
 			}
-			outItems := make([]map[string]any, 0, len(b.Items))
-			answered := len(b.Items) > 0
-			for _, it := range b.Items {
-				if it.AnsweredAt == 0 {
-					answered = false
-				}
-				outItems = append(outItems, map[string]any{
-					"id": it.ID, "title": it.Title, "answer": it.Answer, "note": it.Note,
-				})
-			}
-			out = append(out, map[string]any{
-				"id": b.ID, "repository": b.Repo, "answered": answered, "items": outItems,
-			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"batches": out})
 	})
 
+	// One batch of the asking agent's, withdrawn or not: check_answers with a batch id.
+	s.mux.HandleFunc("GET /api/v1/coordination/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		b, found, err := s.store.GetApprovalBatch(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		if !found || !ownsApprovalBatch(sess, b) {
+			writeError(w, r, http.StatusNotFound, "no batch of yours has that id", "id", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, approvalBatchView(b))
+	})
+
+	// withdraw_questions: the batch leaves the owner's Inbox. A session that reconnected
+	// under a new id can still withdraw what its agent asked in this repository (vap-quw8).
+	s.mux.HandleFunc("POST /api/v1/coordination/approvals/{id}/withdraw", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		b, found, err := s.store.GetApprovalBatch(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		if !found || !ownsApprovalBatch(sess, b) {
+			writeError(w, r, http.StatusNotFound, "no batch of yours has that id", "id", nil)
+			return
+		}
+		if err := s.store.WithdrawApprovalBatch(r.Context(), b.ID, time.Now()); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": b.ID})
+	})
+
 	s.mux.HandleFunc("POST /api/v1/coordination/approvals/items/{id}/acted", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := cv.authSession(r); !ok {
+		sess, ok := cv.authSession(r)
+		if !ok {
 			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
@@ -389,7 +423,56 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 			Text string `json:"text"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		_ = s.store.MarkApprovalActed(r.Context(), r.PathValue("id"), body.Text)
+		batchID, found, err := s.store.ApprovalItemBatchID(r.Context(), r.PathValue("id"))
+		var b store.ApprovalBatch
+		if err == nil && found {
+			b, found, err = s.store.GetApprovalBatch(r.Context(), batchID)
+		}
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		if !found || !ownsApprovalBatch(sess, b) {
+			writeError(w, r, http.StatusNotFound, "no question of yours has that id", "id", nil)
+			return
+		}
+		if err := s.store.MarkApprovalActed(r.Context(), r.PathValue("id"), body.Text); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+}
+
+// ownsApprovalBatch says whether a session may read, withdraw or act on a batch: the session
+// that asked, or a later session of the same agent in the same repository (a reconnect gets a
+// new session id).
+func ownsApprovalBatch(sess *coordV1Session, b store.ApprovalBatch) bool {
+	if b.SessionID == sess.SessionID {
+		return true
+	}
+	return b.PrincipalID != "" && b.PrincipalID == sess.AgentID && b.Repo == sess.Repository
+}
+
+// approvalBatchView is a batch as the mail clients read it (mail_mcp.py describe_batch).
+func approvalBatchView(b store.ApprovalBatch) map[string]any {
+	items := make([]map[string]any, 0, len(b.Items))
+	answered := len(b.Items) > 0
+	for _, it := range b.Items {
+		if it.AnsweredAt == 0 && it.DismissedAt == 0 {
+			answered = false
+		}
+		item := map[string]any{
+			"id": it.ID, "title": it.Title, "answer": it.Answer, "note": it.Note,
+			"dismissed": it.DismissedAt > 0,
+		}
+		if it.Acted != "" {
+			item["acted"] = it.Acted
+		}
+		items = append(items, item)
+	}
+	return map[string]any{
+		"id": b.ID, "repository": b.Repo, "answered": answered, "items": items,
+		"withdrawn": b.WithdrawnAt > 0, "expired": b.ExpiredAt > 0,
+	}
 }
