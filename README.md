@@ -161,7 +161,7 @@ their job. It is distinct from the client-facing `/mcp` job API.
 | [adapters/](adapters/) | Workstation and harness integrations: `coordination-bridge` (mailbox MCP & hooks) and `opencode-vapula` (OpenCode plugin). |
 | [bin/](bin/) | Workstation CLIs: `vapula` (compute offload), `beads-enroll` / `beads-init` / `beads-doctor` / `beads-migrate`, `fleet-handoff`, `install-presence-hook`, and `sync-fleet-skills`. |
 | [architecture/](architecture/) | LikeC4 architecture maps for the controller, fleet scanner, runner, adapters, and web UI. |
-| [controller/docs/job-api.md](controller/docs/job-api.md) | HTTP and MCP job API, client tokens, team/goal jobs, and callbacks. |
+| [controller/docs/job-api.md](controller/docs/job-api.md) | The jobs MCP (`POST /mcp`), its bearer tokens, and the compute pool routes. |
 | [controller/docs/coordination-api.md](controller/docs/coordination-api.md) | Live session registration, heartbeats, mailbox, owner approvals, and delegation handoffs. |
 | [controller/docs/remote-mcps.md](controller/docs/remote-mcps.md) | Configuring remote MCP servers for fleet workers. |
 | [docs/runbook.md](docs/runbook.md) | Operating an install: running services, routine commands, tokens, holds, team jobs, compute pool, and Sysbox live checks. |
