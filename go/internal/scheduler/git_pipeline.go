@@ -118,8 +118,12 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err != nil {
 		return envBlocked(err.Error())
 	}
-	repoMeta, err := g.getRepo(ctx, forgeOwner, repoName)
-	if adapters.IsTransient(err) {
+	var repoMeta adapters.RepoMeta
+	err = retryWhileForgeDown(ctx, g.startRetryWindow(), func() (e error) {
+		repoMeta, e = g.Forge.GetRepo(ctx, forgeOwner, repoName)
+		return e
+	})
+	if forgeDown(err) {
 		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "get repo: " + err.Error()}, false
 	}
 	if err != nil {
@@ -130,8 +134,15 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		baseBranch = "main"
 	}
 	repoDir := filepath.Join(dir, "repo")
-	if out, err := runGit(ctx, dir, askpass, "clone", "--depth", "1", "--branch", baseBranch, target.CloneURL, repoDir); err != nil {
-		return envBlocked("git clone failed: " + out)
+	err = retryWhileForgeDown(ctx, g.startRetryWindow(), func() error {
+		_ = os.RemoveAll(repoDir) // a clone cut off half way
+		return gitOp(runGit(ctx, dir, askpass, "clone", "--depth", "1", "--branch", baseBranch, target.CloneURL, repoDir))
+	})
+	if forgeDown(err) {
+		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "git clone failed: " + err.Error()}, false
+	}
+	if err != nil {
+		return envBlocked("git clone failed: " + err.Error())
 	}
 	branch := BranchName(item.ExternalID)
 	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
@@ -303,7 +314,7 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "the worker's changes cancel out against the base branch"}
 	}
 	commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)
-	if phase, errKind, detail := commitAndPushBranch(ctx, repoDir, askpass, branch, commitMsg, true); phase != "" {
+	if phase, errKind, detail := commitAndPushBranch(ctx, repoDir, askpass, branch, commitMsg, true, g.publishRetryWindow()); phase != "" {
 		state := store.WorkStateFailed
 		if errKind == "env_error" {
 			state = store.WorkStateNeedsOwner
@@ -317,7 +328,12 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 		// Forgejo and Gitea refuse to merge a PR whose title starts with WIP:.
 		prTitle = "WIP: " + commitMsg
 	}
-	pr, err := g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, prTitle, prBody(vs))
+	// OpenOrUpdatePR finds the PR an earlier attempt opened, so it is safe to retry.
+	var pr adapters.PullRequest
+	err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
+		pr, e = g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, prTitle, prBody(vs))
+		return e
+	})
 	if err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()}
 	}
@@ -366,7 +382,7 @@ func prBody(vs *verifySession) string {
 	return body
 }
 
-func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMsg string, hasDirty bool) (phase, errKind, detail string) {
+func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMsg string, hasDirty bool, pushWindow time.Duration) (phase, errKind, detail string) {
 	if hasDirty {
 		if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
 			return "git_add", "git", out
@@ -375,43 +391,14 @@ func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMs
 			return "git_commit", "git", out
 		}
 	}
-	var lastOut string
-	for attempt := 0; attempt < 3; attempt++ {
-		// Force: a rerun of the bead replaces the branch an earlier run pushed.
-		out, err := runGit(ctx, repoDir, askpass, "push", "--force", "-u", "origin", branch)
-		if err == nil {
-			return "", "", ""
-		}
-		lastOut = out
-		if !isTransientGitNetError(out) || attempt == 2 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return "git_push", "env_error", lastOut
-		case <-time.After(time.Duration(attempt+1) * 2 * time.Second):
-		}
+	// Force: a rerun of the bead replaces the branch an earlier run pushed.
+	err := retryWhileForgeDown(ctx, pushWindow, func() error {
+		return gitOp(runGit(ctx, repoDir, askpass, "push", "--force", "-u", "origin", branch))
+	})
+	if err != nil {
+		return "git_push", "env_error", err.Error()
 	}
-	return "git_push", "env_error", lastOut
-}
-
-func isTransientGitNetError(out string) bool {
-	lower := strings.ToLower(out)
-	for _, needle := range []string{
-		"gnutls_handshake",
-		"tls connection was non-properly terminated",
-		"connection reset by peer",
-		"unexpected eof",
-		"could not resolve host",
-		"the requested url returned error: 502",
-		"the requested url returned error: 503",
-		"the requested url returned error: 504",
-	} {
-		if strings.Contains(lower, needle) {
-			return true
-		}
-	}
-	return false
+	return "", "", ""
 }
 
 func collectChangedFiles(ctx context.Context, repoDir, askpass, baseBranch string) (hasDirty, hasCommits bool, changed []string, err error) {
@@ -885,33 +872,3 @@ func BranchName(externalID string) string {
 	return "vapula/" + sanitizeName(externalID)
 }
 
-// PhaseForgeUnavailable requeues a job the forge was down for; the scheduler
-// caps these requeues like model_unavailable ones.
-const PhaseForgeUnavailable = "forge_unavailable"
-
-// DefaultForgeRetryWindow is how long a job keeps retrying a forge that is
-// down before it is requeued.
-const DefaultForgeRetryWindow = 2 * time.Minute
-
-// getRepo reads the repo, retrying while the forge is down (5xx, timeouts,
-// refused connections) for up to ForgeRetryWindow.
-func (g GitPipelineExecutor) getRepo(ctx context.Context, owner, name string) (adapters.RepoMeta, error) {
-	window := g.ForgeRetryWindow
-	if window == 0 {
-		window = DefaultForgeRetryWindow
-	}
-	deadline := time.Now().Add(window)
-	pause := 5 * time.Second
-	for {
-		repo, err := g.Forge.GetRepo(ctx, owner, name)
-		if !adapters.IsTransient(err) || time.Now().Add(pause).After(deadline) {
-			return repo, err
-		}
-		select {
-		case <-ctx.Done():
-			return repo, err
-		case <-time.After(pause):
-		}
-		pause = min(2*pause, 30*time.Second)
-	}
-}

@@ -50,12 +50,43 @@ func TestCIWaitStopsOnARejectedPoll(t *testing.T) {
 	}
 }
 
-// getRepo retries a forge that is down and succeeds when it comes back.
-func TestGetRepoRetriesAForgeThatIsDown(t *testing.T) {
-	forge := &fakePublishForge{repoErrors: []error{forge502()}}
-	g := GitPipelineExecutor{Forge: forge, ForgeRetryWindow: time.Minute}
-	if _, err := g.getRepo(context.Background(), "o", "r"); err != nil || forge.repoCalls != 2 {
-		t.Fatalf("err = %v after %d calls; want success on the second", err, forge.repoCalls)
+// Forge calls are retried while the forge is down, for API errors and for
+// git commands alike, and stop at once on any other failure.
+func TestRetryWhileForgeDown(t *testing.T) {
+	defer func(p time.Duration) { forgeRetryPause = p }(forgeRetryPause)
+	forgeRetryPause = time.Millisecond
+	errs := []error{forge502(), gitOp("fatal: unable to access 'https://forge/o/r.git/': The requested URL returned error: 503", fmt.Errorf("exit 128")), nil}
+	calls := 0
+	err := retryWhileForgeDown(context.Background(), time.Minute, func() error { calls++; return errs[calls-1] })
+	if err != nil || calls != 3 {
+		t.Fatalf("err = %v after %d calls; want success on the third", err, calls)
+	}
+	calls = 0
+	rejected := gitOp("error: failed to push some refs (non-fast-forward)", fmt.Errorf("exit 1"))
+	err = retryWhileForgeDown(context.Background(), time.Minute, func() error { calls++; return rejected })
+	if err == nil || calls != 1 {
+		t.Fatalf("err = %v after %d calls; a rejected push must not be retried", err, calls)
+	}
+	calls = 0
+	_ = retryWhileForgeDown(context.Background(), -1, func() error { calls++; return forge502() })
+	if calls != 1 {
+		t.Fatalf("negative window ran op %d times; want once", calls)
+	}
+}
+
+// A clone that cannot reach the forge requeues the job.
+func TestJobRequeuesWhenTheCloneCannotReachTheForge(t *testing.T) {
+	g := GitPipelineExecutor{Forge: &fakePublishForge{}, ForgeRetryWindow: -1, Containers: newHostContainers(), JobsDir: t.TempDir()}
+	item := &store.WorkItem{ID: "bead:o/r:b-1", SourceKind: "bead", ExternalID: "b-1", Repo: "o/r", AgentID: "local",
+		PayloadJSON: `{"title":"t","description":"d"}`}
+	target, err := adapters.ParseRepoTarget(item.Repo, "http://forge.invalid", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := g.jobDir(item)
+	_, out, ok := g.startJob(context.Background(), item, target, target.ForgeOwner(), target.Name, dir)
+	if ok || out.FinalState != store.WorkStateQueued || out.Phase != PhaseForgeUnavailable {
+		t.Fatalf("outcome = %+v (ok %v); want queued/%s", out, ok, PhaseForgeUnavailable)
 	}
 }
 
