@@ -1,0 +1,149 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/store"
+	"vapula.dev/vapula/internal/verify"
+)
+
+// publishStage is the one way into publishing: the check stage, and a
+// restart at stagePublish whether or not the PR is open yet, both come here.
+func (g GitPipelineExecutor) publishStage(ctx context.Context, run *jobRun) ExecutionOutcome {
+	js := run.js
+	return g.publishWork(ctx, run.item, run.vs, run.repoDir, run.askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, js.ThreadID)
+}
+
+// publishWork squashes the job's work into one commit, pushes its branch and
+// opens the PR: through the normal CI and merge path when verify passed, or
+// as an unmergeable WIP PR for the owner when it still fails.
+func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkItem, vs *verifySession,
+	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, title, threadID string) ExecutionOutcome {
+	if stopped(ctx) {
+		return stoppedOutcome(ExecutionOutcome{})
+	}
+	if vs.pr != nil {
+		// A restart after the PR was opened: carry on from that PR.
+		pr, out, settled := g.resumeOpenedPR(ctx, *vs.pr, forgeOwner, repoName)
+		if settled {
+			return out
+		}
+		return g.afterPROpened(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID, pr)
+	}
+	// The verify turns left work-in-progress commits; publish one commit.
+	if out, err := runGit(ctx, repoDir, askpass, "reset", "-q", "--soft", "origin/"+baseBranch); err != nil {
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_commit", ErrorKind: "git", ErrorDetail: out}
+	}
+	if st, _ := runGit(ctx, repoDir, askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "the worker's changes cancel out against the base branch"}
+	}
+	commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)
+	if phase, errKind, detail := commitAndPushBranch(ctx, repoDir, askpass, branch, commitMsg, true, g.publishRetryWindow()); phase != "" {
+		state := store.WorkStateFailed
+		if errKind == "env_error" {
+			state = store.WorkStateNeedsOwner
+		}
+		return ExecutionOutcome{FinalState: state, Phase: phase, ErrorKind: errKind, ErrorDetail: detail}
+	}
+
+	failing := vs.state == verifyFailing || vs.state == verifyIncomplete
+	prTitle := commitMsg
+	if failing {
+		// Forgejo and Gitea refuse to merge a PR whose title starts with WIP:.
+		prTitle = "WIP: " + commitMsg
+	}
+	// OpenOrUpdatePR finds the PR an earlier attempt opened, so it is safe to retry.
+	var pr adapters.PullRequest
+	err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
+		pr, e = g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, prTitle, prBody(vs))
+		return e
+	})
+	if err != nil {
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()}
+	}
+	vs.pr = &pr
+	vs.setStage(stagePublish) // saves the PR
+	return g.afterPROpened(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID, pr)
+}
+
+// afterPROpened takes a job's open PR through the WIP, smoke, CI and merge
+// steps.
+func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.WorkItem, vs *verifySession,
+	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID string, pr adapters.PullRequest) ExecutionOutcome {
+	if vs.state == verifyFailing || vs.state == verifyIncomplete {
+		return ExecutionOutcome{
+			FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed_pr_open", ErrorKind: "code_fail",
+			ErrorDetail: fmt.Sprintf("%s; PR #%d is open and will not be merged: %s",
+				vs.failureSummary(), pr.Number, tailText(vs.lastOutput, 1500)),
+			PRNumber: pr.Number, PRURL: pr.URL,
+		}
+	}
+	if smokeErr := g.runPostPRSmoke(ctx, repoDir, threadID); smokeErr != "" {
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL}
+	}
+	return g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, pr, vs.reverify)
+}
+
+// prBody is the PR description. A failing PR says why it is marked WIP.
+func prBody(vs *verifySession) string {
+	body := "Automated PR created by Vapula Go core (`vapulad`)."
+	if vs == nil || (vs.state != verifyFailing && vs.state != verifyIncomplete) {
+		return body
+	}
+	body += fmt.Sprintf("\n\n**%s.** This PR is marked WIP and Vapula will not merge it.\n\n```\n%s\n```",
+		vs.failureSummary(), tailText(vs.lastOutput, 3000))
+	if vs.baseOutput != "" {
+		body += fmt.Sprintf("\n\nThe same command also fails on `%s` without this change:\n\n```\n%s\n```", vs.baseBranch, tailText(vs.baseOutput, 1500))
+	}
+	return body
+}
+
+func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMsg string, hasDirty bool, pushWindow time.Duration) (phase, errKind, detail string) {
+	if hasDirty {
+		if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+			return "git_add", "git", out
+		}
+		if out, err := runGit(ctx, repoDir, askpass, "commit", "-m", commitMsg); err != nil {
+			return "git_commit", "git", out
+		}
+	}
+	// Force: a rerun of the bead replaces the branch an earlier run pushed.
+	err := retryWhileForgeDown(ctx, pushWindow, func() error {
+		return gitOp(runGit(ctx, repoDir, askpass, "push", "--force", "-u", "origin", branch))
+	})
+	if err != nil {
+		return "git_push", "env_error", err.Error()
+	}
+	return "", "", ""
+}
+
+func (g GitPipelineExecutor) runPostPRSmoke(ctx context.Context, repoDir, threadID string) string {
+	sc, err := verify.LoadSmokeCheck(repoDir)
+	if err != nil {
+		return err.Error()
+	}
+	if sc == nil {
+		return ""
+	}
+	res := verify.RunSmokeCheck(ctx, sc)
+	status := "completed"
+	if !res.Passed {
+		status = "failed"
+	}
+	if g.Store != nil && threadID != "" {
+		raw, _ := json.Marshal(map[string]any{
+			"id": "smoke-check", "type": "tool_call", "tool": "smoke_check",
+			"status": status, "output": res.Detail, "timestamp": time.Now().UTC().UnixMilli(),
+		})
+		_, _ = g.Store.AddEvent(ctx, store.ThreadEvent{ThreadID: threadID, EventID: "smoke-check", BodyJSON: string(raw)})
+	}
+	if !res.Passed {
+		return res.Detail
+	}
+	return ""
+}
