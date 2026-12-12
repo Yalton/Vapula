@@ -45,8 +45,13 @@ func (g GitPipelineExecutor) startCIRepair(ctx context.Context, run *jobRun, pr 
 // ciFailureText is the failing CI lines for the prompt, or what to do when
 // they cannot be read.
 func (g GitPipelineExecutor) ciFailureText(ctx context.Context, owner, repo, sha string) string {
+	return ciFailureTextFrom(ctx, g.Forge, owner, repo, sha)
+}
+
+// ciFailureTextFrom is ciFailureText for any forge that may read CI logs.
+func ciFailureTextFrom(ctx context.Context, forge any, owner, repo, sha string) string {
 	why := "this forge cannot read CI logs"
-	if reader, ok := g.Forge.(adapters.CILogReader); ok {
+	if reader, ok := forge.(adapters.CILogReader); ok {
 		excerpt, unavailable, err := reader.FailedCILogs(ctx, owner, repo, sha)
 		switch {
 		case err != nil:

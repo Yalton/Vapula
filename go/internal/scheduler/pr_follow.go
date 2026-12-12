@@ -78,9 +78,58 @@ func (s *Scheduler) FollowOwnerPRs(ctx context.Context) (settled int, err error)
 			}
 			_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", nowFn())
 		default:
+			s.reportRedOwnerPR(ctx, item, db, target, pr, nowFn())
 			continue
 		}
 		settled++
 	}
 	return settled, nil
+}
+
+// errKindOwnerPRRed marks an item whose PR, waiting for the owner, has red
+// CI; its error detail is the red head commit, so each one is reported once.
+const errKindOwnerPRRed = "owner_pr_ci_red"
+
+// ciStatusReader is the CI part of a forge.
+type ciStatusReader interface {
+	GetCIStatus(ctx context.Context, owner, repo, sha string) (adapters.CIState, error)
+}
+
+// reportRedOwnerPR tells the owner when a PR handed over green turns red
+// later, for example when CI re-runs after the base branch moved: a bead
+// note with the failing lines and the label needs-owner, once per head
+// commit (vap-ygek.25).
+func (s *Scheduler) reportRedOwnerPR(ctx context.Context, item *store.WorkItem, db string, target adapters.RepoTarget, pr adapters.PullRequest, now time.Time) {
+	ci, ok := s.PRs.(ciStatusReader)
+	if !ok || pr.HeadSHA == "" || (item.ErrorKind == errKindOwnerPRRed && item.ErrorDetail == pr.HeadSHA) {
+		return
+	}
+	state, err := ci.GetCIStatus(ctx, target.ForgeOwner(), target.Name, pr.HeadSHA)
+	if err != nil || state != adapters.CIFailure {
+		return
+	}
+	number := item.PRNumber
+	if number == 0 {
+		number = pr.Number
+	}
+	text := fmt.Sprintf("CI on PR #%d (%s) is now failing at %s, after it was handed over. %s",
+		number, item.PRURL, shortSHA(pr.HeadSHA), ciFailureTextFrom(ctx, s.PRs, target.ForgeOwner(), target.Name, pr.HeadSHA))
+	if noter, ok := s.Beads.(adapters.BeadNoter); ok {
+		if err := noter.Note(ctx, db, item.ExternalID, text); err != nil {
+			fmt.Printf("vapulad: red owner PR note failed bead=%s err=%v\n", item.ExternalID, err)
+			return
+		}
+	}
+	if lab, ok := s.Beads.(adapters.BeadLabeler); ok {
+		_ = lab.AddLabel(ctx, db, item.ExternalID, "needs-owner")
+	}
+	_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, store.PhasePROpened, errKindOwnerPRRed, pr.HeadSHA, now)
+	fmt.Printf("vapulad: owner PR #%d of %s is red at %s; bead noted\n", number, item.ExternalID, shortSHA(pr.HeadSHA))
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
 }
