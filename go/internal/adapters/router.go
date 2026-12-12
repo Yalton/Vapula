@@ -190,3 +190,16 @@ func (r *ForgeRouter) BranchExists(ctx context.Context, owner, repo, branch stri
 	}
 	return bc.BranchExists(ctx, realOwner, repo, branch)
 }
+
+// CanPush asks the forge that owns owner whether Vapula may push to repo.
+func (r *ForgeRouter) CanPush(ctx context.Context, owner, repo string) (bool, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return false, err
+	}
+	pc, ok := f.(PushChecker)
+	if !ok {
+		return false, fmt.Errorf("forge for %s cannot check push access", owner)
+	}
+	return pc.CanPush(ctx, realOwner, repo)
+}

@@ -35,6 +35,9 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/v1/jobs[?done=true|false][&limit=N]` — a token's own direct jobs, newest first, with state, done, client_ref and the pull request's state. The operation map's and Ancilla's status poll.
 - `POST /api/v1/jobs` `{contact|tier, repo, instruction, client_ref?, handoff?, base_branch?, past_usage_gate?}` — queue a direct job (201); a repeated client_ref returns its job (200). `handoff: true` validates the fenced Work Order and uses its work_id as client_ref. Ancilla's orchestrator dispatch.
 - `GET /api/v1/orchestrator/budget` — the day's cap on orchestrator handoff jobs and each frontier provider's burn against its daily slice of the 7-day window. Ancilla sends no work unless it answers 200.
+- `GET /api/v1/coordination/beads/ready?repository=` and `GET /api/v1/coordination/beads/{id}?repository=` — a coordination session with `beads:claim` reads its repository's shared Beads.
+- `POST /api/v1/coordination/beads/claim` `{repository, clientRef}` — claims the first ready non-epic bead as the principal's `beads_actor`, once per clientRef, recorded in `vap_coord_claims`.
+- `POST /api/v1/coordination/beads/{id}/heartbeat` `{repository}` — renews the actor's Beads lease.
 - `GET /api/coordination/beads` — list connected repository bead summaries.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.

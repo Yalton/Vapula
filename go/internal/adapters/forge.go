@@ -94,6 +94,14 @@ type BranchChecker interface {
 	BranchExists(ctx context.Context, owner, repo, branch string) (bool, error)
 }
 
+// PushChecker is an optional capability on Forge implementations that
+// tells whether Vapula's own forge account may push to a repository, so a
+// coordination principal claims shared Beads only where the fleet can
+// publish its work (vap-ygek.8.1).
+type PushChecker interface {
+	CanPush(ctx context.Context, owner, repo string) (bool, error)
+}
+
 // RepoCreator is an optional capability on Forge implementations that can
 // provision brand-new repositories for greenfield projects and direct tasks.
 type RepoCreator interface {

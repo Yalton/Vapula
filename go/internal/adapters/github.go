@@ -203,3 +203,16 @@ func (g *GitHubClient) BranchExists(ctx context.Context, owner, repo, branch str
 	}
 	return false, err
 }
+
+// CanPush reports whether this client's account may push to owner/repo.
+func (g *GitHubClient) CanPush(ctx context.Context, owner, repo string) (bool, error) {
+	var raw struct {
+		Permissions struct {
+			Push bool `json:"push"`
+		} `json:"permissions"`
+	}
+	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s", owner, repo), nil, &raw); err != nil {
+		return false, err
+	}
+	return raw.Permissions.Push, nil
+}
