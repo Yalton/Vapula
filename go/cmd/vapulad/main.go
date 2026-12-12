@@ -152,6 +152,8 @@ func main() {
 
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 
+	go runApprovalSweep(ctx, st)
+
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -181,6 +183,23 @@ func executorWithLimits(g scheduler.GitPipelineExecutor, lim config.Limits) sche
 	idle := lim.IdleTimeout
 	g.IdleTimeout = &idle
 	return g
+}
+
+// runApprovalSweep tells asking sessions when the owner has finished their questions and
+// expires questions left unanswered for a day (vap-ygek.18).
+func runApprovalSweep(ctx context.Context, st *store.Store) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := st.SweepApprovals(ctx, time.Now()); err != nil {
+				fmt.Fprintf(os.Stderr, "approvals sweep: %v\n", err)
+			}
+		}
+	}
 }
 
 func runSchedulerLoop(ctx context.Context, sched *scheduler.Scheduler, maxBatch int) {
