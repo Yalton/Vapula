@@ -114,6 +114,9 @@ type ACPSession struct {
 	// sent holds the requests already written to the agent before this
 	// session attached (its request log); RunPromptLoop continues from them.
 	sent []map[string]any
+	// loopLimit is how many identical stream chunks in a row cancel the
+	// turn as a model stuck repeating itself (tests shorten it).
+	loopLimit int
 	// lineOff is the byte offset of the agent output line being handled;
 	// event ids derive from it, so replaying the log records nothing twice.
 	lineOff, readOff int64
@@ -129,6 +132,7 @@ func NewACPSession(r io.Reader, w io.Writer, cancel context.CancelFunc) *ACPSess
 
 		modelRetryWindow:  config.DefaultLimits().ModelRetryWindow,
 		modelRetryBackoff: defaultModelRetryBackoff,
+		loopLimit:         defaultLoopLimit,
 	}
 }
 
@@ -296,7 +300,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 	curPrompt := initialPrompt
 	pendingPrompt := prior.promptID
 	var lastMsg string
-	var retryStart time.Time
+	var retryStart, loopStart time.Time
 	retries := 0
 	for {
 		if ctx.Err() != nil {
@@ -338,13 +342,33 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			msgID = ""
 		}
 
+		loop := loopGuard{limit: s.loopLimit}
 		_, err := s.waitForResponse(sc, pID, func(u map[string]any) {
+			if !loop.counts(u, s.sendCancel) {
+				return
+			}
 			// Any output means the model server is answering again, so a
 			// later failure starts a fresh retry window.
 			retryStart, retries = time.Time{}, 0
+			if kind, _ := u["sessionUpdate"].(string); kind == "tool_call" {
+				loopStart = time.Time{} // the model got unstuck
+			}
 			s.handleSessionUpdate(u, &msgBuf, &msgID, flushMsg, onEvent)
 		}, answerPermission)
 		flushMsg()
+		if loop.tripped {
+			select {
+			case next := <-s.steerCh:
+				curPrompt = next
+				continue
+			default:
+			}
+			if err := s.loopRetry(&loop, &loopStart, onEvent); err != nil {
+				return lastMsg, err
+			}
+			curPrompt = modelLoopPrompt
+			continue
+		}
 		if err != nil {
 			// If steered mid-turn, session/cancel causes a cancelled response; drain steerCh.
 			select {
