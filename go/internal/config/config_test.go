@@ -65,3 +65,19 @@ func TestLoadRejectsInvalidListenAddr(t *testing.T) {
 		t.Fatalf("expected invalid VAPULA_LISTEN_ADDR error, got: %v", err)
 	}
 }
+
+// vapula-broker reads its address and upstream from the install
+// configuration's FLEET_ names when the VAPULA_ ones are not set
+// (vap-4tf6.4); a VAPULA_ name still wins.
+func TestBrokerAddressFallsBackToTheInstallConfigNames(t *testing.T) {
+	env := map[string]string{"FLEET_BROKER_LISTEN": "localhost:9790", "FLEET_BROKER_UPSTREAM": "http://localhost:9787"}
+	look := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
+	cfg, err := Load(look)
+	if err != nil || cfg.BrokerListen != "localhost:9790" || cfg.BrokerUpstream != "http://localhost:9787" {
+		t.Fatalf("cfg %+v, %v", cfg, err)
+	}
+	env["VAPULA_BROKER_LISTEN"] = "localhost:9791"
+	if cfg, _ := Load(look); cfg.BrokerListen != "localhost:9791" {
+		t.Fatalf("VAPULA_BROKER_LISTEN did not win: %q", cfg.BrokerListen)
+	}
+}

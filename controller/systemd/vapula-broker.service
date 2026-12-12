@@ -1,0 +1,39 @@
+[Unit]
+Description=Vapula credential broker (owns frontier logins; per-worker grants)
+After=headroom-proxy.service
+# The Python broker it replaces (vap-4tf6.4) holds the same socket and port.
+Conflicts=fleet-broker.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agent-fleet/broker
+Environment=VAPULA_BROKER_HOME=%h/agent-fleet/broker
+# The address workers reach (docker0) and the model proxy come from the
+# install configuration: FLEET_BROKER_LISTEN and FLEET_BROKER_UPSTREAM.
+EnvironmentFile=%h/.config/agent-fleet/install.env
+# Workers reach the broker on docker0, so wait for it.
+ExecStartPre=/bin/sh -c 'for i in $(seq 30); do ip -4 addr show docker0 >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1'
+ExecStart=%h/agent-fleet/current/bin/vapula-broker
+Restart=on-failure
+RestartSec=5
+# Open requests get 60 s to finish on stop (cmd/vapula-broker shutdownGrace).
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# ExecStartPre's `ip` needs AF_NETLINK.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# The broker writes only its home: admin.sock, grants.json, credentials/
+# (login refresh) and usage/. deploy.sh creates it first, since a missing
+# ReadWritePaths entry stops the unit from starting.
+ProtectSystem=strict
+ReadWritePaths=%h/agent-fleet/broker
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

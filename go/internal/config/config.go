@@ -14,24 +14,24 @@ import (
 // Config holds runtime configuration shared by vapulad, vapula-broker,
 // vapula-runner, and operator CLI entrypoints.
 type Config struct {
-	ListenAddr     string
-	StateDir       string
-	DBPath         string
-	BrokerListen   string
-	BrokerHome     string
-	BrokerUpstream string
-	RunnerListen   string
-	UIDir          string
-	PublicURL      string
+	ListenAddr      string
+	StateDir        string
+	DBPath          string
+	BrokerListen    string
+	BrokerHome      string
+	BrokerUpstream  string
+	RunnerListen    string
+	UIDir           string
+	PublicURL       string
 	ForgeURL        string
 	ForgeTokenFile  string
 	GitHubToken     string
 	GitHubTokenFile string
 	ModelBaseURL    string
-	ModelID        string
-	ModelAPIKey    string
-	WorkerImage    string
-	RequireAuth    bool
+	ModelID         string
+	ModelAPIKey     string
+	WorkerImage     string
+	RequireAuth     bool
 	// FromEnv names the environment variables that were set; the others
 	// took their default. The effective-configuration view reads it.
 	FromEnv map[string]bool
@@ -60,24 +60,26 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	stateDir := get("VAPULA_STATE_DIR", defaultStateDir)
 
 	cfg := Config{
-		ListenAddr:     get("VAPULA_LISTEN_ADDR", "127.0.0.1:8800"),
-		StateDir:       stateDir,
-		DBPath:         get("VAPULA_DB_PATH", filepath.Join(stateDir, "vapula.db")),
-		BrokerListen:   get("VAPULA_BROKER_LISTEN", "127.0.0.1:8790"),
-		BrokerHome:     get("VAPULA_BROKER_HOME", filepath.Join(stateDir, "broker")),
-		BrokerUpstream: get("VAPULA_BROKER_UPSTREAM", "http://127.0.0.1:8787"),
-		RunnerListen:   get("VAPULA_RUNNER_LISTEN", "127.0.0.1:8795"),
-		UIDir:          get("VAPULA_UI_DIR", filepath.Join("controller", "vapula-ui", "dist")),
-		PublicURL:      get("VAPULA_PUBLIC_URL", ""),
+		ListenAddr: get("VAPULA_LISTEN_ADDR", "127.0.0.1:8800"),
+		StateDir:   stateDir,
+		DBPath:     get("VAPULA_DB_PATH", filepath.Join(stateDir, "vapula.db")),
+		// The FLEET_ names are the install configuration's (install.env,
+		// which vapula-broker.service reads).
+		BrokerListen:    get("VAPULA_BROKER_LISTEN", get("FLEET_BROKER_LISTEN", "127.0.0.1:8790")),
+		BrokerHome:      get("VAPULA_BROKER_HOME", filepath.Join(stateDir, "broker")),
+		BrokerUpstream:  get("VAPULA_BROKER_UPSTREAM", get("FLEET_BROKER_UPSTREAM", "http://127.0.0.1:8787")),
+		RunnerListen:    get("VAPULA_RUNNER_LISTEN", "127.0.0.1:8795"),
+		UIDir:           get("VAPULA_UI_DIR", filepath.Join("controller", "vapula-ui", "dist")),
+		PublicURL:       get("VAPULA_PUBLIC_URL", ""),
 		ForgeURL:        get("VAPULA_FORGE_URL", ""),
 		ForgeTokenFile:  get("VAPULA_FORGE_TOKEN_FILE", ""),
 		GitHubToken:     get("GITHUB_TOKEN", ""),
 		GitHubTokenFile: get("VAPULA_GITHUB_TOKEN_FILE", ""),
 		ModelBaseURL:    get("VAPULA_MODEL_BASE_URL", ""),
-		ModelID:        get("VAPULA_MODEL_ID", "deep"),
-		ModelAPIKey:    get("VAPULA_MODEL_API_KEY", ""),
-		WorkerImage:    get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
-		RequireAuth:    strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
+		ModelID:         get("VAPULA_MODEL_ID", "deep"),
+		ModelAPIKey:     get("VAPULA_MODEL_API_KEY", ""),
+		WorkerImage:     get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
+		RequireAuth:     strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
 	}
 
 	cfg.FromEnv = fromEnv
