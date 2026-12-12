@@ -308,7 +308,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if outcome.FinalState == store.WorkStateDone && outcome.Phase == "merged" {
 		s.settleNamedBead(ctx, item, true, outcome.PRNumber, outcome.PRURL)
 	}
-	if outcome.FinalState == store.WorkStateFailed || outcome.FinalState == store.WorkStateNeedsOwner {
+	if namedBeadEnded(outcome) {
 		s.releaseNamedBead(ctx, item, outcome)
 	}
 	if item.SourceKind == "bead" && s.Beads != nil {

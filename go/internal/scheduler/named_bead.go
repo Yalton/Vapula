@@ -141,6 +141,21 @@ func (s *Scheduler) claimNamedBead(ctx context.Context, item *store.WorkItem, no
 	return true
 }
 
+// namedBeadEnded reports whether a direct job's run ended without landing its
+// work, so the bead it claimed goes back: it failed, stopped, or finished with
+// no change and no pull request. A merged job closes its bead instead, one
+// whose PR waits for the owner keeps the claim until FollowOwnerPRs settles
+// it, and one queued again keeps it for its next run.
+func namedBeadEnded(o ExecutionOutcome) bool {
+	switch o.FinalState {
+	case store.WorkStateFailed, store.WorkStateNeedsOwner:
+		return true
+	case store.WorkStateDone:
+		return o.Phase != "merged" && o.Phase != store.PhasePROpened
+	}
+	return false
+}
+
 // releaseNamedBead gives back the claim on a direct job's named bead when the
 // job failed or stopped, with a note saying why; a retry claims it again.
 func (s *Scheduler) releaseNamedBead(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome) {
