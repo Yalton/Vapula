@@ -94,9 +94,11 @@ type verifySnapshot struct {
 	State         verifyState `json:"state"`
 	LastOutput    string      `json:"last_output"`
 	LastExit      int         `json:"last_exit"`
-	BaseChecked   bool        `json:"base_checked"`
-	BasePasses    bool        `json:"base_passes"`
-	BaseOutput    string      `json:"base_output"`
+	// Flaky names tests that failed and passed when rerun alone (flaky.go).
+	Flaky       []string `json:"flaky,omitempty"`
+	BaseChecked bool     `json:"base_checked"`
+	BasePasses  bool     `json:"base_passes"`
+	BaseOutput  string   `json:"base_output"`
 	// PR is the job's pull request once it is open, so a restart picks it
 	// up instead of opening a second one.
 	PR *adapters.PullRequest `json:"pr,omitempty"`
