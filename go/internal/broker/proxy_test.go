@@ -401,3 +401,45 @@ func TestUpstreamRedirectIsNotFollowed(t *testing.T) {
 		t.Fatalf("the login followed a redirect to another host")
 	}
 }
+
+// A keep-alive connection idle past the worker timeout still carries the
+// next request and its answer, and the vendor sees no gzip the worker did
+// not ask for.
+func TestKeepAliveConnectionOutlivesTheClientTimeout(t *testing.T) {
+	old := clientTimeout
+	clientTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { clientTimeout = old })
+	var mu sync.Mutex
+	var encodings []string
+	r := newProxyRig(t, func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		encodings = append(encodings, req.Header.Get("Accept-Encoding"))
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"usage":{"input_tokens":1,"output_tokens":1}}`)
+	}, "real-access")
+	tok := r.register(0)
+	client := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 1, DisableCompression: true}}
+	post := func(body string) int {
+		req, _ := http.NewRequest(http.MethodPost, r.proxy.URL+"/v1/messages", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST: %v", err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if st := post(`{"model":"claude-opus-5-5","max_tokens":5}`); st != 200 {
+		t.Fatalf("first %d", st)
+	}
+	time.Sleep(400 * time.Millisecond)
+	if st := post(`{"model":"gpt-5","max_tokens":5}`); st != 403 {
+		t.Fatalf("refusal on the reused connection: %d", st)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(encodings) != 1 || encodings[0] != "" {
+		t.Fatalf("vendor saw Accept-Encoding %q", encodings)
+	}
+}

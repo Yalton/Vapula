@@ -35,9 +35,19 @@ const stubDocker = `#!/bin/sh
 cat "$STUB_STATE/containers" 2>/dev/null
 `
 
+// stubCurl answers the health check when the Go broker runs, and the
+// probe with probe-<unit>'s status (200 when there is none).
 const stubCurl = `#!/bin/sh
 echo "$*" >> "$STUB_STATE/curl"
-[ -e "$STUB_STATE/active-vapula-broker.service" ]
+unit=fleet-broker.service
+[ -e "$STUB_STATE/active-vapula-broker.service" ] && unit=vapula-broker.service
+case "$*" in
+  *count_tokens*)
+    code=200
+    [ -e "$STUB_STATE/probe-$unit" ] && code=$(cat "$STUB_STATE/probe-$unit")
+    printf %s "$code" ;;
+  *) [ "$unit" = vapula-broker.service ] ;;
+esac
 `
 
 type switchRig struct {
@@ -51,6 +61,8 @@ type switchRig struct {
 	// status is the status op's reply for each broker, by unit.
 	status map[string]map[string]any
 	grants map[string]any
+	// revoked counts revoke ops: every probe grant is given back.
+	revoked int
 }
 
 func newSwitchRig(t *testing.T) *switchRig {
@@ -111,6 +123,12 @@ func (r *switchRig) serve() {
 				switch req["op"] {
 				case "usage":
 					reply["grants"] = r.grants
+				case "models":
+					reply["models"] = []map[string]any{{"id": "claude-opus-x", "name": "Opus"}, {"id": "claude-haiku-x", "name": "Haiku"}}
+				case "register":
+					reply["token"] = "probe-token"
+				case "revoke":
+					r.revoked++
 				case "status":
 					unit := "fleet-broker.service"
 					if r.active("vapula-broker.service") {
@@ -165,7 +183,8 @@ func TestSwitchHappensWhenNoRunningWorkerHoldsAnOldGrant(t *testing.T) {
 		t.Fatalf("exit %d, units %v/%v/%v:\n%s", code, r.active("vapula-broker.service"), r.active("fleet-broker.service"), r.active("vapula.service"), out)
 	}
 	calls, _ := os.ReadFile(filepath.Join(r.state, "calls"))
-	if probe, _ := os.ReadFile(filepath.Join(r.state, "curl")); !strings.Contains(string(probe), "http://localhost:8790/healthz") {
+	if probe, _ := os.ReadFile(filepath.Join(r.state, "curl")); !strings.Contains(string(probe), "http://localhost:8790/healthz") ||
+		!strings.Contains(string(probe), `"model":"claude-haiku-x"`) {
 		t.Fatalf("health probe %q", probe)
 	}
 	if !strings.Contains(string(calls), "disable --quiet fleet-broker.service") || !strings.Contains(string(calls), "stop vapula.service") {
@@ -227,6 +246,51 @@ func TestSwitchRefusesWhenDockerCannotBeAsked(t *testing.T) {
 	r.set("active-fleet-broker.service", true)
 	_ = os.Remove(filepath.Join(r.state, "containers")) // the stub docker fails
 	if code, out := r.run(); code != 3 || r.active("vapula-broker.service") || !r.active("fleet-broker.service") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+func TestSwitchHandsBackWhenTheGoBrokerFailsTheProbe(t *testing.T) {
+	r := newSwitchRig(t)
+	r.set("active-fleet-broker.service", true)
+	_ = os.WriteFile(filepath.Join(r.state, "probe-vapula-broker.service"), []byte("502"), 0o600)
+	code, out := r.run()
+	if code != 1 || r.active("vapula-broker.service") || !r.active("fleet-broker.service") || !strings.Contains(out, ": 502") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.revoked != 2 {
+		t.Fatalf("%d probe grants revoked, want 2", r.revoked)
+	}
+}
+
+func TestSwitchWaitsWhenTheProbeFailsOnTheOldBrokerToo(t *testing.T) {
+	r := newSwitchRig(t)
+	r.set("active-fleet-broker.service", true)
+	r.set("active-vapula.service", true)
+	_ = os.WriteFile(filepath.Join(r.state, "probe-fleet-broker.service"), []byte("503"), 0o600)
+	code, out := r.run()
+	if code != 3 || r.active("vapula-broker.service") || !r.active("fleet-broker.service") || !r.active("vapula.service") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+// A vendor error on the usage endpoint says nothing about the broker.
+func TestSwitchIsNotUndoneByAVendorError(t *testing.T) {
+	r := newSwitchRig(t)
+	r.set("active-fleet-broker.service", true)
+	r.status["vapula-broker.service"] = map[string]any{"claude": map[string]any{"state": "error", "detail": "usage endpoint returned 529"}, "codex": map[string]any{"state": "ok"}}
+	if code, out := r.run(); code != 0 || !r.active("vapula-broker.service") {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+}
+
+func TestRestartedGoBrokerMustPassTheProbe(t *testing.T) {
+	r := newSwitchRig(t)
+	r.set("active-vapula-broker.service", true)
+	_ = os.WriteFile(filepath.Join(r.state, "probe-vapula-broker.service"), []byte("403"), 0o600)
+	if code, out := r.run(); code != 1 {
 		t.Fatalf("exit %d:\n%s", code, out)
 	}
 }

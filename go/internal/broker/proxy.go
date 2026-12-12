@@ -101,6 +101,9 @@ func NewProxyHandler(grants *GrantTable, creds *CredentialStore, upstreamURL str
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
+	// As the Python broker: the vendor's encoding passes through untouched,
+	// never a gzip the transport asked for on its own.
+	tr.DisableCompression = true
 	// A redirect is never followed: the request carries the real login, which
 	// must reach only the configured upstream.
 	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -372,6 +375,8 @@ func (p *proxy) stream(w http.ResponseWriter, resp *http.Response, req *admitted
 	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Now().Add(clientTimeout))
+	// The deadline is for this reply only, not the connection's next request.
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 	w.WriteHeader(resp.StatusCode)
 	gone := rc.Flush() != nil
 	var drained int

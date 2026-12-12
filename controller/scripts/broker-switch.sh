@@ -44,39 +44,91 @@ sys.stdout.write(buf.decode())
 PY
 }
 
-# Up, answering on the workers' port, and reading the claude and codex logins
-# (the status op asks the vendors' free usage endpoints with them). A login
-# the old broker could not use either is reported, not held against the switch.
-healthy() {
-  local up=no
-  for _ in $(seq 1 15); do
-    if systemctl --user is-active --quiet "$unit" && curl -fsS -m 3 -o /dev/null "$health"; then
-      up=yes
-      break
-    fi
-    sleep 1
-  done
-  [ "$up" = yes ] || return 1
+# The providers whose login the running broker reports as needs-login (its
+# status op asks the vendors' free usage endpoints). A vendor error is not
+# counted: it may pass, and says nothing about the broker.
+needs_login() {
   admin '{"op":"status"}' | python3 -c '
 import json, sys
 providers = json.load(sys.stdin).get("providers") or {}
-bad = []
 for name in ("claude", "codex"):
     p = providers.get(name) or {}
-    print(("broker: %s %s %s" % (name, p.get("state"), p.get("detail") or "")).rstrip())
-    if p.get("state") != "ok":
-        bad.append(name)
-expected = set(sys.argv[1].split())
-sys.exit(1 if set(bad) - expected else 0)
-' "${LOGINS_ALREADY_BAD:-}"
+    print(("broker: %s %s %s" % (name, p.get("state"), p.get("detail") or "")).rstrip(), file=sys.stderr)
+print(" ".join(n for n in ("claude", "codex") if (providers.get(n) or {}).get("state") == "needs-login"))
+'
+}
+
+# One free request down the path a worker's takes: a short grant from the
+# admin socket, then count_tokens through the workers' port (grant lookup,
+# route and model checks, the login swap, the model proxy, the reply
+# filter). The grant is revoked whatever the answer.
+probe() {
+  local worker reply token code model
+  # A model the broker itself lists (its models op), the smallest it has.
+  model="$(admin '{"op":"models","provider":"claude"}' | python3 -c '
+import json, sys
+ids = [m.get("id") for m in json.load(sys.stdin).get("models") or [] if m.get("id")]
+print(next((i for i in ids if "haiku" in i), ids[0] if ids else ""))
+')" || model=""
+  if [ -z "$model" ]; then
+    echo "broker: probe found no claude model to ask about" >&2
+    return 1
+  fi
+  worker="fleet-direct-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  reply="$(admin "{\"op\":\"register\",\"worker\":\"$worker\",\"provider\":\"claude\",\"token_budget\":null,\"deadline_seconds\":120}")" || return 1
+  token="$(python3 -c 'import json, sys; print(json.load(sys.stdin).get("token") or "")' <<<"$reply")"
+  if [ -z "$token" ]; then
+    echo "broker: probe grant refused: $reply" >&2
+    return 1
+  fi
+  # The grant token goes in a header file, never on the command line.
+  code="$(curl -sS -m 60 -o /dev/null -w '%{http_code}' -X POST \
+    -H @<(printf 'Authorization: Bearer %s\n' "$token") -H 'content-type: application/json' -H 'anthropic-version: 2023-06-01' \
+    -d "{\"model\":\"${model}\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
+    "http://${listen}/v1/messages/count_tokens")" || code="none"
+  admin "{\"op\":\"revoke\",\"worker\":\"$worker\"}" >/dev/null || true
+  echo "broker: probe count_tokens (${model}) through ${listen}: ${code}" >&2
+  [ "$code" = 200 ]
+}
+
+# The Go broker is up and answers on the workers' port.
+up() {
+  for _ in $(seq 1 15); do
+    if systemctl --user is-active --quiet "$unit" && curl -fsS -m 3 -o /dev/null "$health"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# The Go broker does at least what the old one did: no login it can use
+# turns needs-login, and the probe passes if it passed on the old broker.
+healthy() {
+  up || { echo "broker: $unit does not answer on ${listen}" >&2; return 1; }
+  local now
+  now="$(needs_login)" || return 1
+  for name in $now; do
+    case " $OLD_NEEDS_LOGIN " in
+      *" $name "*) ;;
+      *) echo "broker: $unit cannot use the $name login" >&2; return 1 ;;
+    esac
+  done
+  if [ "$OLD_PROBE" = ok ] && ! probe; then
+    return 1
+  fi
+  return 0
 }
 
 if ! systemctl --user is-active --quiet "$old"; then
-  # A restart need only come up; a login problem is the status op's to report.
-  LOGINS_ALREADY_BAD="claude codex"
   systemctl --user enable --quiet "$unit" && systemctl --user restart "$unit" \
     || { echo "broker: $unit did not start" >&2; exit 1; }
-  healthy || { echo "broker: $unit is not healthy" >&2; exit 1; }
+  up || { echo "broker: $unit does not answer on ${listen}" >&2; exit 1; }
+  # The probe needs the claude login; without one it cannot judge the broker.
+  case " $(needs_login) " in
+    *" claude "*) echo "broker: claude needs login; probe skipped" >&2 ;;
+    *) probe || { echo "broker: $unit failed the probe" >&2; exit 1; } ;;
+  esac
   echo "broker: $unit restarted"
   exit 0
 fi
@@ -123,12 +175,17 @@ if [ "$live" != 0 ]; then
   exit 3
 fi
 
-# Logins the old broker cannot use either do not block the switch.
-LOGINS_ALREADY_BAD="$(admin '{"op":"status"}' | python3 -c '
-import json, sys
-providers = json.load(sys.stdin).get("providers") or {}
-print(" ".join(n for n in ("claude", "codex") if (providers.get(n) or {}).get("state") != "ok"))
-' || echo "claude codex")"
+# What the old broker manages, for the Go broker to match.
+OLD_NEEDS_LOGIN="$(needs_login)" || OLD_NEEDS_LOGIN="claude codex"
+if probe; then
+  OLD_PROBE=ok
+elif case " $OLD_NEEDS_LOGIN " in *" claude "*) true ;; *) false ;; esac; then
+  OLD_PROBE=skipped # it needs the claude login
+else
+  restore_vapula
+  echo "broker: the probe fails on $old too, so it cannot judge $unit; the switch waits for the next deploy"
+  exit 3
+fi
 systemctl --user stop "$old"
 systemctl --user disable --quiet "$old" 2>/dev/null || true
 if systemctl --user enable --quiet "$unit" && systemctl --user start "$unit" && healthy; then
