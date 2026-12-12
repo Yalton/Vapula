@@ -151,3 +151,65 @@ func TestEnsureDepsRunsOncePerJobAcrossRestarts(t *testing.T) {
 		t.Fatal("an install cut short by a stop was recorded as done")
 	}
 }
+
+// vap-oho0: SlopSuite is a uv workspace whose root depends on its members by name. pip
+// cannot resolve those names, so the worker had no workspace packages and every test that
+// imports one failed. The lock is exported, members editable, and installed with pip.
+func TestAUVWorkspaceIsInstalledFromItsLock(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"pyproject.toml": `[project]
+name = "suite"
+dependencies = ["slop-contracts"]
+[tool.uv.workspace]
+members = ["contracts"]
+[tool.uv.sources]
+slop-contracts = { workspace = true }
+`,
+		"uv.lock": "version = 1\n",
+	})
+	d := readPythonDeps(dir)
+	if !d.UVWorkspace {
+		t.Fatalf("a uv workspace with a lock is not seen as one: %+v", d)
+	}
+	if noLock := t.TempDir(); true {
+		writeFiles(t, noLock, map[string]string{"pyproject.toml": "[tool.uv.workspace]\nmembers = [\"a\"]\n"})
+		if readPythonDeps(noLock).UVWorkspace {
+			t.Fatal("a workspace without uv.lock is installed from a lock")
+		}
+	}
+
+	run := func(uvFails bool) []string {
+		bin, home := t.TempDir(), t.TempDir()
+		log := filepath.Join(bin, "log")
+		uv := "#!/bin/sh\necho \"uv $*\" >> " + log + "\n"
+		if uvFails {
+			uv += "exit 2\n"
+		} else {
+			uv += "for a; do [ \"$prev\" = -o ] && printf -- '-e ./contracts\\n' > \"$a\"; prev=$a; done\n"
+		}
+		writeFiles(t, bin, map[string]string{
+			"uv":      uv,
+			"python3": "#!/bin/sh\necho \"pip $*\" >> " + log + "\ncase \"$*\" in *slop-contracts*) exit 1;; esac\n",
+		})
+		for _, f := range []string{"uv", "python3"} {
+			if err := os.Chmod(filepath.Join(bin, f), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := strings.Replace(d.script(), "cd /workspace || exit 1", "cd "+dir, 1)
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "HOME="+home)
+		_ = cmd.Run()
+		raw, _ := os.ReadFile(log)
+		return strings.Split(strings.TrimSpace(string(raw)), "\n")
+	}
+	calls := run(false)
+	if len(calls) != 2 || !strings.Contains(calls[0], "uv export --frozen --all-packages --all-extras --all-groups") ||
+		!strings.Contains(calls[1], "--user") || !strings.Contains(calls[1], "-r "+"") || strings.Contains(calls[1], "slop-contracts") {
+		t.Fatalf("calls with a good lock = %q", calls)
+	}
+	if calls := run(true); len(calls) < 2 || !strings.HasPrefix(calls[0], "uv export") || !strings.Contains(calls[1], "slop-contracts") {
+		t.Fatalf("calls when the export fails = %q, want a pip fallback", calls)
+	}
+}
