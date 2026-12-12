@@ -34,7 +34,7 @@ func HandleAdmin(ctx context.Context, req AdminRequest, grants *GrantTable, cred
 	case "usage":
 		return map[string]any{"ok": true, "grants": grants.Live()}
 	case "status":
-		return map[string]any{"ok": true, "providers": creds.Status(ctx)}
+		return map[string]any{"ok": true, "providers": creds.Status()}
 	case "forget-usage":
 		creds.ForgetUsage(req.Provider)
 		return map[string]any{"ok": true}

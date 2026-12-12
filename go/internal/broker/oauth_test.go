@@ -69,7 +69,7 @@ func readBack(t *testing.T, path string) map[string]any {
 }
 
 func newTestStore(dir string, v *fakeVendor, now time.Time) *CredentialStore {
-	s := NewCredentialStore(dir, nil, time.Minute)
+	s := NewCredentialStore(dir, time.Minute)
 	s.SetHTTP(v.do)
 	s.SetClock(func() time.Time { return now })
 	return s
@@ -116,7 +116,7 @@ func TestClaudeLoginIsRefreshedOnceBeforeItExpires(t *testing.T) {
 	if oauth["refreshToken"] != "rotated-1" || oauth["expiresAt"] != float64(now.Add(time.Hour).UnixMilli()) || oauth["scopes"] == nil || saved["other"] != "kept" {
 		t.Fatalf("saved login = %v", saved)
 	}
-	if s.State("claude") != "ready" {
+	if s.State("claude") != "ok" {
 		t.Fatalf("state = %s, want ready", s.State("claude"))
 	}
 	// Now fresh: no further refresh.
@@ -178,7 +178,7 @@ func TestRefreshFailuresAreJudgedAndRedacted(t *testing.T) {
 	later := time.Now().Add(time.Minute)
 	writeLogin(t, dir, "claude", map[string]any{"claudeAiOauth": map[string]any{"accessToken": "new", "refreshToken": "rt-y", "expiresAt": now.Add(time.Hour).UnixMilli()}})
 	_ = os.Chtimes(path, later, later)
-	if s.State("claude") != "ready" {
+	if s.State("claude") != "ok" {
 		t.Fatalf("after a new login state = %s, want ready", s.State("claude"))
 	}
 }

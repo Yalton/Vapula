@@ -1,7 +1,6 @@
 package broker
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,16 +11,14 @@ import (
 	"time"
 )
 
-// ProviderStatus summarizes credential readiness and cached usage state.
+// ProviderStatus is one provider's entry in the broker's status, in the
+// shape the Python broker reported: state "ok", "needs-login", "error" or
+// "off"; the usage window when it could be read; and what went wrong.
 type ProviderStatus struct {
-	State     string         `json:"state"` // "ready" | "needs-login" | "unavailable"
-	Error     string         `json:"error,omitempty"`
-	Usage     map[string]any `json:"usage,omitempty"`
-	CheckedAt int64          `json:"checked_at,omitempty"`
+	State  string `json:"state"`
+	Window Window `json:"window"`
+	Detail string `json:"detail"`
 }
-
-// UsagePoller fetches current provider usage windows within ctx.
-type UsagePoller func(ctx context.Context, provider string) (map[string]any, error)
 
 // CredentialStore holds the broker's single copy of each provider's login
 // and refreshes it. Only this process reads or refreshes these files.
@@ -30,13 +27,12 @@ type UsagePoller func(ctx context.Context, provider string) (map[string]any, err
 // would log the fleet out.
 type CredentialStore struct {
 	dir     string
-	poller  UsagePoller
 	pollTTL time.Duration
 	clock   func() time.Time
 	http    HTTPDoer
 
 	mu     sync.Mutex
-	cached map[string]ProviderStatus
+	cached map[string]cachedStatus
 
 	refreshMu map[string]*sync.Mutex
 	stateMu   sync.Mutex
@@ -58,17 +54,16 @@ type fileSignature struct {
 }
 
 // NewCredentialStore creates a CredentialStore rooted at dir (0700).
-func NewCredentialStore(dir string, poller UsagePoller, pollTTL time.Duration) *CredentialStore {
+func NewCredentialStore(dir string, pollTTL time.Duration) *CredentialStore {
 	if pollTTL <= 0 {
 		pollTTL = 2 * time.Minute
 	}
 	s := &CredentialStore{
 		dir:       dir,
-		poller:    poller,
 		pollTTL:   pollTTL,
 		clock:     time.Now,
 		http:      DefaultHTTP,
-		cached:    make(map[string]ProviderStatus),
+		cached:    make(map[string]cachedStatus),
 		refreshMu: map[string]*sync.Mutex{},
 		verdict:   map[string]loginVerdict{},
 	}
@@ -160,7 +155,7 @@ func (s *CredentialStore) refreshLocked(provider string) error {
 		s.markErr(provider, err)
 		return err
 	}
-	s.mark(provider, "ready")
+	s.mark(provider, "ok")
 	return nil
 }
 
@@ -272,7 +267,7 @@ func (s *CredentialStore) apiKeyHeader(provider string) (string, string, error) 
 	return "", "", errors.New(provider + " needs login")
 }
 
-// State reports "ready", "needs-login" or "error" for provider without
+// State reports "ok", "needs-login" or "error" for provider without
 // exposing secrets or calling a vendor. A reading of the file proves
 // nothing about the login, so only a refresh (or a rewritten file) clears
 // a needs-login verdict.
@@ -281,47 +276,70 @@ func (s *CredentialStore) State(provider string) string {
 		if _, _, err := s.apiKeyHeader(provider); err != nil {
 			return "needs-login"
 		}
-		return "ready"
+		return "ok"
 	}
 	s.stateMu.Lock()
 	v, ok := s.verdict[provider]
 	s.stateMu.Unlock()
 	if !ok || (v.state == "needs-login" && v.seen != s.signature(provider)) {
-		return "ready"
+		return "ok"
 	}
 	return v.state
 }
 
-// Status returns readiness and bounded-TTL usage windows for all known providers.
-func (s *CredentialStore) Status(ctx context.Context) map[string]ProviderStatus {
+type cachedStatus struct {
+	st ProviderStatus
+	at time.Time
+}
+
+// Status reports each provider's login state and usage window. A window is
+// polled at most once per pollTTL; ForgetUsage drops it sooner. A provider
+// without an OAuth login (waygate, a static key) reports its state only.
+func (s *CredentialStore) Status() map[string]ProviderStatus {
 	out := make(map[string]ProviderStatus, len(validProvs))
-	now := s.clock()
 	for prov := range validProvs {
-		st := ProviderStatus{State: s.State(prov)}
-		if s.poller != nil && st.State == "ready" {
-			s.mu.Lock()
-			prev, ok := s.cached[prov]
-			s.mu.Unlock()
-			if ok && now.Unix()-prev.CheckedAt < int64(s.pollTTL.Seconds()) {
-				st = prev
-			} else {
-				pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				usage, err := s.poller(pollCtx, prov)
-				cancel()
-				st.CheckedAt = now.Unix()
-				if err != nil {
-					st.Error = err.Error()
-				} else {
-					st.Usage = usage
-				}
-				s.mu.Lock()
-				s.cached[prov] = st
-				s.mu.Unlock()
+		if _, oauth := loginFiles[prov]; !oauth {
+			st := ProviderStatus{State: s.State(prov)}
+			if st.State != "ok" {
+				st.Detail = "no usable login"
 			}
+			out[prov] = st
+			continue
 		}
-		out[prov] = st
+		out[prov] = s.pollStatus(prov)
 	}
 	return out
+}
+
+func (s *CredentialStore) pollStatus(prov string) ProviderStatus {
+	if !s.hasLogin(prov) {
+		s.mark(prov, "needs-login")
+		return ProviderStatus{State: "needs-login", Detail: "no usable login"}
+	}
+	now := s.clock()
+	s.mu.Lock()
+	prev, ok := s.cached[prov]
+	s.mu.Unlock()
+	if ok && now.Sub(prev.at) < s.pollTTL {
+		return prev.st
+	}
+	w, err := s.usage(prov)
+	st := ProviderStatus{State: "ok", Window: w}
+	if err != nil {
+		if errors.Is(err, ErrNeedsLogin) {
+			st.State = "needs-login"
+		} else {
+			st.State = "error"
+		}
+		s.mark(prov, st.State)
+		st.Window, st.Detail = nil, Redact(err.Error())
+	} else {
+		s.mark(prov, "ok")
+	}
+	s.mu.Lock()
+	s.cached[prov] = cachedStatus{st: st, at: now}
+	s.mu.Unlock()
+	return st
 }
 
 // ForgetUsage clears cached usage data for provider (or all providers if empty).
@@ -329,7 +347,7 @@ func (s *CredentialStore) ForgetUsage(provider string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if provider == "" {
-		s.cached = make(map[string]ProviderStatus)
+		s.cached = make(map[string]cachedStatus)
 		return
 	}
 	delete(s.cached, provider)
