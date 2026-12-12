@@ -74,7 +74,13 @@ func newCIFixture(t *testing.T, d *ciDriver, states ...adapters.CIState) (*resta
 
 func newCIFixtureMerge(t *testing.T, merge string, d *ciDriver, states ...adapters.CIState) (*restartFixture, *ciForge) {
 	t.Helper()
-	f := newRestartFixtureWithFleet(t, `{"verify_command": "true", "git_authority": {"merge": "`+merge+`", "default_branch": "main"}}`, nil)
+	return newCIFixtureFleet(t, `{"verify_command": "true", "git_authority": {"merge": "`+merge+`", "default_branch": "main"}}`, d, states...)
+}
+
+// newCIFixtureFleet is newCIFixture for a repo with the given .fleet.json.
+func newCIFixtureFleet(t *testing.T, fleetJSON string, d *ciDriver, states ...adapters.CIState) (*restartFixture, *ciForge) {
+	t.Helper()
+	f := newRestartFixtureWithFleet(t, fleetJSON, nil)
 	f.g.Driver = d
 	f.forge.hasCI = true
 	f.forge.ciStates = states

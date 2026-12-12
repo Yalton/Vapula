@@ -120,8 +120,23 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 	if smokeErr := g.runPostPRSmoke(ctx, vs.baseFleet, threadID); smokeErr != "" {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL}
 	}
-	return g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, vs.baseAuthority, pr, vs.reverify, vs.ciRepair, vs.review, vs.integrationBranch)
+	auth := vs.baseAuthority
+	untested := len(vs.baseCommand) == 0
+	if untested {
+		// Nothing tested this change: the base branch declares no
+		// verify_command, so the PR is left for the owner (vap-yk2y.4).
+		auth.Merge = "owner"
+	}
+	out := g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, auth, pr, vs.reverify, vs.ciRepair, vs.review, vs.integrationBranch)
+	if untested && out.FinalState == store.WorkStateDone && out.Phase == store.PhasePROpened && out.ErrorDetail == "" {
+		out.ErrorDetail = noVerifyCommandNote
+	}
+	return out
 }
+
+// noVerifyCommandNote says why a PR of a repo with no verify command waits
+// for the owner.
+const noVerifyCommandNote = "Left for the owner to merge: the base branch's .fleet.json declares no verify_command, so no test checked this change."
 
 // prBody is the PR description. A failing PR says why it is marked WIP.
 func prBody(vs *verifySession) string {
