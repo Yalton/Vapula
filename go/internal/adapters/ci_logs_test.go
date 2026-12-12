@@ -94,3 +94,16 @@ func TestCILogExcerptKeepsFailuresAndTheEnd(t *testing.T) {
 		t.Fatalf("short excerpt = %q", short)
 	}
 }
+
+// A Forgejo log line with nothing after its timestamp has the line's trailing
+// space trimmed first: it is a blank line, not a bare timestamp (vap-ygek.23).
+func TestCILogExcerptDropsLinesThatAreOnlyATimestamp(t *testing.T) {
+	log := "2026-12-12T04:42:14.8593163Z \n" +
+		"2026-12-12T04:42:14.8593273Z Turn off this advice\n" +
+		"2026-12-12T04:42:14.8593364Z\n" +
+		"2026-12-12T04:42:15.1000000Z CI-SMOKE-7Q: the file ci-ok.txt must exist\n"
+	got := CILogExcerpt(log, CIExcerptLimit)
+	if want := "Turn off this advice\nCI-SMOKE-7Q: the file ci-ok.txt must exist"; got != want {
+		t.Fatalf("excerpt = %q; want %q", got, want)
+	}
+}
