@@ -974,7 +974,11 @@ merge waits for CI the same way and gets the same rounds, so the owner is
 handed it green; vapulad never merges it. If CI has not finished within
 `ci_wait_timeout`, it is handed over as it is. If the rounds run out, the
 job goes to the owner as `ci_failed` with the failing lines and the PR left
-open.
+open. vapulad keeps checking a handed-over PR every 5 minutes. If its CI
+turns red later, for example after a re-run once the base branch moved, the
+bead gets a note with the failing lines and the label `needs-owner`. That
+happens once per red head commit, and the PR stays followed until it is
+merged or closed.
 
 A pull request that conflicts with its base and is also red gets no CI
 repair: a CI fix would still leave it unable to merge. Once it has conflicted

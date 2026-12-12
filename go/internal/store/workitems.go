@@ -613,7 +613,8 @@ func (s *Store) SetWorkItemPR(ctx context.Context, id string, number int, url st
 // request left for the owner to merge.
 func (s *Store) ListAwaitingOwnerMerge(ctx context.Context) ([]WorkItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, source_kind, repo, external_id, state, phase, payload_json, pr_number, pr_url
+		SELECT id, source_kind, repo, external_id, state, phase, payload_json, pr_number, pr_url,
+			error_kind, error_detail
 		FROM work_items
 		WHERE state = ? AND phase = ? AND source_kind = 'bead'
 		ORDER BY updated_at ASC, id ASC
@@ -626,7 +627,7 @@ func (s *Store) ListAwaitingOwnerMerge(ctx context.Context) ([]WorkItem, error) 
 	for rows.Next() {
 		var w WorkItem
 		if err := rows.Scan(&w.ID, &w.SourceKind, &w.Repo, &w.ExternalID, &w.State, &w.Phase,
-			&w.PayloadJSON, &w.PRNumber, &w.PRURL); err != nil {
+			&w.PayloadJSON, &w.PRNumber, &w.PRURL, &w.ErrorKind, &w.ErrorDetail); err != nil {
 			return nil, err
 		}
 		out = append(out, w)
