@@ -70,7 +70,12 @@ func (d *ciDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harness
 
 func newCIFixture(t *testing.T, d *ciDriver, states ...adapters.CIState) (*restartFixture, *ciForge) {
 	t.Helper()
-	f := newRestartFixtureWithFleet(t, `{"verify_command": "true", "git_authority": {"merge": "agent", "default_branch": "main"}}`, nil)
+	return newCIFixtureMerge(t, "agent", d, states...)
+}
+
+func newCIFixtureMerge(t *testing.T, merge string, d *ciDriver, states ...adapters.CIState) (*restartFixture, *ciForge) {
+	t.Helper()
+	f := newRestartFixtureWithFleet(t, `{"verify_command": "true", "git_authority": {"merge": "`+merge+`", "default_branch": "main"}}`, nil)
 	f.g.Driver = d
 	f.forge.hasCI = true
 	f.forge.ciStates = states
@@ -255,5 +260,43 @@ func TestRestartAfterTheRoundsAgentFinishedDoesNotRunItAgain(t *testing.T) {
 	}
 	if !strings.Contains(f.publishedFiles(), "fix.txt") {
 		t.Fatalf("published files = %q; want the fix", f.publishedFiles())
+	}
+}
+
+// A PR left for the owner to merge gets the same repair rounds: the owner is
+// handed it once CI passes, and Vapula never merges it (vap-ygek.21).
+func TestOwnerMergePRWithRedCIIsRepairedBeforeTheHandOver(t *testing.T) {
+	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}, "ci1": {"fix.txt": "fixed\n"}}}
+	f, _ := newCIFixtureMerge(t, "owner", d, adapters.CIFailure, adapters.CISuccess)
+	f.restart(t)
+
+	if got := f.state(t); got.State != store.WorkStateDone || got.Phase != store.PhasePROpened {
+		t.Fatalf("item = %s/%s %s; want done/pr_opened", got.State, got.Phase, got.ErrorDetail)
+	}
+	if len(d.runs) != 2 || d.runs[1].RunName != "ci1" {
+		t.Fatalf("runs = %d; want the first run, then round ci1", len(d.runs))
+	}
+	if files := f.publishedFiles(); !strings.Contains(files, "fix.txt") {
+		t.Fatalf("published files = %q; want the fix on the PR", files)
+	}
+	if len(f.forge.mergeReqs) != 0 {
+		t.Fatalf("merges %d; the owner merges this PR", len(f.forge.mergeReqs))
+	}
+}
+
+// When the rounds run out, the owner gets the PR with the failing lines.
+func TestOwnerMergePRStillRedGoesToTheOwnerWithTheFailure(t *testing.T) {
+	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}, "ci1": {"fix.txt": "1\n"}}}
+	f, _ := newCIFixtureMerge(t, "owner", d, adapters.CIFailure)
+	f.g.MaxCIRepairs = 1
+	f.restart(t)
+
+	got := f.state(t)
+	if got.State != store.WorkStateNeedsOwner || got.Phase != "ci_failed" ||
+		!strings.Contains(got.ErrorDetail, "FAIL TestThing: want 2, got 1") || !strings.Contains(got.ErrorDetail, "PR #7") {
+		t.Fatalf("item = %s/%s %q; want needs_owner/ci_failed with the failing lines", got.State, got.Phase, got.ErrorDetail)
+	}
+	if len(f.forge.mergeReqs) != 0 {
+		t.Fatalf("merges %d; want none", len(f.forge.mergeReqs))
 	}
 }
