@@ -53,6 +53,13 @@ type BeadReader interface {
 	Get(ctx context.Context, database, beadID string) (SourceBead, error)
 }
 
+// EpicLister is implemented by bead sources that can list open epics and a bead's children,
+// for closing epics whose work is all done (vap-ygek.14).
+type EpicLister interface {
+	ListOpenEpics(ctx context.Context, database string) ([]SourceBead, error)
+	ListChildren(ctx context.Context, database, parentID string) ([]SourceBead, error)
+}
+
 // BeadLabeler is implemented by bead sources that can add a label to a bead.
 type BeadLabeler interface {
 	AddLabel(ctx context.Context, database, beadID, label string) error
@@ -157,6 +164,24 @@ func (c CLIBeadsClient) ListAll(ctx context.Context, database string) ([]SourceB
 		return beads, nil
 	}
 	return append(beads, closed...), nil
+}
+
+// ListOpenEpics lists the epics that are not closed.
+func (c CLIBeadsClient) ListOpenEpics(ctx context.Context, database string) ([]SourceBead, error) {
+	out, err := c.run(ctx, database, "list", "--json", "--type", "epic", "--status", "open,in_progress,blocked", "--limit", "0")
+	if err != nil {
+		return nil, err
+	}
+	return decodeBeadList(out)
+}
+
+// ListChildren lists every child of parentID, closed ones included.
+func (c CLIBeadsClient) ListChildren(ctx context.Context, database, parentID string) ([]SourceBead, error) {
+	out, err := c.run(ctx, database, "list", "--json", "--all", "--parent", parentID, "--limit", "0")
+	if err != nil {
+		return nil, err
+	}
+	return decodeBeadList(out)
 }
 
 func decodeBeadList(out []byte) ([]SourceBead, error) {
