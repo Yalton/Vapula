@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -149,6 +150,26 @@ func TestScopedClientIsHeldToMaxOpenJobs(t *testing.T) {
 	if code, retry := submit("tok-pc"); code != http.StatusTooManyRequests || retry != "60" {
 		t.Fatalf("third open job = %d Retry-After %q, want 429 and 60", code, retry)
 	}
+	// The refusal says what happened and what to do, with the counts as
+	// fields; over MCP the tool error carries the same message.
+	req, _ := http.NewRequest("POST", url+"/api/contacts/local/threads", strings.NewReader(`{"repo":"vapula-bot/a","instruction":"x"}`))
+	req.Header.Set("Authorization", "Bearer tok-pc")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refusal map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&refusal)
+	resp.Body.Close()
+	msg, _ := refusal["error"].(string)
+	if refusal["code"] != "too_many_open_jobs" || refusal["open_jobs"] != float64(2) || refusal["max_open_jobs"] != float64(2) ||
+		refusal["retry_after_seconds"] != float64(60) || !strings.HasPrefix(msg, "Not submitted: paperclip already has 2 jobs") {
+		t.Fatalf("refusal body = %v", refusal)
+	}
+	pc := &mcpClient{t: t, url: url + "/mcp", token: "tok-pc"}
+	if _, text, isErr := pc.call("submit_job", map[string]any{"repo": "vapula-bot/a", "task": "x"}); !isErr || text != msg {
+		t.Fatalf("submit_job at the cap = %q (error %v), want the error %q", text, isErr, msg)
+	}
 	if after, _ := st.ThreadIDsOfClient(context.Background(), "paperclip"); len(after) != len(ids) {
 		t.Fatalf("a refused submission created a thread: %d then %d", len(ids), len(after))
 	}
@@ -198,8 +219,8 @@ func TestJobsMCPScopesClients(t *testing.T) {
 		t.Fatalf("paperclip list_jobs = %v (err %v); want only d-own", out, isErr)
 	}
 	for _, tool := range []string{"job_status", "stop_job"} {
-		if _, text, isErr := pc.call(tool, map[string]any{"job_id": "d-other"}); !isErr || !strings.Contains(text, "404") {
-			t.Errorf("paperclip %s on another client's job = %q (err %v); want a 404 error", tool, text, isErr)
+		if _, text, isErr := pc.call(tool, map[string]any{"job_id": "d-other"}); !isErr || !strings.Contains(text, "not found") {
+			t.Errorf("paperclip %s on another client's job = %q (err %v); want a not-found error", tool, text, isErr)
 		}
 	}
 	if _, text, isErr := pc.call("submit_job", map[string]any{"repo": "yalt/x", "task": "x"}); !isErr || !strings.Contains(text, "may not work in yalt/x") {

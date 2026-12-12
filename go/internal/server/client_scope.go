@@ -2,9 +2,13 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
+
+	"vapula.dev/vapula/internal/adapters"
 )
 
 // API client scoping (vap-g83q). A bearer token in config.json's
@@ -136,4 +140,24 @@ func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
 		return http.StatusForbidden, "this token may not use " + route
 	}
 	return 0, ""
+}
+
+// openJobsRetrySeconds is how long a client is told to wait after hitting
+// its max_open_jobs.
+const openJobsRetrySeconds = 60
+
+// writeOpenJobsRefusal answers a submission past the client's max_open_jobs:
+// 429 with Retry-After, a message that says nothing was submitted and what
+// to do, and the counts as fields a client can act on.
+func writeOpenJobsRefusal(w http.ResponseWriter, r *http.Request, client string, open, limit int) {
+	w.Header().Set("Retry-After", strconv.Itoa(openJobsRetrySeconds))
+	writeJSON(w, http.StatusTooManyRequests, map[string]any{
+		"error": fmt.Sprintf("Not submitted: %s already has %d jobs queued or running, its limit (max_open_jobs %d). "+
+			"Submit it again once one of them finishes, in about %d seconds.", client, open, limit, openJobsRetrySeconds),
+		"code":                "too_many_open_jobs",
+		"open_jobs":           open,
+		"max_open_jobs":       limit,
+		"retry_after_seconds": openJobsRetrySeconds,
+		"request_id":          adapters.RequestIDFromContext(r.Context()),
+	})
 }

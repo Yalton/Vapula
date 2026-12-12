@@ -153,7 +153,7 @@ func TestJobsMCPOverHTTPWithBearerAuth(t *testing.T) {
 	if stopped, text, isErr := c.call("stop_job", map[string]any{"job_id": id}); isErr || stopped["state"] != "stopped" || stopped["done"] != true {
 		t.Fatalf("stop_job: %s", text)
 	}
-	if _, text, isErr := c.call("job_status", map[string]any{"job_id": "d-missing"}); !isErr || !strings.Contains(text, "404") {
+	if _, text, isErr := c.call("job_status", map[string]any{"job_id": "d-missing"}); !isErr || !strings.Contains(text, "not found") {
 		t.Fatalf("job_status of a missing job: %s", text)
 	}
 
