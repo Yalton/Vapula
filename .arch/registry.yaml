@@ -113,7 +113,7 @@ concepts:
     summary: React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts.
     reason: A separate TypeScript build and runtime from the Go controller that serves it.
     paths: ["controller/vapula-ui/**"]
-    env: [FLEET_OPENCODE_BASE_URL, FLEET_OPENCODE_MODEL]  # the Playwright backend sets the local model install values (scripts/playwright-backend.py)
+    env: [PATH]  # scripts/playwright-backend.py puts stand-in docker and bd first on vapulad's PATH
   - id: runner
     name: Compute runner
     summary: Daemon on a pool host that runs `vapula run` tickets in hardened containers and speaks the data-port protocol.

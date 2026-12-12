@@ -182,10 +182,7 @@ func (s *Server) handleContacts(w http.ResponseWriter, r *http.Request) {
 		if avatar != "" && avatar[0] != '/' {
 			avatar = "/avatars/" + avatar
 		}
-		engineLabel := a.Engine.Runtime
-		if a.Engine.Provider == "codex" {
-			engineLabel = "codex"
-		}
+		engineLabel := engineSummary(a.Engine)
 		contacts = append(contacts, Contact{
 			ID:            a.ID,
 			Name:          a.Name,
