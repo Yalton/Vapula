@@ -308,3 +308,25 @@ def conversation_open(path, read_json, thread_id, agy_bin, timeout):
     if isinstance(parent, str) and parent.strip():
         return False
     return True
+
+
+def live_owner(probe, pid, read_json, process_record):
+    """(pid, birth) of another live process holding the conversation, or None.
+
+    Every agy shares one language server, so a hook it runs for a
+    conversation (mail pushed into it, say) walks up to whichever agy started
+    that server, not the TUI the conversation is open in (vap-ygmw). *probe*
+    is the state path the conversation would get under *pid*.
+    """
+    prefix = probe.name[: -len(f"{pid}.json")]
+    for other in sorted(probe.parent.glob(prefix + "*.json")):
+        if other == probe or other.with_suffix(".stop").exists():
+            continue
+        state = read_json(other)
+        owner, birth = state.get("ownerPid"), state.get("ownerBirth")
+        if not isinstance(owner, int) or owner == pid:
+            continue
+        record = process_record(owner)
+        if record is not None and record[1] == birth:
+            return owner, birth
+    return None
