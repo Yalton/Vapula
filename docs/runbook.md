@@ -681,9 +681,11 @@ once (no session is left to repair in). The bead's
 hand-back comment says when the idle stop fired. A model stuck repeating
 itself is not activity: on an ACP agent (OpenCode), the same stream chunk
 more than 20 times in a row no longer resets the idle stop, and 500 in a row
-cancels the turn and asks again in the same session, recorded as a
-`model_retry` event. If the model keeps looping for `model_retry_window`, the
-job is requeued as `model_unavailable`, not failed. A frontier worker's
+cancels the turn. A fresh session in the same agent and workspace then gets
+the task again, with a note to check the changes already made; the looping
+context is dropped. This is recorded as a `model_retry` event. If the fresh
+session loops too, the job is requeued at once as `model_unavailable`, not
+failed. Only one restart is made per run, even across a vapulad restart. A frontier worker's
 credential grant lasts 30 days and is revoked when the run ends, so it never
 cuts a run short. If Vapula's own broker refuses the agent anyway (a stale
 or spent grant, too many requests at once, a login or vendor outage; Claude

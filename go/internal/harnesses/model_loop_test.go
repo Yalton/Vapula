@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -16,9 +17,11 @@ import (
 // thought chunks, and either ends the turn or, when it loops, repeats its
 // last chunk until the client sends session/cancel (vap-mn2g).
 type loopingACPServer struct {
-	mu      sync.Mutex
-	prompts []string
-	cancels int
+	mu       sync.Mutex
+	prompts  []string
+	sessions []string // the session each prompt was sent to
+	news     int      // session/new requests
+	cancels  int
 }
 
 type fakeTurn struct {
@@ -57,7 +60,11 @@ func (f *loopingACPServer) serve(r io.Reader, w io.Writer, turns []fakeTurn) {
 		case "initialize":
 			send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
 		case "session/new":
-			send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": "ses_1"}})
+			f.mu.Lock()
+			f.news++
+			sid := fmt.Sprintf("ses_%d", f.news)
+			f.mu.Unlock()
+			send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"sessionId": sid}})
 		case "session/cancel":
 			f.mu.Lock()
 			f.cancels++
@@ -71,8 +78,10 @@ func (f *loopingACPServer) serve(r io.Reader, w io.Writer, turns []fakeTurn) {
 			parts, _ := params["prompt"].([]any)
 			p, _ := parts[0].(map[string]any)
 			text, _ := p["text"].(string)
+			sid, _ := params["sessionId"].(string)
 			f.mu.Lock()
 			f.prompts = append(f.prompts, text)
+			f.sessions = append(f.sessions, sid)
 			f.mu.Unlock()
 			turn := turns[min(n, len(turns)-1)]
 			n++
@@ -152,8 +161,10 @@ func count(events []Event, kind string) int {
 
 // Seen 2026-12-11 on bead-map-62ii: a local model streamed the thought chunk
 // "/////" for 40 minutes; every chunk reset the idle stop, so the job held its
-// slot forever.
-func TestRepeatingModelIsCancelledAndContinuesTheSameSession(t *testing.T) {
+// slot forever. The owner asked that a looping job be restarted (vap-c9rd):
+// the turn is cancelled and a fresh session, without the looping context,
+// gets the task again in the same workspace.
+func TestRepeatingModelIsCancelledAndRestartedInAFreshSession(t *testing.T) {
 	f, events, err := runLoopingSession(t, []fakeTurn{
 		{chunks: []string{"Let me look", "/////"}, loops: true},
 		{chunks: []string{"Back on track"}},
@@ -161,11 +172,14 @@ func TestRepeatingModelIsCancelledAndContinuesTheSameSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run failed: %v", err)
 	}
-	if len(f.prompts) != 2 || f.prompts[1] != modelLoopPrompt {
-		t.Fatalf("prompts = %q, want the task then the loop prompt", f.prompts)
-	}
 	if f.cancels == 0 {
 		t.Fatal("the looping turn was never cancelled")
+	}
+	if f.news != 2 || len(f.prompts) != 2 || f.sessions[0] != "ses_1" || f.sessions[1] != "ses_2" {
+		t.Fatalf("session/new %d, prompts to %q; want the retry in a second, fresh session", f.news, f.sessions)
+	}
+	if !strings.HasPrefix(f.prompts[1], modelLoopRestartNote) || !strings.HasSuffix(f.prompts[1], "do the task") {
+		t.Fatalf("fresh session prompt = %q; want the restart note and the task", f.prompts[1])
 	}
 	if got := count(events, "model_retry"); got != 1 {
 		t.Fatalf("model_retry events = %d, want 1", got)
@@ -177,10 +191,15 @@ func TestRepeatingModelIsCancelledAndContinuesTheSameSession(t *testing.T) {
 	}
 }
 
-func TestModelThatKeepsLoopingIsHandedBack(t *testing.T) {
-	_, _, err := runLoopingSession(t, []fakeTurn{{chunks: []string{"/////"}, loops: true}}, time.Nanosecond)
+// A fresh session that loops too hands the job back at once, without
+// waiting out the model retry window.
+func TestModelThatLoopsInTheFreshSessionTooIsHandedBack(t *testing.T) {
+	f, _, err := runLoopingSession(t, []fakeTurn{{chunks: []string{"/////"}, loops: true}}, time.Hour)
 	if !errors.Is(err, ErrModelUnavailable) {
 		t.Fatalf("err = %v, want ErrModelUnavailable so the job is requeued, not failed", err)
+	}
+	if f.news != 2 || len(f.prompts) != 2 {
+		t.Fatalf("session/new %d, prompts %d; want one restart, then the hand-back", f.news, len(f.prompts))
 	}
 }
 
@@ -207,7 +226,7 @@ func TestRepeatingMixedSymbolChunksIsCancelled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run failed: %v", err)
 	}
-	if f.cancels == 0 || len(f.prompts) != 2 || f.prompts[1] != modelLoopPrompt {
+	if f.cancels == 0 || len(f.prompts) != 2 || !strings.HasPrefix(f.prompts[1], modelLoopRestartNote) {
 		t.Fatalf("cancels=%d prompts=%q: mixed symbol chunks were not seen as a loop", f.cancels, f.prompts)
 	}
 }
@@ -256,5 +275,34 @@ func TestReplayedLoopOfAnEarlierTurnDoesNotCancelTheCurrentOne(t *testing.T) {
 	last, err := s.RunPromptLoop(context.Background(), "/workspace", "unused", nil)
 	if err != nil || last != "done" || wrote.Len() != 0 {
 		t.Fatalf("RunPromptLoop = %q, %v; wrote %q", last, err, wrote.String())
+	}
+}
+
+// vapulad restarted after the fresh session took over: the reattached run
+// knows the one restart was made, so a loop in the live turn hands the job
+// back instead of opening a third session.
+func TestReattachAfterARestartDoesNotRestartAgain(t *testing.T) {
+	thought := func(text string) string {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+			"update": map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": text}}}})
+		return string(b) + "\n"
+	}
+	log := `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n" + `{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses-1"}}` + "\n"
+	log += `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}` + "\n"
+	log += `{"jsonrpc":"2.0","id":4,"result":{"sessionId":"ses-2"}}` + "\n"
+	for range 600 {
+		log += thought("/////")
+	}
+	var wrote strings.Builder
+	s := NewACPSession(strings.NewReader(log), &wrote, nil)
+	s.loopLimit = 200
+	s.sent = []map[string]any{
+		{"id": 1.0, "method": "initialize"}, {"id": 2.0, "method": "session/new"},
+		{"id": 3.0, "method": "session/prompt"}, {"method": "session/cancel"},
+		{"id": 4.0, "method": "session/new"}, {"id": 5.0, "method": "session/prompt"},
+	}
+	_, err := s.RunPromptLoop(context.Background(), "/workspace", "do the task", nil)
+	if !errors.Is(err, ErrModelUnavailable) || strings.Contains(wrote.String(), "session/new") {
+		t.Fatalf("err = %v, wrote %q; want the hand-back and no third session", err, wrote.String())
 	}
 }
