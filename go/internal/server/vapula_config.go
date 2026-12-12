@@ -13,6 +13,19 @@ type VapulaConfig struct {
 	Repos          []string            `json:"repos"`
 	Compute        VapulaComputeConfig `json:"compute"`
 	Coordination   CoordPrincipalsCfg  `json:"coordination"`
+	// Orchestrator is the daily brake GET /api/v1/orchestrator/budget
+	// reports to an orchestrator (vap-ygek.12).
+	Orchestrator OrchestratorBudgetCfg `json:"orchestrator"`
+}
+
+// OrchestratorBudgetCfg caps unattended orchestrator work per day: at most
+// DailyCap handoff jobs on frontier agents, and per frontier provider at
+// most MaxDailyWeeklyPct points of its 7-day window, the day counted in
+// Timezone. Zero values take the defaults (20, 7.5, the host's zone).
+type OrchestratorBudgetCfg struct {
+	DailyCap          *int    `json:"daily_cap,omitempty"`
+	MaxDailyWeeklyPct float64 `json:"max_daily_weekly_pct,omitempty"`
+	Timezone          string  `json:"timezone,omitempty"`
 }
 
 // CoordPrincipalsCfg holds coordination-bridge principal registrations from config.json.

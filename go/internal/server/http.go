@@ -40,6 +40,11 @@ type Server struct {
 	// broker is the credential broker's admin socket, which lists the
 	// vendors' models.
 	broker harnesses.BrokerAdminClient
+	// usageStatus reads the providers' usage windows; the broker's status
+	// op unless a test sets it.
+	usageStatus func() (map[string]harnesses.BrokerProviderStatus, error)
+	// now is the clock the orchestrator budget's day is read from.
+	now func() time.Time
 }
 
 // New constructs a Server wired to cfg and st.

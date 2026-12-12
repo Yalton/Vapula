@@ -131,7 +131,8 @@ func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
 		return http.StatusForbidden, "this token may not run or read benchmarks"
 	case strings.HasPrefix(route, "/api/v1/compute/") && c.MayRunCompute:
 		// A compute client: the pool checks its runs and limits.
-	case route == "/api/v1/jobs", route == "/api/v1/agents" && r.Method == http.MethodGet:
+	case route == "/api/v1/jobs", route == "/api/v1/agents" && r.Method == http.MethodGet,
+		route == "/api/v1/orchestrator/budget" && r.Method == http.MethodGet:
 		// The job API (vap-ygek.10): its handlers list only the client's own
 		// jobs and agents, and check each submission.
 	case strings.HasPrefix(route, "/api/v1/beads") && r.Method != http.MethodGet && !c.MayWriteBeads:

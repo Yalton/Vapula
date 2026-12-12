@@ -34,6 +34,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/v1/agents[?archived=true]` — the agents a token may submit to, with tier, running, available and waiting, and free_workers (vap-ygek.10; `controller/docs/job-api.md`, "Bearer job routes"). `bin/vapula agents`, `bin/fleet-handoff` and Ancilla's local idle check.
 - `GET /api/v1/jobs[?done=true|false][&limit=N]` — a token's own direct jobs, newest first, with state, done, client_ref and the pull request's state. The operation map's and Ancilla's status poll.
 - `POST /api/v1/jobs` `{contact|tier, repo, instruction, client_ref?, handoff?, base_branch?, past_usage_gate?}` — queue a direct job (201); a repeated client_ref returns its job (200). `handoff: true` validates the fenced Work Order and uses its work_id as client_ref. Ancilla's orchestrator dispatch.
+- `GET /api/v1/orchestrator/budget` — the day's cap on orchestrator handoff jobs and each frontier provider's burn against its daily slice of the 7-day window. Ancilla sends no work unless it answers 200.
 - `GET /api/coordination/beads` — list connected repository bead summaries.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.

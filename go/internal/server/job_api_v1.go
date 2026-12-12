@@ -31,6 +31,7 @@ func (s *Server) registerJobAPIRoutes(directSvc jobs.DirectService) {
 	s.mux.Handle("GET /api/v1/agents", s.requireAuth(http.HandlerFunc(s.handleAPIAgents)))
 	s.mux.Handle("GET /api/v1/jobs", s.requireAuth(http.HandlerFunc(s.handleAPIJobs)))
 	s.mux.Handle("POST /api/v1/jobs", s.requireAuth(s.handleAPIJobCreate(directSvc)))
+	s.registerOrchestratorBudgetRoute()
 }
 
 // apiAgentTier is "local" for an agent on the local model, else "frontier".

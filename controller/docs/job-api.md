@@ -67,7 +67,7 @@ Over plain HTTP the token travels in clear text; keep the port LAN-only.
 
 ## Bearer job routes
 
-Three plain HTTP routes, for callers that do not speak MCP (vap-ygek.10): Ancilla's orchestrator, the operation map's status poll, `bin/vapula agents` and `bin/fleet-handoff`. Code: `go/internal/server/job_api_v1.go`. Only what those callers use was ported from the Python controller; team and goal jobs, `new_repo`, `callback_url`, `GET /api/v1/jobs/{id}` and `/api/v1/owner-merge` are not served.
+Plain HTTP routes, for callers that do not speak MCP (vap-ygek.10, vap-ygek.12): Ancilla's orchestrator, the operation map's status poll, `bin/vapula agents` and `bin/fleet-handoff`. Code: `go/internal/server/job_api_v1.go` and `orchestrator_budget.go`. Only what those callers use was ported from the Python controller; team and goal jobs, `new_repo`, `callback_url`, `GET /api/v1/jobs/{id}` and `/api/v1/owner-merge` are not served.
 
 ### GET /api/v1/agents
 
@@ -96,6 +96,23 @@ Queues a direct job and answers the job with 201.
 | `past_usage_gate` | no | `inherit` (default), `off`, or `on` (owner only) |
 
 Any other field is refused with 400 naming it. The `client_ref` lookup, the open-job count and the insert run under one lock, so a retried POST never makes a second job.
+
+### GET /api/v1/orchestrator/budget
+
+The daily brake on unattended orchestrator work. Ancilla's orchestrator sends nothing unless this answers 200, and sends frontier work only to a provider whose slice is `available`; the operation map shows the providers as headroom. It always answers 200 when Vapula is up, with each provider it cannot measure marked unavailable and why.
+
+```json
+{"day": "2026-12-12", "timezone": "America/Chicago", "daily_cap": 20, "used_today": 3,
+ "remaining_runs": 17, "max_daily_weekly_pct": 7.5,
+ "providers": {"claude": {"provider": "claude", "day": "2026-12-12", "measured": true, "available": true,
+   "baseline_pct": 40, "current_pct": 42.5, "headroom_pct": 57.5, "burned_pct": 2.5,
+   "remaining_pct": 5, "limit_pct": 7.5, "reason": ""}, "codex": {...}, "antigravity": {...}}}
+```
+
+- `used_today` counts the handoff jobs created since midnight (in `timezone`, else the host's zone) on agents not on the local model; `remaining_runs` is `daily_cap` less that. Local work is not capped.
+- Each provider's `current_pct` is its 7-day usage as the broker reads it. `baseline_pct` is the first reading of the day, so `burned_pct` is what the day used. When usage drops, the window has reset and the baseline goes to 0. A provider is `available` while `burned_pct` is under `limit_pct`. `headroom_pct` is 100 less `current_pct`.
+- A provider the broker cannot read (no login, the broker down; antigravity, which the broker does not meter) has `measured: false`, `available: false` and the reason.
+- The limits are config.json's `orchestrator` block, every key optional: `{"daily_cap": 20, "max_daily_weekly_pct": 7.5, "timezone": "America/Chicago"}`; without `timezone` the day is the host's.
 
 ## Goal jobs
 
