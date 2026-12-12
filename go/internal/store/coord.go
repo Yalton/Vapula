@@ -124,6 +124,30 @@ func (s *Store) ListLiveCoordSessions(ctx context.Context, now time.Time) ([]Coo
 	return out, rows.Err()
 }
 
+// MailboxKey is the recipient key of an agent's mailbox in a repository, the
+// address mail_signing.mailbox_recipient signs held mail for (vap-ygek.29);
+// "" without both.
+func MailboxKey(agentID, repo string) string {
+	if agentID == "" || repo == "" {
+		return ""
+	}
+	return "p:" + agentID + ":" + repo
+}
+
+// sessionMailKey is where mail for session id goes now: the session while it
+// is live, else its agent's mailbox in its repository, so that agent's next
+// session there reads it.
+func (s *Store) sessionMailKey(ctx context.Context, id string, now time.Time) (string, error) {
+	cs, endedAt, ok, err := s.GetCoordSession(ctx, id)
+	if err != nil || !ok || (endedAt == 0 && cs.ExpiresAt > now.Unix()) {
+		return id, err
+	}
+	if k := MailboxKey(cs.PrincipalID, cs.Repo); k != "" {
+		return k, nil
+	}
+	return id, nil
+}
+
 // GetCoordSession reads one session row; false when there is none.
 func (s *Store) GetCoordSession(ctx context.Context, id string) (CoordSession, int64, bool, error) {
 	var cs CoordSession

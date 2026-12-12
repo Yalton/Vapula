@@ -143,11 +143,16 @@ func (s *Store) SweepApprovals(ctx context.Context, now time.Time) ([]string, er
 		if err != nil {
 			return sent, err
 		}
+		// The asking session may have ended while the owner answered.
+		to, err := s.sessionMailKey(ctx, b.SessionID, now)
+		if err != nil {
+			return sent, err
+		}
 		raw := make([]byte, 8)
 		_, _ = rand.Read(raw)
 		if _, err := s.SendCoordMail(ctx, CoordMail{
 			ID: "cm-" + hex.EncodeToString(raw), SenderPrincipal: ApprovalNoticeSender,
-			RecipientKey: b.SessionID, Repo: b.Repo, Body: approvalNoticeBody(b, d.notifiedAt > 0),
+			RecipientKey: to, Repo: b.Repo, Body: approvalNoticeBody(b, d.notifiedAt > 0),
 			CreatedAt: ts, ExpiresAt: now.Add(7 * 24 * time.Hour).Unix(),
 		}); err != nil {
 			return sent, err

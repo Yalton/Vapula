@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"time"
+
+	"vapula.dev/vapula/internal/store"
 )
 
 // Held mail (vap-ygek.29, first built in Python as vap-z4yi): mail to a
@@ -19,20 +21,11 @@ const HeldMailWindow = 7 * 24 * time.Hour
 // liveMailLife is how long mail to a live session lives.
 const liveMailLife = 24 * time.Hour
 
-// mailboxKey is the recipient key of an agent's mailbox in a repository, the
-// address mail_signing.mailbox_recipient signs held mail for.
-func mailboxKey(agentID, repo string) string {
-	if agentID == "" || repo == "" {
-		return ""
-	}
-	return "p:" + agentID + ":" + repo
-}
-
 // mailKeys are the recipient keys a session reads and acks: its own id, its
 // agent's mailbox in its repository, and the bare agent id older sends used.
 func mailKeys(sess *coordV1Session) []string {
 	keys := []string{sess.SessionID}
-	if k := mailboxKey(sess.AgentID, sess.Repository); k != "" {
+	if k := store.MailboxKey(sess.AgentID, sess.Repository); k != "" {
 		keys = append(keys, k)
 	}
 	return append(keys, sess.AgentID)
@@ -51,7 +44,7 @@ var errNoSenderRepo = errors.New("this session has no repository, so it cannot m
 // how long it lives.
 func (s *Server) mailRecipient(ctx context.Context, sender *coordV1Session, sessionID, agentID string, now time.Time) (string, bool, time.Duration, error) {
 	if sessionID == "" {
-		k := mailboxKey(agentID, sender.Repository)
+		k := store.MailboxKey(agentID, sender.Repository)
 		if k == "" {
 			return "", false, 0, errNoSenderRepo
 		}
@@ -67,7 +60,7 @@ func (s *Server) mailRecipient(ctx context.Context, sender *coordV1Session, sess
 	if endedAt == 0 && cs.ExpiresAt > now.Unix() {
 		return sessionID, false, liveMailLife, nil
 	}
-	k := mailboxKey(cs.PrincipalID, cs.Repo)
+	k := store.MailboxKey(cs.PrincipalID, cs.Repo)
 	if k == "" || cs.LastHeartbeatAt <= now.Add(-HeldMailWindow).Unix() {
 		return "", false, 0, errRecipientUnavailable
 	}
@@ -95,7 +88,7 @@ func (s *Server) offlineAgents(ctx context.Context, now time.Time) ([]map[string
 	}
 	out := make([]map[string]any, 0, len(rows))
 	for _, a := range rows {
-		if mailboxKey(a.PrincipalID, a.Repo) == "" {
+		if store.MailboxKey(a.PrincipalID, a.Repo) == "" {
 			continue // no repository: nowhere to hold its mail
 		}
 		out = append(out, map[string]any{
