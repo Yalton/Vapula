@@ -1,0 +1,178 @@
+package harnesses
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// subagentACP is an OpenCode-like agent: one turn starts a subagent in
+// session "child", and session/load of "child" replays the subagent's own
+// tool calls. canLoad is the loadSession capability it advertises.
+func subagentACP(t *testing.T, canLoad bool) (*ACPSession, *[]string, func()) {
+	t.Helper()
+	srvR, cliW := io.Pipe()
+	cliR, srvW := io.Pipe()
+	var loads []string
+	go func() {
+		sc := bufio.NewScanner(srvR)
+		enc := json.NewEncoder(srvW)
+		for sc.Scan() {
+			var req struct {
+				ID     any    `json:"id"`
+				Method string `json:"method"`
+				Params struct {
+					SessionID string `json:"sessionId"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				continue
+			}
+			reply := func(result map[string]any) {
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+			}
+			switch req.Method {
+			case "initialize":
+				reply(map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": canLoad}})
+			case "session/new":
+				reply(map[string]any{"sessionId": "parent"})
+			case "session/prompt":
+				sendUpdate(enc, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "sub-1", "title": "subagent", "kind": "think", "status": "pending"})
+				sendUpdate(enc, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "sub-1", "title": "subagent", "kind": "think", "status": "completed",
+					"content":   []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "The subagent is working in the background (sessionID: child)."}}},
+					"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": "child", "status": "running", "truncated": false}}})
+				say(enc, "m1", "calc/ops.py defines add and sub.")
+				reply(map[string]any{"stopReason": "end_turn"})
+			case "session/load":
+				loads = append(loads, req.Params.SessionID)
+				for _, tool := range []string{"glob", "grep", "write"} {
+					sendUpdate(enc, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "child-" + tool, "title": tool, "status": "pending"})
+					sendUpdate(enc, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "child-" + tool, "title": tool, "status": "completed"})
+				}
+				say(enc, "c1", "the subagent's own report")
+				reply(map[string]any{})
+			}
+		}
+	}()
+	sess := NewACPSession(cliR, cliW, func() {})
+	return sess, &loads, func() { srvR.Close(); cliW.Close(); cliR.Close(); srvW.Close() }
+}
+
+// A subagent's tool calls run in a session the agent does not stream; after
+// the run they are read back with session/load and recorded under the call
+// that started the subagent (vap-wbar.5).
+func TestASubagentsToolCallsAreRecordedUnderItsCall(t *testing.T) {
+	sess, loads, done := subagentACP(t, true)
+	defer done()
+	var calls []map[string]any
+	var messages []string
+	last, err := sess.RunPromptLoop(context.Background(), "/workspace", "Look around", func(ev Event) {
+		switch ev.Kind {
+		case "acp_tool_call":
+			var m map[string]any
+			_ = json.Unmarshal([]byte(ev.Text), &m)
+			calls = append(calls, m)
+		case "acp_message":
+			messages = append(messages, ev.Text)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last != "calc/ops.py defines add and sub." || strings.Join(*loads, ",") != "child" {
+		t.Fatalf("last %q, loads %v", last, *loads)
+	}
+	var nested []string
+	for _, c := range calls {
+		switch c["callId"] {
+		case "sub-1":
+			if _, ok := c["parentCallId"]; ok || c["messageId"] != "parent" {
+				t.Fatalf("the subagent call itself: %v", c)
+			}
+		default:
+			if c["parentCallId"] != "sub-1" || c["messageId"] != "child" {
+				t.Fatalf("subagent call not nested: %v", c)
+			}
+			if c["status"] == "completed" {
+				nested = append(nested, c["tool"].(string))
+			}
+		}
+	}
+	if strings.Join(nested, ",") != "glob,grep,write" {
+		t.Fatalf("nested calls %v", nested)
+	}
+	// The subagent's own words are not the agent's messages.
+	if len(messages) != 1 {
+		t.Fatalf("messages %q", messages)
+	}
+}
+
+// An agent that cannot load sessions is not asked to; the subagent call is
+// shown alone.
+func TestNoSessionLoadWithoutTheCapability(t *testing.T) {
+	sess, loads, done := subagentACP(t, false)
+	defer done()
+	if _, err := sess.RunPromptLoop(context.Background(), "/workspace", "Look around", func(Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(*loads) != 0 {
+		t.Fatalf("loaded %v", *loads)
+	}
+}
+
+// An agent that never answers session/load does not hold the run open.
+func TestASessionLoadWithNoAnswerIsGivenUp(t *testing.T) {
+	old := subagentLoadTimeout
+	subagentLoadTimeout = 200 * time.Millisecond
+	defer func() { subagentLoadTimeout = old }()
+	srvR, cliW := io.Pipe()
+	cliR, srvW := io.Pipe()
+	defer func() { srvR.Close(); cliW.Close(); cliR.Close(); srvW.Close() }()
+	go func() {
+		sc := bufio.NewScanner(srvR)
+		enc := json.NewEncoder(srvW)
+		for sc.Scan() {
+			var req struct {
+				ID     any    `json:"id"`
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(sc.Bytes(), &req)
+			reply := func(r map[string]any) { _ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": r}) }
+			switch req.Method {
+			case "initialize":
+				reply(map[string]any{"agentCapabilities": map[string]any{"loadSession": true}})
+			case "session/new":
+				reply(map[string]any{"sessionId": "parent"})
+			case "session/prompt":
+				sendUpdate(enc, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "sub-1", "title": "subagent", "status": "completed",
+					"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": "child"}}})
+				say(enc, "m1", "done")
+				reply(map[string]any{"stopReason": "end_turn"})
+			}
+		}
+	}()
+	sess := NewACPSession(cliR, cliW, func() {})
+	start := time.Now()
+	var notes []string
+	var mu sync.Mutex
+	last, err := sess.RunPromptLoop(context.Background(), "/workspace", "go", func(ev Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Kind == "subagent_load" {
+			notes = append(notes, ev.Text)
+		}
+	})
+	if err != nil || last != "done" || time.Since(start) > 5*time.Second {
+		t.Fatalf("last %q err %v after %s", last, err, time.Since(start))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(notes) != 1 || !strings.Contains(notes[0], "no answer") {
+		t.Fatalf("notes %q", notes)
+	}
+}

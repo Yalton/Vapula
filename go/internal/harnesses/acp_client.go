@@ -116,6 +116,10 @@ type ACPSession struct {
 	// (acp_background.go); nudges counts the turns given to wait for them.
 	background []string
 	nudges     int
+	// canLoad is the agent's loadSession capability; subagents are the
+	// subagent sessions seen this run (acp_subagents.go).
+	canLoad   bool
+	subagents []subagentRun
 	// sent holds the requests already written to the agent before this
 	// session attached (its request log); RunPromptLoop continues from them.
 	sent []map[string]any
@@ -443,6 +447,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 				continue
 			}
 		}
+		s.replaySubagents(sc, cwd, onEvent)
 		return lastMsg, ctx.Err()
 	}
 }
@@ -524,33 +529,11 @@ func (s *ACPSession) handleSessionUpdate(u map[string]any, msgBuf *strings.Build
 		if pid := backgroundStarted(u); pid != "" {
 			s.background = append(s.background, pid)
 		}
+		s.noteSubagent(u)
 		if onEvent == nil {
 			return
 		}
-		callID, _ := u["toolCallId"].(string)
-		tool, _ := u["kind"].(string)
-		title, _ := u["title"].(string)
-		if tool == "" {
-			tool = title
-		}
-		status, _ := u["status"].(string)
-		if status == "" {
-			status = "in_progress"
-		}
-		outText := extractACPContent(u["content"])
-		payload, _ := json.Marshal(map[string]any{
-			"id":        "tc-" + callID + "-" + status,
-			"type":      "tool_call",
-			"tool":      tool,
-			"callId":    callID,
-			"messageId": s.sessionID,
-			"status":    status,
-			"args":      u["rawInput"],
-			"output":    outText,
-			"title":     title,
-			"timestamp": time.Now().UTC().UnixMilli(),
-		})
-		onEvent(Event{ID: "tc-" + callID + "-" + status, Kind: "acp_tool_call", Text: string(payload), Timestamp: time.Now()})
+		onEvent(toolCallEvent(u, s.sessionID, ""))
 	}
 }
 
@@ -589,9 +572,12 @@ func (s *ACPSession) openSession(sc *bufio.Scanner, cwd string, prior acpPrior) 
 			return fmt.Errorf("%w: acp initialize write: %v", ErrStartupEnv, err)
 		}
 	}
-	if _, err := s.waitForResponse(sc, initID, nil, nil); err != nil {
+	res, err := s.waitForResponse(sc, initID, nil, nil)
+	if err != nil {
 		return fmt.Errorf("%w: acp initialize: %v", ErrStartupEnv, err)
 	}
+	caps, _ := res["agentCapabilities"].(map[string]any)
+	s.canLoad, _ = caps["loadSession"].(bool)
 
 	// A second session/new in the log is a fresh session that took over
 	// from a looping one (vap-c9rd); only one such restart is made.
