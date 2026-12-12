@@ -32,16 +32,19 @@ func TestJobStatusSaysWhetherThePRMerged(t *testing.T) {
 	srv.auth.AddBearerToken("tok-1", "waygate")
 	writeAgents(t, srv.cfg.StateDir)
 	c := &mcpClient{t: t, url: ts.URL + "/mcp", token: "tok-1"}
+	ids := map[int]string{}
 
 	for _, tc := range []struct {
 		pr   int
 		want any
 	}{{0, nil}, {1, "open"}, {2, "merged"}, {3, "closed"}, {4, "unknown"}} {
+		ids[tc.pr] = ""
 		job, text, isErr := c.call("submit_job", map[string]any{"repo": "o/r", "task": fmt.Sprintf("task %d", tc.pr)})
 		if isErr {
 			t.Fatalf("submit_job: %s", text)
 		}
 		id := job["job_id"].(string)
+		ids[tc.pr] = id
 		if tc.pr > 0 {
 			if err := st.UpdateThreadResult(t.Context(), id, "pr", "", tc.pr, fmt.Sprintf("https://forge/o/r/pulls/%d", tc.pr)); err != nil {
 				t.Fatal(err)
@@ -54,5 +57,20 @@ func TestJobStatusSaysWhetherThePRMerged(t *testing.T) {
 		if tc.pr > 0 && (status["state"] != "done" || status["done"] != true) {
 			t.Fatalf("PR %d: state = %v done = %v, want done", tc.pr, status["state"], status["done"])
 		}
+	}
+
+	// vap-dk2e: a message to a job whose PR merged or closed is refused and
+	// does not run the job again; an open PR still takes a follow-up.
+	for _, pr := range []int{2, 3} {
+		out, text, isErr := c.call("send_message", map[string]any{"job_id": ids[pr], "text": "one more thing"})
+		if !isErr || !strings.Contains(text, "submit a new job") {
+			t.Fatalf("send_message to a job whose PR is %d: isErr=%v %s %v", pr, isErr, text, out)
+		}
+		if th, _ := st.GetThread(t.Context(), ids[pr]); th == nil || th.State != "pr" {
+			t.Fatalf("PR %d: the refused message still changed the job: %+v", pr, th)
+		}
+	}
+	if out, text, isErr := c.call("send_message", map[string]any{"job_id": ids[1], "text": "one more thing"}); isErr || out["ok"] != true {
+		t.Fatalf("send_message to a job with an open PR: %s", text)
 	}
 }

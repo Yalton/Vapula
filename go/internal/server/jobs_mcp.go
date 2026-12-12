@@ -61,7 +61,7 @@ func jobsMCPTools() []map[string]any {
 		{
 			"name":        "send_message",
 			"title":       "Message a job",
-			"description": "Steer a job: a running agent gets the text at once; a finished or stalled job takes it as a follow-up and runs again.",
+			"description": "Steer a job: a running agent gets the text at once; a finished or stalled job takes it as a follow-up and runs again. Refused for a finished job whose pull request merged or closed: submit a new job instead.",
 			"inputSchema": obj(map[string]any{"job_id": jobIDSchema, "text": str("The message")}, "job_id", "text"),
 		},
 		{
@@ -196,6 +196,16 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 		id, err := jobID()
 		if err != nil {
 			return nil, err
+		}
+		// A message to a finished job runs it again on its branch. Once its PR
+		// merged or closed that branch is spent, so refuse rather than redo
+		// the job (vap-dk2e).
+		var th map[string]any
+		if err := s.replay(outer, http.MethodGet, "/api/threads/"+id, nil, &th); err != nil {
+			return nil, err
+		}
+		if ps, _ := th["pr_state"].(string); (ps == "merged" || ps == "closed") && th["state"] != "running" && th["state"] != "queued" {
+			return nil, fmt.Errorf("job %s is finished: its pull request %v is %s, so a message would redo it; submit a new job instead", id, th["pr_url"], ps)
 		}
 		var out map[string]any
 		if err := s.replay(outer, http.MethodPost, "/api/threads/"+id+"/messages", map[string]any{"text": str("text")}, &out); err != nil {

@@ -30,7 +30,7 @@ Each tool replays the caller's request, with the caller's own `Authorization` an
 | --- | --- | --- | --- |
 | `submit_job` | POST /api/contacts/{contact}/threads | `task`; `repo` as `owner/name`, or `new_repo: true` with `repo` as the new repository's name (or empty); optional `contact` (default `local`, must be a fleet agent) | The job: `job_id`, `kind`, `contact`, `repo`, `title`, `state`, `done`, `reason`, `branch` (`vapula/<job id>` for a direct job), `pr_number`, `pr_url`, `created_at`, `updated_at` |
 | `job_status` | GET /api/threads/{id} | `job_id` | The job |
-| `send_message` | POST /api/threads/{id}/messages | `job_id`, `text` | `{"ok": true, "result": "delivered" or "queued"}`: a running agent gets it at once, a finished job runs again with it |
+| `send_message` | POST /api/threads/{id}/messages | `job_id`, `text` | `{"ok": true, "result": "delivered" or "queued"}`: a running agent gets it at once, a finished job runs again with it. Refused (an error result) for a finished job whose PR merged or closed: submit a new job instead |
 | `stop_job` | POST /api/threads/{id}/stop | `job_id` | The job, now `stopped` |
 | `list_jobs` | GET /api/threads | optional `repo`, `state`, `limit` (default 20, at most 200) | `{"jobs": [...]}`, most recently updated first |
 | `handoff_project` | POST /api/projects | `repo`, optional `epics` (ids; empty means every epic), `agent` (default `local`) | `{"project": {...}}`, or the repository's active project with `"existing": true` when it already has one. The repository is enrolled as an active project, and vapulad's intake loop queues its ready beads under those epics for the agent every 30 seconds (`docs/beads.md`, "Enroll a repo for fleet intake") |
