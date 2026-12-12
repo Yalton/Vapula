@@ -158,6 +158,7 @@ func executorWithLimits(g scheduler.GitPipelineExecutor, lim config.Limits) sche
 	g.MaxRepairs = lim.MaxRepairs
 	g.CIPollInterval, g.CIWaitTimeout = lim.CIPollInterval, lim.CIWaitTimeout
 	g.MaxRebases = lim.MaxRebases
+	g.MaxCIRepairs = lim.MaxCIRepairs
 	g.ForgeRetryWindow, g.PublishRetryWindow = lim.ForgeRetryWindow, lim.PublishRetryWindow
 	idle := lim.IdleTimeout
 	g.IdleTimeout = &idle

@@ -96,19 +96,19 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 	// started (before vapulad last stopped) are not started again: the last
 	// one is followed to its end, the earlier ones are replayed for events.
 	turn := 0
-	for agentRunExists(spec.ControlDir, turn+1) {
+	for agentRunExists(spec.ControlDir, spec.RunName, turn+1) {
 		turn++
 	}
 	for t := 0; t < turn; t++ {
-		replayTurn(agentRun{hostDir: spec.ControlDir, name: turnName(t)}, onEvent)
+		replayTurn(agentRun{hostDir: spec.ControlDir, name: turnName(spec.RunName, t)}, onEvent)
 	}
 	prompt := spec.Prompt
 	var last string
 	for ; ; turn++ {
-		run := agentRun{hostDir: spec.ControlDir, name: turnName(turn)}
+		run := agentRun{hostDir: spec.ControlDir, name: turnName(spec.RunName, turn)}
 		if !run.started() {
 			argv := BuildRuntimeCommand(spec.Runtime, spec.Model, prompt)
-			if turn > 0 && (spec.Runtime == "claude-code" || spec.Runtime == "claude") {
+			if (turn > 0 || spec.RunName != "") && (spec.Runtime == "claude-code" || spec.Runtime == "claude") {
 				argv = append(argv, "--continue")
 			}
 			if err := startAgent(ctx, bin, spec.WorkerName, run, env, envNames, false, argv); err != nil {
@@ -131,11 +131,17 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 	}
 }
 
-func turnName(n int) string { return fmt.Sprintf("turn-%d", n) }
+// turnName names turn n's files; a later run's turns carry its name first.
+func turnName(runName string, n int) string {
+	if runName != "" {
+		return fmt.Sprintf("%s-turn-%d", runName, n)
+	}
+	return fmt.Sprintf("turn-%d", n)
+}
 
-// agentRunExists reports whether turn n was ever started.
-func agentRunExists(dir string, n int) bool {
-	return agentRun{hostDir: dir, name: turnName(n)}.started()
+// agentRunExists reports whether turn n of the named run was ever started.
+func agentRunExists(dir, runName string, n int) bool {
+	return agentRun{hostDir: dir, name: turnName(runName, n)}.started()
 }
 
 // replayTurn re-emits a finished turn's events (their ids are stable, so

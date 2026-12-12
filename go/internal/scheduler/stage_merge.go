@@ -45,6 +45,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	repoDir, askpass, owner, repoName, branch, baseBranch string,
 	pr adapters.PullRequest,
 	reverify func(context.Context) error,
+	ciRepair func(context.Context, adapters.PullRequest, string) (ExecutionOutcome, bool),
 ) ExecutionOutcome {
 	auth := loadGitAuthority(repoDir)
 	if auth.Merge == "" && strings.EqualFold(strings.TrimSpace(owner), "vapula-bot") {
@@ -99,6 +100,12 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			}
 		}
 		if ciState == adapters.CIFailure {
+			// An agent round fixes it while rounds are left (vap-ygek.3).
+			if ciRepair != nil {
+				if out, ok := ciRepair(ctx, pr, headSHA); ok {
+					return out
+				}
+			}
 			return ExecutionOutcome{
 				FinalState:  store.WorkStateFailed,
 				Phase:       "ci_failed",

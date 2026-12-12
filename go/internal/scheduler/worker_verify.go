@@ -77,7 +77,10 @@ type verifySession struct {
 	baseCommand []string
 	maxRepairs  int
 
-	repairs     int
+	repairs int
+	// ciRepair starts a CI repair round for the PR (stage_ci.go); nil
+	// where the job cannot run one.
+	ciRepair    func(ctx context.Context, pr adapters.PullRequest, failedSHA string) (ExecutionOutcome, bool)
 	state       verifyState
 	lastOutput  string
 	lastExit    int
