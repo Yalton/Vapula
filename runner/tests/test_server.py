@@ -754,13 +754,16 @@ def test_a_ticket_cannot_start_its_run_again_after_the_runner_restarts(port, doc
     assert docker.verbs().count("create") == 2
 
 
-def test_a_started_run_id_is_forgotten_only_once_its_ticket_has_expired(make_port):
+def test_a_started_run_id_is_forgotten_only_once_its_ticket_has_expired(make_port, monkeypatch):
+    # The expiry is driven by a fake wall clock: with a real 2-second
+    # ticket a loaded host let it expire before the first prune (vap-lqn2).
     port = make_port(retain_seconds=0)
-    assert port.run("r1", ticket=port.start_ticket("r1", lifetime=2))[0] == 200
+    assert port.run("r1", ticket=port.start_ticket("r1", lifetime=60))[0] == 200
     port.service.prune()
     assert port.service._records == {} and "r1" in port.service._started
     assert port.run("r1")[0] == 409
-    time.sleep(2.1)
+    later = time.time() + 61
+    monkeypatch.setattr(srv.time, "time", lambda: later)
     port.service.prune()
     assert port.service._started == {} and (port.work_root / "started.log").read_text() == ""
 
