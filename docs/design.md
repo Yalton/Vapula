@@ -929,6 +929,17 @@ never printing the match. The worker's events are redacted
 Like local workers, it is charged 0 and bounded only by the iteration and time
 caps.
 
+**Messages to a job that is not taking turns.** A message to a direct job
+goes straight to its agent while a session runs. Otherwise it is added to the
+`follow_ups` of the job's work item, and the next attempt's prompt carries it:
+a queued job keeps waiting, one that ended (done, needs-you, failed or held)
+is queued again, and one between agent turns runs again when its attempt ends,
+unless the owner stopped it. A job whose pull request merged or closed refuses
+the message, since a rerun would redo it. A rerun of a job that opened a pull
+request continues from its branch on the forge, so the earlier work stays in
+the pull request; with no new edit it verifies and publishes that work again
+(vap-ygek.36).
+
 **Owner messages.** Headless `agy` takes no input mid-turn, so a message waits
 for the turn to end. The finished turn then continues the same conversation
 with `agy --conversation <id>`, as a Claude Code session resumes. A writing

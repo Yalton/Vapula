@@ -228,17 +228,35 @@ func (s *Server) handleThreadMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": "delivered"})
 		return
 	}
-	payload, _ := json.Marshal(map[string]any{"thread_id": id, "contact": th.Contact, "instruction": body.Text})
-	_ = s.store.EnqueueWorkItem(r.Context(), store.WorkItem{
-		ID:          "followup:" + id + ":" + evID,
-		SourceKind:  "direct",
-		Repo:        th.Repo,
-		ExternalID:  id,
-		AgentID:     th.Contact,
-		Priority:    1,
-		PayloadJSON: string(payload),
-	}, time.Now())
-	_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "", th.PRNumber, th.PRURL)
+	if th.Kind != "direct" {
+		writeError(w, r, http.StatusConflict, "this job's agent is not taking messages right now; send it again while the job runs", "id", nil)
+		return
+	}
+	// No session is running to take it: the job's next attempt carries it (vap-ygek.36).
+	// Once the job's pull request merged or closed its branch is spent, and a message
+	// would redo the job (vap-dk2e).
+	if ps := s.prState(r.Context(), *th); ps == "merged" || ps == "closed" {
+		if active, _ := s.store.ActiveExternalIDForThread(r.Context(), id, th.Repo, threadExternalID(*th)); active == "" {
+			writeError(w, r, http.StatusConflict, "this job is finished: its pull request is "+ps+"; submit a new job instead", "id", nil)
+			return
+		}
+	}
+	prior, taken, err := s.store.AddFollowUpForThread(r.Context(), id, th.Repo, threadExternalID(*th), body.Text, time.Now())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+		return
+	}
+	if !taken {
+		why := "this job has no work item to carry the message"
+		if prior == store.WorkStateDone {
+			why = "this job is finished: its pull request merged; submit a new job instead"
+		}
+		writeError(w, r, http.StatusConflict, why, "id", nil)
+		return
+	}
+	if prior == store.WorkStateDone || prior == store.WorkStateNeedsOwner || prior == store.WorkStateFailed || prior == store.WorkStateHeld {
+		_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "", th.PRNumber, th.PRURL)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": "queued"})
 }
 
