@@ -256,7 +256,7 @@ func (g GitPipelineExecutor) ensureBeadThread(ctx context.Context, item *store.W
 	if threadID != "" || item.SourceKind != "bead" || g.Store == nil {
 		return threadID
 	}
-	threadID = "bead-" + sanitizeName(item.ExternalID)
+	threadID = store.BeadThreadID(item.ExternalID)
 	_ = g.Store.CreateThread(ctx, store.Thread{
 		ID:          threadID,
 		Kind:        "ticket",
@@ -300,7 +300,7 @@ func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 func itemThreadID(item *store.WorkItem) string {
 	_, _, threadID := parseItemPrompt(item)
 	if threadID == "" && item.SourceKind == "bead" {
-		threadID = "bead-" + sanitizeName(item.ExternalID)
+		threadID = store.BeadThreadID(item.ExternalID)
 	}
 	return threadID
 }

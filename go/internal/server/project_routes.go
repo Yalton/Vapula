@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/projects"
+	"vapula.dev/vapula/internal/store"
 )
 
 type projectRecord struct {
@@ -107,7 +109,9 @@ func (s *Server) registerProjectRoutes() {
 			})
 			return
 		}
-		writeJSON(w, http.StatusOK, projSvc.BuildRepoView(r.Context(), repo, db))
+		rv := projSvc.BuildRepoView(r.Context(), repo, db)
+		s.attachBeadRuns(r.Context(), rv.View)
+		writeJSON(w, http.StatusOK, rv)
 	})))
 
 	s.mux.Handle("POST /api/projects/plan", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -556,4 +560,27 @@ func resolveBeadsDir(repo string) string {
 		}
 	}
 	return ""
+}
+
+// attachBeadRuns gives each bead that has run its thread, so clicking the
+// bead in Projects opens its agent chat (vap-ziio). The shape matches
+// ProjectBead.ticket in controller/vapula-ui/src/api.ts; live is set while
+// the run is going.
+func (s *Server) attachBeadRuns(ctx context.Context, view *projects.ProjectView) {
+	if view == nil {
+		return
+	}
+	for _, list := range [][]projects.ProjectBead{view.Beads, view.NeedsOwner, view.Assumptions, view.FinishedBeads} {
+		for i := range list {
+			th, err := s.store.GetThread(ctx, store.BeadThreadID(list[i].ID))
+			if err != nil || th == nil {
+				continue
+			}
+			ticket := map[string]any{"thread_id": th.ID, "contact": th.Contact, "state": th.State, "live": nil}
+			if th.State == "running" {
+				ticket["live"] = map[string]any{"thread_id": th.ID, "contact": th.Contact}
+			}
+			list[i].Ticket = ticket
+		}
+	}
 }

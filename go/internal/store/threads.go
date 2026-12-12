@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -102,6 +103,20 @@ func (s *Store) ThreadIDsOfClient(ctx context.Context, client string) (map[strin
 		out[id] = true
 	}
 	return out, rows.Err()
+}
+
+// BeadThreadID is the thread a bead's job reports to: "bead-" and the bead id
+// lowercased, with anything but letters, digits and hyphens made a hyphen.
+func BeadThreadID(beadID string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(beadID) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return "bead-" + strings.Trim(b.String(), "-")
 }
 
 // GetThread retrieves one thread by ID.
