@@ -188,8 +188,11 @@ recipient and body, answers 200 with the first message's `messageId` and
 sends at most 60 messages an hour, and a recipient holds at most 500 unread
 ones; a send past either limit answers 429 with `Retry-After` and stores
 nothing.
-`GET /api/v1/coordination/inbox?after=0` replays events in order and returns
-`nextCursor`; duplicate event IDs must be handled idempotently. Expired
+`GET /api/v1/coordination/inbox?after=<seq>` returns the unread messages sent
+after that cursor, oldest first, each with its `seq`, and `nextCursor`, the
+last `seq` returned (the cursor itself when there are none); without `after`
+it returns every unread message. Duplicate message IDs must be handled
+idempotently. Expired
 message bodies are removed after 30 days by heartbeat or mailbox maintenance;
 an inbox read takes the database write lock only when it has such a body to
 prune first, so polling an inbox otherwise costs only a read.
