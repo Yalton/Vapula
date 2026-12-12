@@ -35,7 +35,7 @@ func (g GitPipelineExecutor) checkStage(ctx context.Context, run *jobRun) Execut
 		if stoppedByLimit {
 			return workerFailureOutcome(hRes)
 		}
-		return noChangesOutcome(repoDir, js.Prompt, item.Repo)
+		return noChangesOutcome(item, repoDir, js.Prompt, hRes.FinalMessage)
 	}
 	if stoppedByLimit || vs.state == verifyNotRun {
 		vs.finalCheck(ctx, js.IdleTimeout)
@@ -88,19 +88,42 @@ func parsePorcelainPaths(statusOut string) []string {
 	return paths
 }
 
-// noChangesOutcome reports a worker that changed nothing; when none of the
-// files the bead names exist, it says the bead may be in the wrong repository.
-func noChangesOutcome(repoDir, prompt, repo string) ExecutionOutcome {
+// PhaseNoChangeNeeded is a direct job whose agent finished without changing
+// anything: it decided, and says in its answer, that no change is needed.
+const PhaseNoChangeNeeded = "no_change_needed"
+
+// noChangesOutcome reports a worker that changed nothing. A direct job ends
+// done with the agent's own answer, since deciding no change is needed is a
+// result the submitter asked for. A bead, team piece or benchmark task was
+// sent to change something, so it fails, quoting the agent; when none of the
+// files the bead names exist, it says the bead may be in the wrong
+// repository.
+func noChangesOutcome(item *store.WorkItem, repoDir, prompt, answer string) ExecutionOutcome {
+	answer = strings.TrimSpace(answer)
+	if len(answer) > 1500 {
+		answer = answer[:1500] + "…"
+	}
+	if item.SourceKind == "direct" {
+		detail := "No change made."
+		if answer != "" {
+			detail = "No change made: " + answer
+		}
+		return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: PhaseNoChangeNeeded, ErrorDetail: detail}
+	}
 	missing := missingNamedFiles(repoDir, prompt)
 	if len(missing) == 0 {
-		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "worker exited without modifying any files"}
+		detail := "worker exited without modifying any files"
+		if answer != "" {
+			detail += "; the agent said: " + answer
+		}
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: detail}
 	}
 	verb := "do"
 	if len(missing) == 1 {
 		verb = "does"
 	}
 	return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "files_missing",
-		ErrorDetail: fmt.Sprintf("no changes: the bead names %s, which %s not exist in %s; it may belong to another repository", strings.Join(missing, ", "), verb, repo)}
+		ErrorDetail: fmt.Sprintf("no changes: the bead names %s, which %s not exist in %s; it may belong to another repository", strings.Join(missing, ", "), verb, item.Repo)}
 }
 
 // missingNamedFiles returns the files a bead names that are absent from the
