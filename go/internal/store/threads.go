@@ -196,7 +196,8 @@ func (s *Store) ListThreadsByContact(ctx context.Context, contact string) ([]Thr
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, kind, contact, repo, title, instruction, state, reason,
 		       pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
-		       created_at, updated_at, version
+		       created_at, updated_at, version,
+		       COALESCE((SELECT client FROM vap_thread_clients WHERE thread_id = vap_threads.id), '')
 		FROM vap_threads WHERE contact = ? ORDER BY updated_at DESC, created_at DESC
 	`, contact)
 	if err != nil {
@@ -208,7 +209,7 @@ func (s *Store) ListThreadsByContact(ctx context.Context, contact string) ([]Thr
 		var th Thread
 		if err := rows.Scan(&th.ID, &th.Kind, &th.Contact, &th.Repo, &th.Title, &th.Instruction,
 			&th.State, &th.Reason, &th.PRNumber, &th.PRURL, &th.PastGate,
-			&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version); err != nil {
+			&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version, &th.Client); err != nil {
 			return nil, err
 		}
 		out = append(out, th)
