@@ -140,7 +140,11 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		// vapulad's own git may have been killed mid-command; the agent is
 		// not working at these stages (a CI round's agent is, until its
 		// result is saved), so no lock is held legitimately.
-		_ = os.Remove(filepath.Join(repoDir, ".git", "index.lock"))
+		gitDir := filepath.Join(repoDir, ".git")
+		if hostGitEnv(repoDir) != nil {
+			gitDir = hostGitDir(repoDir)
+		}
+		_ = os.Remove(filepath.Join(gitDir, "index.lock"))
 	}
 	if js.Stage == stageVerify {
 		vs.recoverInterruptedRun(ctx, js.VerifyFrom)

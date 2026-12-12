@@ -94,9 +94,10 @@ func addedLines(diff string) map[string][]int {
 // gitStdout runs git in repoDir and returns its stdout untrimmed, so file
 // contents keep their line numbers.
 func gitStdout(ctx context.Context, repoDir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotePath=false"}, args...)...)
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotePath=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
 	cmd.Dir = repoDir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = append(cmd.Env, hostGitEnv(repoDir)...) // never the worker's .git (git_helpers.go)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

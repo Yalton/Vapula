@@ -186,6 +186,18 @@ worker a grant that is revoked when it stops. Workers see only their own
 checkout and cannot reach each other. The broker, catalog and search listen on
 docker0 only.
 
+A worker can write anything under its checkout, including the git directory,
+and git runs hooks and config (`core.fsmonitor`, filter drivers,
+`credential.helper`) from the repository it works in. So vapulad never runs git
+on the worker's copy. After the clone it moves the job's git directory to
+`<job dir>/git`, outside the worker's mount, and gives the worker a copy as
+`/workspace/.git`. Every git command vapulad runs on the checkout uses
+`<job dir>/git` through `GIT_DIR` and `GIT_WORK_TREE`, with hooks off
+(`core.hooksPath=/dev/null`). What the agent does to its own copy changes
+nothing vapulad commits or pushes; the worker's files are what count. A job
+that started before this change keeps its git directory in the checkout, with
+hooks off.
+
 Vapula binds loopback in the `local` and `proxy` exposure profiles. An older
 install may still use `legacy-lan`, which listens on `0.0.0.0:8800` behind the
 password; it cannot be chosen for a new install, and existing installs should

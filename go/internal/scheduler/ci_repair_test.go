@@ -171,8 +171,8 @@ func TestRestartDuringACIRepairRoundCarriesOnWithIt(t *testing.T) {
 	f, _ := newCIFixture(t, d, adapters.CISuccess)
 	_ = os.WriteFile(filepath.Join(f.repo(), "work.txt"), []byte("x\n"), 0o644)
 	f.commitWIP(t)
-	head, _ := exec.Command("git", "-C", f.repo(), "rev-parse", "HEAD").Output()
-	if out, err := exec.Command("git", "-C", f.repo(), "push", "-q", "-u", "origin", "vapula/r-1").CombinedOutput(); err != nil {
+	head, _ := hostGitCommand(f.repo(), "rev-parse", "HEAD").Output()
+	if out, err := hostGitCommand(f.repo(), "push", "-q", "-u", "origin", "vapula/r-1").CombinedOutput(); err != nil {
 		t.Fatalf("push: %s", out)
 	}
 	f.js.Stage = stageCIRepair
@@ -235,8 +235,8 @@ func TestRestartAfterTheRoundsAgentFinishedDoesNotRunItAgain(t *testing.T) {
 	f, _ := newCIFixture(t, d, adapters.CISuccess)
 	_ = os.WriteFile(filepath.Join(f.repo(), "work.txt"), []byte("x\n"), 0o644)
 	f.commitWIP(t)
-	head, _ := exec.Command("git", "-C", f.repo(), "rev-parse", "HEAD").Output()
-	if out, err := exec.Command("git", "-C", f.repo(), "push", "-q", "-u", "origin", "vapula/r-1").CombinedOutput(); err != nil {
+	head, _ := hostGitCommand(f.repo(), "rev-parse", "HEAD").Output()
+	if out, err := hostGitCommand(f.repo(), "push", "-q", "-u", "origin", "vapula/r-1").CombinedOutput(); err != nil {
 		t.Fatalf("push: %s", out)
 	}
 	_ = os.WriteFile(filepath.Join(f.repo(), "fix.txt"), []byte("fixed\n"), 0o644)

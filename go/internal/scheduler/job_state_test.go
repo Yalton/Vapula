@@ -75,13 +75,21 @@ func newRestartFixtureWithFleet(t *testing.T, fleetJSON string, d *turnDriver) *
 func (f *restartFixture) commitWIP(t *testing.T) {
 	t.Helper()
 	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "vapula: work in progress"}} {
-		if out, err := exec.Command("git", append([]string{"-C", f.repo()}, args...)...).CombinedOutput(); err != nil {
+		if out, err := hostGitCommand(f.repo(), args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %s", args, out)
 		}
 	}
 }
 
 func (f *restartFixture) repo() string { return filepath.Join(f.dir, "repo") }
+
+// hostGitCommand is git as vapulad runs it on a job's checkout: with the
+// host git directory, not the worker's copy.
+func hostGitCommand(repo string, args ...string) *exec.Cmd {
+	cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+	cmd.Env = append(os.Environ(), hostGitEnv(repo)...)
+	return cmd
+}
 
 // restart runs what a new vapulad does on startup and waits for the jobs.
 func (f *restartFixture) restart(t *testing.T) []string {
