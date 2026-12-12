@@ -485,7 +485,7 @@ test("a publishing thread says how far publishing got after the agent's last mes
   await expect(status).toHaveText("Opening the pull request…");
 });
 
-test("a publishing created repository finishes up instead of opening a pull request", async ({ page }) => {
+test("a publishing created repository opens a pull request like any job", async ({ page }) => {
   await signIn(page);
   await serveThread(page, "Seeded direct task", (thread) => ({
     ...thread, state: "publishing", reason: "", stage: "launched", verify_command: "", repo_created: true }));
@@ -496,7 +496,7 @@ test("a publishing created repository finishes up instead of opening a pull requ
     ...thread, state: "publishing", reason: "", stage: "pushed", verify_command: "", repo_created: true }));
   await page.reload();
   await page.getByRole("button", { name: /Seeded direct task/ }).click();
-  await expect(page.getByTestId("publishing-status")).toHaveText("Finishing up…");
+  await expect(page.getByTestId("publishing-status")).toHaveText("Opening the pull request…");
 });
 
 test("a beaded thread names the bead whose work is being checked", async ({ page }) => {
@@ -512,7 +512,7 @@ test("a merged repository the fleet created links its final name", async ({ page
   await page.getByRole("button", { name: /Seeded created repository/ }).click();
   await expect(page.getByTestId("state")).toHaveText("merged");
   const line = page.getByTestId("created-repo");
-  await expect(line).toHaveText("Pushed to main in fleet/kindling-dating-app");
+  await expect(line).toHaveText("Merged into main in fleet/kindling-dating-app");
   await expect(line.getByRole("link", { name: "fleet/kindling-dating-app" }))
     .toHaveAttribute("href", "http://127.0.0.1:1/fleet/kindling-dating-app");
   await expect(page.getByTestId("publishing-status")).toHaveCount(0);
