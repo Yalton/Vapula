@@ -102,6 +102,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	out.Cleanup = func() {
 		revokeGrant(js)
 		g.containers().Remove(js.WorkerName)
+		g.keepTranscript(dir, js.BrokerToken)
 		_ = os.RemoveAll(dir)
 	}
 	return out
