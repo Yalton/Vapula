@@ -519,6 +519,10 @@ func normRepoKey(s string) string {
 	return s
 }
 
+// ResolveBeadsDir is the beads database enrolled with Vapula for repo
+// ("owner/name"), or "" when it has none.
+func ResolveBeadsDir(repo string) string { return resolveBeadsDir(repo) }
+
 func resolveBeadsDir(repo string) string {
 	trimmed := strings.TrimSpace(repo)
 	if strings.HasPrefix(strings.ToLower(trimmed), "github.com/") {

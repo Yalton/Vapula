@@ -96,6 +96,8 @@ func main() {
 		Stops:   jobStops,
 		Store:   st,
 		Beads:   adapters.CLIBeadsClient{},
+		// The bead a direct job's task names is closed when its PR merges.
+		BeadsDirFor: server.ResolveBeadsDir,
 		Executor: executorWithLimits(scheduler.GitPipelineExecutor{
 			ForgeURL:      cfg.ForgeURL,
 			ForgeToken:    forgeToken,
