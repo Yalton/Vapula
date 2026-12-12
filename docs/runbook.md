@@ -573,6 +573,13 @@ with a fixed provider is never moved. A job picks its provider once, when it
 starts, and a PR review once per review, so a restart or repair round never
 moves it to another provider mid-run.
 
+**Pausing an agent.** Set `"paused": true` on an agent in `settings.json`
+(through `PUT /api/settings`) to stop new jobs starting for it, for example
+before restarting the model server it uses. Its queued jobs wait, jobs
+already running carry on, and other agents are not affected. Remove the flag
+to resume. A paused agent's slot count is `store.SlotsPaused` (-1), while a
+slot count of 0 still means no limit.
+
 ## Shared skills
 
 Fleet workers can get skills from one versioned Git repository,

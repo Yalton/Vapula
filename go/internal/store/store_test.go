@@ -99,6 +99,27 @@ func TestClaimRespectsAgentSlotsAndDependencies(t *testing.T) {
 	}
 }
 
+// A paused agent's queued jobs are not claimed; other agents' still are.
+func TestAPausedAgentStartsNoJobs(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	t0 := time.Unix(1700000000, 0)
+	_ = st.EnqueueWorkItem(ctx, WorkItem{ID: "l", SourceKind: "bead", Repo: "org/a", ExternalID: "a-1", AgentID: "local", Priority: 0}, t0)
+	_ = st.EnqueueWorkItem(ctx, WorkItem{ID: "c", SourceKind: "bead", Repo: "org/b", ExternalID: "b-1", AgentID: "claude", Priority: 1}, t0)
+	slots := map[string]int{"local": SlotsPaused, "claude": 4}
+	got, ok, err := st.ClaimNextWorkItem(ctx, "sched", slots, time.Minute, t0)
+	if err != nil || !ok || got.ID != "c" {
+		t.Fatalf("claim = (%v, %v, %v), want the claude job", got, ok, err)
+	}
+	if got, ok, _ := st.ClaimNextWorkItem(ctx, "sched", slots, time.Minute, t0); ok {
+		t.Fatalf("claimed %s from a paused agent", got.ID)
+	}
+	slots["local"] = 1
+	if got, ok, _ := st.ClaimNextWorkItem(ctx, "sched", slots, time.Minute, t0); !ok || got.ID != "l" {
+		t.Fatalf("unpaused: claim = %v %v, want the local job", got, ok)
+	}
+}
+
 func TestThreadsEventsAndCoordSessions(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

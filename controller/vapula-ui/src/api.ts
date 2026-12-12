@@ -312,6 +312,8 @@ export type AgentSettings = {
   max_concurrent?: number;
   /** Omitted when off. */
   past_usage_gate?: boolean;
+  /** No new jobs start for the agent while set; running ones carry on. Omitted when off; kept by a UI save. */
+  paused?: boolean;
   /** Minutes a worker may show no output or tool activity before it is stopped as hung; 0 never. Omitted: 30. Workers have no wall-clock limit. */
   idle_minutes?: number;
 };

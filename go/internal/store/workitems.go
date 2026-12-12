@@ -280,7 +280,7 @@ func (s *Store) ClaimNextWorkItem(
 		if !ok {
 			limit, ok = agentSlots["*"]
 		}
-		if ok && limit > 0 && activeByAgent[c.AgentID] >= limit {
+		if ok && (limit < 0 || limit > 0 && activeByAgent[c.AgentID] >= limit) {
 			continue
 		}
 		if !allDone(c.DependsOn, doneSet) {
@@ -708,3 +708,7 @@ func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from string, now 
 	}
 	return true, tx.Commit()
 }
+
+// SlotsPaused, as an agent's slot count, starts none of its queued jobs;
+// 0 means no limit.
+const SlotsPaused = -1

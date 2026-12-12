@@ -3,7 +3,9 @@ package server
 import (
 	"os"
 	"path/filepath"
+
 	"testing"
+	"vapula.dev/vapula/internal/store"
 )
 
 // Jobs move Claude, then Codex, then Antigravity when a provider is out of
@@ -50,5 +52,18 @@ func TestReviewAgentComesFromSettings(t *testing.T) {
 	}
 	if got := srv.ReviewAgent("local"); got != "local" {
 		t.Errorf("ReviewAgent(local) with no setting = %q, want local", got)
+	}
+}
+
+// A paused agent gets store.SlotsPaused, whatever its max_concurrent.
+func TestAPausedAgentHasNoSlots(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	settings := `{"version":1,"agents":[{"id":"local","engine":{"runtime":"opencode","provider":"local"},"max_concurrent":2,"paused":true},{"id":"claude","engine":{"runtime":"claude-code","provider":"claude"}}]}`
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	slots := srv.AgentSlots()
+	if slots["local"] != store.SlotsPaused || slots["claude"] != 4 {
+		t.Fatalf("slots = %v", slots)
 	}
 }
