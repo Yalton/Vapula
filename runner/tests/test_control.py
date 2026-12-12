@@ -279,7 +279,8 @@ def test_pool_cpus_must_be_a_whole_number(tmp_path, value):
 
 
 def test_the_pressure_is_null_where_the_kernel_gives_none(tmp_path):
-    settings = config(tmp_path, controller_url=URL, runner_token=TOKEN)
+    # max_cpus 0: the helper's 16 matched only hosts with 16 cores (vap-8ob7).
+    settings = config(tmp_path, controller_url=URL, runner_token=TOKEN, max_cpus=0)
     script = Script()
     loop = control.Control(settings, Runs(), "http://127.0.0.1:8787", controller=script, clock=Clock(),
                            pressure=lambda: control.cpu_pressure(str(tmp_path / "no-such-file")),
