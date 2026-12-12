@@ -13,7 +13,6 @@ import (
 
 type noopDriver struct{}
 
-func (noopDriver) Runtime() string { return "opencode" }
 func (noopDriver) Run(context.Context, harnesses.RunSpec, harnesses.EventSink) harnesses.RunResult {
 	return harnesses.RunResult{Outcome: harnesses.OutcomeCompleted}
 }

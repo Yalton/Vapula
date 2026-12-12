@@ -14,7 +14,6 @@ import (
 // answerDriver finishes without touching the checkout and gives an answer.
 type answerDriver struct{ answer string }
 
-func (answerDriver) Runtime() string { return "opencode" }
 func (d answerDriver) Run(context.Context, harnesses.RunSpec, harnesses.EventSink) harnesses.RunResult {
 	return harnesses.RunResult{Outcome: harnesses.OutcomeCompleted, FinalMessage: d.answer}
 }
