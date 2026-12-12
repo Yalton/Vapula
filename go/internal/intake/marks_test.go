@@ -56,6 +56,7 @@ func TestMarkedIntakeTakesBeadsMarkedOnThemselvesOrAnOpenEpic(t *testing.T) {
 		{ID: "under-closed", Parent: "e-closed"},
 		{ID: "under-none", Parent: "e-none"},
 		{ID: "under-missing", Parent: "e-gone"},
+		{ID: "ready-epic", IssueType: "epic", Labels: []string{"fleet"}},
 	}
 	src := readerSource{stubBeadsSource{ready: map[string][]adapters.SourceBead{"/beads/x": ready}}, all}
 	w := Watcher{Beads: src, Store: st, Now: time.Now}
