@@ -149,6 +149,9 @@ concepts:
       - vap_alerts
       - vap_approval_batches
       - vap_approval_items
+      # vap_approval_images: the pictures an agent's questions to the owner carry, held until a
+      # batch names them and shown in the Inbox (vap-dqju.9).
+      - vap_approval_images
       # vap_approval_notices: when to tell an asking session the owner finished its batch, and
       # what it was last told (vap-ygek.18).
       - vap_approval_notices

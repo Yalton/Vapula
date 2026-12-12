@@ -124,6 +124,10 @@ func (s Service) InboxReply(ctx context.Context) (map[string]any, error) {
 			if body == nil {
 				body = []string{}
 			}
+			images := it.Images
+			if images == nil {
+				images = []store.ApprovalImage{}
+			}
 			m := map[string]any{
 				"id":          it.ID,
 				"batch_id":    it.BatchID,
@@ -131,7 +135,7 @@ func (s Service) InboxReply(ctx context.Context) (map[string]any, error) {
 				"body":        body,
 				"hands":       it.Hands,
 				"options":     opts,
-				"images":      []any{},
+				"images":      images,
 				"answer":      it.Answer,
 				"note":        it.Note,
 				"answered_at": ansAt,

@@ -217,6 +217,7 @@ func (s *Store) pruneApprovals(ctx context.Context, now time.Time) ([]string, er
 	}
 	for _, id := range ids {
 		for _, q := range []string{
+			`DELETE FROM vap_approval_images WHERE item_id IN (SELECT id FROM vap_approval_items WHERE batch_id = ?)`,
 			`DELETE FROM vap_approval_items WHERE batch_id = ?`,
 			`DELETE FROM vap_approval_notices WHERE batch_id = ?`,
 			`DELETE FROM vap_approval_batches WHERE id = ?`,

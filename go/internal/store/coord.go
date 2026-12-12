@@ -74,6 +74,10 @@ type ApprovalItem struct {
 	AnsweredAt  int64            `json:"answered_at"`
 	DismissedAt int64            `json:"dismissed_at"`
 	Acted       string           `json:"acted"`
+	// Images are the pictures the question carries. A new question names uploaded ids in
+	// ImageIDs (AddApprovalImage); a stored one lists them in Images.
+	ImageIDs []string        `json:"-"`
+	Images   []ApprovalImage `json:"images"`
 }
 
 // UpsertCoordSession registers or updates a connected agent session.
@@ -421,6 +425,9 @@ func (s *Store) CreateApprovalBatch(ctx context.Context, b ApprovalBatch) error 
 		`, it.ID, b.ID, i, it.Title, string(bodyRaw), string(optRaw), hands); err != nil {
 			return err
 		}
+		if err := attachApprovalImages(ctx, tx, b.PrincipalID, it.ID, it.ImageIDs); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -596,6 +603,16 @@ func (s *Store) queryApprovalBatches(ctx context.Context, where string, args ...
 			batches[i].Items = append(batches[i].Items, it)
 		}
 		irows.Close()
+		if err := irows.Err(); err != nil {
+			return nil, err
+		}
+		for j := range batches[i].Items {
+			images, err := s.approvalItemImages(ctx, batches[i].Items[j].ID)
+			if err != nil {
+				return nil, err
+			}
+			batches[i].Items[j].Images = images
+		}
 	}
 	return batches, nil
 }

@@ -240,4 +240,15 @@ CREATE TABLE IF NOT EXISTS vap_approval_items (
 	acted TEXT NOT NULL DEFAULT '',
 	UNIQUE (batch_id, position)
 );
+
+CREATE TABLE IF NOT EXISTS vap_approval_images (
+	id TEXT PRIMARY KEY,
+	principal_id TEXT NOT NULL,
+	item_id TEXT,
+	position INTEGER NOT NULL DEFAULT 0,
+	alt TEXT NOT NULL DEFAULT '',
+	png BLOB NOT NULL,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS vap_approval_images_item ON vap_approval_images (item_id, position);
 `
