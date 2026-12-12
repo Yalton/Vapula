@@ -13,8 +13,12 @@ import (
 )
 
 // checkStage collects what the agent's run (js.AgentResult) left, checks it
-// once more if needed, and publishes it.
+// once more if needed, and publishes it. A walk's result is judged instead
+// (walkStage).
 func (g GitPipelineExecutor) checkStage(ctx context.Context, run *jobRun) ExecutionOutcome {
+	if itemWalk(run.item) != nil {
+		return g.walkStage(ctx, run)
+	}
 	item, js, vs, repoDir, askpass := run.item, run.js, run.vs, run.repoDir, run.askpass
 	hRes := *js.AgentResult
 	if stopped(ctx) {

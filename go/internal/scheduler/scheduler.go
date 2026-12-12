@@ -12,6 +12,7 @@ import (
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -28,6 +29,9 @@ type ExecutionOutcome struct {
 	ErrorDetail string
 	PRNumber    int
 	PRURL       string
+	// Walk is a journey walk's judged result (stage_walk.go), nil for
+	// every other job.
+	Walk *intake.WalkResult `json:",omitempty"`
 	// Cleanup removes what the job kept for a restart (its directory,
 	// container and grant). The scheduler calls it once the outcome is
 	// recorded, so a vapulad stopped before then finds the job's outcome.
