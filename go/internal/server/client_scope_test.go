@@ -68,6 +68,8 @@ func TestScopedClientSeesOnlyItsOwnThreads(t *testing.T) {
 		{"POST", "/handoff", `{"to":"local"}`},
 		{"POST", "/messages", `{"text":"hi"}`},
 		{"POST", "/agent-messages", `{"text":"hi"}`},
+		{"PUT", "/usage-gate", `{"past_usage_gate":"off"}`},
+		{"POST", "/dismiss", "{}"},
 		{"DELETE", "", ""},
 	}
 	for _, id := range []string{"d-other", "bead-x-1", "nope"} {
