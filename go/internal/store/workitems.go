@@ -652,15 +652,19 @@ func (s *Store) SetWorkItemPR(ctx context.Context, id string, number int, url st
 }
 
 // ListAwaitingOwnerMerge returns bead and direct work items that finished
-// with a pull request left for the owner to merge.
+// with a pull request left for the owner to merge, and those waiting to run
+// again (queued, for example by a follow-up message, or handed back as
+// needs_owner, failed or held) that have a pull request: a PR merged or
+// closed while they wait settles them too (vap-l19j).
 func (s *Store) ListAwaitingOwnerMerge(ctx context.Context) ([]WorkItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, source_kind, repo, external_id, state, phase, payload_json, pr_number, pr_url,
 			error_kind, error_detail
 		FROM work_items
-		WHERE state = ? AND phase = ? AND source_kind IN ('bead', 'direct')
+		WHERE source_kind IN ('bead', 'direct')
+		  AND ((state = ? AND phase = ?) OR (state IN (?, ?, ?, ?) AND pr_number > 0))
 		ORDER BY updated_at ASC, id ASC
-	`, WorkStateDone, PhasePROpened)
+	`, WorkStateDone, PhasePROpened, WorkStateQueued, WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld)
 	if err != nil {
 		return nil, err
 	}
@@ -675,4 +679,32 @@ func (s *Store) ListAwaitingOwnerMerge(ctx context.Context) ([]WorkItem, error) 
 		out = append(out, w)
 	}
 	return out, rows.Err()
+}
+
+// FinishWaitingWorkItem ends a work item, still in state from, whose pull
+// request was merged or closed before it ran again: it becomes done with
+// its PR left to settle (PhasePROpened), and no longer counts as an open
+// job. It reports false when the item is no longer in state from.
+func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from string, now time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE work_items
+		SET state = ?, phase = ?, error_kind = '', error_detail = '',
+		    lease_owner = '', leased_until = 0, updated_at = ?
+		WHERE id = ? AND state = ?`, WorkStateDone, PhasePROpened, now.Unix(), id, from)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	// A claimed item may hold resource locks.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM resource_locks WHERE work_item_id = ?`, id); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
