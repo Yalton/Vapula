@@ -762,7 +762,7 @@ All tiers use one image, `fleet-worker:latest`, built from
 `controller/worker-image/Dockerfile` (`python:3.13-slim-trixie`, Node 22,
 `opencode-ai`, `@anthropic-ai/claude-code`).
 
-Workers never hold a credential. The broker (`controller/broker/`) owns
+Workers never hold a credential. The broker (`vapula-broker`, `go/internal/broker`) owns
 the subscription logins, created with `vapula-broker login claude|codex`,
 and gives each frontier worker a grant that is revoked when the worker stops.
 Because the broker is the only holder, it is the only refresher, so OAuth

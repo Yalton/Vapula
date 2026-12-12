@@ -55,8 +55,8 @@ model {
     broker_service = container 'Credential Broker' {
       description 'Subscription credential proxy and usage meter keeping frontier logins off worker containers'
       metadata {
-        source 'controller/broker'
-        entry 'controller/broker/proxy.py'
+        source 'go/internal/broker, go/cmd/vapula-broker'
+        entry 'go/cmd/vapula-broker/main.go'
       }
     }
 

@@ -23,7 +23,7 @@ start at boot without a login), plus Docker containers.
 | Worker listener | Vapula's team MCP endpoint for workers, `172.17.0.1:8801/team-mcp`, reachable only from the `fleet-workers` bridge |
 | Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 3 minutes: a light pass, or a full sweep every 15 minutes) |
 | Watchdog | `agent-fleet-watchdog.timer` (every 5 minutes); files incidents in `FLEET_OPS_REPO` |
-| Broker | `vapula-broker` user unit (Go; replaces the Python `fleet-broker`, see below), `172.17.0.1:8790`; sole holder of the frontier logins |
+| Broker | `vapula-broker` user unit (Go), `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; one container `fleet-worker-*` per job, which also runs the job's tests |
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
 | Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at `172.17.0.1:8792` |
@@ -39,8 +39,8 @@ Vapula (:8800)          agent-fleet-scan.timer
               \                    /
                fleet/launch.py  (one worker container per task)
                  |-- local tier:  OpenCode --> local model server (VAPULA_MODEL_BASE_URL)
-                 |-- codex tier:  OpenCode --> fleet-broker (:8790) --> model proxy --> ChatGPT subscription
-                 `-- claude tier: Claude Code CLI, headless --> fleet-broker --> model proxy --> Claude subscription
+                 |-- codex tier:  OpenCode --> vapula-broker (:8790) --> model proxy --> ChatGPT subscription
+                 `-- claude tier: Claude Code CLI, headless --> vapula-broker --> model proxy --> Claude subscription
 ```
 
 The worker image is plain `python:3.13-slim-trixie` with Node 22 copied in,
@@ -95,7 +95,7 @@ restart. `--force`, `--first-install`, or a stopped service always redeploys.
 # fleet
 systemctl --user list-timers agent-fleet-scan.timer agent-fleet-watchdog.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
-systemctl --user status vapula vapula-broker fleet-catalog   # fleet-broker until the switch below
+systemctl --user status vapula vapula-broker fleet-catalog
 docker ps --filter name=fleet-worker-                # running workers
 ~/agent-fleet/current/bin/vapula-broker login claude   # or codex; needs ssh -t
 
@@ -406,16 +406,14 @@ The broker is the Go `vapula-broker` (`go/cmd/vapula-broker`, unit
 `controller/systemd/vapula-broker.service`). `deploy.sh` runs it whenever its
 code or unit changed (`scripts/broker-switch.sh`). It saves its grants in
 `~/agent-fleet/broker/grants.json` (token digests, never tokens), so a restart
-keeps running jobs' grants. The first deploy that brings it replaces the Python
-`fleet-broker.service`, whose grants live only in memory: it switches only when
-no running worker container holds one of the old broker's grants, and
-otherwise prints `vapula-broker: switch pending` and tries again on the next
-deploy. After the switch, the Go broker must read the claude and codex logins
-(its `status` op) or the switch is handed back to the Python broker. Logins are
+keeps running jobs' grants. It replaced the Python `fleet-broker.service` on
+2026-12-11 (vap-4tf6.4), and the Python broker's code is gone from the repo;
+`scripts/broker-switch.sh` still checks after each start that the broker reads
+the claude and codex logins (its `status` op). Logins are
 created with `vapula-broker login claude|codex`
 (`go/cmd/vapula-broker/login.go`), which runs the pinned vendor CLI in a
-throwaway worker-image container and keeps only the login file; both brokers
-read the same files, and neither needs a restart after a login.
+throwaway worker-image container and keeps only the login file; the broker
+reads it without a restart.
 
 The broker does not call the vendors itself: it forwards worker requests to
 `FLEET_BROKER_UPSTREAM` (default `http://<docker0>:8787`), which must be a

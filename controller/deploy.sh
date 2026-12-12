@@ -50,7 +50,7 @@ fi
 
 if [ "$finish_broker" = yes ]; then
   # The Go broker saves its grants, so it restarts without quiescing.
-  ssh "$HOST" "if systemctl --user is-active --quiet vapula-broker.service; then systemctl --user restart vapula-broker.service && systemctl --user is-active vapula-broker.service; else systemctl --user restart fleet-broker.service && systemctl --user is-active fleet-broker.service; fi"
+  ssh "$HOST" "systemctl --user restart vapula-broker.service && systemctl --user is-active vapula-broker.service"
   exit 0
 fi
 

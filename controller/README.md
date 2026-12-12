@@ -16,7 +16,6 @@ image, and their deployment scripts. `deploy.sh` ships them to
 | `fleet/launch.py` | The one launch contract the scanner and Vapula share |
 | `fleet/opencode_worker.py`, `fleet/claude_worker.py` | OpenCode workers (local and codex tiers) and headless Claude Code workers (claude tier) |
 | `fleet/isolation.py` | Hardened worker and networkless verifier containers |
-| `broker/` | Credential broker: holds the subscription logins, issues per-worker grants |
 | `catalog/` | Read-only Gitea catalog for the search-first skill |
 | `search/` | SearXNG behind an MCP server, for worker web search |
 | `worker-image/Dockerfile` | `python:3.13-slim-trixie` + Node 22 + `opencode-ai` + `@anthropic-ai/claude-code` |
@@ -371,7 +370,7 @@ later when the bot's repository access is ready.
 
 ### 4. Prove one local job and scanner intake
 
-On the host, `systemctl --user status vapula fleet-broker` should show both
+On the host, `systemctl --user status vapula vapula-broker` should show both
 services active, and `systemctl --user list-timers` should show the scanner
 and watchdog when enabled. Open the URL for the chosen profile and sign in.
 The Settings page should show a local OpenCode contact initially seeded with
@@ -478,7 +477,7 @@ for the keys and an example file. Without them they fall back to
 ### Frontier models (optional)
 
 Claude and Codex agents use the owner's Claude and ChatGPT subscriptions. The
-logins live only in the credential broker (`fleet-broker.service`, on
+logins live only in the credential broker (`vapula-broker.service`, on
 `docker0` port 8790); workers get a short-lived per-worker grant, never the
 login itself. To add one, on the host as the fleet account, in an interactive
 SSH session (`ssh -t`):
@@ -544,8 +543,8 @@ It prints `usage: antigravity quota N%` and each quota bucket. This runs
 quota. If the check says the usage is unreadable, Antigravity stays gated; file
 the printed error against the parser in `fleet/antigravity.py`. Restart the
 broker so its next poll sees the sign-in sooner
-(`systemctl --user restart fleet-broker.service`; this drops running Claude and
-Codex grants, so do it while no frontier worker runs). Otherwise the poll
+(`systemctl --user restart vapula-broker.service`; it saves its grants, so
+running workers keep theirs). Otherwise the poll
 picks it up within two minutes.
 
 Finally, on the Settings page, add an agent with the Antigravity engine and a
@@ -591,7 +590,7 @@ preserves paused scanner/watchdog timers and can defer a broker or Vapula
 restart while workers still hold sessions; a `deploy PARTIAL` result is not a
 fully active upgrade. Follow the printed pending-restart instruction only
 after the live workers settle, then confirm `DEPLOYED.json` reports the new
-active commit and the user units are healthy. When only `fleet-broker.service`
+active commit and the user units are healthy. When only `vapula-broker.service`
 is pending, `bash controller/deploy.sh --finish-broker-restart` restarts it
 with the fleet quiesced and then finishes the deploy
 (`scripts/broker-restart.sh`). It refuses while any agent container runs. It
