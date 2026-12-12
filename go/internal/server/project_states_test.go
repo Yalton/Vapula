@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -111,13 +112,23 @@ func TestIntakeSkipsRepositoriesOfStoppedProjects(t *testing.T) {
 	s := New(config.Config{StateDir: state}, st)
 	s.projectStates = newProjectStatesCache(ProjectStatesCfg{StolasURL: stolas.URL, TokenFile: tokenFile})
 
+	all := "yalt/Tulpa,Yalton/old,yalt/BlenderRasterPlugin,agents/agent-integration-lab,yalt/shared"
 	want := "yalt/BlenderRasterPlugin,agents/agent-integration-lab,yalt/shared"
+	// The first call does not wait for Stolas: nothing is dropped yet.
+	if got := names(s.EnrolledProjectRepos()); got != all {
+		t.Fatalf("before a read, offered %s, want all of %s", got, all)
+	}
+	waitRead(t, s.projectStates)
 	if got := names(s.EnrolledProjectRepos()); got != want {
 		t.Fatalf("offered %s, want %s", got, want)
 	}
 	// Stolas down after the TTL: the last states still apply.
 	down.Store(true)
+	s.projectStates.mu.Lock()
 	s.projectStates.at = time.Now().Add(-2 * projectStatesTTL)
+	s.projectStates.mu.Unlock()
+	_ = s.EnrolledProjectRepos()
+	waitRead(t, s.projectStates)
 	if got := names(s.EnrolledProjectRepos()); got != want {
 		t.Fatalf("with Stolas down, offered %s, want %s", got, want)
 	}
@@ -130,4 +141,46 @@ func TestIntakeSkipsRepositoriesOfStoppedProjects(t *testing.T) {
 	if newProjectStatesCache(ProjectStatesCfg{}) != nil {
 		t.Fatal("with no stolas_url the filter must be off")
 	}
+}
+
+// waitRead waits for c's read under way to end.
+func waitRead(t *testing.T, c *projectStatesCache) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		busy := c.reading
+		c.mu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("the read did not end")
+}
+
+// A store that hangs does not hold up the caller: filter returns at once
+// and the read goes on behind it (the repositories route calls it).
+func TestAHungStateStoreDoesNotHoldUpIntake(t *testing.T) {
+	release := make(chan struct{})
+	c := &projectStatesCache{source: hangingSource(release), skip: map[string]bool{"abandoned": true}}
+	done := make(chan []intake.EnrolledRepo)
+	go func() { done <- c.filter([]intake.EnrolledRepo{{Repo: "a/b"}}) }()
+	select {
+	case got := <-done:
+		if len(got) != 1 {
+			t.Fatalf("got %v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("filter waited on a hung store")
+	}
+	close(release)
+	waitRead(t, c)
+}
+
+type hangingSource chan struct{}
+
+func (h hangingSource) RepoStates(ctx context.Context) (map[string]string, error) {
+	<-h
+	return map[string]string{}, nil
 }
