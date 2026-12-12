@@ -1454,9 +1454,10 @@ In the controller's `config.json` (`~/.config/vapula/config.json` on
 
 `images` is the allowlist a run request's image must be on; each runner
 keeps its own as well. `runners` is written by the next step, not by hand.
-While `enabled` is false every compute route answers as an unknown one and
-no runner token is accepted. A client that may use the pool needs the
-scope: `python3 -m vapula.apitoken CLIENT --may-run-compute`.
+vapulad does not enforce `images` (each runner keeps its own allowlist),
+and `enabled` is only reported by `GET /api/v1/compute/pool`: the routes
+are always registered. A scoped client that may use the pool needs
+`"may_run_compute": true` in its `api_clients` entry.
 
 ### Minting a runner token
 
