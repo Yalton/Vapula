@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -249,24 +251,41 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
+		// ?after=<seq> is the cursor a previous read returned as nextCursor:
+		// only unread mail sent after it comes back.
+		var after int64
+		if v := r.URL.Query().Get("after"); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n < 0 {
+				writeError(w, r, http.StatusBadRequest, "after must be a message seq (a whole number)", "after", nil)
+				return
+			}
+			after = n
+		}
 		now := time.Now()
 		var all []store.CoordMail
 		for _, key := range mailKeys(sess) {
-			msgs, err := s.store.ListInboxMail(r.Context(), key, 0, now)
+			msgs, err := s.store.ListInboxMail(r.Context(), key, after, now)
 			if err != nil {
 				writeError(w, r, http.StatusInternalServerError, "could not read the inbox: "+err.Error(), "", nil)
 				return
 			}
 			all = append(all, msgs...)
 		}
+		// Mail to the session and to its repository comes from separate
+		// reads; seq orders it as one stream.
+		sort.SliceStable(all, func(i, j int) bool { return all[i].Seq < all[j].Seq })
 		seen := map[string]bool{}
 		out := make([]map[string]any, 0, len(all))
+		next := after
 		for _, m := range all {
 			if seen[m.ID] {
 				continue
 			}
 			seen[m.ID] = true
+			next = max(next, m.Seq)
 			msg := map[string]any{
+				"seq":        m.Seq,
 				"messageId":  m.ID,
 				"to":         m.RecipientKey,
 				"state":      m.State,
@@ -281,7 +300,7 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 			}
 			out = append(out, msg)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"messages": out})
+		writeJSON(w, http.StatusOK, map[string]any{"messages": out, "nextCursor": next})
 	})
 
 	s.mux.HandleFunc("POST /api/v1/coordination/messages/{id}/ack", func(w http.ResponseWriter, r *http.Request) {

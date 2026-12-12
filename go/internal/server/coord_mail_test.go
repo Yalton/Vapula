@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -71,6 +72,25 @@ func TestCoordMailRefusesBadSendsAndForeignAcks(t *testing.T) {
 		t.Fatalf("alice inbox = %v; want 2 messages", inbox)
 	}
 	id := msgs[0].(map[string]any)["messageId"].(string)
+
+	// ?after=<seq> returns only later mail, and nextCursor is the last seq
+	// returned (vap-29v7).
+	first := msgs[0].(map[string]any)["seq"].(float64)
+	last := msgs[1].(map[string]any)["seq"].(float64)
+	if first >= last || inbox["nextCursor"] != last {
+		t.Fatalf("inbox seqs %v then %v, nextCursor %v; want rising seqs and nextCursor = the last", first, last, inbox["nextCursor"])
+	}
+	_, later := call("GET", fmt.Sprintf("/api/v1/coordination/inbox?after=%d", int64(first)), aliceTok, "")
+	if lm, _ := later["messages"].([]any); len(lm) != 1 || lm[0].(map[string]any)["seq"] != last {
+		t.Fatalf("inbox after %v = %v; want only the message with seq %v", first, later, last)
+	}
+	_, none := call("GET", fmt.Sprintf("/api/v1/coordination/inbox?after=%d", int64(last)), aliceTok, "")
+	if nm, _ := none["messages"].([]any); len(nm) != 0 || none["nextCursor"] != last {
+		t.Fatalf("inbox after the last seq = %v; want no messages and the same cursor", none)
+	}
+	if code, _ := call("GET", "/api/v1/coordination/inbox?after=x", aliceTok, ""); code != http.StatusBadRequest {
+		t.Fatalf("after=x: %d, want 400", code)
+	}
 
 	if code, _ := call("POST", "/api/v1/coordination/messages/"+id+"/ack", eveTok, `{}`); code != http.StatusNotFound {
 		t.Fatalf("eve acked alice's mail: %d, want 404", code)
