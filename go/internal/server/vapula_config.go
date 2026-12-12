@@ -85,6 +85,9 @@ type VapulaAPIClient struct {
 	// MayRunCompute lets a scoped client use the compute pool
 	// (/api/v1/compute/*); docs/compute-offload.md.
 	MayRunCompute bool `json:"may_run_compute,omitempty"`
+	// MayManageCompute lets a scoped client disable, enable and prune pool
+	// hosts (`vapula pool disable|enable|prune`; compute_manage.go).
+	MayManageCompute bool `json:"may_manage_compute,omitempty"`
 	// MayWriteBeads lets a scoped client create and label beads in its
 	// repositories (create_bead, add_label; vap-9hmq). Reading needs no flag.
 	MayWriteBeads bool `json:"may_write_beads,omitempty"`

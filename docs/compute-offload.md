@@ -30,8 +30,8 @@ Not built, though the sections below describe it:
 - the MCP tools;
 - verify routed through the pool.
 
-`vapula pool disable`, `enable` and `prune` exist in the client, but
-vapulad has no routes for them yet.
+`vapula pool disable`, `enable` and `prune` are served by vapulad
+(`vap-no9n`). They need the owner's token or `may_manage_compute`.
 
 `compute.enabled` is only echoed by `GET /api/v1/compute/pool`. The routes
 are always registered. A scoped client needs `may_run_compute` in its
@@ -417,12 +417,12 @@ none of them touches a run that is already there:
   This is what keeps runs off a host while an interactive benchmark
   holds `~/bench/lock` there: without it, pool runs
   took four cores of two hosts in the middle of them.
-- **The owner disabled the host** (`vap-oq6f.31`): `python3 -m
-  vapula.compute_admin disable HOST --reason "..."` on the controller's
-  machine, and `enable HOST` to undo it. A disabled host is given no run,
-  pinned or not, and is not waited for. There is no route and no client
-  command for it: the job API has no owner scope, and who else may switch
-  a host off is not decided.
+- **The operator disabled the host** (`vap-no9n`): `vapula pool disable
+  HOST --reason "..."`, and `vapula pool enable HOST` to undo it. They
+  need the owner's token or a client with `may_manage_compute` in its
+  `api_clients` entry. A disabled host gets no run, pinned or not, and is
+  not waited for. It stays disabled when its runner registers again and
+  when vapulad restarts (the `vap_compute_disabled` table).
 - **Other work is using the host's cores** (`vap-oq6f.58`). A run of N
   cores is given only to a host with N cores idle, counted over the whole
   host: all its cores, less those in use by work that is not the pool's,
@@ -673,7 +673,11 @@ and `cache_bytes` in each heartbeat. Cache volume usage is recorded per runner i
 (so with two runners on one host each knows only its own use; Docker still protects live mounts),
 cache volumes keep no instance label so existing volumes are not orphaned, and dirty unheld caches
 are measured during prune passes using the last run's image if still allowed. Not built: pruning
-of unused run images, and `vapula pool prune`. Where the runner is more careful than the list above:
+of unused run images. `vapula pool prune` is built (`vap-no9n`): vapulad
+queues the prune for each registered host (or one, with `--host`), hands it
+to the host's runner in its next heartbeat answer, and offers it until the
+runner reports the result in a later heartbeat. A queued prune is kept only
+in memory, so a vapulad restart drops one no runner has taken yet. Where the runner is more careful than the list above:
 
 - A pass deletes only volumes Docker lists under this runner's own labels,
   never one a run holds, and at most 16 in one pass.

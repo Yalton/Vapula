@@ -164,6 +164,15 @@ CREATE TABLE IF NOT EXISTS vap_thread_api (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vap_thread_api_ref ON vap_thread_api (client, client_ref) WHERE client_ref != '';
 
+-- Compute pool hosts the operator took out of scheduling with
+-- vapula pool disable, so they stay out across vapulad restarts
+-- (vap-no9n). disabled_at is epoch seconds.
+CREATE TABLE IF NOT EXISTS vap_compute_disabled (
+	host TEXT PRIMARY KEY,
+	reason TEXT NOT NULL DEFAULT '',
+	disabled_at INTEGER NOT NULL
+);
+
 -- Jobs submitted with large: true, counted per day against the
 -- usage-aware large-job budget (vap-hms8). created_at is epoch seconds.
 CREATE TABLE IF NOT EXISTS vap_large_jobs (

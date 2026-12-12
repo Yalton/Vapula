@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -28,7 +30,9 @@ type computeHostState struct {
 	Load1m        float64  `json:"load_1m"`
 	RunnerVersion string   `json:"runner_version"`
 	Enabled       bool     `json:"enabled"`
-	LastSeenAt    int64    `json:"last_seen_at"`
+	// DisabledReason is what the operator gave with `vapula pool disable`.
+	DisabledReason string `json:"disabled_reason,omitempty"`
+	LastSeenAt     int64  `json:"last_seen_at"`
 	// The most cpus and memory one run may ask for on this host, as its runner reports at
 	// registration; 0 when the runner is older and says nothing.
 	MaxRunCPUs        float64 `json:"max_run_cpus"`
@@ -61,14 +65,21 @@ type computePoolState struct {
 	secrets map[string]string              // host name -> ticket_secret
 	hosts   map[string]*computeHostState
 	runs    map[string]*computeRunRecord
+	// disabled holds hosts the operator took out of scheduling, with the
+	// reason; prunes the on-demand prune each host's runner has yet to take
+	// (compute_manage.go).
+	disabled map[string]string
+	prunes   map[string]*computePrune
 }
 
 func newComputePoolState(cfg VapulaComputeConfig) *computePoolState {
 	cp := &computePoolState{
-		runners: make(map[string]VapulaComputeRunner),
-		secrets: make(map[string]string),
-		hosts:   make(map[string]*computeHostState),
-		runs:    make(map[string]*computeRunRecord),
+		runners:  make(map[string]VapulaComputeRunner),
+		secrets:  make(map[string]string),
+		hosts:    make(map[string]*computeHostState),
+		runs:     make(map[string]*computeRunRecord),
+		disabled: make(map[string]string),
+		prunes:   make(map[string]*computePrune),
 	}
 	for _, r := range cfg.Runners {
 		if r.TokenSHA256 != "" {
@@ -96,6 +107,11 @@ func (cp *computePoolState) authRunner(r *http.Request) (VapulaComputeRunner, bo
 
 func (s *Server) registerComputePoolRoutes() {
 	cp := newComputePoolState(s.vapulaCfg.Compute)
+	if disabled, err := s.store.DisabledComputeHosts(context.Background()); err != nil {
+		log.Printf("compute pool: reading the disabled hosts: %v; every host starts enabled", err)
+	} else {
+		cp.disabled = disabled
+	}
 
 	s.mux.HandleFunc("POST /api/v1/compute/hosts/register", func(w http.ResponseWriter, r *http.Request) {
 		rn, ok := cp.authRunner(r)
@@ -114,10 +130,11 @@ func (s *Server) registerComputePoolRoutes() {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		cp.mu.Lock()
+		reason, disabled := cp.disabled[rn.Name]
 		cp.hosts[rn.Name] = &computeHostState{
 			Name: rn.Name, DataURL: body.DataURL, Labels: body.Labels,
 			Cores: body.Cores, MemoryMB: body.MemoryMB, FreeCores: float64(body.Cores),
-			RunnerVersion: body.RunnerVersion, Enabled: true, LastSeenAt: time.Now().Unix(),
+			RunnerVersion: body.RunnerVersion, Enabled: !disabled, DisabledReason: reason, LastSeenAt: time.Now().Unix(),
 			MaxRunCPUs: body.MaxRunCPUs, MaxRunMemoryBytes: body.MaxRunMemory,
 		}
 		cp.mu.Unlock()
@@ -131,10 +148,11 @@ func (s *Server) registerComputePoolRoutes() {
 			return
 		}
 		var body struct {
-			ActiveRuns  int      `json:"active_runs"`
-			Load1m      float64  `json:"load_1m"`
-			FreeCores   float64  `json:"free_cores"`
-			RunningRuns []string `json:"running_runs"`
+			ActiveRuns  int             `json:"active_runs"`
+			Load1m      float64         `json:"load_1m"`
+			FreeCores   float64         `json:"free_cores"`
+			RunningRuns []string        `json:"running_runs"`
+			PruneResult json.RawMessage `json:"prune_result"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		cp.mu.Lock()
@@ -157,8 +175,13 @@ func (s *Server) registerComputePoolRoutes() {
 				stop = append(stop, id)
 			}
 		}
+		prune := cp.pruneForHeartbeat(rn.Name, body.PruneResult)
 		cp.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stop": stop})
+		answer := map[string]any{"ok": true, "stop": stop}
+		if prune != nil {
+			answer["prune"] = prune
+		}
+		writeJSON(w, http.StatusOK, answer)
 	})
 
 	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -180,6 +203,7 @@ func (s *Server) registerComputePoolRoutes() {
 	})))
 
 	s.registerComputeRunRoutes(cp)
+	s.registerComputeManageRoutes(cp)
 }
 
 func (s *Server) registerComputeRunRoutes(cp *computePoolState) {

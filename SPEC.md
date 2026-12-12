@@ -88,6 +88,9 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `POST /api/v1/compute/hosts/register` — register a compute pool host runner with bearer token.
 - `POST /api/v1/compute/hosts/heartbeat` — report live runner load and active run counts.
 - `GET /api/v1/compute/pool` — list configured and online compute pool hosts.
+- `POST /api/v1/compute/hosts/{name}/disable` — take a pool host out of scheduling, with a reason, across restarts (owner or `may_manage_compute`).
+- `POST /api/v1/compute/hosts/{name}/enable` — put a disabled pool host back into scheduling (owner or `may_manage_compute`).
+- `POST /api/v1/compute/pool/prune` — queue an on-demand warm-slot and cache prune for one or every registered host, delivered in heartbeat answers (owner or `may_manage_compute`).
 - `POST /api/v1/compute/runs` — lease a compute pool host and issue a signed v2 run ticket.
 - `GET /api/v1/compute/runs/{id}` — inspect a compute pool run record.
 - `POST /api/v1/compute/runs/{id}/stop` — mark an active compute pool run stopped.
