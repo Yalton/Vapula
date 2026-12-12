@@ -95,7 +95,9 @@ type verifySession struct {
 	state             verifyState
 	lastOutput        string
 	// flaky names the tests that failed and then passed when rerun alone.
-	flaky       []string
+	flaky []string
+	// triedIt is the worker's try-it record (tryit.go), for the PR body.
+	triedIt     string
 	lastExit    int
 	baseChecked bool
 	basePasses  bool                  // the base branch ran and passed
@@ -117,7 +119,7 @@ func (v *verifySession) setStage(stage string) {
 
 func (v *verifySession) snapshot() verifySnapshot {
 	return verifySnapshot{
-		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, BaseFleetJSON: &v.baseFleet, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit, Flaky: v.flaky,
+		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, BaseFleetJSON: &v.baseFleet, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit, Flaky: v.flaky, TriedIt: v.triedIt,
 		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, PR: v.pr,
 	}
 }
@@ -125,6 +127,7 @@ func (v *verifySession) snapshot() verifySnapshot {
 func (v *verifySession) restore(s verifySnapshot) {
 	v.baseCommand, v.repairs, v.state, v.lastOutput, v.lastExit = s.BaseCommand, s.Repairs, s.State, s.LastOutput, s.LastExit
 	v.flaky = s.Flaky
+	v.triedIt = s.TriedIt
 	v.baseChecked, v.basePasses, v.baseOutput = s.BaseChecked, s.BasePasses, s.BaseOutput
 	v.pr = s.PR
 	if s.BaseAuthority != nil {

@@ -81,9 +81,17 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
 		return envBlocked("git checkout failed: " + out)
 	}
+	if err := excludeTryItEvidence(repoDir); err != nil {
+		return envBlocked("could not set up the checkout: " + err.Error())
+	}
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
 
+	tryIt := ""
+	if itemBench(item) == nil {
+		// Read from the fresh clone of the base branch, before the agent runs.
+		tryIt = tryItInstruction(readRepoPolicyFromDir(repoDir).TryCommand)
+	}
 	image := g.workerImage()
 	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(ctx, item, image, repoDir, threadID)
 	if err != nil {
@@ -92,7 +100,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	js := &jobState{
 		Layout: jobStateLayout, WorkerName: rtCfg.workerName, RunTag: fmt.Sprintf("r%d", time.Now().Unix()),
 		Branch: branch, BaseBranch: baseBranch, IntegrationBranch: integrationBranch, ForgeOwner: forgeOwner, RepoName: repoName,
-		ThreadID: threadID, Title: title, Prompt: prompt, Engine: rtCfg.eng,
+		ThreadID: threadID, Title: title, Prompt: prompt, TryIt: tryIt, Engine: rtCfg.eng,
 		Runtime: rtCfg.runtimeName, Provider: rtCfg.provName, Model: rtCfg.modelName,
 		BrokerURL: rtCfg.brokerURL, BrokerToken: rtCfg.brokerToken, Env: rtCfg.workerEnv, IdleTimeout: rtCfg.idleTimeout,
 	}
@@ -177,7 +185,7 @@ func (js *jobState) runSpec(dir string) harnesses.RunSpec {
 		Model:        js.Model,
 		WorkspaceDir: filepath.Join(dir, "repo"),
 		ControlDir:   filepath.Join(dir, "ctl"),
-		Prompt:       js.Prompt,
+		Prompt:       js.Prompt + js.TryIt,
 		BrokerURL:    js.BrokerURL,
 		BrokerToken:  js.BrokerToken,
 		Env:          js.Env,

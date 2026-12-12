@@ -44,21 +44,24 @@ type jobState struct {
 	BaseBranch string `json:"base_branch"`
 	// IntegrationBranch is the branch .fleet.json on the default branch names
 	// as the integration branch when the job started there; "" otherwise.
-	IntegrationBranch string                `json:"integration_branch,omitempty"`
-	ForgeOwner        string                `json:"forge_owner"`
-	RepoName          string                `json:"repo_name"`
-	ThreadID          string                `json:"thread_id"`
-	Title             string                `json:"title"`
-	Prompt            string                `json:"prompt"`
-	Engine            harnesses.AgentEngine `json:"engine"`
-	Runtime           string                `json:"runtime"`
-	Provider          string                `json:"provider"`
-	Model             string                `json:"model"`
-	BrokerURL         string                `json:"broker_url,omitempty"`
-	BrokerToken       string                `json:"broker_token,omitempty"`
-	Env               map[string]string     `json:"env"`
-	IdleTimeout       time.Duration         `json:"idle_timeout"`
-	Stage             string                `json:"stage"`
+	IntegrationBranch string `json:"integration_branch,omitempty"`
+	ForgeOwner        string `json:"forge_owner"`
+	RepoName          string `json:"repo_name"`
+	ThreadID          string `json:"thread_id"`
+	Title             string `json:"title"`
+	Prompt            string `json:"prompt"`
+	// TryIt is the try-it step appended to the first run's prompt (tryit.go);
+	// Prompt stays the task alone.
+	TryIt       string                `json:"try_it,omitempty"`
+	Engine      harnesses.AgentEngine `json:"engine"`
+	Runtime     string                `json:"runtime"`
+	Provider    string                `json:"provider"`
+	Model       string                `json:"model"`
+	BrokerURL   string                `json:"broker_url,omitempty"`
+	BrokerToken string                `json:"broker_token,omitempty"`
+	Env         map[string]string     `json:"env"`
+	IdleTimeout time.Duration         `json:"idle_timeout"`
+	Stage       string                `json:"stage"`
 	// DepsSetUp records that the repository's declared dependencies were
 	// installed in the worker, so a restart during the install runs it again
 	// and one after it does not (worker_setup.go).
@@ -95,10 +98,12 @@ type verifySnapshot struct {
 	LastOutput    string      `json:"last_output"`
 	LastExit      int         `json:"last_exit"`
 	// Flaky names tests that failed and passed when rerun alone (flaky.go).
-	Flaky       []string `json:"flaky,omitempty"`
-	BaseChecked bool     `json:"base_checked"`
-	BasePasses  bool     `json:"base_passes"`
-	BaseOutput  string   `json:"base_output"`
+	Flaky []string `json:"flaky,omitempty"`
+	// TriedIt is the worker's try-it record for the PR body (tryit.go).
+	TriedIt     string `json:"tried_it,omitempty"`
+	BaseChecked bool   `json:"base_checked"`
+	BasePasses  bool   `json:"base_passes"`
+	BaseOutput  string `json:"base_output"`
 	// PR is the job's pull request once it is open, so a restart picks it
 	// up instead of opening a second one.
 	PR *adapters.PullRequest `json:"pr,omitempty"`

@@ -58,7 +58,8 @@ type ciDriver struct {
 func (d *ciDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harnesses.EventSink) harnesses.RunResult {
 	d.runs = append(d.runs, spec)
 	for name, body := range d.files[spec.RunName] {
-		_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, name), []byte(body), 0o644)
+		_ = os.MkdirAll(filepath.Dir(filepath.Join(spec.WorkspaceDir, name)), 0o755)
+		_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, name), []byte(body), 0o755)
 	}
 	if spec.AfterTurn != nil {
 		spec.AfterTurn(ctx, func(harnesses.Event) {})
