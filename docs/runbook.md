@@ -551,15 +551,20 @@ Optional remote MCP servers for writing workers are configured in
 
 ## Usage gating
 
-**An agent pinned to a provider waits for its usage.** Before each claim,
-vapulad reads the broker's measured usage (cached for 30 s). An agent pinned
-to Claude or Codex whose provider is at or over `fleet.usage_threshold`
-(settings.json, editable on the settings page) on its five-hour or seven-day
-window starts no new job. Its queued jobs stay queued, are passed over so the
-jobs behind them start, and start on a later tick once the window has reset.
-`GET /api/threads/{id}` shows such a job's `queue.blocker` as `usage`, and
+**A job on an agent over its usage gate moves to the next agent.** Before
+each claim, vapulad reads the broker's measured usage (cached for 30 s). An
+agent pinned to Claude or Codex whose provider is at or over
+`fleet.usage_threshold` (settings.json, editable on the settings page) on its
+five-hour or seven-day window starts no new job. Each of its queued jobs moves
+to the next agent in the fallback order (Claude, then Codex, then
+Antigravity), skipping agents that are over their own gate. The job keeps
+its place in the queue, its thread names the new agent, and a `usage_gate`
+note in the thread gives the reason (the owner, 2026-12-12: move rather than
+wait). A job with no such agent stays queued, is passed over so the jobs
+behind it start, and starts once the window has reset. `GET
+/api/threads/{id}` shows such a job's `queue.blocker` as `usage`, and
 `queue.reason` gives the provider, the percentage, the gate and when the
-window resets. This keeps the rest of the subscription free for the owner.
+window resets. The last of the subscription stays free for the owner.
 
 - A job whose `past_usage_gate` is `on`, or `inherit` from an agent with
   `past_usage_gate: true`, waits only when the window is at 100%. `off`

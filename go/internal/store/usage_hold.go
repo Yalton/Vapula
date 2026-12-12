@@ -29,12 +29,18 @@ type UsageHolds map[string]UsageHold
 // reason is why item waits for usage, or "" when it may start. gates maps a
 // thread to its past_gate when that is "on" or "off".
 func (h UsageHolds) reason(item *WorkItem, gates map[string]string) string {
-	hold, ok := h[item.AgentID]
+	return h.ReasonFor(item.AgentID, gates[workItemThreadID(item)])
+}
+
+// ReasonFor is why a job on agentID whose thread's past_gate is gate ("on",
+// "off" or "" for inherit) waits for usage, or "" when it may start.
+func (h UsageHolds) ReasonFor(agentID, gate string) string {
+	hold, ok := h[agentID]
 	if !ok {
 		return ""
 	}
 	past := hold.PastGate
-	switch gates[workItemThreadID(item)] {
+	switch gate {
 	case "on":
 		past = true
 	case "off":
@@ -44,6 +50,41 @@ func (h UsageHolds) reason(item *WorkItem, gates map[string]string) string {
 		return ""
 	}
 	return hold.Reason
+}
+
+// UsageHeld is a queued work item its agent holds for usage, with its
+// thread's past_gate ("on", "off" or "" for inherit).
+type UsageHeld struct {
+	Item WorkItem
+	Gate string
+}
+
+// UsageHeldWorkItems are the queued work items holds keeps waiting, so the
+// scheduler can move them to another agent (the owner's 2026-12-12 answer).
+func (s *Store) UsageHeldWorkItems(ctx context.Context, holds UsageHolds) ([]UsageHeld, error) {
+	if len(holds) == 0 {
+		return nil, nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	items, err := queuedWorkItemsTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	gates, err := threadGatesTx(ctx, tx, holds)
+	if err != nil {
+		return nil, err
+	}
+	var out []UsageHeld
+	for i := range items {
+		if holds.reason(&items[i], gates) != "" {
+			out = append(out, UsageHeld{Item: items[i], Gate: gates[workItemThreadID(&items[i])]})
+		}
+	}
+	return out, nil
 }
 
 // workItemThreadID is the thread a work item reports to: the thread_id its
