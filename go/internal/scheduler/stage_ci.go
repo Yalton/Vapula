@@ -141,7 +141,7 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 		return g.ciRepairGitFailure(pr, "git add", out)
 	}
 	// Faking a test into passing is most tempting when CI is red.
-	if stop, ok := tamperOutcome(ctx, run.repoDir); !ok {
+	if stop, ok := publicationGuard(ctx, run.repoDir, run.vs.secrets); !ok {
 		pr.FinalState, pr.Phase, pr.ErrorKind = stop.FinalState, stop.Phase, stop.ErrorKind
 		pr.ErrorDetail = fmt.Sprintf("CI repair round %d on PR #%d was not pushed: %s", js.CIRounds, pr.PRNumber, stop.ErrorDetail)
 		return pr
