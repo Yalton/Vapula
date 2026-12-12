@@ -330,8 +330,16 @@ A repository's `.fleet.json` `"tier"` names the agent its beads marked only
 `fleet` go to: `"frontier"` the frontier agent, `"local"` (or the retired
 `"local-coder"`) the local agent. A bead's own `agent:<id>` label still wins,
 and a tier naming an agent that is not configured, or is archived, falls back
-to the local agent. The older `ladder` key, which moved a failed bead up to the
-next tier, is not read by vapulad.
+to the local agent.
+
+### Failed beads: `ladder`
+
+A bead whose job fails on the model is tried twice on its agent. A repository
+whose `.fleet.json` sets a `ladder` (for example `["local", "frontier"]`) then
+moves it one step up; at the top of the ladder, or with no ladder, the bead is
+labelled `fleet:failed` for the owner. Without a ladder a failed bead never
+moves to a frontier agent (owner decision 2026-12-12). A bead pinned with
+`agent:<id>` stays with that agent.
 
 ### Integration branch
 
@@ -350,6 +358,15 @@ PR a merge. A job saved before this rule existed reads it from the base
 branch's last fetched commit. The `smoke_check` that vapulad probes from the
 host after the PR opens is read the same way, so a job cannot point that
 probe at another URL or remove it.
+
+### Keys vapulad does not read
+
+The Python controller also read these `.fleet.json` keys. No repository set
+them, and the owner chose on 2026-12-12 not to port them; vapulad ignores
+them: `verify_timeout_seconds`, `verify_repos`, `module_tags`,
+`module_summary`, `broker_budget` and `broker_deadline_seconds`. Where this
+guide or [design.md](design.md) still describes them, it describes the
+Python controller.
 
 ## Agent backends
 

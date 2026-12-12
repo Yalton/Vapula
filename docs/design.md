@@ -54,6 +54,9 @@ claim from atomically, so people and the fleet can share a repository's queue.
 
 ## Reusable modules
 
+> vapulad does not read `module_tags` or `module_summary`; this section
+> describes the Python controller (owner decision 2026-12-12).
+
 A repository can also opt in as a read-only module reference for other fleet
 tasks. Give the fleet bot access, then commit this metadata to that source
 repository's `.fleet.json`:
@@ -212,6 +215,9 @@ default applies:
   "verify_timeout_seconds": 1200
 }
 ```
+
+(vapulad does not read `verify_timeout_seconds`; see the runbook's
+"Keys vapulad does not read".)
 
 A verify that runs out of time is not counted as a failed attempt: a loaded
 host slows a correct candidate as often as the candidate hangs. The claim is
