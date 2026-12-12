@@ -12,8 +12,12 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: vapula <status|stop|bench> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: vapula <status|stop|bench|coord-principal> [flags]")
 		os.Exit(2)
+	}
+	if os.Args[1] == "coord-principal" {
+		// Edits config.json on this host; it needs no running vapulad.
+		os.Exit(coordPrincipalCommand(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	cfg, err := config.LoadFromOS()
 	if err != nil {
