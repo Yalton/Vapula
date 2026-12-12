@@ -249,6 +249,7 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `ci_poll_interval` | `15s` | how often a PR's CI is checked |
 | `ci_wait_timeout` | `15m` | how long to wait for a PR's CI |
 | `max_rebases` | `2` | rebases of a PR after a merge conflict |
+| `max_ci_repairs` | `3` | agent rounds that fix a PR whose CI failed: each gets the failing CI log lines, and its fix is pushed to the PR |
 | `forge_retry_window` | `2m` | how long a starting job retries a forge that is down before it is requeued |
 | `publish_retry_window` | `15m` | the same, once the work is committed and only publishing remains |
 
@@ -914,16 +915,26 @@ which of these applies.
 
 #### What a CI repair is told about the failure
 
-A CI repair worker cannot open the job log links on its pull request: the
-repository is private and the worker has no Forgejo login. Before it starts,
-the scanner reads each failed job's log through the Actions API
-(`/actions/runs` maps the status link's run number to the run id, then
-`/actions/runs/<id>/jobs` and `/actions/jobs/<id>/logs`). It puts the failing
-lines and the end of each log into the prompt (`fleet/ci_logs.py`), and keeps
-them on the mirror as `ci_failure_log` for the retained repair that may
-follow. When a log cannot be read, the prompt says why and asks the worker to
-reproduce the failure locally; the reason is kept as `ci_log_unavailable` and
-added to the hand-back note if the repair gives up.
+When CI fails on a pull request that vapulad may merge itself, the job is not
+failed at once: an agent run in the same worker repairs it, up to
+`max_ci_repairs` rounds (3). A worker cannot open the job log links on its
+pull request (the repository is private and the worker has no forge login),
+so vapulad reads each failed job's log through the Actions API first
+(`/actions/runs` maps the status link's run number, its `index_in_repo`, to
+the run id, then `/actions/runs/<id>/jobs` and `/actions/jobs/<id>/logs`;
+`go/internal/adapters/ci_logs.go`). The prompt holds the task, the failing
+lines and the end of each failed log, with the forge token redacted. When no
+log can be read, it says why and asks the agent to reproduce the failure
+locally.
+
+Each round runs the verify command after its turns like the first run, then
+its changes become one commit, `Fix CI on PR #N (round K)`, pushed to the PR
+branch, and vapulad waits for CI again. A round that changes nothing fails the
+job, quoting the agent; a round whose agent does not finish, or whose push
+fails, goes to the owner with the PR left open. The round count is saved in
+the job's `job.json` before the agent starts, so a restart follows the same
+round instead of starting another. CI failing on a pull request left for the
+owner to merge gets no repair round.
 
 A pull request that conflicts with its base and is also red gets no CI
 repair: a CI fix would still leave it unable to merge. Once it has conflicted

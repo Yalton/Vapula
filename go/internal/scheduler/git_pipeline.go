@@ -46,6 +46,9 @@ type GitPipelineExecutor struct {
 	// MaxRebases is how many times a PR is rebased after a merge conflict
 	// (default when zero).
 	MaxRebases int
+	// MaxCIRepairs is how many agent rounds a PR whose CI failed gets
+	// before the job fails (0: the default limit).
+	MaxCIRepairs int
 	// IdleTimeout stops a worker with no activity for this long when its
 	// agent sets no idle_minutes; nil means the default, 0 never stops.
 	IdleTimeout *time.Duration
@@ -133,9 +136,10 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		js.Stage, js.Verify = stage, vs.snapshot()
 		_ = js.save(dir)
 	}
-	if js.Stage != "" && js.Stage != stageAgent {
+	if js.Stage != "" && js.Stage != stageAgent && !(js.Stage == stageCIRepair && js.CIResult == nil) {
 		// vapulad's own git may have been killed mid-command; the agent is
-		// not working at these stages, so no lock is held legitimately.
+		// not working at these stages (a CI round's agent is, until its
+		// result is saved), so no lock is held legitimately.
 		_ = os.Remove(filepath.Join(repoDir, ".git", "index.lock"))
 	}
 	if js.Stage == stageVerify {
@@ -144,6 +148,9 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	vs.setStage(js.Stage)
 	g.ensureDeps(ctx, js, dir, repoDir)
 	run := &jobRun{item: item, js: js, vs: vs, dir: dir, repoDir: repoDir, askpass: askpass}
+	vs.ciRepair = func(ctx context.Context, pr adapters.PullRequest, failedSHA string) (ExecutionOutcome, bool) {
+		return g.startCIRepair(ctx, run, pr, failedSHA)
+	}
 	return resumeHandler(js)(g, ctx, run)
 }
 
@@ -193,6 +200,7 @@ var stageHandlers = map[string]stageHandler{
 	stageAgent:     GitPipelineExecutor.agentStage,
 	stageAgentDone: GitPipelineExecutor.checkStage,
 	stagePublish:   GitPipelineExecutor.publishStage,
+	stageCIRepair:  GitPipelineExecutor.ciRepairStage,
 }
 
 // resumeHandler is the handler for the job's saved stage. A job without a

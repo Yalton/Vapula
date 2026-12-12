@@ -71,6 +71,12 @@ type RunSpec struct {
 	// emit (which keeps the idle timer alive), and returns a follow-up prompt
 	// for the same session, or "" to end the run.
 	AfterTurn func(ctx context.Context, emit func(Event)) string
+	// RunName names a later agent run in the same worker, such as a CI
+	// repair round: its files in the control directory are kept apart from
+	// the first run's, so the run starts with Prompt instead of reattaching
+	// to the first run. A Claude run continues the worker's conversation.
+	// Empty is the job's first run.
+	RunName string
 }
 
 // RunResult summarizes a completed or terminated harness run.

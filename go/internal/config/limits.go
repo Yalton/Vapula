@@ -36,6 +36,8 @@ type Limits struct {
 	CIWaitTimeout  time.Duration
 	// MaxRebases is how many times a PR is rebased after a merge conflict.
 	MaxRebases int
+	// MaxCIRepairs is how many agent rounds a PR whose CI failed gets.
+	MaxCIRepairs int
 	// ForgeRetryWindow is how long a job retries a forge that is down before
 	// it is requeued; PublishRetryWindow is the same once the work is
 	// committed and only publishing remains.
@@ -56,6 +58,7 @@ func DefaultLimits() Limits {
 		CIPollInterval:     15 * time.Second,
 		CIWaitTimeout:      15 * time.Minute,
 		MaxRebases:         2,
+		MaxCIRepairs:       3,
 		ForgeRetryWindow:   2 * time.Minute,
 		PublishRetryWindow: 15 * time.Minute,
 	}
@@ -120,6 +123,7 @@ func LimitFields() []LimitField {
 		durationField("ci_poll_interval", "how often a PR's CI is checked", false, func(l *Limits) *time.Duration { return &l.CIPollInterval }),
 		durationField("ci_wait_timeout", "how long to wait for a PR's CI", false, func(l *Limits) *time.Duration { return &l.CIWaitTimeout }),
 		countField("max_rebases", "rebases of a PR after a merge conflict", func(l *Limits) *int { return &l.MaxRebases }),
+		countField("max_ci_repairs", "agent rounds that fix a PR whose CI failed", func(l *Limits) *int { return &l.MaxCIRepairs }),
 		durationField("forge_retry_window", "how long a job retries a forge that is down before it is requeued", false, func(l *Limits) *time.Duration { return &l.ForgeRetryWindow }),
 		durationField("publish_retry_window", "the same, once the work is committed and only publishing remains", false, func(l *Limits) *time.Duration { return &l.PublishRetryWindow }),
 	}

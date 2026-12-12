@@ -226,6 +226,9 @@ func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 	}
 
 	run := agentRun{hostDir: spec.ControlDir, name: "agent"}
+	if spec.RunName != "" {
+		run.name = spec.RunName
+	}
 	if err := PrepareControlDir(spec.ControlDir); err != nil {
 		return "", err
 	}

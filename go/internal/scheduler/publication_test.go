@@ -107,6 +107,7 @@ func TestPublishAndMergePRWaitsForCIAndMergesWhenAuthorized(t *testing.T) {
 		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-1", "main",
 		adapters.PullRequest{Number: 330, URL: "https://forge.example/pulls/330", HeadSHA: "abc123"},
 		nil,
+		nil,
 	)
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" || out.PRNumber != 330 {
 		t.Fatalf("outcome = %+v, want done/merged PR #330", out)
@@ -128,6 +129,7 @@ func TestPublishAndMergePRSkipsAutoMergeForOwnerPolicy(t *testing.T) {
 		repoDir, "", "yalt", "map", "vapula/b-2", "main",
 		adapters.PullRequest{Number: 165, URL: "https://forge.example/pulls/165", HeadSHA: "def456"},
 		nil,
+		nil,
 	)
 	if out.FinalState != store.WorkStateDone || out.Phase != "pr_opened" || len(forge.mergeReqs) != 0 {
 		t.Fatalf("expected pr_opened with 0 merges for merge=pr repo, got out=%+v merges=%d", out, len(forge.mergeReqs))
@@ -145,6 +147,7 @@ func TestPublishAndMergePRReturnsFailedOnCIFailure(t *testing.T) {
 		&store.WorkItem{ExternalID: "b-3", Repo: "ancilla/hermes-ancilla"},
 		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-3", "main",
 		adapters.PullRequest{Number: 331, URL: "https://forge.example/pulls/331", HeadSHA: "bad123"},
+		nil,
 		nil,
 	)
 	if out.FinalState != store.WorkStateFailed || out.Phase != "ci_failed" || len(forge.mergeReqs) != 0 {
