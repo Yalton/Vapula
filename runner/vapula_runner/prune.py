@@ -39,6 +39,7 @@ log = logging.getLogger("vapula_runner")
 RETRY_SECONDS = 60              # until the next pass when Docker gave this one no listing
 ASKED_MIN_SECONDS = 60          # a pass asked for by a run comes no sooner than this after the last pass
 IMAGE_INSPECT_TIMEOUT = 15
+MISSING_IMAGES_TTL = 60.0     # how long ImageUsage.missing() reuses what Docker said
 IMAGE_RM_TIMEOUT = 30
 IMAGE_STATE_FILE = "image-usage.json"
 
@@ -74,6 +75,8 @@ class ImageUsage:
         self._state_path = self.work_root / IMAGE_STATE_FILE
         self._lock = threading.Lock()
         self._used: dict[str, float] = self._load()
+        self._missing_at: Optional[float] = None    # when missing() last asked Docker
+        self._missing: list[str] = []
 
     def _load(self) -> dict[str, float]:
         try:
@@ -118,6 +121,29 @@ class ImageUsage:
         except ValueError:
             return None
         return [t for t in tags if isinstance(t, str)] if isinstance(tags, list) else []
+
+    def missing(self) -> list[str]:
+        """The allowed images Docker does not have here (vap-ynq7): a `NAME:local` image cannot
+        be pulled, so a host without it cannot start a run that needs it. Asked of Docker at most
+        once every MISSING_IMAGES_TTL seconds."""
+        now = time.monotonic()
+        with self._lock:
+            if self._missing_at is not None and now - self._missing_at < MISSING_IMAGES_TTL:
+                return list(self._missing)
+        found = [image for image in self.allowed_images if not self._present(image)]
+        with self._lock:
+            self._missing_at, self._missing = now, found
+        return list(found)
+
+    def _present(self, image: str) -> bool:
+        """Whether Docker has *image* here. A Docker that does not answer counts as having it:
+        that is not a missing image, and the run itself then says what is wrong."""
+        try:
+            done = ex._docker_call(self.docker, ["image", "inspect", "--format", "{{.Id}}", image],
+                                   IMAGE_INSPECT_TIMEOUT)
+        except Exception:  # noqa: BLE001
+            return True
+        return done.returncode == 0 or "no such image" not in ((done.stderr or "") + (done.stdout or "")).lower()
 
     def prune(self, max_age: float, *, stop: Callable[[], bool] = lambda: False) -> ImagesPruned:
         result = ImagesPruned()

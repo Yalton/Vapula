@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+from types import SimpleNamespace
 import os
 import signal
 import socket
@@ -92,6 +93,8 @@ class Runs:
         self.listener = None
         self.slots = Kept()
         self.busy = ""              # why the host is busy elsewhere, as Service.busy_elsewhere says it
+        self.images = SimpleNamespace(missing=lambda: list(self.missing))
+        self.missing = []           # run images Docker lacks here, as ImageUsage.missing says it
 
     def busy_elsewhere(self):
         return self.busy
@@ -980,6 +983,24 @@ def before_busy(script):
             return 400, {"error": "body has unknown key 'busy'", "field": "body"}
         return 200, {"stop": []}
     script.answers["/hosts/register"], script.answers["/hosts/heartbeat"] = register, heartbeat
+
+
+def test_a_host_without_a_run_image_does_not_offer_its_label_until_the_image_is_back(tmp_path, caplog):
+    """vap-ynq7: mediabox was offered for python runs with no run-python:local, which cannot be pulled."""
+    loop, script, runs, clock = make(tmp_path)
+    runs.missing = ["run-python:local"]
+    with caplog.at_level(logging.INFO, logger="vapula_runner"):
+        loop.step()
+    assert script.of("/hosts/register")[-1]["labels"] == ["linux"]
+    assert any("run-python:local" in line and "python" in line for line in caplog.messages)
+    clock.at += 5
+    loop.step()
+    assert len(script.of("/hosts/register")) == 1       # nothing changed: no new registration
+    runs.missing = []                                   # the image was built again
+    clock.at += 5
+    loop.step()
+    assert len(script.of("/hosts/register")) == 2
+    assert script.of("/hosts/register")[-1]["labels"] == ["linux", "python"]
 
 
 def test_the_registration_and_every_heartbeat_say_whether_the_host_is_busy_elsewhere(tmp_path, caplog):
