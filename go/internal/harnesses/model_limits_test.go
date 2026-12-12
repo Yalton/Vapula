@@ -63,3 +63,40 @@ func TestResolveModelLimitsEndpointDownFallsBackToDefaults(t *testing.T) {
 		t.Fatalf("down endpoint limits = (%d, %d), want defaults (%d, %d)", ctxLen, outLen, DefaultModelContext, DefaultModelMaxOutput)
 	}
 }
+
+// FLEET_OPENCODE_SMALL_MODEL sends OpenCode's title and summary calls to a
+// small model; unset, there is no small_model (vap-3dfu).
+func TestBuildOpenCodeConfigSmallModel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"deep","context_length":262144},{"id":"fast","context_length":32768,"max_output_tokens":4096}]}`))
+	}))
+	defer srv.Close()
+	parse := func() map[string]any {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(BuildOpenCodeConfig("deep", srv.URL+"/v1", "")), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+	t.Setenv("FLEET_OPENCODE_SMALL_MODEL", "")
+	if got := parse(); got["small_model"] != nil {
+		t.Fatalf("small_model set while unset: %v", got["small_model"])
+	}
+	t.Setenv("FLEET_OPENCODE_SMALL_MODEL", "fast")
+	got := parse()
+	if got["small_model"] != "fleet/fast" {
+		t.Fatalf("small_model = %v, want fleet/fast", got["small_model"])
+	}
+	models := got["provider"].(map[string]any)["fleet"].(map[string]any)["models"].(map[string]any)
+	fast, ok := models["fast"].(map[string]any)
+	if !ok {
+		t.Fatalf("fast missing from the provider's models: %v", models)
+	}
+	if lim := fast["limit"].(map[string]any); int(lim["context"].(float64)) != 32768 || int(lim["output"].(float64)) != 4096 {
+		t.Fatalf("fast limit = %v", lim)
+	}
+	if got["model"] != "fleet/deep" || models["deep"] == nil {
+		t.Fatalf("main model changed: %v", got["model"])
+	}
+}

@@ -36,6 +36,13 @@ func BuildOpenCodeConfig(modelID, baseURL, apiKey string) string {
 	if apiKey != "" {
 		opts["apiKey"] = apiKey
 	}
+	models := map[string]any{
+		modelID: map[string]any{
+			"name":    modelID,
+			"limit":   map[string]int{"context": ctxLen, "output": outLen},
+			"options": map[string]any{"presence_penalty": localPresencePenalty},
+		},
+	}
 	cfg := map[string]any{
 		"model": "fleet/" + modelID,
 		"provider": map[string]any{
@@ -43,13 +50,7 @@ func BuildOpenCodeConfig(modelID, baseURL, apiKey string) string {
 				"npm":     "@ai-sdk/openai-compatible",
 				"name":    "Local fleet",
 				"options": opts,
-				"models": map[string]any{
-					modelID: map[string]any{
-						"name":    modelID,
-						"limit":   map[string]int{"context": ctxLen, "output": outLen},
-						"options": map[string]any{"presence_penalty": localPresencePenalty},
-					},
-				},
+				"models":  models,
 			},
 		},
 		"permission": map[string]string{
@@ -59,6 +60,16 @@ func BuildOpenCodeConfig(modelID, baseURL, apiKey string) string {
 			"doom_loop":          "deny",
 			"external_directory": "deny",
 		},
+	}
+	// OpenCode sends its title and summary requests to small_model; unset,
+	// they go to the job's model (vap-3dfu).
+	if small := strings.TrimSpace(os.Getenv("FLEET_OPENCODE_SMALL_MODEL")); small != "" && small != modelID {
+		sctx, sout := ResolveModelLimits(context.Background(), baseURL, apiKey, small)
+		models[small] = map[string]any{
+			"name":  small,
+			"limit": map[string]int{"context": sctx, "output": sout},
+		}
+		cfg["small_model"] = "fleet/" + small
 	}
 	raw, _ := json.Marshal(cfg)
 	return string(raw)

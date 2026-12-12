@@ -190,6 +190,9 @@ concepts:
     env:
       - FLEET_OPENCODE_CONTEXT
       - FLEET_OPENCODE_MAX_OUTPUT
+      # FLEET_OPENCODE_SMALL_MODEL: the model OpenCode workers send title and
+      # summary calls to, instead of the job's model (vap-3dfu); unset, none.
+      - FLEET_OPENCODE_SMALL_MODEL
       - VAPULA_LISTEN_ADDR
       - VAPULA_STATE_DIR
       - VAPULA_DB_PATH
