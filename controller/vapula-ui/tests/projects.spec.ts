@@ -53,7 +53,7 @@ test("a repository's epics show as a bead graph with what waits on the owner", a
   await expect(page.getByTestId("needs-owner")).toContainText("w-1.3");
   await expect(page.getByTestId("assumptions")).toContainText("w-1.1");
   // The repository is remembered in the pane's list.
-  await expect(page.getByRole("button", { name: "acme/watchtower" })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("button", { name: "acme/watchtower", exact: true })).toHaveAttribute("aria-current", "page");
 });
 
 test("a review that is due but not started says why (vap-u4bf)", async ({ page }) => {
