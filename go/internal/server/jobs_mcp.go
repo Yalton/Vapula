@@ -50,7 +50,15 @@ func jobsMCPTools() []map[string]any {
 				"new_repo": map[string]any{"type": "boolean", "description": "Create a new repository for this job"},
 				"task":     str("What to do, in plain words"),
 				"contact":  str("Agent id to run it (default local); see GET /api/contacts"),
+				"large": map[string]any{"type": "boolean", "description": "A large job: counted against the day's large-job budget " +
+					"(see large_job_budget) and refused with large_budget_exhausted past it. Needs a frontier agent (frontier, Nova) as contact"},
 			}, "task"),
+		},
+		{
+			"name":        "large_job_budget",
+			"title":       "Large-job budget",
+			"description": "Today's budget for large jobs: daily_cap scaled by the frontier providers' usage (budget), used_today, remaining, and next_day_at when it renews. The same object as GET /api/v1/large-jobs/budget.",
+			"inputSchema": obj(map[string]any{}),
 		},
 		{
 			"name":        "job_status",
@@ -204,31 +212,9 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 	}
 	switch name {
 	case "submit_job":
-		task := str("task")
-		if task == "" {
-			return nil, errors.New("task is required")
-		}
-		repo := str("repo")
-		newRepo, _ := args["new_repo"].(bool)
-		switch {
-		case newRepo && strings.Contains(repo, "/"):
-			return nil, errors.New("with new_repo, repo is the new repository's name, without an owner")
-		case !newRepo && !strings.Contains(repo, "/"):
-			return nil, errors.New("repo must be owner/name; set new_repo true to create a repository")
-		}
-		contact := str("contact")
-		if contact == "" {
-			contact = "local"
-		}
-		if err := s.checkContact(outer, contact); err != nil {
-			return nil, err
-		}
-		var th map[string]any
-		if err := s.replay(outer, http.MethodPost, "/api/contacts/"+url.PathEscape(contact)+"/threads",
-			map[string]any{"repo": repo, "instruction": task, "past_usage_gate": "inherit"}, &th); err != nil {
-			return nil, err
-		}
-		return jobView(th), nil
+		return s.mcpSubmitJob(outer, args)
+	case "large_job_budget":
+		return s.largeJobBudget(outer.Context())
 	case "job_status":
 		id, err := jobID()
 		if err != nil {
@@ -429,4 +415,60 @@ func jobView(th map[string]any) map[string]any {
 		"created_at": th["created_at"], "updated_at": th["updated_at"],
 		"queue": th["queue"], "pr_state": th["pr_state"],
 	}
+}
+
+// mcpSubmitJob is the submit_job tool: a direct job, counted against the
+// large-job budget when large is set.
+func (s *Server) mcpSubmitJob(outer *http.Request, args map[string]any) (any, error) {
+	str := func(k string) string { v, _ := args[k].(string); return strings.TrimSpace(v) }
+	task := str("task")
+	if task == "" {
+		return nil, errors.New("task is required")
+	}
+	repo := str("repo")
+	newRepo, _ := args["new_repo"].(bool)
+	switch {
+	case newRepo && strings.Contains(repo, "/"):
+		return nil, errors.New("with new_repo, repo is the new repository's name, without an owner")
+	case !newRepo && !strings.Contains(repo, "/"):
+		return nil, errors.New("repo must be owner/name; set new_repo true to create a repository")
+	}
+	contact := str("contact")
+	if contact == "" {
+		contact = "local"
+	}
+	if err := s.checkContact(outer, contact); err != nil {
+		return nil, err
+	}
+	large, _ := args["large"].(bool)
+	var budget *largeBudget
+	if large {
+		s.largeMu.Lock()
+		defer s.largeMu.Unlock()
+		b, why, err := s.admitLarge(outer.Context(), contact)
+		switch {
+		case why != "":
+			return nil, errors.New(why)
+		case err != nil:
+			return nil, fmt.Errorf("could not read the large-job budget: %w", err)
+		case b.Remaining <= 0:
+			return nil, fmt.Errorf("large_budget_exhausted: the large-job budget for %s is used: %d of %d (daily cap %d, frontier usage %.1f%%); next_day_at %s",
+				b.Day, b.UsedToday, b.Budget, b.DailyCap, b.UsedPct, b.NextDayAt)
+		}
+		budget = &b
+	}
+	var th map[string]any
+	if err := s.replay(outer, http.MethodPost, "/api/contacts/"+url.PathEscape(contact)+"/threads",
+		map[string]any{"repo": repo, "instruction": task, "past_usage_gate": "inherit"}, &th); err != nil {
+		return nil, err
+	}
+	view := jobView(th)
+	if budget != nil {
+		id, _ := th["id"].(string)
+		if err := s.countLarge(outer.Context(), id, budget); err != nil {
+			return nil, err
+		}
+		view["large_budget"] = budget
+	}
+	return view, nil
 }

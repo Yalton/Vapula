@@ -19,6 +19,21 @@ type VapulaConfig struct {
 	// ProjectStates names where stopped projects are read from, so intake
 	// does not offer them (vap-yk2y.8; project_states.go).
 	ProjectStates ProjectStatesCfg `json:"project_states"`
+	// LargeJobs is the usage-aware daily budget for jobs submitted with
+	// large: true (vap-hms8; GET /api/v1/large-jobs/budget).
+	LargeJobs LargeJobsBudgetCfg `json:"large_jobs"`
+}
+
+// LargeJobsBudgetCfg sizes the daily large-job budget:
+// round(DailyCap * (1 - used/100)), where used is the usage of the frontier
+// agent's providers on UsageWindow, combined by Combine ("mean", or "min"
+// for the provider with the most headroom). Zero values take the defaults
+// (10, "seven_day", "mean", orchestrator.timezone, else the host's zone).
+type LargeJobsBudgetCfg struct {
+	DailyCap    *int   `json:"daily_cap,omitempty"`
+	UsageWindow string `json:"usage_window,omitempty"`
+	Combine     string `json:"combine,omitempty"`
+	Timezone    string `json:"timezone,omitempty"`
 }
 
 // OrchestratorBudgetCfg caps unattended orchestrator work per day: at most

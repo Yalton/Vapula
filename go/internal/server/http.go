@@ -21,7 +21,10 @@ import (
 type Server struct {
 	// submitMu makes a scoped client's open-job count and its submission
 	// one step, so concurrent submissions cannot pass max_open_jobs.
-	submitMu    sync.Mutex
+	submitMu sync.Mutex
+	// largeMu makes the large-job budget check and count one step for
+	// MCP submits (large_budget.go); the REST submit holds submitMu.
+	largeMu     sync.Mutex
 	cfg         config.Config
 	vapulaCfg   VapulaConfig
 	store       *store.Store

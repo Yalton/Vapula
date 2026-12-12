@@ -600,6 +600,30 @@ already running carry on, and other agents are not affected. Remove the flag
 to resume. A paused agent's slot count is `store.SlotsPaused` (-1), while a
 slot count of 0 still means no limit.
 
+**Large jobs have a daily budget (vap-hms8).** A job submitted with
+`large: true`, through `POST /api/v1/jobs` or the jobs MCP's `submit_job`,
+must name a frontier agent (Nova, id `frontier`). Each one counts against
+the day's large-job budget, `round(daily_cap * (1 - used/100))`, where `used`
+is the mean of the frontier providers' seven-day usage. A provider that needs
+login or cannot be read counts as 100%. The budget is set by the owner's
+decision of 2026-12-12: 10 a day at full headroom, 8 at 20% used, 6 at 40%.
+
+Past the budget, a submit is refused with 429 (REST) or a tool error (MCP),
+with code `large_budget_exhausted` and `next_day_at`, and the work waits for
+the next day. `GET /api/v1/large-jobs/budget` and the MCP tool
+`large_job_budget` report the budget, so a dispatcher can ask before it
+sends. A resubmitted `client_ref` is not counted again.
+
+The numbers are set in `config.json`:
+
+```json
+"large_jobs": {"daily_cap": 10, "usage_window": "seven_day", "combine": "mean", "timezone": "America/Chicago"}
+```
+
+`combine: "min"` uses the provider with the most headroom instead of the
+mean. The day boundary is `large_jobs.timezone`, falling back to
+`orchestrator.timezone` and then the host's zone.
+
 ## Shared skills
 
 Fleet workers can get skills from one versioned Git repository,
