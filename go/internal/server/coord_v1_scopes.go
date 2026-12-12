@@ -117,3 +117,39 @@ func (s *Server) mayMailSession(r *http.Request, cv *coordV1State, sess *coordV1
 	}
 	return mayMail(sender, sess.Repository, cs.Repo, CoordPrincipalSpec{}, false)
 }
+
+// rosterRow says whether caller (registered in callerRepo, "" for none)
+// sees session sessionID in targetRepo on the roster, and whether it may
+// mail it (vap-ygek.39). A live session shows when both principals may use
+// its repository; the owner's sessions (message:any-repo) also see one
+// another in any repository or none. A session vapulad holds no principal
+// for (it went offline, or registered before a restart and has not come
+// back) is judged as a send to it is: on the caller's side only, and only
+// with a repository to hold its mail. A live session whose principal is
+// gone from config is hidden.
+func (c *coordV1State) rosterRow(caller CoordPrincipalSpec, callerRepo, sessionID, targetRepo string) (visible, mailable bool) {
+	mayMessage := caller.allows(scopeMessage)
+	c.mu.RLock()
+	live := c.sessionsByID[sessionID]
+	var target CoordPrincipalSpec
+	known := false
+	if live != nil {
+		target, known = c.principalIDs[live.PrincipalID]
+	}
+	c.mu.RUnlock()
+	if live == nil {
+		if targetRepo == "" || !caller.mayUseRepo(targetRepo) {
+			return false, false
+		}
+		return true, mayMessage && mayMail(caller, callerRepo, targetRepo, CoordPrincipalSpec{}, false)
+	}
+	if !known {
+		return false, false
+	}
+	owners := caller.allows(scopeMessageAny) && target.allows(scopeMessageAny)
+	shared := targetRepo != "" && caller.mayUseRepo(targetRepo) && target.mayUseRepo(targetRepo)
+	if !owners && !shared {
+		return false, false
+	}
+	return true, mayMessage && mayMail(caller, callerRepo, targetRepo, target, true)
+}
