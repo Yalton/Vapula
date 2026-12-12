@@ -2,10 +2,12 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -62,5 +64,65 @@ func TestTheLocalEndpointShownIsTheOneJobsUse(t *testing.T) {
 	}
 	if code, out := put("http://router:8900/v1"); code != http.StatusOK {
 		t.Fatalf("PUT keeping the endpoint = %d %v; want 200", code, out)
+	}
+}
+
+// An empty bot_grant_skip saved from the page means "skip none" and must
+// survive the save; unset still means the built-in default. A bare slice
+// with omitempty dropped [] and fell back to the default.
+func TestAnEmptyBotGrantSkipListIsKept(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "vapula.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	srv := New(config.Config{StateDir: tmp, DBPath: filepath.Join(tmp, "vapula.db"), UIDir: tmp}, st)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	if _, skip := srv.BotGrantSettings(); skip != nil {
+		t.Fatalf("unset skip = %v; want nil (the default)", skip)
+	}
+	put := func(fleet string) {
+		resp, err := http.Get(ts.URL + "/api/settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cur struct {
+			Version int `json:"version"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&cur)
+		resp.Body.Close()
+		v := strconv.Itoa(cur.Version)
+		body := `{"version":` + v + `,"settings":{"version":` + v + `,"agents":[],"fleet":` + fleet + `}}`
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", strings.NewReader(body))
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("save %s: %d", fleet, r.StatusCode)
+		}
+	}
+	put(`{"usage_threshold":80,"local_endpoint":"","bot_grant_skip":[]}`)
+	if _, skip := srv.BotGrantSettings(); skip == nil || len(skip) != 0 {
+		t.Fatalf("saved empty skip = %#v; want an empty, non-nil list", skip)
+	}
+	resp, _ := http.Get(ts.URL + "/api/settings")
+	raw := new(strings.Builder)
+	_, _ = io.Copy(raw, resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(raw.String(), `"bot_grant_skip":[]`) {
+		t.Fatalf("settings read back without the empty list: %s", raw)
+	}
+	put(`{"usage_threshold":80,"local_endpoint":"","bot_grant_skip":["agents/x"]}`)
+	if _, skip := srv.BotGrantSettings(); len(skip) != 1 || skip[0] != "agents/x" {
+		t.Fatalf("saved skip = %v", skip)
+	}
+	put(`{"usage_threshold":80,"local_endpoint":""}`)
+	if _, skip := srv.BotGrantSettings(); skip != nil {
+		t.Fatalf("cleared skip = %v; want nil", skip)
 	}
 }
