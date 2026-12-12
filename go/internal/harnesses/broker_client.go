@@ -39,13 +39,15 @@ func (c BrokerAdminClient) Available() bool {
 	return err == nil
 }
 
-// Register mints a scoped grant token for worker + provider.
-func (c BrokerAdminClient) Register(worker, provider string, tokenBudget, deadlineSec int) (string, error) {
+// Register mints a scoped grant token for worker + provider. The grant has
+// no token budget: a job is never cut off for the tokens it uses (the owner,
+// 2026-12-11). It ends when the job ends, or at the deadline if it leaks.
+func (c BrokerAdminClient) Register(worker, provider string, deadlineSec int) (string, error) {
 	reply, err := c.call(map[string]any{
 		"op":               "register",
 		"worker":           worker,
 		"provider":         provider,
-		"token_budget":     tokenBudget,
+		"token_budget":     nil,
 		"deadline_seconds": deadlineSec,
 	})
 	if err != nil {
