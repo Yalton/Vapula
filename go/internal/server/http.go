@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
@@ -18,6 +19,9 @@ import (
 
 // Server serves the Vapula HTTP/SSE API and the React Web UI bundle.
 type Server struct {
+	// submitMu makes a scoped client's open-job count and its submission
+	// one step, so concurrent submissions cannot pass max_open_jobs.
+	submitMu    sync.Mutex
 	cfg         config.Config
 	vapulaCfg   VapulaConfig
 	store       *store.Store

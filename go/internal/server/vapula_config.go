@@ -48,6 +48,9 @@ type VapulaAPIClient struct {
 	// MayRunCompute lets a scoped client use the compute pool
 	// (/api/v1/compute/*); docs/compute-offload.md.
 	MayRunCompute bool `json:"may_run_compute,omitempty"`
+	// MaxOpenJobs caps the scoped client's queued and running jobs; a
+	// submission past it gets 429 (default 10).
+	MaxOpenJobs int `json:"max_open_jobs,omitempty"`
 }
 
 // VapulaComputeConfig holds compute-pool runner registrations and policy.

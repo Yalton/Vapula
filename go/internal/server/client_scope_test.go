@@ -25,7 +25,7 @@ func scopeFixture(t *testing.T) (*Server, string, *store.Store) {
 	srv, ts, st := newTestServer(t, WithPassword("s3cr3t"), WithAPIClients(
 		VapulaAPIClient{Name: "me", TokenSHA256: tokenHash("tok-owner"), Owner: true},
 		VapulaAPIClient{Name: "paperclip", TokenSHA256: tokenHash("tok-pc"), Contacts: []string{"local"},
-			Repos: []string{"vapula-bot/*"}, MaySubmitJobs: &yes},
+			Repos: []string{"vapula-bot/*"}, MaySubmitJobs: &yes, MaxOpenJobs: 2},
 		VapulaAPIClient{Name: "other", TokenSHA256: tokenHash("tok-other"), Contacts: []string{"local"}, Repos: []string{"*/*"}},
 	))
 	writeAgents(t, srv.cfg.StateDir)
@@ -123,6 +123,45 @@ func TestScopedClientCannotUseOwnerRoutes(t *testing.T) {
 	}
 	if code := doReq(t, "GET", url+"/api/settings", "tok-owner", ""); code != http.StatusOK {
 		t.Errorf("owner token GET settings = %d", code)
+	}
+}
+
+// A scoped client with max_open_jobs queued or running jobs gets 429 with
+// Retry-After and nothing is created; a job that ends frees its slot. The
+// owner has no cap (vap-n1ap).
+func TestScopedClientIsHeldToMaxOpenJobs(t *testing.T) {
+	_, url, st := scopeFixture(t)
+	submit := func(token string) (int, string) {
+		req, _ := http.NewRequest("POST", url+"/api/contacts/local/threads", strings.NewReader(`{"repo":"vapula-bot/a","instruction":"x"}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode, resp.Header.Get("Retry-After")
+	}
+	// d-own is queued: one more fills paperclip's cap of 2.
+	if code, _ := submit("tok-pc"); code != http.StatusOK {
+		t.Fatalf("second open job = %d, want 200", code)
+	}
+	ids, _ := st.ThreadIDsOfClient(context.Background(), "paperclip")
+	if code, retry := submit("tok-pc"); code != http.StatusTooManyRequests || retry != "60" {
+		t.Fatalf("third open job = %d Retry-After %q, want 429 and 60", code, retry)
+	}
+	if after, _ := st.ThreadIDsOfClient(context.Background(), "paperclip"); len(after) != len(ids) {
+		t.Fatalf("a refused submission created a thread: %d then %d", len(ids), len(after))
+	}
+	if err := st.UpdateThreadResult(context.Background(), "d-own", "pr", "", 7, ""); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := submit("tok-pc"); code != http.StatusOK {
+		t.Fatalf("after a job ended = %d, want 200", code)
+	}
+	for range 3 {
+		if code, _ := submit("tok-owner"); code != http.StatusOK {
+			t.Fatalf("owner submission = %d, want 200 (no cap)", code)
+		}
 	}
 }
 

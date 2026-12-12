@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -75,37 +76,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		writeJSON(w, http.StatusOK, out)
 	})))
 
-	s.mux.Handle("POST /api/contacts/{contact}/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Repo        string `json:"repo"`
-			Instruction string `json:"instruction"`
-			PastGate    string `json:"past_usage_gate"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
-			return
-		}
-		repo := strings.TrimSpace(body.Repo)
-		newRepo := repo == "" || !strings.Contains(repo, "/")
-		if why := requestClient(r).submitRefusal(r.PathValue("contact"), repo, newRepo); why != "" {
-			writeError(w, r, http.StatusForbidden, why, "", nil)
-			return
-		}
-		if newRepo {
-			createdRepo, _, err := s.ensureRepo(r.Context(), repo, body.Instruction)
-			if err != nil {
-				writeError(w, r, http.StatusBadGateway, "create repository failed: "+err.Error(), "repo", nil)
-				return
-			}
-			repo = createdRepo
-		}
-		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), repo, body.Instruction, body.PastGate, clientName(r))
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
-			return
-		}
-		writeJSON(w, http.StatusOK, s.threadToUI(th))
-	})))
+	s.mux.Handle("POST /api/contacts/{contact}/threads", s.requireAuth(s.submitContactThread(directSvc)))
 
 	s.mux.Handle("GET /api/threads/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		th, err := s.store.GetThread(r.Context(), r.PathValue("id"))
@@ -524,4 +495,52 @@ func threadExternalID(th store.Thread) string {
 		return strings.TrimSpace(prefix)
 	}
 	return strings.TrimPrefix(th.ID, "bead-")
+}
+
+// submitContactThread queues a direct job for an agent, within a scoped
+// client's agents, repos and max_open_jobs.
+func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Repo        string `json:"repo"`
+			Instruction string `json:"instruction"`
+			PastGate    string `json:"past_usage_gate"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		repo := strings.TrimSpace(body.Repo)
+		newRepo := repo == "" || !strings.Contains(repo, "/")
+		if why := requestClient(r).submitRefusal(r.PathValue("contact"), repo, newRepo); why != "" {
+			writeError(w, r, http.StatusForbidden, why, "", nil)
+			return
+		}
+		if c := requestClient(r); c.scoped() {
+			s.submitMu.Lock()
+			defer s.submitMu.Unlock()
+			if open, limit, err := s.openJobs(r, c); err != nil || open >= limit {
+				if err == nil {
+					w.Header().Set("Retry-After", "60")
+					err = fmt.Errorf("this token already has %d open jobs (max_open_jobs %d)", open, limit)
+				}
+				writeError(w, r, http.StatusTooManyRequests, err.Error(), "", nil)
+				return
+			}
+		}
+		if newRepo {
+			createdRepo, _, err := s.ensureRepo(r.Context(), repo, body.Instruction)
+			if err != nil {
+				writeError(w, r, http.StatusBadGateway, "create repository failed: "+err.Error(), "repo", nil)
+				return
+			}
+			repo = createdRepo
+		}
+		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), repo, body.Instruction, body.PastGate, clientName(r))
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.threadToUI(th))
+	})
 }
