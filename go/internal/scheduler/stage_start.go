@@ -178,7 +178,7 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 	if provName == "claude" || provName == "codex" {
 		// The grant is revoked when the run ends; its deadline only bounds a
 		// grant leaked by a crash, so it must not act as a run time limit.
-		tok, err := brokerClient.Register(workerName, provName, 500000, brokerGrantDeadlineSeconds)
+		tok, err := brokerClient.Register(workerName, provName, brokerGrantDeadlineSeconds)
 		if err != nil {
 			return preparedRuntime{}, cleanup, fmt.Errorf("broker grant failed: %w", err)
 		}
