@@ -40,6 +40,9 @@ func (w Watcher) CloseFinishedEpics(ctx context.Context, repos []EnrolledRepo) (
 		}
 		epics, err := lister.ListOpenEpics(ctx, db)
 		if err != nil {
+			if ctx.Err() != nil {
+				return closed, nil // stopping, not a failure (vap-btqy)
+			}
 			errs[db] = err
 			continue
 		}
@@ -53,6 +56,9 @@ func (w Watcher) CloseFinishedEpics(ctx context.Context, repos []EnrolledRepo) (
 			}
 			children, done, err := allDone(ctx, lister, db, epic.ID, 0)
 			if err != nil {
+				if ctx.Err() != nil {
+					return closed, nil
+				}
 				errs[db+" "+epic.ID] = err
 				continue
 			}
@@ -60,6 +66,9 @@ func (w Watcher) CloseFinishedEpics(ctx context.Context, repos []EnrolledRepo) (
 				continue
 			}
 			if err := w.Beads.Close(ctx, db, epic.ID, epicReason(children)); err != nil {
+				if ctx.Err() != nil {
+					return closed, nil
+				}
 				errs[db+" "+epic.ID] = err
 				continue
 			}
