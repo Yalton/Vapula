@@ -112,6 +112,28 @@ CREATE TABLE IF NOT EXISTS vap_attempts (
 );
 CREATE INDEX IF NOT EXISTS vap_attempts_by_thread ON vap_attempts (thread_id, id);
 
+-- Each pull request the fleet opened and, once it merged or closed, how the
+-- owner treated it: the fleet's track record (vap-dqju.10). fleet_sha is the
+-- last commit the fleet pushed; a merge at another head had owner commits.
+CREATE TABLE IF NOT EXISTS vap_fleet_pulls (
+	repo TEXT NOT NULL,
+	number INTEGER NOT NULL,
+	source TEXT NOT NULL,
+	work_ref TEXT NOT NULL,
+	agent TEXT NOT NULL,
+	model TEXT NOT NULL,
+	tier TEXT NOT NULL,
+	risk TEXT NOT NULL DEFAULT 'unrated',
+	lines_changed INTEGER NOT NULL DEFAULT -1,
+	evidence INTEGER NOT NULL DEFAULT 0,
+	fleet_sha TEXT NOT NULL DEFAULT '',
+	opened_at TEXT NOT NULL,
+	outcome TEXT NOT NULL DEFAULT '',
+	closed_at TEXT NOT NULL DEFAULT '',
+	merge_seconds INTEGER,
+	PRIMARY KEY (repo, number)
+);
+
 -- A thread the owner dismissed from the Inbox, and the state and reason it
 -- had then: it stays out of the Inbox until either changes (vap-dqju.4).
 CREATE TABLE IF NOT EXISTS vap_thread_dismissals (

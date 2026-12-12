@@ -270,6 +270,9 @@ func followOwnerPRs(ctx context.Context, sched *scheduler.Scheduler) {
 	if n, err := sched.FollowOwnerPRs(ctx); n > 0 || err != nil {
 		fmt.Printf("vapulad: owner PRs settled=%d err=%v\n", n, err)
 	}
+	if n, err := sched.SettleFleetPulls(ctx); n > 0 || err != nil {
+		fmt.Printf("vapulad: track record: pull requests settled=%d err=%v\n", n, err)
+	}
 }
 
 func buildForges(cfg config.Config) (adapters.Forge, string, string) {

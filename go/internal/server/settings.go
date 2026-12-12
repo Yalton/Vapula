@@ -380,13 +380,6 @@ func (s *Server) handleDismissAlerts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleTrackRecord(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"settled": 0, "open": 0, "since": nil,
-		"by_risk": []any{}, "by_tier": []any{}, "by_model": []any{},
-	})
-}
-
 // handleModels lists the models Settings offers for an agent: the local
 // model server's for "local", the vendor's (through the credential broker)
 // for claude and codex. A list that cannot be read comes back empty with

@@ -19,7 +19,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `DELETE /api/agents/{id}` — remove an agent entry from fleet settings (`204`).
 - `GET /api/alerts` — list active operator alerts, newest first: `[{text, time, first, count, repo, issue, thread, contact}]`. A repeat of a listed alert raises `count` and `time`; only the newest 20 are kept. vapulad records one when the state directory's disk is 80% full or more, checked every five minutes.
 - `POST /api/alerts/dismiss` — dismiss one alert by `{text, time}` (its first or last time; 404 when none matches), or all with `{"all": true}`.
-- `GET /api/track-record` — pull-request merge and unchanged-rate metrics.
+- `GET /api/track-record` — how the owner treated the fleet's pull requests: `{settled, open, since, by_risk, by_tier, by_model}`, each group with its outcome counts, `unchanged_rate`, `evidence_rate`, `median_merge_seconds` and `median_lines` (vap-dqju.10).
 - `GET /api/models` — list available models for a configured provider.
 - `GET /api/operator-config` — read operator configuration summary for Settings UI.
 - `GET /api/operator-install` — read host install settings summary for Settings UI.
