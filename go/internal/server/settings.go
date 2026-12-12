@@ -45,9 +45,7 @@ type FleetLimits struct {
 	OrgOwners      map[string]string `json:"org_owners,omitempty"`
 	// BotGrantSkip are repositories the bot is never added to; unset means
 	// maintenance.DefaultBotGrantSkip.
-	BotGrantSkip  []string            `json:"bot_grant_skip,omitempty"`
-	TrustedLabels []string            `json:"trusted_labelers,omitempty"`
-	RepoTrust     map[string][]string `json:"repo_trusted_labelers,omitempty"`
+	BotGrantSkip []string `json:"bot_grant_skip,omitempty"`
 }
 
 // FleetSettings mirrors controller/vapula-ui/src/api.ts FleetSettings.
