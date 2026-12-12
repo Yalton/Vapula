@@ -47,6 +47,8 @@ type Server struct {
 	// usageStatus reads the providers' usage windows; the broker's status
 	// op unless a test sets it.
 	usageStatus func() (map[string]harnesses.BrokerProviderStatus, error)
+	// usage caches usageStatus for frontier routing (frontier_usage.go).
+	usage usageCache
 	// now is the clock the orchestrator budget's day is read from.
 	now func() time.Time
 }
