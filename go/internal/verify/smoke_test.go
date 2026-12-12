@@ -4,8 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -21,14 +19,12 @@ func TestSmokeCheckReadOnlyEnforcementAndProbe(t *testing.T) {
 	defer srv.Close()
 
 	// 1. Valid GET smoke check loaded from .fleet.json
-	dir := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dir, ".fleet.json"), []byte(`{
+	sc, err := ParseSmokeCheck([]byte(`{
 		"verify_command": "pytest -q",
 		"smoke_check": {"url": "`+srv.URL+`/healthz", "expect_status": 200, "expect_body_contains": "\"ok\":true"}
-	}`), 0o644)
-	sc, err := LoadSmokeCheck(dir)
+	}`))
 	if err != nil || sc == nil {
-		t.Fatalf("LoadSmokeCheck = (%+v, %v)", sc, err)
+		t.Fatalf("ParseSmokeCheck = (%+v, %v)", sc, err)
 	}
 	res := RunSmokeCheck(context.Background(), sc)
 	if !res.Passed || res.StatusCode != 200 {
@@ -43,10 +39,9 @@ func TestSmokeCheckReadOnlyEnforcementAndProbe(t *testing.T) {
 
 	// 3. Strictly refuse mutating HTTP methods (POST/DELETE/PUT)
 	for _, bad := range []string{"POST", "PUT", "DELETE", "PATCH"} {
-		_ = os.WriteFile(filepath.Join(dir, ".fleet.json"), []byte(`{
+		if _, err := ParseSmokeCheck([]byte(`{
 			"smoke_check": {"url": "`+srv.URL+`/healthz", "method": "`+bad+`"}
-		}`), 0o644)
-		if _, err := LoadSmokeCheck(dir); err == nil {
+		}`)); err == nil {
 			t.Fatalf("expected error for mutating smoke_check method %s", bad)
 		}
 	}

@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -28,19 +26,6 @@ type SmokeResult struct {
 	Passed     bool
 	StatusCode int
 	Detail     string
-}
-
-// LoadSmokeCheck reads an optional smoke_check block from repoDir/.fleet.json.
-// Returns (nil, nil) if .fleet.json has no smoke_check.
-func LoadSmokeCheck(repoDir string) (*SmokeCheckSpec, error) {
-	raw, err := os.ReadFile(filepath.Join(repoDir, ".fleet.json"))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return ParseSmokeCheck(raw)
 }
 
 // ParseSmokeCheck reads the smoke_check block of a .fleet.json body; nil when

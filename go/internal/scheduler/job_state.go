@@ -87,13 +87,16 @@ type verifySnapshot struct {
 	// BaseAuthority is the base branch's git_authority, read before the
 	// agent ran (vap-ygek.26).
 	BaseAuthority *adapters.GitAuthority `json:"base_authority,omitempty"`
-	Repairs       int                    `json:"repairs"`
-	State         verifyState            `json:"state"`
-	LastOutput    string                 `json:"last_output"`
-	LastExit      int                    `json:"last_exit"`
-	BaseChecked   bool                   `json:"base_checked"`
-	BasePasses    bool                   `json:"base_passes"`
-	BaseOutput    string                 `json:"base_output"`
+	// BaseFleetJSON is the base branch's .fleet.json, read with
+	// BaseAuthority; the smoke check comes from it (vap-ygek.28).
+	BaseFleetJSON *string     `json:"base_fleet_json,omitempty"`
+	Repairs       int         `json:"repairs"`
+	State         verifyState `json:"state"`
+	LastOutput    string      `json:"last_output"`
+	LastExit      int         `json:"last_exit"`
+	BaseChecked   bool        `json:"base_checked"`
+	BasePasses    bool        `json:"base_passes"`
+	BaseOutput    string      `json:"base_output"`
 	// PR is the job's pull request once it is open, so a restart picks it
 	// up instead of opening a second one.
 	PR *adapters.PullRequest `json:"pr,omitempty"`

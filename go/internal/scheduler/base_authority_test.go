@@ -1,9 +1,12 @@
 package scheduler
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"vapula.dev/vapula/internal/adapters"
@@ -53,5 +56,31 @@ func TestAJobSavedWithoutTheBaseAuthorityReadsTheBaseBranch(t *testing.T) {
 	v.restore(verifySnapshot{BaseAuthority: &adapters.GitAuthority{Merge: "agent", DefaultBranch: "main"}})
 	if v.baseAuthority.Merge != "agent" {
 		t.Fatalf("saved authority not restored: %+v", v.baseAuthority)
+	}
+}
+
+// The host-side smoke check comes from the base branch: a job that points
+// smoke_check at another URL still gets the base's URL probed, and the one
+// it named is never called (vap-ygek.28).
+func TestAJobCannotPickItsOwnSmokeCheckURL(t *testing.T) {
+	var baseHits, agentHits atomic.Int32
+	base := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { baseHits.Add(1) }))
+	defer base.Close()
+	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { agentHits.Add(1) }))
+	defer agent.Close()
+	fleet := func(url string) string {
+		return `{"verify_command": "true", "git_authority": {"merge": "agent", "default_branch": "main"}, "smoke_check": {"url": "` + url + `"}}`
+	}
+	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n", ".fleet.json": fleet(agent.URL)}}}
+	f := newRestartFixtureWithFleet(t, fleet(base.URL), nil)
+	f.g.Driver = d
+	f.forge.prs = map[int]adapters.PullRequest{7: {State: "open"}}
+	f.restart(t)
+
+	if got := f.state(t); got.State != store.WorkStateDone {
+		t.Fatalf("item = %s/%s %s; want done", got.State, got.Phase, got.ErrorDetail)
+	}
+	if baseHits.Load() != 1 || agentHits.Load() != 0 {
+		t.Fatalf("smoke probes: base %d, job's URL %d; want 1 and 0", baseHits.Load(), agentHits.Load())
 	}
 }

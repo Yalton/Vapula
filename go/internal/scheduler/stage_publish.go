@@ -94,7 +94,7 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 			PRNumber: pr.Number, PRURL: pr.URL,
 		}
 	}
-	if smokeErr := g.runPostPRSmoke(ctx, repoDir, threadID); smokeErr != "" {
+	if smokeErr := g.runPostPRSmoke(ctx, vs.baseFleet, threadID); smokeErr != "" {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL}
 	}
 	return g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, vs.baseAuthority, pr, vs.reverify, vs.ciRepair, vs.integrationBranch)
@@ -133,8 +133,15 @@ func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMs
 	return "", "", ""
 }
 
-func (g GitPipelineExecutor) runPostPRSmoke(ctx context.Context, repoDir, threadID string) string {
-	sc, err := verify.LoadSmokeCheck(repoDir)
+// runPostPRSmoke runs the smoke check of baseFleet, the base branch's
+// .fleet.json read before the agent ran: vapulad probes it from the host,
+// which has LAN access a worker lacks, so the job's own tree must not pick
+// the URL (vap-ygek.28).
+func (g GitPipelineExecutor) runPostPRSmoke(ctx context.Context, baseFleet, threadID string) string {
+	if strings.TrimSpace(baseFleet) == "" {
+		return ""
+	}
+	sc, err := verify.ParseSmokeCheck([]byte(baseFleet))
 	if err != nil {
 		return err.Error()
 	}
