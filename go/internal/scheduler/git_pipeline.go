@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
@@ -99,10 +100,17 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		js.Stage, js.Outcome = stageFinished, &saved
 		_ = js.save(dir)
 	}
+	hold := g.holdsCheckout(out, dir)
+	if hold {
+		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.heldCheckoutNote(dir))
+	}
 	out.Cleanup = func() {
 		revokeGrant(js)
 		g.containers().Remove(js.WorkerName)
 		g.keepTranscript(dir, js.BrokerToken)
+		if hold {
+			g.holdCheckout(dir)
+		}
 		_ = os.RemoveAll(dir)
 	}
 	return out
