@@ -66,19 +66,30 @@ func readTryItRecord(repoDir string) string {
 }
 
 // excludeTryItEvidence keeps the evidence directory out of the checkout's
-// status, so a record alone is no change, and out of every commit.
+// status, so a record alone is no change, and out of every commit. It goes
+// in vapulad's git directory, which commits (git_helpers.go), and in the
+// worker's copy, which the in-container clean uses, so neither sees it.
 func excludeTryItEvidence(repoDir string) error {
-	p := filepath.Join(repoDir, ".git", "info", "exclude")
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
+	dirs := []string{filepath.Join(repoDir, ".git")}
+	if hostGitEnv(repoDir) != nil {
+		dirs = append(dirs, hostGitDir(repoDir))
 	}
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
+	for _, gitDir := range dirs {
+		p := filepath.Join(gitDir, "info", "exclude")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		_, err = f.WriteString("\n/" + tryItRoot + "/\n")
+		f.Close()
+		if err != nil {
+			return err
+		}
 	}
-	defer f.Close()
-	_, err = f.WriteString("\n/" + tryItRoot + "/\n")
-	return err
+	return nil
 }
 
 // removeTryItEvidence deletes the evidence directory from the checkout, so
