@@ -101,10 +101,18 @@ func TestMergedDirectJobClosesTheBeadItNames(t *testing.T) {
 		}
 	}
 	fb := &namedBeads{status: map[string]string{"r-1": "in_progress", "r-3": "closed"}}
-	var asked []string
+	var (
+		mu    sync.Mutex // the claim (Tick) and the settle (runAsync) ask from different goroutines
+		asked []string
+	)
 	sched := &Scheduler{
 		OwnerID: "vapulad", Store: st, Beads: fb, AgentSlots: map[string]int{"local": 3}, LeaseTTL: time.Minute,
-		BeadsDirFor: func(repo string) string { asked = append(asked, repo); return "/beads/server-r" },
+		BeadsDirFor: func(repo string) string {
+			mu.Lock()
+			defer mu.Unlock()
+			asked = append(asked, repo)
+			return "/beads/server-r"
+		},
 		Executor: &stubWorkExecutor{fn: func(item *store.WorkItem) ExecutionOutcome {
 			return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged", PRNumber: 9, PRURL: "https://forge/org/r/pulls/9"}
 		}},
@@ -119,6 +127,8 @@ func TestMergedDirectJobClosesTheBeadItNames(t *testing.T) {
 	if fb.dbs[0] != "/beads/server-r" {
 		t.Fatalf("closed in %v, want the repository's database", fb.dbs)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	for _, r := range asked {
 		if r != "org/r" {
 			t.Fatalf("resolved beads of %q", r)
