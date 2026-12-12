@@ -127,28 +127,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapulad: reattach interrupted jobs: %v\n", err)
 	}
 	harnesses.CleanupOrphanWorkers("docker", resumed...)
-	watcher := intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now}
-	pollOnce := func() {
-		if repos := srv.EnrolledProjectRepos(); len(repos) > 0 {
-			rep := watcher.PollOnce(ctx, repos)
-			if rep.Enqueued > 0 || len(rep.RepoErrors) > 0 {
-				fmt.Printf("intake poll: repos=%d enqueued=%d errors=%d\n", len(repos), rep.Enqueued, len(rep.RepoErrors))
-			}
-		}
-	}
-	go func() {
-		pollOnce()
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				pollOnce()
-			}
-		}
-	}()
+	go runIntakeLoop(ctx, srv, intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now})
 
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 
@@ -183,6 +162,43 @@ func executorWithLimits(g scheduler.GitPipelineExecutor, lim config.Limits) sche
 	idle := lim.IdleTimeout
 	g.IdleTimeout = &idle
 	return g
+}
+
+// runIntakeLoop takes ready beads from enrolled repositories every 30 seconds, and closes
+// finished fleet epics every 5 minutes (vap-ygek.14).
+func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watcher) {
+	polls := 0
+	pollOnce := func() {
+		if repos := srv.EnrolledProjectRepos(); len(repos) > 0 {
+			// Finished epics are closed first, so the work they held is taken in the same
+			// pass; every 10th poll (5 minutes), as it reads each epic's children (vap-ygek.14).
+			if polls%10 == 0 {
+				closed, errs := watcher.CloseFinishedEpics(ctx, repos)
+				if closed > 0 {
+					fmt.Printf("intake: closed %d finished epic(s)\n", closed)
+				}
+				for where, err := range errs {
+					fmt.Printf("intake: finished-epic check failed %s: %v\n", where, err)
+				}
+			}
+			polls++
+			rep := watcher.PollOnce(ctx, repos)
+			if rep.Enqueued > 0 || len(rep.RepoErrors) > 0 {
+				fmt.Printf("intake poll: repos=%d enqueued=%d errors=%d\n", len(repos), rep.Enqueued, len(rep.RepoErrors))
+			}
+		}
+	}
+	pollOnce()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pollOnce()
+		}
+	}
 }
 
 // runApprovalSweep tells asking sessions when the owner has finished their questions and

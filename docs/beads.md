@@ -162,6 +162,8 @@ In both, beads labelled `fleet:held`, `human`, `fleet:failed`, `needs-owner` or 
 
 `bin/fleet-handoff` still writes `.fleet.json` and runs `beads-enroll` and `beads-migrate`, but vapulad does not read `.fleet.json` for intake, so the repository is taken only once it is a project or has a matching stub. `bin/vapula agents` lists agent ids.
 
+Every 5 minutes, before taking new work, vapulad closes each finished fleet epic: one a project names, or, in a marked repository, one labelled `fleet`, `agent:<id>` or `team:<name>`, that has at least one child and whose children and everything under them are closed. The close reason lists the children. An epic labelled `human` or `fleet:held` stays open. Nothing else closes an epic, and an open epic that blocks another holds all of that one's work.
+
 When a worker starts a bead, vapulad claims it (`bd update --status in_progress --assignee vapulad`, refused if someone else holds it, in which case the work item is held). When the job's pull request merges, the bead is closed with "Merged in PR #N (url)". When the job fails, is held or needs the owner, the bead is put back to open and unassigned, and a note says why.
 
 Two beads that name the same file path in their title or description (a token like `tally/cli.py` or `.arch/registry.yaml`) never run at the same time in the same repository: the second waits in vapulad's queue until the first's work item lets go of the path. Unlike the Python scanner's sibling waits, this holds across the whole repository, not only within one epic, and nothing is written on the bead.
