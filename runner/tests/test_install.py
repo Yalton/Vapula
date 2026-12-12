@@ -76,6 +76,11 @@ class Host:
         path.chmod(0o755)
         return path
 
+    def python3(self):
+        """Put the python3 running the tests first on the script's PATH. Uninstall reads the
+        configuration with any python3, and an image may keep it outside /usr/bin (vap-8ob7)."""
+        (self.bin / "python3").symlink_to(sys.executable)
+
     def run(self, *arguments, stdin: str = "", path: str | None = None):
         env = {"HOME": str(self.home), "PATH": path or f"{self.bin}:/usr/bin:/bin", "STUB_LOG": str(self.log),
                "STUB_DIR": str(self.dir), "LC_ALL": "C"}
@@ -381,6 +386,7 @@ def test_the_message_is_the_daemons_own():
 # --- uninstall and check-clean -------------------------------------------------
 
 def test_uninstall_removes_everything_the_install_made(host):
+    host.python3()
     assert host.install().returncode == 0
     (host.dir / "network").write_text("vaprun0\n")
     (host.dir / "containers").write_text("c0ffee\nbeef\n")
@@ -406,6 +412,7 @@ def test_uninstall_removes_everything_the_install_made(host):
 
 
 def test_uninstall_can_keep_the_images_and_dry_run_removes_nothing(host):
+    host.python3()
     assert host.install().returncode == 0
     host.log.write_text("")
     done = host.run("uninstall", "--dry-run")
