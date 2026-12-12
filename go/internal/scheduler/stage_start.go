@@ -53,7 +53,12 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		baseBranch = "main"
 	}
 	repoDir := filepath.Join(dir, "repo")
-	err = g.cloneBase(ctx, dir, askpass, target.CloneURL, baseBranch, repoDir)
+	if bj := itemBench(item); bj != nil {
+		baseBranch = benchBaseBranch
+		err = g.clonePinned(ctx, askpass, target.CloneURL, bj.Task.BaseSHA, repoDir)
+	} else {
+		err = g.cloneBase(ctx, dir, askpass, target.CloneURL, baseBranch, repoDir)
+	}
 	if forgeDown(err) {
 		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "git clone failed: " + err.Error()}, false
 	}
@@ -67,10 +72,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
 
-	image := g.WorkerImage
-	if image == "" {
-		image = "fleet-worker:latest"
-	}
+	image := g.workerImage()
 	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(ctx, item, image, repoDir, threadID)
 	if err != nil {
 		return envBlocked(err.Error())
@@ -96,6 +98,14 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		return envBlocked("save job state: " + err.Error())
 	}
 	return js, ExecutionOutcome{}, true
+}
+
+// workerImage is the image job workers run.
+func (g GitPipelineExecutor) workerImage() string {
+	if g.WorkerImage == "" {
+		return "fleet-worker:latest"
+	}
+	return g.WorkerImage
 }
 
 // cloneBase makes the job's checkout: the tip of baseBranch at depth 1, in

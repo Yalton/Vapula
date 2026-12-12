@@ -181,7 +181,8 @@ type jobRun struct {
 //
 // Stages, in order: start (stage_start.go: clone, worker, saved state), agent
 // (stage_agent.go), check and repair (stage_check.go with worker_verify.go),
-// publish (stage_publish.go), CI and merge (stage_merge.go).
+// publish (stage_publish.go), CI and merge (stage_merge.go). A benchmark job
+// (stage_bench.go) runs the accepted tests in place of publishing.
 type stageHandler func(g GitPipelineExecutor, ctx context.Context, run *jobRun) ExecutionOutcome
 
 // stageHandlers maps each saved stage to the handler that continues from it.
@@ -211,6 +212,7 @@ func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, o
 	if stopped(ctx) && out.Phase != PhaseStopped && out.FinalState != store.WorkStateDone {
 		out = stoppedOutcome(out)
 	}
+	g.recordBenchEnd(ctx, item, out)
 	threadID := itemThreadID(item)
 	st := out.FinalState
 	switch {

@@ -2347,7 +2347,7 @@ def main(argv=None):
     listing.add_argument("--all", action="store_true", help="include archived agents")
     listing.add_argument("--json", action="store_true", help="print the API's JSON")
     listing.set_defaults(run=agents)
-    _sibling("vapula_config").add_parser(commands, get)
+    for module in ("vapula_config", "vapula_bench"): _sibling(module).add_parser(commands, get, post)
     pooling = commands.add_parser("pool", help="inspect or manage compute pool hosts")
     pool_cmds = pooling.add_subparsers(dest="pool_command", required=True)
     p_list = pool_cmds.add_parser("list", help="list compute pool hosts")

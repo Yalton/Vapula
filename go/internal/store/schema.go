@@ -144,6 +144,28 @@ CREATE TABLE IF NOT EXISTS vap_coord_mail (
 );
 CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_inbox ON vap_coord_mail (recipient_key, seq);
 
+CREATE TABLE IF NOT EXISTS vap_bench_results (
+	run_id TEXT NOT NULL,
+	task_id TEXT NOT NULL,
+	suite TEXT NOT NULL,
+	configuration TEXT NOT NULL,
+	agent TEXT NOT NULL,
+	release TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	image TEXT NOT NULL DEFAULT '',
+	outcome TEXT NOT NULL DEFAULT 'queued',
+	verify_state TEXT NOT NULL DEFAULT '',
+	fail_to_pass_ok INTEGER,
+	pass_to_pass_ok INTEGER,
+	input_tokens INTEGER,
+	output_tokens INTEGER,
+	created_at INTEGER NOT NULL,
+	started_at INTEGER NOT NULL DEFAULT 0,
+	ended_at INTEGER NOT NULL DEFAULT 0,
+	detail TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (run_id, task_id)
+);
+
 CREATE TABLE IF NOT EXISTS vap_approval_batches (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL,

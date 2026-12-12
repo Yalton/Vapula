@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 
 
-def add_parser(commands, get):
+def add_parser(commands, get, post=None):
     configuring = commands.add_parser("config", help="show what the fleet will do, and where each setting comes from")
     config_cmds = configuring.add_subparsers(dest="config_command", required=True)
     c_show = config_cmds.add_parser(

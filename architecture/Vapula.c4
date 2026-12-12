@@ -21,12 +21,12 @@ model {
     }
     cli = component 'Operator CLI and helpers' {
       description 'The `vapula` command (job submission, `vapula run` offload) plus beads and fleet helper scripts.'
-      technology '10 files, 18 symbols'
+      technology '11 files, 22 symbols'
     }
     go_core = component 'Go core packages' {
       summary 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, …'
       description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).'
-      technology '102 files, 448 symbols'
+      technology '105 files, 459 symbols'
     }
     go_cmd = component 'Go binary entrypoints' {
       description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
@@ -72,9 +72,16 @@ views {
     autoLayout LeftRight
   }
 
+  view Vapula_cli of Vapula.cli {
+    title 'Operator CLI and helpers — Component Focus'
+    description 'Focused view for cli (11 files, 22 symbols)'
+    include Vapula.cli
+    autoLayout LeftRight
+  }
+
   view Vapula_go_core of Vapula.go_core {
     title 'Go core packages — Component Focus'
-    description 'Focused view for go-core (102 files, 448 symbols)'
+    description 'Focused view for go-core (105 files, 459 symbols)'
     include Vapula.go_core
     autoLayout LeftRight
   }

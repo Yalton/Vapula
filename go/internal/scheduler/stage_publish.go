@@ -15,6 +15,9 @@ import (
 // publishStage is the one way into publishing: the check stage, and a
 // restart at stagePublish whether or not the PR is open yet, both come here.
 func (g GitPipelineExecutor) publishStage(ctx context.Context, run *jobRun) ExecutionOutcome {
+	if bj := itemBench(run.item); bj != nil {
+		return g.benchStage(ctx, run, bj) // a benchmark never publishes
+	}
 	js := run.js
 	return g.publishWork(ctx, run.item, run.vs, run.repoDir, run.askpass, js.ForgeOwner, js.RepoName, js.Branch, js.BaseBranch, js.Title, js.ThreadID)
 }
