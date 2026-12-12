@@ -156,6 +156,9 @@ concepts:
       # setups can be compared by pass rate and time across releases.
       - vap_bench_results
       - vap_coord_mail
+      # vap_coord_mail_refs: which message a sender's clientRef named, kept a week,
+      # so a retried send is stored once (vap-ygek.9).
+      - vap_coord_mail_refs
       - vap_coord_sessions
       - vap_events
       - vap_meta
