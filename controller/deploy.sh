@@ -70,6 +70,9 @@ if [ -z "${FLEET_ARC_REPO:-}" ] && [ -f "$HOME/.config/agent-fleet/arc-build.env
 fi
 ARC_REPO="${FLEET_ARC_REPO:-}"
 ARC_REV="${FLEET_ARC_REV:-554afda2b1d4e98e641ae15f44949526708798a1}" # v0.3.5
+# Worker images carry this label, so the prune below removes only the fleet's
+# own dangling images on a host whose Docker also runs other services.
+FLEET_IMAGE_LABEL=io.vapula.fleet=1
 image_inputs="$(git -C "$ROOT" rev-parse HEAD:controller/worker-image HEAD:bin/vapula) ${EYESOL8_REV} ${ARC_REPO:+$ARC_REV}"
 image_hash="$(printf '%s\n' "$image_inputs" | sha256sum | cut -c1-12)"
 remote_image_hash="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/worker-image.sha256 2>/dev/null || true")"
@@ -95,7 +98,7 @@ if [ "$force" = yes ] || [ "$first_install" = yes ] || [ "$image_hash" != "$remo
   fi
   remote_ctx="/tmp/vapula-worker-image-${image_hash}"
   tar -C "$stage/worker-image" -cf - . | ssh "$HOST" "rm -rf ${remote_ctx} && mkdir -p ${remote_ctx} && tar -C ${remote_ctx} -xf -"
-  if ! ssh "$HOST" "docker build -q -t fleet-worker:${image_hash} ${remote_ctx} >/dev/null; rc=\$?; rm -rf ${remote_ctx}; exit \$rc"; then
+  if ! ssh "$HOST" "docker build -q -t fleet-worker:${image_hash} --label ${FLEET_IMAGE_LABEL} ${remote_ctx} >/dev/null; rc=\$?; rm -rf ${remote_ctx}; exit \$rc"; then
     echo "worker image build failed on ${HOST}; fleet-worker:latest is unchanged" >&2
     exit 1
   fi
@@ -125,6 +128,25 @@ if [ -n "$new_image" ]; then
     && mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${image_hash}' > \$HOME/.config/agent-fleet/worker-image.sha256"
   echo "fleet-worker:latest is now ${new_image} (rollback: docker tag fleet-worker:previous fleet-worker:latest)"
 fi
+
+# 1a. Prune what earlier builds left (vap-ygek.15.3). The image that was
+# previous before this deploy is now untagged; dangling images carrying the
+# fleet label go. BuildKit cache records carry no labels, so the builder
+# prune runs only when the install configuration sets
+# FLEET_DOCKER_PRUNE_BUILD_CACHE=yes, for a host whose Docker serves the
+# fleet alone. It removes records unused for FLEET_BUILD_CACHE_AGE (an age,
+# not a size: the build that just ran used every record the next one needs).
+# --all includes pulled base layers; each pass frees only records whose
+# children went in an earlier one, hence three. A failed prune only warns.
+PRUNE_BUILD_CACHE="${FLEET_DOCKER_PRUNE_BUILD_CACHE:-$(read_env_key "$install_config" FLEET_DOCKER_PRUNE_BUILD_CACHE)}"
+BUILD_CACHE_AGE="${FLEET_BUILD_CACHE_AGE:-168h}"
+prune="docker image prune -f --filter label=${FLEET_IMAGE_LABEL} >/dev/null"
+if [ "$PRUNE_BUILD_CACHE" = yes ]; then
+  prune_cache="docker builder prune -f --all --filter until=${BUILD_CACHE_AGE} >/dev/null"
+  prune="${prune} && ${prune_cache} && ${prune_cache} && ${prune_cache}"
+fi
+ssh "$HOST" "{ ${prune}; } || echo 'could not prune the fleet images or build cache' >&2" \
+  || echo "warning: could not prune Docker on ${HOST}" >&2
 
 # 1b. Build and atomically deploy Go binaries via release symlink swap, but
 # only when what vapulad runs changed: the Go sources (go/) or its unit. The UI

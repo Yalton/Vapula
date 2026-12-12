@@ -63,6 +63,12 @@ replaces stays tagged as `fleet-worker:previous`. To roll back, run
 already running keep their image. `deploy.sh --force` rebuilds even when
 nothing changed.
 
+Each deploy then prunes Docker on the host. Untagged images with the fleet
+label `io.vapula.fleet=1` go, such as the old `previous` image. When the
+install configuration sets `FLEET_DOCKER_PRUNE_BUILD_CACHE=yes`, build cache
+unused for `FLEET_BUILD_CACHE_AGE` (default `168h`) goes too. Set it only on
+a host whose Docker serves the fleet alone. A failed prune only warns.
+
 It deploys the Go binaries and restarts `vapula.service` only when `go/` or
 `controller/systemd/vapula.service` changed. The hash of those two trees is
 kept in `~/.config/agent-fleet/vapulad.sha256` on the host and written after
