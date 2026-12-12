@@ -1118,7 +1118,25 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   model when none is left. A usage limit on local, or a fourth one, sends the
   PR to the owner as `review_failed`.
 - A rebase onto the base after a merge conflict is not reviewed again; it
-  brings in only the base's commits.
+  brings in only the base's commits, and at most a commit regenerating arc's
+  architecture blocks.
+- A rebase that conflicts only in arc's generated blocks resolves itself
+  (vap-h959). Parallel PRs routinely conflict in the architecture map's file
+  and symbol counts: the `// arc:likec4:begin`/`end` block of
+  `architecture/*.c4`, or the `<!-- arc:begin -->`/`end` block of
+  `ARCHITECTURE.md`. When every conflicted file has such a block, and the
+  job's commit changed nothing outside it, the base's version is kept and the
+  rebase goes on. A commit left empty is skipped. Then
+  `arc sync --push=false --quiet && arc render` runs in the job's worker
+  container, the regenerated files are committed, and the PR is reverified
+  and pushed. Any other conflict, a repository without `.arch/registry.yaml`,
+  or a job without a worker container aborts the rebase as before
+  (`rebase_conflict`). So does a failed regeneration, which first puts the
+  checkout back on the unrebased branch. Only `architecture/*.c4` and
+  `ARCHITECTURE.md` are ever resolved. The worker image's arc (`deploy.sh`
+  `ARC_REV`) may be older or newer than the version a repository's CI pins.
+  If CI then rejects the regenerated map, the job takes the normal CI-failure
+  route.
 
 #### What a CI repair is told about the failure
 
