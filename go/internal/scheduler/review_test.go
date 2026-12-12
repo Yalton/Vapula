@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -18,6 +19,11 @@ import (
 type reviewDriver struct {
 	ciDriver
 	verdicts map[string]string
+	diffs    []string // the diff file each review saw
+	// later, by RunName, is the verdict written on the follow-up turn.
+	later   map[string]string
+	outcome harnesses.RunOutcome
+	follow  []string // follow-up prompts AfterTurn returned
 }
 
 var promptNonce = regexp.MustCompile(`"nonce": "([0-9a-f]+)"`)
@@ -29,14 +35,33 @@ func (d *reviewDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink har
 		if m := promptNonce.FindStringSubmatch(spec.Prompt); m != nil {
 			nonce = m[1]
 		}
-		if v != "" {
-			_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, reviewResultFile), []byte(strings.ReplaceAll(v, "NONCE", nonce)), 0o644)
+		diff, _ := os.ReadFile(filepath.Join(spec.WorkspaceDir, reviewDiffFile))
+		d.diffs = append(d.diffs, string(diff))
+		write := func(v string) {
+			if v != "" {
+				_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, reviewResultFile), []byte(strings.ReplaceAll(v, "NONCE", nonce)), 0o644)
+			}
 		}
+		write(v)
 		// A reviewer that edits the work anyway is undone.
 		_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, "reviewer-scribble.txt"), []byte("x"), 0o644)
-		return harnesses.RunResult{Outcome: harnesses.OutcomeCompleted}
+		if spec.AfterTurn != nil {
+			if next := spec.AfterTurn(ctx, func(harnesses.Event) {}); next != "" {
+				d.follow = append(d.follow, next)
+				write(d.later[spec.RunName])
+				spec.AfterTurn(ctx, func(harnesses.Event) {})
+			}
+		}
+		return harnesses.RunResult{Outcome: cmpOr2(d.outcome, harnesses.OutcomeCompleted), ErrorDetail: "it stopped"}
 	}
 	return d.ciDriver.Run(ctx, spec, sink)
+}
+
+func cmpOr2(o, def harnesses.RunOutcome) harnesses.RunOutcome {
+	if o == "" {
+		return def
+	}
+	return o
 }
 
 // commentForge records PR comments.
@@ -85,8 +110,11 @@ func TestAnApprovedPRMerges(t *testing.T) {
 	if d.runNames() != "work,review1" {
 		t.Fatalf("runs = %s; want the work, then one review", d.runNames())
 	}
-	if p := d.runs[1].Prompt; !strings.Contains(p, "Do the thing") || !strings.Contains(p, "git diff origin/main...HEAD") {
-		t.Fatalf("review prompt:\n%s", p)
+	if p := d.runs[1].Prompt; !strings.Contains(p, "Do the thing") || !strings.Contains(p, reviewDiffFile) || !d.runs[1].FreshSession {
+		t.Fatalf("review prompt (fresh %v):\n%s", d.runs[1].FreshSession, p)
+	}
+	if len(d.diffs) != 1 || !strings.Contains(d.diffs[0], "+x") || !strings.Contains(d.diffs[0], "work.txt") {
+		t.Fatalf("diffs = %q; want the work's diff", d.diffs)
 	}
 	if len(rf.comments) != 1 || !strings.Contains(rf.comments[0], "Vapula review: approved") {
 		t.Fatalf("comments = %q", rf.comments)
@@ -194,4 +222,102 @@ func TestReviewGrantNameFitsTheBroker(t *testing.T) {
 	if got := reviewGrantName("fleet-worker-0123456789abcdef"); got != "vapula-worker-review-0123456789abcdef" {
 		t.Fatalf("grant = %s", got)
 	}
+}
+
+// A verdict that cannot be used gets one more turn to fix it; a fenced
+// verdict with a string line number is accepted.
+func TestAnUnusableVerdictGetsOneMoreTurn(t *testing.T) {
+	d := &reviewDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}},
+		verdicts: map[string]string{"review1": `{"verdict": "approve"}`},
+		later:    map[string]string{"review1": "Here it is:\n```json\n" + strings.Replace(approve, `"summary"`, `"findings": [{"file": "a", "line": "3", "problem": ""}], "summary"`, 1) + "\n```"}}
+	f, _ := newReviewFixture(t, "agent", d)
+	f.restart(t)
+	if got := f.state(t); got.State != store.WorkStateDone || got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s; want done/merged", got.State, got.Phase, got.ErrorDetail)
+	}
+	if len(d.follow) != 1 || !strings.Contains(d.follow[0], "nonce") {
+		t.Fatalf("follow-ups = %q; want one asking again", d.follow)
+	}
+}
+
+// A reviewer that does not finish sends the PR to the owner, unmerged.
+func TestAReviewerThatFailsSendsThePRToTheOwner(t *testing.T) {
+	d := &reviewDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}},
+		verdicts: map[string]string{"review1": approve}, outcome: harnesses.OutcomeUsageLimit}
+	f, _ := newReviewFixture(t, "agent", d)
+	f.restart(t)
+	got := f.state(t)
+	if got.State != store.WorkStateNeedsOwner || got.Phase != PhaseReviewFailed || !strings.Contains(got.ErrorDetail, "usage_limit") || len(f.forge.mergeReqs) != 0 {
+		t.Fatalf("item = %s/%s %s, merges %d", got.State, got.Phase, got.ErrorDetail, len(f.forge.mergeReqs))
+	}
+}
+
+// fakeGrants is a broker that records grants.
+type fakeGrants struct{ registered, revoked []string }
+
+func (f *fakeGrants) Available() bool { return true }
+func (f *fakeGrants) Register(worker, provider string, _ int) (string, error) {
+	f.registered = append(f.registered, worker+"="+provider)
+	return "tok-review", nil
+}
+func (f *fakeGrants) Revoke(worker string) { f.revoked = append(f.revoked, worker) }
+func (f *fakeGrants) URL() string          { return "http://broker" }
+
+// A reviewer on another provider runs with its own runtime, model and
+// broker grant, revoked after the review; the author's grant is untouched.
+func TestAReviewerOnAnotherProviderGetsItsOwnGrant(t *testing.T) {
+	d := &reviewDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}, verdicts: map[string]string{"review1": approve}}
+	f, _ := newReviewFixture(t, "agent", d)
+	grants := &fakeGrants{}
+	f.g.ReviewBroker = grants
+	f.g.ReviewAgent = func(string) string { return "codex" }
+	f.g.ResolveAgent = func(id string) harnesses.AgentEngine {
+		if id == "codex" {
+			return harnesses.AgentEngine{AgentID: "codex", Name: "Codex", Runtime: "opencode", Provider: "codex", Model: "gpt-x"}
+		}
+		return harnesses.AgentEngine{}
+	}
+	f.restart(t)
+	if got := f.state(t); got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s", got.State, got.Phase, got.ErrorDetail)
+	}
+	r := d.runs[1]
+	if r.Runtime != "opencode" || r.Model != "gpt-x" || r.BrokerToken != "tok-review" || r.BrokerURL != "http://broker" || r.Env["VAPULA_AGENT_ID"] != "Codex" {
+		t.Fatalf("reviewer spec = runtime %s model %s token %s url %s agent %s", r.Runtime, r.Model, r.BrokerToken, r.BrokerURL, r.Env["VAPULA_AGENT_ID"])
+	}
+	if d.runs[0].Env["VAPULA_AGENT_ID"] == "Codex" {
+		t.Fatalf("the author's env was changed")
+	}
+	if len(grants.registered) != 1 || !strings.HasPrefix(grants.registered[0], "vapula-worker-review-") || len(grants.revoked) != 1 {
+		t.Fatalf("grants registered %v revoked %v", grants.registered, grants.revoked)
+	}
+}
+
+// A vapulad that dies after the reviewer's run ended, before the verdict was
+// posted, judges the saved run on restart instead of reviewing again.
+func TestARestartAfterTheReviewDoesNotReviewAgain(t *testing.T) {
+	d := &reviewDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}, verdicts: map[string]string{"review1": approve}}
+	f, rf := newReviewFixture(t, "agent", d)
+	f.g.Forge = &dyingForge{commentForge: rf}
+	f.restart(t) // dies at the post
+	if got := f.state(t); got.State != store.WorkStateRunning {
+		t.Fatalf("item = %s/%s after the death; want still running", got.State, got.Phase)
+	}
+	f.g.Forge = rf
+	f.restart(t)
+	if got := f.state(t); got.State != store.WorkStateDone || got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s; want done/merged", got.State, got.Phase, got.ErrorDetail)
+	}
+	if d.runNames() != "work,review1" || len(rf.comments) != 1 {
+		t.Fatalf("runs %s, comments %d; want one review, posted once", d.runNames(), len(rf.comments))
+	}
+}
+
+// dyingForge ends the job's goroutine at the verdict's post, as vapulad
+// being killed there would.
+type dyingForge struct{ *commentForge }
+
+func (f *dyingForge) CommentPR(context.Context, string, string, int, string) error {
+	runtime.Goexit()
+	return nil
 }

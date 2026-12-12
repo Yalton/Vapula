@@ -1006,8 +1006,10 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   session. A reviewer on a paid provider gets its own broker grant for the
   review only.
 - **How.** The reviewer runs in the job's worker on the PR's head commit,
-  with the task and the instruction to read `git diff origin/<base>...HEAD`.
-  It writes its verdict to `.fleet-review.json` with a per-review nonce from
+  in a fresh session (never the author's conversation), with the task and
+  the diff, which vapulad writes to `.fleet-review.diff` (the worker's own
+  git directory does not follow the commits vapulad pushes). It writes its
+  verdict to `.fleet-review.json` with a per-review nonce from
   its prompt, so a file the author planted is refused. Afterwards the
   checkout is reset to the reviewed commit, so nothing the reviewer changed
   is published, and the file is never committed.
@@ -1021,8 +1023,10 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   (round K)`, CI runs again, and the new head is reviewed again. After
   `max_review_repairs` rounds (2) the PR goes to the owner, open, as
   `review_changes_requested`.
-- **No verdict is not approval.** A reviewer that does not finish, or leaves
-  no valid verdict, sends the PR to the owner as `review_failed`, unmerged.
+- **No verdict is not approval.** A verdict that cannot be used (no file,
+  wrong nonce, not approve or request_changes) gets one more turn to fix it.
+  A reviewer that does not finish, or still leaves no valid verdict, sends
+  the PR to the owner as `review_failed`, unmerged.
 - A rebase onto the base after a merge conflict is not reviewed again; it
   brings in only the base's commits.
 

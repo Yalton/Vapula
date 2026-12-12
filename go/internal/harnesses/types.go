@@ -88,6 +88,9 @@ type RunSpec struct {
 	// to the first run. A Claude run continues the worker's conversation.
 	// Empty is the job's first run.
 	RunName string
+	// FreshSession starts a named run in a new conversation, even on Claude
+	// Code: a PR reviewer must not read the author's (vap-fx5p).
+	FreshSession bool
 }
 
 // RunResult summarizes a completed or terminated harness run.

@@ -40,6 +40,11 @@ const reviewResultFile = ".fleet-review.json"
 
 const reviewResultBytes = 64 << 10
 
+// reviewDiffFile holds the diff under review, written by vapulad: the
+// worker's own git directory is a copy that does not follow the commits
+// vapulad makes and pushes (vap-ygek.30). Removed with the verdict file.
+const reviewDiffFile = ".fleet-review.diff"
+
 // Phases of a job the review stopped.
 const (
 	PhaseReviewFailed           = "review_failed"
@@ -60,6 +65,10 @@ type reviewState struct {
 	SHA      string `json:"sha"`
 	Nonce    string `json:"nonce"`
 	Reviewer string `json:"reviewer"`
+	// Grant and GrantToken are the reviewer's own broker grant, saved so a
+	// restart reattaches the reviewer with it instead of replacing it.
+	Grant      string `json:"grant,omitempty"`
+	GrantToken string `json:"grant_token,omitempty"`
 	// Result is how the reviewer run ended, Verdict what it decided; Posted
 	// records that the verdict is on the PR.
 	Result  *harnesses.RunResult `json:"result,omitempty"`
@@ -70,10 +79,10 @@ type reviewState struct {
 }
 
 type reviewFinding struct {
-	File    string `json:"file"`
-	Line    int    `json:"line,omitempty"`
-	Problem string `json:"problem"`
-	Fix     string `json:"fix,omitempty"`
+	File    string  `json:"file"`
+	Line    lineNum `json:"line,omitempty"`
+	Problem string  `json:"problem"`
+	Fix     string  `json:"fix,omitempty"`
 }
 
 type reviewVerdict struct {
@@ -83,11 +92,35 @@ type reviewVerdict struct {
 	Findings []reviewFinding `json:"findings,omitempty"`
 }
 
+// lineNum is a line number written as a number or a string ("12").
+type lineNum int
+
+func (n *lineNum) UnmarshalJSON(b []byte) error {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	switch x := v.(type) {
+	case float64:
+		*n = lineNum(x)
+	case string:
+		var i int
+		if _, err := fmt.Sscanf(strings.TrimSpace(x), "%d", &i); err == nil {
+			*n = lineNum(i)
+		}
+	}
+	return nil
+}
+
 // judgeReview parses the reviewer's verdict file; problem says why it is not
 // a verdict.
 func judgeReview(raw, nonce string) (v reviewVerdict, problem string) {
 	if strings.TrimSpace(raw) == "" {
 		return v, "the reviewer wrote no " + reviewResultFile
+	}
+	raw = strings.TrimSpace(raw)
+	if i, j := strings.Index(raw, "{"), strings.LastIndex(raw, "}"); i >= 0 && j > i {
+		raw = raw[i : j+1] // a fenced or explained verdict
 	}
 	if err := json.Unmarshal([]byte(raw), &v); err != nil {
 		return v, reviewResultFile + " is not valid JSON: " + err.Error()
@@ -117,10 +150,10 @@ func judgeReview(raw, nonce string) (v reviewVerdict, problem string) {
 func reviewPrompt(task, baseBranch, sha, nonce string, pr adapters.PullRequest) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are the reviewer of pull request #%d. Another agent wrote it for this task:\n\n%s\n\n", pr.Number, strings.TrimSpace(task))
-	fmt.Fprintf(&b, "The change is the diff from origin/%s to commit %s, which is checked out here: run `git diff origin/%s...HEAD` to read it, "+
-		"and read the code around it. CI passed on it. Review it for defects that would hurt in use: wrong behavior, missed parts of the task, "+
+	fmt.Fprintf(&b, "The change is in %s at the root of the checkout: the diff from %s to commit %s, whose files are checked out here. "+
+		"Read the diff and the code around it; do not rely on git in this checkout, whose history is out of date. Review it for defects that would hurt in use: wrong behavior, missed parts of the task, "+
 		"broken edge cases, tests that do not test what they claim or were weakened, security problems, and leftover debug code. "+
-		"Do not ask for style changes or for work the task did not ask for.\n\n", baseBranch, sha, baseBranch)
+		"Do not ask for style changes or for work the task did not ask for.\n\n", reviewDiffFile, baseBranch, sha)
 	b.WriteString("Do not change, commit or push anything: you only review. When done, write your verdict to " + reviewResultFile +
 		" at the root of the checkout, as JSON:\n\n")
 	fmt.Fprintf(&b, "{\"nonce\": %q, \"verdict\": \"approve\" or \"request_changes\", \"summary\": \"one or two sentences\", "+
@@ -221,21 +254,39 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 	if rs.Verdict == nil {
 		if rs.Result == nil {
 			_ = os.Remove(filepath.Join(run.repoDir, reviewResultFile))
-			spec, done, err := g.reviewerSpec(run, rs.Reviewer)
+			diff, err := runGit(ctx, run.repoDir, run.askpass, "diff", "origin/"+js.BaseBranch+"..."+rs.SHA)
+			if err == nil {
+				err = os.WriteFile(filepath.Join(run.repoDir, reviewDiffFile), []byte(diff), 0o644)
+			}
+			if err != nil {
+				return toOwner(PhaseReviewFailed, fmt.Sprintf("the diff for the review could not be written: %v %s", err, tailText(diff, 500)))
+			}
+			spec, revoke, err := g.reviewerSpec(run, rs)
 			if err != nil {
 				return toOwner(PhaseReviewFailed, fmt.Sprintf("the reviewer %s could not start: %v", rs.Reviewer, err))
 			}
 			name := fmt.Sprintf("review%d", rs.Reviews)
-			spec.RunName = name
+			spec.RunName, spec.FreshSession = name, true
 			spec.Prompt = reviewPrompt(js.Prompt, js.BaseBranch, rs.SHA, rs.Nonce, openPR)
-			spec.AfterTurn = nil
 			tag := js.RunTag + "-" + name
+			asked := false
+			spec.AfterTurn = func(context.Context, func(harnesses.Event)) string {
+				// One more turn for a verdict that is not usable yet.
+				_, problem := judgeReview(readWorkerFile(run.repoDir, reviewResultFile, reviewResultBytes), rs.Nonce)
+				if problem == "" || asked {
+					return ""
+				}
+				asked = true
+				next := fmt.Sprintf("Your verdict cannot be used: %s. Write %s again as the JSON described above, with \"nonce\": %q.", problem, reviewResultFile, rs.Nonce)
+				g.recordPromptEvent(ctx, js.ThreadID, tag, 1, next)
+				return next
+			}
 			g.recordPromptEvent(ctx, js.ThreadID, tag, 0, spec.Prompt)
 			hRes := g.Driver.Run(ctx, spec, func(ev harnesses.Event) { g.recordWorkerEvent(ctx, js.ThreadID, tag, ev) })
-			done()
 			if stopped(ctx) {
-				return stoppedOutcome(pr)
+				return stoppedOutcome(pr) // the grant stays for the reattached reviewer
 			}
+			revoke()
 			rs.Result = &hRes
 			vs.setStage(stageReview) // saves the result: a restart judges it
 		}
@@ -285,20 +336,20 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 // reviewerSpec is the run spec of the reviewer: the job's own worker and
 // agent when the reviewer is the author, else the reviewer agent's runtime
 // and model with its own broker grant; done revokes that grant.
-func (g GitPipelineExecutor) reviewerSpec(run *jobRun, reviewer string) (harnesses.RunSpec, func(), error) {
+func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harnesses.RunSpec, func(), error) {
 	js := run.js
 	spec := js.runSpec(run.dir)
 	spec.Env = maps.Clone(js.Env)
-	if reviewer == "" || reviewer == run.item.AgentID {
+	if rs.Reviewer == "" || rs.Reviewer == run.item.AgentID {
 		return spec, func() {}, nil
 	}
-	eng := harnesses.AgentEngine{AgentID: reviewer, Name: reviewer}
+	eng := harnesses.AgentEngine{AgentID: rs.Reviewer, Name: rs.Reviewer}
 	if g.ResolveAgent != nil {
-		if resolved := g.ResolveAgent(reviewer); resolved.Runtime != "" || resolved.Provider != "" {
+		if resolved := g.ResolveAgent(rs.Reviewer); resolved.Runtime != "" || resolved.Provider != "" {
 			eng = resolved
 		}
 	}
-	broker := harnesses.DefaultBrokerAdminClient("")
+	broker := g.reviewBroker()
 	rt, prov, model := harnesses.ResolveRuntime(eng, g.DefaultModel, broker.Available())
 	if prov == "local" && g.DefaultModel != "" {
 		model = g.DefaultModel
@@ -309,19 +360,47 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, reviewer string) (harness
 		spec.Env = map[string]string{}
 	}
 	spec.Env["VAPULA_AGENT_ID"] = eng.Name
-	done := func() {}
-	if prov == "claude" || prov == "codex" {
-		// Its own grant: a second grant under the worker's name would
-		// replace the author's, which a repair round still needs.
+	if prov != "claude" && prov != "codex" {
+		return spec, func() {}, nil
+	}
+	// Its own grant: a second grant under the worker's name would replace
+	// the author's, which a repair round still needs. It is saved, so a
+	// restart reattaches the reviewer with the same grant.
+	if rs.GrantToken == "" {
 		grant := reviewGrantName(js.WorkerName)
 		tok, err := broker.Register(grant, prov, int((6 * time.Hour).Seconds()))
 		if err != nil {
-			return spec, done, fmt.Errorf("broker grant failed: %w", err)
+			return spec, func() {}, fmt.Errorf("broker grant failed: %w", err)
 		}
-		spec.BrokerURL, spec.BrokerToken = broker.BrokerURL, tok
-		done = func() { broker.Revoke(grant) }
+		rs.Grant, rs.GrantToken = grant, tok
+		run.vs.setStage(stageReview)
 	}
-	return spec, done, nil
+	run.vs.secrets = append(run.vs.secrets, rs.GrantToken)
+	spec.BrokerURL, spec.BrokerToken = broker.URL(), rs.GrantToken
+	return spec, func() {
+		broker.Revoke(rs.Grant)
+		rs.Grant, rs.GrantToken = "", ""
+	}, nil
+}
+
+// reviewBroker is the broker a reviewer's grant comes from.
+func (g GitPipelineExecutor) reviewBroker() reviewGrants {
+	if g.ReviewBroker != nil {
+		return g.ReviewBroker
+	}
+	return adminGrants{harnesses.DefaultBrokerAdminClient("")}
+}
+
+type adminGrants struct{ harnesses.BrokerAdminClient }
+
+func (a adminGrants) URL() string { return a.BrokerURL }
+
+// reviewGrants is the part of the broker admin client a review uses.
+type reviewGrants interface {
+	Available() bool
+	Register(worker, provider string, deadlineSec int) (string, error)
+	Revoke(worker string)
+	URL() string
 }
 
 // reviewGrantName is the broker grant name of a job's reviewer, in the
@@ -335,6 +414,7 @@ func reviewGrantName(worker string) string {
 // and removes the verdict file; "" when it worked.
 func (g GitPipelineExecutor) restoreReviewed(ctx context.Context, run *jobRun, sha string) string {
 	_ = os.Remove(filepath.Join(run.repoDir, reviewResultFile))
+	_ = os.Remove(filepath.Join(run.repoDir, reviewDiffFile))
 	if out, err := runGit(ctx, run.repoDir, run.askpass, "reset", "-q", "--hard", sha); err != nil {
 		return "git reset: " + out
 	}

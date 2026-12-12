@@ -56,6 +56,9 @@ type GitPipelineExecutor struct {
 	// ReviewAgent names the agent that reviews a PR the author agent opened
 	// (Server.ReviewAgent); nil turns the review off (tests only).
 	ReviewAgent func(author string) string
+	// ReviewBroker gives a reviewer on another provider its broker grant;
+	// nil means the broker's admin socket.
+	ReviewBroker reviewGrants
 	// IdleTimeout stops a worker with no activity for this long when its
 	// agent sets no idle_minutes; nil means the default, 0 never stops.
 	IdleTimeout *time.Duration
