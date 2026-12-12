@@ -99,8 +99,8 @@ func (c *VapulaAPIClient) submitRefusal(contact, repo string, newRepo bool) stri
 // handler runs. It returns the refusal's status and message, or 0. A scoped
 // client may use only its own jobs (REST or /mcp), the agent and model lists,
 // the beads of its repositories (writing them only with may_write_beads),
-// projects with may_hand_off_projects and the compute pool with
-// may_run_compute; every other authenticated route (settings, agents,
+// projects with may_hand_off_projects, the compute pool with
+// may_run_compute and its host controls with may_manage_compute; every other authenticated route (settings, agents,
 // maintenance, alerts, mail, benchmarks) is the owner's (vap-pb5u).
 func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
 	_, route, _ := strings.Cut(r.Pattern, " ")
@@ -129,6 +129,10 @@ func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
 		// A benchmark run takes fleet slots and its results cover every
 		// configuration: owner tokens only.
 		return http.StatusForbidden, "this token may not run or read benchmarks"
+	case isComputeManageRoute(route) && !c.MayManageCompute:
+		return http.StatusForbidden, "this token may not manage the compute pool"
+	case isComputeManageRoute(route):
+		// may_manage_compute: disable, enable and prune pool hosts.
 	case strings.HasPrefix(route, "/api/v1/compute/") && c.MayRunCompute:
 		// A compute client: the pool checks its runs and limits.
 	case route == "/api/v1/jobs", route == "/api/v1/agents" && r.Method == http.MethodGet,

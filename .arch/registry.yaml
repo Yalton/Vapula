@@ -186,6 +186,7 @@ concepts:
       - vap_thread_clients  # which API client submitted each thread, for per-token job scoping (vap-g83q)
       - vap_orchestrator_baselines  # each frontier provider's 7-day usage at the start of the orchestrator's day, for GET /api/v1/orchestrator/budget (vap-ygek.12)
       - vap_large_jobs  # jobs submitted with large: true, counted per day against the usage-aware large-job budget, GET /api/v1/large-jobs/budget (vap-hms8)
+      - vap_compute_disabled  # compute pool hosts taken out of scheduling with `vapula pool disable`, kept across vapulad restarts (vap-no9n)
       - vap_thread_api  # a job API submission's client_ref, base_branch and handoff flag, so a resent POST /api/v1/jobs returns its job (vap-ygek.10)
       - vap_thread_releases  # the branch a released chat's unpublished work was pushed to (vap-dqju.5)
       - vap_attempts  # one row per agent run of a job: its agent, model, stage and outcome, for the job page (vap-dqju.11)

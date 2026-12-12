@@ -1551,13 +1551,13 @@ not held, or does not exist, changes nothing. timing benchmarks that
 hold `~/bench/lock` on the hosts they run on; this is what keeps
 pool runs out of them.
 
-**The owner's switch**, on the controller's machine, as the account that
-runs `vapula.service`:
+**The operator's switch**, from any machine with the owner's token or a
+client token with `may_manage_compute`:
 
 ```sh
-python3 -m vapula.compute_admin list
-python3 -m vapula.compute_admin disable NAME --reason "benchmarks until Friday"
-python3 -m vapula.compute_admin enable NAME
+vapula pool list
+vapula pool disable NAME --reason "benchmarks until Friday"
+vapula pool enable NAME
 ```
 
 It takes effect at the next host choice, with no restart. A disabled host
