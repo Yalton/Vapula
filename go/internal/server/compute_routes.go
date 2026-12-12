@@ -209,15 +209,15 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 		cp.mu.RUnlock()
 		if best == nil && tooSmall > 0 {
 			// Not a matter of waiting: every host that could run it allows less in one run.
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-				"error":      fmt.Sprintf("no pool host allows %s in one run", size),
-				"reason":     "no host can take the run",
-				"request_id": adapters.RequestIDFromContext(r.Context()),
-			})
+			writeNoHost(w, r, fmt.Sprintf("no pool host allows %s in one run", size), "no host can take the run")
 			return
 		}
 		if best == nil {
-			writeError(w, r, http.StatusServiceUnavailable, "no online compute pool hosts", "", nil)
+			// Waiting can mend this: right after a vapulad restart no runner has
+			// registered yet. The reason is what tells `vapula run --wait` to ask
+			// again instead of exiting 69 at once (vap-4x5r).
+			w.Header().Set("Retry-After", "5")
+			writeNoHost(w, r, "no online compute pool hosts", "no host free")
 			return
 		}
 		b := make([]byte, 5)
@@ -390,4 +390,13 @@ func parseRunSize(raw json.RawMessage) (runSize, error) {
 	}
 	z.asked = strings.Join(parts, " and ")
 	return z, nil
+}
+
+// writeNoHost answers a run request no host was chosen for. bin/vapula reads
+// reason: "no host free" means ask again, "no host can take the run" means
+// waiting will not help.
+func writeNoHost(w http.ResponseWriter, r *http.Request, msg, reason string) {
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"error": msg, "reason": reason, "request_id": adapters.RequestIDFromContext(r.Context()),
+	})
 }
