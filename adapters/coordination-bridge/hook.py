@@ -341,10 +341,10 @@ def begin(runtime, event):
     owner = harness_process(runtime)
     if not session or not owner:
         return
-    pid, birth = owner
+    pid, birth = runtime == "antigravity" and agy_capture.live_owner(  # a live holder keeps it (vap-ygmw)
+        state_path(runtime, session, owner[0]), owner[0], read_json, process_record) or owner
     path = state_path(runtime, session, pid)
-    stop = path.with_suffix(".stop")
-    stop.unlink(missing_ok=True)
+    path.with_suffix(".stop").unlink(missing_ok=True)
     if not path.exists():
         model = event.get("modelName") or event.get("model") or transcript_model(event.get("transcript_path")) \
             or "unknown"

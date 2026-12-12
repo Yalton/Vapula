@@ -287,6 +287,25 @@ class HookTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(spawn.call_args.args[0][-2:], ["watch", str(path)])
 
+    def test_antigravity_start_keeps_a_conversation_with_its_live_owner(self):
+        # vap-ygmw: every agy shares one language server, so a hook it runs for
+        # mail pushed into a conversation finds another agy as its harness.
+        me = os.getpid()
+        birth = hook.process_record(me)[1]
+        with patch.dict(os.environ, self.env), patch.object(hook, "repository", return_value=None), \
+             patch.object(hook.subprocess, "Popen"):
+            held = hook.state_path("antigravity", "conversation-one", me)
+            bridge.save_state(held, {"ownerPid": me, "ownerBirth": birth, "runtime": "antigravity"})
+            with patch.object(hook, "harness_process", return_value=(42, "birth")):
+                hook.begin("antigravity", {"conversationId": "conversation-one", "workspacePaths": []})
+            self.assertFalse(hook.state_path("antigravity", "conversation-one", 42).exists())
+            self.assertEqual(json.loads(held.read_text())["ownerPid"], me)
+            # An owner that has exited does not hold it: the new agy registers.
+            bridge.save_state(held, {"ownerPid": me, "ownerBirth": "an-older-process", "runtime": "antigravity"})
+            with patch.object(hook, "harness_process", return_value=(42, "birth")):
+                hook.begin("antigravity", {"conversationId": "conversation-one", "workspacePaths": []})
+            self.assertTrue(hook.state_path("antigravity", "conversation-one", 42).exists())
+
     def test_beads_database_comes_from_the_checkout_shared_server_settings(self):
         main = self.root / "main"
         subprocess.run(["git", "init", "-q", str(main)], check=True)
