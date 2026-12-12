@@ -9,11 +9,17 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/crypto/scrypt"
 )
 
 const sessionCookieName = "vapula_session"
+
+// webSessionLifetime is how long an owner login lasts. Logins are kept in the database, so a
+// vapulad restart (each deploy) no longer signs the owner out and drops the click that met the
+// expired login, such as an Inbox answer (vap-9qjw).
+const webSessionLifetime = 30 * 24 * time.Hour
 
 // AuthManager handles optional operator password sessions and API bearer tokens.
 type AuthManager struct {
@@ -21,16 +27,16 @@ type AuthManager struct {
 	passwordScrypt string
 
 	mu          sync.RWMutex
-	sessions    map[string]bool
-	tokens      map[string]string // raw token -> client name
-	tokenHashes map[string]string // sha256 hex -> client name
+	sessions    map[string]time.Time // cookie -> when the login expires
+	tokens      map[string]string    // raw token -> client name
+	tokenHashes map[string]string    // sha256 hex -> client name
 }
 
 // NewAuthManager creates an AuthManager. An empty password allows LAN-only access.
 func NewAuthManager(password string) *AuthManager {
 	return &AuthManager{
 		password:    password,
-		sessions:    make(map[string]bool),
+		sessions:    make(map[string]time.Time),
 		tokens:      make(map[string]string),
 		tokenHashes: make(map[string]string),
 	}
@@ -99,14 +105,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	_, _ = rand.Read(raw)
 	sid := hex.EncodeToString(raw)
 
+	now := time.Now()
+	if s.store != nil {
+		if err := s.store.SaveWebSession(r.Context(), tokenSHA256(sid), now, now.Add(webSessionLifetime)); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "could not save the login", "", nil)
+			return
+		}
+	}
 	s.auth.mu.Lock()
-	s.auth.sessions[sid] = true
+	s.auth.sessions[sid] = now.Add(webSessionLifetime)
 	s.auth.mu.Unlock()
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    sid,
 		Path:     "/",
+		MaxAge:   int(webSessionLifetime / time.Second),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
@@ -120,10 +134,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		if c, err := r.Cookie(sessionCookieName); err == nil {
-			s.auth.mu.RLock()
-			ok := s.auth.sessions[c.Value]
-			s.auth.mu.RUnlock()
-			if ok {
+			if s.validWebSession(r, c.Value) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -163,4 +174,29 @@ func (s *Server) apiClient(name string) *VapulaAPIClient {
 		}
 	}
 	return nil
+}
+
+// validWebSession says whether cookie is a live owner login: one this process issued, or one
+// saved before a restart, which is then cached in memory again.
+func (s *Server) validWebSession(r *http.Request, cookie string) bool {
+	now := time.Now()
+	s.auth.mu.RLock()
+	expires, cached := s.auth.sessions[cookie]
+	s.auth.mu.RUnlock()
+	if cached || s.store == nil || cookie == "" {
+		return cached && now.Before(expires)
+	}
+	expiresAt, err := s.store.WebSessionExpiry(r.Context(), tokenSHA256(cookie))
+	if err != nil || !now.Before(expiresAt) {
+		return false
+	}
+	s.auth.mu.Lock()
+	s.auth.sessions[cookie] = expiresAt
+	s.auth.mu.Unlock()
+	return true
+}
+
+func tokenSHA256(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
 }

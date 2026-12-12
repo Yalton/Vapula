@@ -62,8 +62,9 @@ func TestCoordPresenceMailAndApprovalMCPFlow(t *testing.T) {
 		t.Fatalf("ListApprovalBatches = (%+v, %v)", batches, err)
 	}
 	itemID := batches[0].Items[0].ID
-	if err := st.AnswerApprovalItem(ctx, itemID, "yes", "ship it", false, now); err != nil {
-		t.Fatalf("AnswerApprovalItem: %v", err)
+	note := "ship it"
+	if result, err := st.AnswerApprovalItem(ctx, itemID, store.ApprovalChange{Note: &note}, now); err != nil || result != store.ApprovalAnswered {
+		t.Fatalf("AnswerApprovalItem = (%q, %v)", result, err)
 	}
 	if err := st.MarkApprovalActed(ctx, itemID, "deployed"); err != nil {
 		t.Fatalf("MarkApprovalActed: %v", err)

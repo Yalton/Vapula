@@ -158,6 +158,9 @@ concepts:
       - vap_meta
       - vap_threads
       - vap_thread_clients  # which API client submitted each thread, for per-token job scoping (vap-g83q)
+      # vap_web_sessions: owner browser logins (cookie SHA-256 only), so a vapulad
+      # restart does not sign the owner out and drop an Inbox answer (vap-9qjw).
+      - vap_web_sessions
       - work_items
     env:
       - FLEET_OPENCODE_CONTEXT

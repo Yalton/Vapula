@@ -350,10 +350,15 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 			})
 			itemIDs = append(itemIDs, id)
 		}
-		_ = s.store.CreateApprovalBatch(r.Context(), store.ApprovalBatch{
+		// A batch that was not saved must not look queued: the asking session would wait on
+		// questions the owner never sees (vap-9qjw).
+		if err := s.store.CreateApprovalBatch(r.Context(), store.ApprovalBatch{
 			ID: batchID, SessionID: sess.SessionID, PrincipalID: sess.AgentID,
 			Repo: sess.Repository, SessionLabel: body.Label, CreatedAt: time.Now().Unix(), Items: items,
-		})
+		}); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "could not save the questions: "+err.Error(), "", nil)
+			return
+		}
 		writeJSON(w, http.StatusCreated, map[string]any{"id": batchID, "items": itemIDs})
 	})
 
