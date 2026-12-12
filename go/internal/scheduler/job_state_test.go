@@ -289,7 +289,9 @@ func (s *snoopContainers) Run(ctx context.Context, name string, argv []string, e
 func TestStateSavedDuringBaseComparisonKeepsTheRepair(t *testing.T) {
 	d := &turnDriver{turns: []map[string]string{{"work.txt": "x\n"}, {"fixed.txt": "x\n"}}}
 	f := newRestartFixture(t, "test -f fixed.txt", d)
-	snoop := &snoopContainers{hostContainers: f.ctrs, dir: f.dir, n: 2} // 1: the worker's run, 2: the base run
+	// The worker's run is the main verify (StartVerify); the base run is
+	// the first plain Run.
+	snoop := &snoopContainers{hostContainers: f.ctrs, dir: f.dir, n: 1}
 	f.g.Containers = snoop
 
 	f.restart(t)
@@ -326,5 +328,62 @@ func TestRestartAfterTheJobEndedRecordsItsOutcome(t *testing.T) {
 	}
 	if _, err := os.Stat(f.dir); !os.IsNotExist(err) {
 		t.Fatalf("job dir left after the outcome was recorded: %v", err)
+	}
+}
+
+// vapulad stopped while the main verify run was going: the restarted
+// vapulad follows that run to its end instead of stopping it and running
+// the command again (vap-yvf0).
+func TestRestartDuringVerifyFollowsTheRunningVerify(t *testing.T) {
+	count := filepath.Join(t.TempDir(), "runs")
+	f := newRestartFixture(t, "echo run >> "+count+"; sleep 2; test -f work.txt", &turnDriver{})
+	_ = os.WriteFile(filepath.Join(f.repo(), "work.txt"), []byte("x\n"), 0o644)
+	f.commitWIP(t)
+	head, err := hostGitCommand(f.repo(), "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, _ := detectVerifyCommand(f.repo())
+	f.js.Verify.BaseCommand = cmd
+	run := &verifyRun{ID: "run-1", Head: strings.TrimSpace(string(head)), Command: cmd}
+	if err := f.ctrs.StartVerify(context.Background(), f.js.WorkerName, filepath.Join(f.dir, "ctl"), run.ID, cmd); err != nil {
+		t.Fatal(err)
+	}
+	f.js.Stage, f.js.VerifyFrom, f.js.Verify.Pending = stageVerify, stageAgent, run
+	if err := f.js.save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+
+	f.restart(t)
+	if got := f.state(t); got.State != store.WorkStateDone {
+		t.Fatalf("item = %s/%s %s, want done", got.State, got.Phase, got.ErrorDetail)
+	}
+	b, _ := os.ReadFile(count)
+	if n := strings.Count(string(b), "run"); n != 1 || f.ctrs.verifyStarts != 1 || f.ctrs.stops != 0 {
+		t.Fatalf("verify ran %d times, %d started, %d stopped; want the one run followed; runs %q", n, f.ctrs.verifyStarts, f.ctrs.stops, f.ctrs.runs)
+	}
+	if files := f.publishedFiles(); !strings.Contains(files, "work.txt") {
+		t.Fatalf("published files = %q", files)
+	}
+}
+
+// A saved run for another commit is not followed: it is stopped and the
+// verify runs again on what the branch holds.
+func TestRestartDuringVerifyStopsARunForAnotherCommit(t *testing.T) {
+	f := newRestartFixture(t, "test -f work.txt", &turnDriver{})
+	_ = os.WriteFile(filepath.Join(f.repo(), "work.txt"), []byte("x\n"), 0o644)
+	f.commitWIP(t)
+	f.js.Stage, f.js.VerifyFrom = stageVerify, stageAgent
+	cmd, _ := detectVerifyCommand(f.repo())
+	f.js.Verify.Pending = &verifyRun{ID: "old", Head: "0000000000000000000000000000000000000000", Command: cmd}
+	if err := f.js.save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(t)
+	if f.ctrs.stops != 1 {
+		t.Fatalf("StopRun calls = %d, want 1", f.ctrs.stops)
+	}
+	if got := f.state(t); got.State != store.WorkStateDone {
+		t.Fatalf("item = %s/%s %s, want done", got.State, got.Phase, got.ErrorDetail)
 	}
 }

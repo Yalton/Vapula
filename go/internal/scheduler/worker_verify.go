@@ -2,9 +2,13 @@ package scheduler
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"vapula.dev/vapula/internal/adapters"
@@ -27,6 +31,11 @@ type WorkerContainers interface {
 	// left behind in it.
 	Running(ctx context.Context, name string) bool
 	StopRun(name string)
+	// StartVerify starts the job's main verify run detached, as run id,
+	// with its files in ctlDir; FollowVerify waits for it. The run outlives
+	// a vapulad restart (vap-yvf0).
+	StartVerify(ctx context.Context, name, ctlDir, id string, argv []string) error
+	FollowVerify(ctx context.Context, name, ctlDir, id string, emit func(harnesses.Event)) (harnesses.ExecResult, error)
 }
 
 type dockerContainers struct{ bin string }
@@ -46,6 +55,14 @@ func (d dockerContainers) Running(ctx context.Context, name string) bool {
 }
 
 func (d dockerContainers) StopRun(name string) { harnesses.StopWorkerRun(d.bin, name) }
+
+func (d dockerContainers) StartVerify(ctx context.Context, name, ctlDir, id string, argv []string) error {
+	return harnesses.StartVerifyRun(ctx, d.bin, name, ctlDir, id, argv)
+}
+
+func (d dockerContainers) FollowVerify(ctx context.Context, name, ctlDir, id string, emit func(harnesses.Event)) (harnesses.ExecResult, error) {
+	return harnesses.FollowVerifyRun(ctx, d.bin, name, ctlDir, id, emit)
+}
 
 func (g GitPipelineExecutor) containers() WorkerContainers {
 	if g.Containers != nil {
@@ -113,6 +130,19 @@ type verifySession struct {
 	// (job.json), so a vapulad restart resumes where the job was.
 	onStage func(stage string)
 	stage   string
+
+	// ctlDir is the job's control directory, where the main verify run
+	// keeps its files; pending is that run while it has no result yet, so
+	// a restarted vapulad follows it instead of starting it again.
+	ctlDir  string
+	pending *verifyRun
+}
+
+// verifyRun is a main verify run that has not given its result yet.
+type verifyRun struct {
+	ID      string   `json:"id"`
+	Head    string   `json:"head"`
+	Command []string `json:"command"`
 }
 
 func (v *verifySession) setStage(stage string) {
@@ -125,7 +155,7 @@ func (v *verifySession) setStage(stage string) {
 func (v *verifySession) snapshot() verifySnapshot {
 	return verifySnapshot{
 		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, BaseFleetJSON: &v.baseFleet, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit, Flaky: v.flaky, TriedIt: v.triedIt, NestedRepos: v.nestedRepos,
-		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, PR: v.pr,
+		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, PR: v.pr, Pending: v.pending,
 	}
 }
 
@@ -136,6 +166,7 @@ func (v *verifySession) restore(s verifySnapshot) {
 	v.nestedRepos = s.NestedRepos
 	v.baseChecked, v.basePasses, v.baseOutput = s.BaseChecked, s.BasePasses, s.BaseOutput
 	v.pr = s.PR
+	v.pending = s.Pending
 	if s.BaseAuthority != nil {
 		v.baseAuthority = *s.BaseAuthority
 	} else {
@@ -200,15 +231,11 @@ func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event
 // true when the run failed and the agent should repair it.
 func (v *verifySession) check(ctx context.Context, emit func(harnesses.Event)) bool {
 	cmd := v.command()
-	// Commit first: a restart in the verify stage checks the branch out
-	// clean, which must not lose the agent's uncommitted work.
-	if !v.commitWIP(ctx) {
+	res, err := v.runMain(ctx, cmd, emit)
+	if err == errNotCommitted {
 		v.state = verifyIncomplete
 		return false
 	}
-	defer v.setStage(v.stage)
-	v.setStage(stageVerify)
-	res, err := v.g.containers().Run(ctx, v.worker, cmd, emit)
 	v.cleanTree(ctx)
 	if err != nil {
 		// A run that did not finish is never a pass: a hung test stopped at
@@ -231,6 +258,61 @@ func (v *verifySession) check(ctx context.Context, emit func(harnesses.Event)) b
 	}
 	v.state = verifyFailing
 	return true
+}
+
+var errNotCommitted = errors.New("the workspace could not be committed before verify")
+
+// runMain runs the main verify command, or follows the run of it that a
+// previous vapulad started (pending, same commit and command). It commits
+// the agent's work first: a restart in the verify stage that cannot follow
+// the run checks the branch out clean, which must not lose that work.
+func (v *verifySession) runMain(ctx context.Context, cmd []string, emit func(harnesses.Event)) (harnesses.ExecResult, error) {
+	if v.ctlDir == "" {
+		if !v.commitWIP(ctx) {
+			return harnesses.ExecResult{}, errNotCommitted
+		}
+		defer v.setStage(v.stage)
+		v.setStage(stageVerify)
+		return v.g.containers().Run(ctx, v.worker, cmd, emit)
+	}
+	run := v.pending
+	if run == nil || run.Head != v.head(ctx) || !slices.Equal(run.Command, cmd) {
+		if !v.commitWIP(ctx) {
+			return harnesses.ExecResult{}, errNotCommitted
+		}
+		run = &verifyRun{ID: newRunID(), Head: v.head(ctx), Command: cmd}
+		v.pending = run
+		prev := v.stage
+		v.setStage(stageVerify) // saves the run before it starts
+		v.stage = prev
+		if err := v.g.containers().StartVerify(ctx, v.worker, v.ctlDir, run.ID, cmd); err != nil {
+			v.pending = nil
+			v.setStage(prev)
+			return harnesses.ExecResult{}, err
+		}
+	}
+	res, err := v.g.containers().FollowVerify(ctx, v.worker, v.ctlDir, run.ID, emit)
+	if harnesses.ShuttingDown(ctx) {
+		// vapulad is stopping: the run carries on, and the next vapulad
+		// follows it from the saved state. Nothing here may change the tree
+		// or the saved state, so this goroutine waits for the process to end.
+		select {}
+	}
+	v.pending = nil
+	v.setStage(v.stage)
+	return res, err
+}
+
+// head is the commit the checkout is at.
+func (v *verifySession) head(ctx context.Context) string {
+	out, _ := runGit(ctx, v.repoDir, v.askpass, "rev-parse", "HEAD")
+	return strings.TrimSpace(out)
+}
+
+func newRunID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
 
 // rerunFlaky reruns, once, the tests a failed verify named (flaky.go), and
@@ -396,12 +478,19 @@ func (v *verifySession) failureSummary() string {
 // verify run: the run is stopped and the branch, with the work-in-progress
 // commit made before the run, is checked out clean.
 func (v *verifySession) recoverInterruptedRun(ctx context.Context, returnTo string) {
-	v.g.containers().StopRun(v.worker)
-	_, _ = runGit(ctx, v.repoDir, v.askpass, "checkout", "-q", "-f", v.branch)
-	_, _ = runGit(ctx, v.repoDir, v.askpass, "clean", "-q", "-fd")
 	if returnTo == "" {
 		returnTo = stageAgent
 	}
+	if r := v.pending; r != nil && v.ctlDir != "" && r.Head == v.head(ctx) {
+		// The main verify run may still be going: leave it and its tree
+		// alone; check follows it (runMain).
+		v.setStage(returnTo)
+		return
+	}
+	v.pending = nil
+	v.g.containers().StopRun(v.worker)
+	_, _ = runGit(ctx, v.repoDir, v.askpass, "checkout", "-q", "-f", v.branch)
+	_, _ = runGit(ctx, v.repoDir, v.askpass, "clean", "-q", "-fd")
 	v.setStage(returnTo)
 }
 

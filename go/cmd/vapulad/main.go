@@ -65,8 +65,17 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	// A stop signal cancels everything with harnesses.ErrShutdown as the
+	// cause, so a job's verify run is left going for the next vapulad
+	// instead of being killed (vap-yvf0).
+	ctx, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigs
+		stop(harnesses.ErrShutdown)
+	}()
 
 	driver := harnesses.CLIDriver{
 		Backend: harnesses.ACPBackend{

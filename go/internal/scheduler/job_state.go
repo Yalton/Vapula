@@ -110,6 +110,8 @@ type verifySnapshot struct {
 	// PR is the job's pull request once it is open, so a restart picks it
 	// up instead of opening a second one.
 	PR *adapters.PullRequest `json:"pr,omitempty"`
+	// Pending is the main verify run that has no result yet (vap-yvf0).
+	Pending *verifyRun `json:"pending_verify,omitempty"`
 }
 
 // jobDir is the item's job directory; the same item always gets the same

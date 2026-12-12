@@ -134,6 +134,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	}
 	vs := g.newVerifySession(js.WorkerName, repoDir, askpass, js.Branch, js.BaseBranch, maxRepairs)
 	vs.secrets = []string{js.BrokerToken}
+	vs.ctlDir = filepath.Join(dir, "ctl")
 	if js.Stage != "" {
 		vs.restore(js.Verify)
 	} else {
