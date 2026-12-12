@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,13 +25,22 @@ type fakeTurn struct {
 	chunks   []string // thought chunks streamed in order
 	toolEach int      // a tool call after every toolEach chunks (0: none)
 	loops    bool     // after chunks, repeat the last one until cancelled
+	cycle    []string // when looping, repeat these in turn instead
 }
 
 func (f *loopingACPServer) serve(r io.Reader, w io.Writer, turns []fakeTurn) {
 	sc := bufio.NewScanner(r)
 	var wmu sync.Mutex
 	enc := json.NewEncoder(w)
-	send := func(v any) { wmu.Lock(); _ = enc.Encode(v); wmu.Unlock() }
+	var broken bool // the client went away: stop streaming
+	send := func(v any) {
+		wmu.Lock()
+		if enc.Encode(v) != nil {
+			broken = true
+		}
+		wmu.Unlock()
+	}
+	gone := func() bool { wmu.Lock(); defer wmu.Unlock(); return broken }
 	thought := func(text string) {
 		send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 			"sessionId": "ses_1", "update": map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": text}}}})
@@ -77,13 +87,22 @@ func (f *loopingACPServer) serve(r io.Reader, w io.Writer, turns []fakeTurn) {
 					}
 				}
 				if turn.loops {
+					i := 0
 					for {
 						select {
 						case <-stop:
 							send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "cancelled"}})
 							return
 						default:
-							thought(turn.chunks[len(turn.chunks)-1])
+							if gone() {
+								return
+							}
+							if len(turn.cycle) > 0 {
+								thought(turn.cycle[i%len(turn.cycle)])
+								i++
+							} else {
+								thought(turn.chunks[len(turn.chunks)-1])
+							}
 						}
 					}
 				}
@@ -105,6 +124,9 @@ func runLoopingSession(t *testing.T, turns []fakeTurn, window time.Duration) (*l
 	s.loopLimit = 200
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	// The session reads until the agent answers; end the stream at the
+	// deadline so a guard that never trips fails the test instead of hanging.
+	go func() { <-ctx.Done(); cliR.Close() }()
 	var events []Event
 	_, err := s.RunPromptLoop(ctx, "/workspace", "do the task", func(ev Event) { events = append(events, ev) })
 	return f, events, err
@@ -170,5 +192,70 @@ func TestRepetitionBrokenByToolCallsIsLeftAlone(t *testing.T) {
 	if len(f.prompts) != 1 || f.cancels != 0 || count(events, "model_retry") != 0 {
 		t.Fatalf("prompts=%d cancels=%d retries=%d: a model making tool calls was treated as stuck",
 			len(f.prompts), f.cancels, count(events, "model_retry"))
+	}
+}
+
+// Seen 2026-12-11 on a bench job: the model streamed "/////", "//", "////"
+// and "/" mixed, never more than 153 identical chunks in a row, so a guard
+// comparing exact text never tripped.
+func TestRepeatingMixedSymbolChunksIsCancelled(t *testing.T) {
+	cycle := append(repeat("/////", 150), "//", "////", "/", "///")
+	f, _, err := runLoopingSession(t, []fakeTurn{
+		{chunks: []string{"Let me look"}, loops: true, cycle: cycle},
+		{chunks: []string{"Back on track"}},
+	}, time.Minute)
+	if err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	if f.cancels == 0 || len(f.prompts) != 2 || f.prompts[1] != modelLoopPrompt {
+		t.Fatalf("cancels=%d prompts=%q: mixed symbol chunks were not seen as a loop", f.cancels, f.prompts)
+	}
+}
+
+func TestLoopKeyGroupsOnlySymbolRuns(t *testing.T) {
+	same := [][2]string{{"/", "/////"}, {"//", "/ /"}, {"-=", "=-=-"}}
+	for _, p := range same {
+		if loopKey(p[0]) != loopKey(p[1]) {
+			t.Errorf("%q and %q should repeat as one chunk", p[0], p[1])
+		}
+	}
+	differ := [][2]string{{"ok", "okok"}, {"/", "/a"}, {"//", "-/+"}, {"1", "11"}}
+	for _, p := range differ {
+		if loopKey(p[0]) == loopKey(p[1]) {
+			t.Errorf("%q and %q must not be treated as the same chunk", p[0], p[1])
+		}
+	}
+}
+
+// After a reattach the whole log is replayed from the start. An earlier turn
+// that looped (and was cancelled) must not trip the guard of the turn still
+// in progress.
+func TestReplayedLoopOfAnEarlierTurnDoesNotCancelTheCurrentOne(t *testing.T) {
+	thought := func(text string) string {
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+			"update": map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": text}}}})
+		return string(b) + "\n"
+	}
+	log := ""
+	for range 300 {
+		log += thought("/////")
+	}
+	log += `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}` + "\n"
+	for range 300 {
+		log += thought("/////")
+	}
+	log += `{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}` + "\n"
+	s := NewACPSession(nil, io.Discard, nil)
+	loop := loopGuard{limit: 500}
+	cancels := 0
+	_, err := s.waitForResponse(bufio.NewScanner(strings.NewReader(log)), 4, func(u map[string]any) {
+		if u == nil {
+			loop = loopGuard{limit: 500}
+			return
+		}
+		loop.counts(u, func() { cancels++ })
+	}, nil)
+	if err != nil || cancels != 0 || loop.tripped {
+		t.Fatalf("err=%v cancels=%d tripped=%v: 300+300 repeats across two turns tripped the guard", err, cancels, loop.tripped)
 	}
 }

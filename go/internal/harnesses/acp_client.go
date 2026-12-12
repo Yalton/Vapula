@@ -344,6 +344,12 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 
 		loop := loopGuard{limit: s.loopLimit}
 		_, err := s.waitForResponse(sc, pID, func(u map[string]any) {
+			if u == nil {
+				// An earlier turn ended: when replaying the log after a
+				// reattach, its repeats must not cancel the turn in progress.
+				loop = loopGuard{limit: s.loopLimit}
+				return
+			}
 			if !loop.counts(u, s.sendCancel) {
 				return
 			}
@@ -357,11 +363,9 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 		}, answerPermission)
 		flushMsg()
 		if loop.tripped {
-			select {
-			case next := <-s.steerCh:
+			if next, ok := s.steered(); ok {
 				curPrompt = next
 				continue
-			default:
 			}
 			if err := s.loopRetry(&loop, &loopStart, onEvent); err != nil {
 				return lastMsg, err
@@ -371,11 +375,9 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 		}
 		if err != nil {
 			// If steered mid-turn, session/cancel causes a cancelled response; drain steerCh.
-			select {
-			case next := <-s.steerCh:
+			if next, ok := s.steered(); ok {
 				curPrompt = next
 				continue
-			default:
 			}
 			// The model server failed the turn (restart, overload, malformed
 			// history). The session and the work in it are intact: wait and
@@ -405,11 +407,9 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			return lastMsg, err
 		}
 		retryStart, retries = time.Time{}, 0
-		select {
-		case next := <-s.steerCh:
+		if next, ok := s.steered(); ok {
 			curPrompt = next
 			continue
-		default:
 		}
 		if s.afterTurn != nil {
 			if next := s.afterTurn(ctx, onEvent); next != "" && ctx.Err() == nil {
@@ -421,6 +421,19 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 	}
 }
 
+// steered returns a steering message sent during the turn, if any.
+func (s *ACPSession) steered() (string, bool) {
+	select {
+	case next := <-s.steerCh:
+		return next, true
+	default:
+		return "", false
+	}
+}
+
+// waitForResponse reads until the response to wantID. Session updates go to
+// onUpdate; a response to any other request (an earlier turn, replayed after
+// a reattach) is passed as nil.
 func (s *ACPSession) waitForResponse(sc *bufio.Scanner, wantID int64, onUpdate func(map[string]any), onRequest func(any, string)) (map[string]any, error) {
 	for sc.Scan() {
 		s.lineOff = s.readOff
@@ -445,7 +458,11 @@ func (s *ACPSession) waitForResponse(sc *bufio.Scanner, wantID int64, onUpdate f
 			}
 			continue
 		}
-		if idFloat, ok := msg["id"].(float64); ok && int64(idFloat) == wantID {
+		idFloat, ok := msg["id"].(float64)
+		if ok && int64(idFloat) != wantID && onUpdate != nil {
+			onUpdate(nil) // a response to an earlier request
+		}
+		if ok && int64(idFloat) == wantID {
 			if errObj, hasErr := msg["error"]; hasErr && errObj != nil {
 				return nil, newACPRPCError(errObj)
 			}
