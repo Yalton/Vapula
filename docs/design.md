@@ -723,9 +723,9 @@ With two tier labels on one issue, the first one Gitea lists wins, and removing
 a tier label does not revert the bead.
 
 - **local**: OpenCode in a detached worker container, pointed at the
-  OpenAI-compatible model server in `fleet.local_endpoint` (set at install
-  from `FLEET_OPENCODE_BASE_URL`, such as
-  `http://model-host.example.net:8080/v1`). It takes everything that is not
+  OpenAI-compatible model server in vapulad's `VAPULA_MODEL_BASE_URL`, such
+  as `http://model-host.example.net:8080/v1`. The settings page shows this
+  endpoint and cannot change it. It takes everything that is not
   worth paying for, at no cost per token.
 - **codex**: the same OpenCode runtime, reaching the ChatGPT subscription
   through the credential broker.

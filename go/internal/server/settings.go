@@ -229,6 +229,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 		return
 	}
+	cfg.Fleet.LocalEndpoint = s.cfg.ModelBaseURL
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings": cfg,
 		"version":  cfg.Version,
@@ -248,6 +249,12 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 		return
 	}
+	// Local jobs reach the model through VAPULA_MODEL_BASE_URL; a different
+	// endpoint saved here would be shown as in use and never be (vap-ygek.7).
+	if ep := body.Settings.Fleet.LocalEndpoint; ep != s.cfg.ModelBaseURL {
+		writeError(w, r, http.StatusBadRequest, localEndpointFixed(s.cfg.ModelBaseURL), "fleet.local_endpoint", nil)
+		return
+	}
 	saved, curVer, err := s.settings.Save(body.Settings, body.Version)
 	if errors.Is(err, ErrVersionConflict) {
 		writeError(w, r, http.StatusConflict, "settings changed concurrently; reload and retry", "version", &curVer)
@@ -262,6 +269,15 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		"version":  saved.Version,
 		"warnings": []any{},
 	})
+}
+
+// localEndpointFixed says where the local model endpoint is set.
+func localEndpointFixed(current string) string {
+	if current == "" {
+		current = "not set"
+	}
+	return "The local model endpoint comes from VAPULA_MODEL_BASE_URL in vapulad's environment (now " +
+		current + "); change it there and restart vapulad."
 }
 
 func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {

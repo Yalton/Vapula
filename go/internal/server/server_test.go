@@ -76,7 +76,7 @@ func TestHealthzAuthSettingsOptimisticLockAndUI(t *testing.T) {
 	loginResp.Body.Close()
 
 	// 4. PUT /api/settings succeeds on version 1 -> bumps to 2, rejects stale version 1 with 409.
-	body := `{"version":1,"settings":{"version":1,"agents":[{"id":"local","name":"Local","handle":"local","avatar":"","engine":{"runtime":"opencode","provider":"local","model":"m1"},"modes":["ticket"],"archived":false,"max_concurrent":2}],"fleet":{"usage_threshold":80,"local_endpoint":"http://127.0.0.1:8080"}}}`
+	body := `{"version":1,"settings":{"version":1,"agents":[{"id":"local","name":"Local","handle":"local","avatar":"","engine":{"runtime":"opencode","provider":"local","model":"m1"},"modes":["ticket"],"archived":false,"max_concurrent":2}],"fleet":{"usage_threshold":80,"local_endpoint":""}}}`
 	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", strings.NewReader(body))
 	putResp, err := client.Do(putReq)
 	if err != nil || putResp.StatusCode != http.StatusOK {
