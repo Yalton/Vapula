@@ -317,10 +317,6 @@ export type AgentSettings = {
 };
 export type FleetLimits = {
   usage_threshold: number; local_endpoint: string;
-  /** Extra Gitea logins whose `agent` label the scanner accepts; edited in the file, kept by a UI save. */
-  trusted_labelers?: string[];
-  /** Extra logins trusted on one repository, keyed "owner/repo"; edited in the file, kept by a UI save. */
-  repo_trusted_labelers?: Record<string, string[]>;
   /** "owner/repo" names the scan never grants the bot write on; edited in the file, kept by a UI save. */
   bot_grant_skip?: string[];
   /** Organisation name to the login that counts as the owner of its repositories. */
