@@ -112,14 +112,6 @@ func (g *GitHubClient) HasCIWorkflows(ctx context.Context, owner, repo, ref stri
 	return false, nil
 }
 
-func (g *GitHubClient) FastForwardBranch(ctx context.Context, owner, repo, branch, targetSHA string) (bool, error) {
-	_, err := g.doJSON(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, url.PathEscape(branch)), map[string]any{
-		"sha":   targetSHA,
-		"force": false,
-	}, nil)
-	return err == nil, err
-}
-
 func (g *GitHubClient) OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, title, body string) (PullRequest, error) {
 	var existing []forgejoPR
 	path := fmt.Sprintf("/repos/%s/%s/pulls?state=open&head=%s:%s&base=%s", owner, repo, url.QueryEscape(owner), url.QueryEscape(head), url.QueryEscape(base))
@@ -189,45 +181,6 @@ func (g *GitHubClient) MergePR(ctx context.Context, owner, repo string, req Merg
 		}
 	}
 	return nil
-}
-
-func (g *GitHubClient) ListAgentIssues(ctx context.Context, owner, repo, label string) ([]ForgeIssue, error) {
-	var raw []struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		Body   string `json:"body"`
-		URL    string `json:"html_url"`
-		User   struct {
-			Login string `json:"login"`
-		} `json:"user"`
-		Labels []struct {
-			Name string `json:"name"`
-		} `json:"labels"`
-		PullRequest *struct{} `json:"pull_request"`
-	}
-	path := fmt.Sprintf("/repos/%s/%s/issues?state=open&labels=%s&per_page=50", owner, repo, url.QueryEscape(label))
-	if _, err := g.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
-		return nil, err
-	}
-	out := make([]ForgeIssue, 0, len(raw))
-	for _, it := range raw {
-		if it.PullRequest != nil {
-			continue
-		}
-		labels := make([]string, 0, len(it.Labels))
-		for _, l := range it.Labels {
-			labels = append(labels, l.Name)
-		}
-		out = append(out, ForgeIssue{
-			Number: it.Number,
-			Title:  it.Title,
-			Body:   it.Body,
-			Labels: labels,
-			Author: it.User.Login,
-			URL:    it.URL,
-		})
-	}
-	return out, nil
 }
 
 // GetPR reads one pull request by number.

@@ -1150,6 +1150,12 @@ finished work always lands, and one bead that needs the owner never blocks the r
 
 ## Who may start work: trusted labelers
 
+> **Retired 2026-12-12.** The owner retired the forge `agent` issue label:
+> Vapula no longer turns labelled issues into work, and the trusted-labeler
+> settings are not read. Work comes only from beads in a repository's
+> enrolled Beads database. This section records the old Python scanner's
+> design.
+
 Issue text is untrusted input to the worker. The title and body go into the
 prompt verbatim, and the worker has a shell, so whoever turns an issue into
 work is in effect choosing the instructions that shell runs. Write access to a

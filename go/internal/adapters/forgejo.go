@@ -155,33 +155,6 @@ func (f *ForgejoClient) HasCIWorkflows(ctx context.Context, owner, repo, ref str
 	return false, nil
 }
 
-func (f *ForgejoClient) FastForwardBranch(ctx context.Context, owner, repo, branch, targetSHA string) (bool, error) {
-	var br struct {
-		Commit struct {
-			ID string `json:"id"`
-		} `json:"commit"`
-	}
-	status, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/branches/%s", owner, repo, url.PathEscape(branch)), nil, &br)
-	if status == http.StatusNotFound {
-		_, err = f.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/branches", owner, repo), map[string]any{
-			"new_branch_name": branch,
-			"old_ref_name":    targetSHA,
-		}, nil)
-		return err == nil, err
-	}
-	if err != nil {
-		return false, err
-	}
-	if br.Commit.ID == targetSHA {
-		return false, nil
-	}
-	_, err = f.doJSON(ctx, http.MethodPatch, fmt.Sprintf("/repos/%s/%s/git/refs/heads/%s", owner, repo, url.PathEscape(branch)), map[string]any{
-		"sha":   targetSHA,
-		"force": false,
-	}, nil)
-	return err == nil, err
-}
-
 func (f *ForgejoClient) OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, title, body string) (PullRequest, error) {
 	var existing []forgejoPR
 	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls?state=open&limit=50", owner, repo), nil, &existing); err != nil {
@@ -259,45 +232,6 @@ func (f *ForgejoClient) MergePR(ctx context.Context, owner, repo string, req Mer
 		}
 	}
 	return nil
-}
-
-func (f *ForgejoClient) ListAgentIssues(ctx context.Context, owner, repo, label string) ([]ForgeIssue, error) {
-	var raw []struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		Body   string `json:"body"`
-		URL    string `json:"html_url"`
-		User   struct {
-			Login string `json:"login"`
-		} `json:"user"`
-		Labels []struct {
-			Name string `json:"name"`
-		} `json:"labels"`
-		PullRequest *struct{} `json:"pull_request"`
-	}
-	path := fmt.Sprintf("/repos/%s/%s/issues?state=open&type=issues&labels=%s&limit=50", owner, repo, url.QueryEscape(label))
-	if _, err := f.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
-		return nil, err
-	}
-	out := make([]ForgeIssue, 0, len(raw))
-	for _, it := range raw {
-		if it.PullRequest != nil {
-			continue
-		}
-		labels := make([]string, 0, len(it.Labels))
-		for _, l := range it.Labels {
-			labels = append(labels, l.Name)
-		}
-		out = append(out, ForgeIssue{
-			Number: it.Number,
-			Title:  it.Title,
-			Body:   it.Body,
-			Labels: labels,
-			Author: it.User.Login,
-			URL:    it.URL,
-		})
-	}
-	return out, nil
 }
 
 type forgejoPR struct {

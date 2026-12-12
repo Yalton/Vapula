@@ -63,27 +63,3 @@ func TestForgejoDetectsForgejoWorkflowsAndDeletesBranchOnMerge(t *testing.T) {
 		t.Fatal("expected leftover source branch to be explicitly deleted")
 	}
 }
-
-func TestForgejoFastForwardStaleIntegrationBranch(t *testing.T) {
-	var patchedSHA string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/org/app/branches/integration":
-			_ = json.NewEncoder(w).Encode(map[string]any{"commit": map[string]string{"id": "oldsha"}})
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/org/app/git/refs/heads/integration":
-			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
-			patchedSHA, _ = body["sha"].(string)
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-
-	fc := NewForgejoClient(srv.URL, "tok", 5*time.Second)
-	moved, err := fc.FastForwardBranch(context.Background(), "org", "app", "integration", "newsha")
-	if err != nil || !moved || patchedSHA != "newsha" {
-		t.Fatalf("FastForwardBranch = (%v, %v, sha=%q), want moved=true sha=newsha", moved, err, patchedSHA)
-	}
-}

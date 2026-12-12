@@ -20,10 +20,7 @@ func (s *stubForge) HasCIWorkflows(_ context.Context, owner, repo, _ string) (bo
 	s.lastOwner, s.lastRepo = owner, repo
 	return true, nil
 }
-func (s *stubForge) FastForwardBranch(_ context.Context, owner, repo, _, _ string) (bool, error) {
-	s.lastOwner, s.lastRepo = owner, repo
-	return true, nil
-}
+
 func (s *stubForge) OpenOrUpdatePR(_ context.Context, owner, repo, _, _, _, _ string) (PullRequest, error) {
 	s.lastOwner, s.lastRepo = owner, repo
 	return PullRequest{Number: 1, URL: "https://" + s.name + "/" + owner + "/" + repo + "/pull/1"}, nil
@@ -35,10 +32,6 @@ func (s *stubForge) GetCIStatus(_ context.Context, owner, repo, _ string) (CISta
 func (s *stubForge) MergePR(_ context.Context, owner, repo string, _ MergeRequest) error {
 	s.lastOwner, s.lastRepo = owner, repo
 	return nil
-}
-func (s *stubForge) ListAgentIssues(_ context.Context, owner, repo, _ string) ([]ForgeIssue, error) {
-	s.lastOwner, s.lastRepo = owner, repo
-	return nil, nil
 }
 
 func TestParseRepoTarget(t *testing.T) {

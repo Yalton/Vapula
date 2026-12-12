@@ -129,14 +129,6 @@ func (r *ForgeRouter) HasCIWorkflows(ctx context.Context, owner, repo, ref strin
 	return f.HasCIWorkflows(ctx, realOwner, repo, ref)
 }
 
-func (r *ForgeRouter) FastForwardBranch(ctx context.Context, owner, repo, branch, targetSHA string) (bool, error) {
-	f, realOwner, err := r.route(owner)
-	if err != nil {
-		return false, err
-	}
-	return f.FastForwardBranch(ctx, realOwner, repo, branch, targetSHA)
-}
-
 func (r *ForgeRouter) OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, title, body string) (PullRequest, error) {
 	f, realOwner, err := r.route(owner)
 	if err != nil {
@@ -159,14 +151,6 @@ func (r *ForgeRouter) MergePR(ctx context.Context, owner, repo string, req Merge
 		return err
 	}
 	return f.MergePR(ctx, realOwner, repo, req)
-}
-
-func (r *ForgeRouter) ListAgentIssues(ctx context.Context, owner, repo, label string) ([]ForgeIssue, error) {
-	f, realOwner, err := r.route(owner)
-	if err != nil {
-		return nil, err
-	}
-	return f.ListAgentIssues(ctx, realOwner, repo, label)
 }
 
 func (r *ForgeRouter) CreateRepo(ctx context.Context, owner, name, description string, private bool) (RepoMeta, error) {
