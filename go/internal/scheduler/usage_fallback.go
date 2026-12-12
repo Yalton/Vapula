@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"vapula.dev/vapula/internal/store"
@@ -46,13 +47,50 @@ func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome 
 }
 
 func (s *Scheduler) usageNotice(ctx context.Context, threadID string, item *store.WorkItem, now time.Time, text string) {
+	s.threadNotice(ctx, threadID, item, now, "usage_limit", text)
+}
+
+// threadNotice records a scheduler decision about the job in its thread,
+// shown as a completed tool call named tool.
+func (s *Scheduler) threadNotice(ctx context.Context, threadID string, item *store.WorkItem, now time.Time, tool, text string) {
 	if threadID == "" {
 		return
 	}
-	id := fmt.Sprintf("usage-limit-%s-%d", item.AgentID, now.UnixNano())
+	id := fmt.Sprintf("%s-%s-%d", strings.ReplaceAll(tool, "_", "-"), item.AgentID, now.UnixNano())
 	raw, _ := json.Marshal(map[string]any{
-		"id": id, "type": "tool_call", "tool": "usage_limit", "status": "completed",
+		"id": id, "type": "tool_call", "tool": tool, "status": "completed",
 		"output": text, "timestamp": now.UTC().UnixMilli(),
 	})
 	_, _ = s.Store.AddEvent(ctx, store.ThreadEvent{ThreadID: threadID, EventID: id, BodyJSON: string(raw)})
+}
+
+// PhaseModelDegenerate marks a job whose agent's model output degenerated:
+// it kept repeating itself with no tool call, in a fresh session too. The
+// model failed, not the server, so the job is not requeued on it (vap-39xd).
+const PhaseModelDegenerate = "model_degenerate"
+
+// moveOffDegenerateModel handles a direct or project job whose model output
+// degenerated: it moves to the next provider's agent once, requeued, and the
+// thread says so; with no agent left (a local agent has none: moving to a
+// paid one is the owner's call) it stays failed with the reason. Bead jobs
+// take their repository's ladder instead (retryOrStepUp).
+func (s *Scheduler) moveOffDegenerateModel(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
+	reason := fmt.Sprintf("%s's model produced degenerate output: %s", item.AgentID, outcome.ErrorDetail)
+	next := ""
+	if s.NextAgent != nil {
+		next = s.NextAgent(item.AgentID)
+	}
+	threadID := itemThreadID(item)
+	if next != "" && next != item.AgentID {
+		if err := s.Store.SetWorkItemAgent(ctx, item.ID, next, now); err == nil {
+			if threadID != "" {
+				_ = s.Store.ReassignThread(ctx, threadID, next, "queued", "")
+			}
+			outcome.FinalState, outcome.ErrorDetail = store.WorkStateQueued, reason+"; the job moves to "+next+" and starts again"
+			s.threadNotice(ctx, threadID, item, now, PhaseModelDegenerate, outcome.ErrorDetail)
+			return
+		}
+	}
+	outcome.ErrorDetail = reason + "; no other agent may take the job, so it is not run again on this model"
+	s.threadNotice(ctx, threadID, item, now, PhaseModelDegenerate, outcome.ErrorDetail)
 }

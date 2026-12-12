@@ -77,26 +77,37 @@ const (
 	chunkLoopDetected
 )
 
-// loopGuard spots one turn's stream repeating a single chunk.
+// loopGuard spots one turn's stream degenerating: one chunk repeated limit
+// times in a row, or (noveltyGuard) text that stops bringing anything new
+// between tool calls.
 type loopGuard struct {
 	limit   int
 	last    string // kind and text of the chunk being repeated
 	text    string // its text, for the event
 	repeats int
 	tripped bool
+	novelty noveltyGuard
 }
 
 // see classifies one session update. Only message and thought chunks with
-// text can repeat; anything else (a tool call) starts over.
+// text can repeat; anything else starts the repeat count over, and a tool
+// call also starts the novelty window over.
 func (l *loopGuard) see(u map[string]any) chunkVerdict {
 	kind, _ := u["sessionUpdate"].(string)
 	text := ""
 	if content, ok := u["content"].(map[string]any); ok {
 		text, _ = content["text"].(string)
 	}
+	if kind == "tool_call" || kind == "tool_call_update" {
+		l.novelty.toolCall()
+	}
 	if (kind != "agent_thought_chunk" && kind != "agent_message_chunk") || text == "" {
 		l.last, l.repeats = "", 0
 		return chunkNew
+	}
+	if !l.tripped && l.limit > 0 && l.novelty.text(text) {
+		l.tripped = true
+		return chunkLoopDetected
 	}
 	key := kind + "\x00" + loopKey(text)
 	if key != l.last {
@@ -114,6 +125,14 @@ func (l *loopGuard) see(u map[string]any) chunkVerdict {
 		return chunkRepeated
 	}
 	return chunkNew
+}
+
+// reason says how the turn degenerated, for the event and the job's reason.
+func (l *loopGuard) reason() string {
+	if l.novelty.tripped {
+		return l.novelty.reason()
+	}
+	return fmt.Sprintf("the model repeated %q %d times in a row", l.text, l.limit)
 }
 
 // loopKey is what a chunk is compared by. A chunk made only of one or two
@@ -159,13 +178,14 @@ func (l *loopGuard) counts(u map[string]any, cancel func()) bool {
 	return true
 }
 
-// loopRestart decides what follows a turn cancelled for repeating itself
+// loopRestart decides what follows a turn cancelled for degenerate output
 // (vap-c9rd): the first time, a fresh session takes over, since the same
-// context tends to loop again; if the fresh session loops too, the job is
-// handed back as ErrModelUnavailable so it is requeued and never charged.
+// context tends to loop again; if the fresh session degenerates too, the run
+// ends with ErrModelDegenerate: the job fails with the reason and is not run
+// on this model again (vap-39xd).
 func (s *ACPSession) loopRestart(sc *bufio.Scanner, cwd string, loop *loopGuard, onEvent func(Event)) error {
 	if s.restarted {
-		return fmt.Errorf("%w: the model kept repeating itself in a fresh session too (%d identical chunks in a row)", ErrModelUnavailable, loop.limit)
+		return fmt.Errorf("%w: in a fresh session too, %s", ErrModelDegenerate, loop.reason())
 	}
 	if err := s.newSession(sc, cwd, 0); err != nil {
 		return fmt.Errorf("%w: fresh session after a model loop: %v", ErrModelUnavailable, err)
@@ -173,7 +193,7 @@ func (s *ACPSession) loopRestart(sc *bufio.Scanner, cwd string, loop *loopGuard,
 	s.restarted = true
 	if onEvent != nil {
 		onEvent(Event{ID: fmt.Sprintf("model-loop-%d", time.Now().UnixNano()), Kind: "model_retry",
-			Text: fmt.Sprintf("the model repeated %q %d times in a row; stopped that session and started a fresh one in the same workspace", loop.text, loop.limit), Timestamp: time.Now()})
+			Text: loop.reason() + "; stopped that session and started a fresh one in the same workspace", Timestamp: time.Now()})
 	}
 	return nil
 }

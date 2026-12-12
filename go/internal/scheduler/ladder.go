@@ -33,6 +33,8 @@ func failedOnTheModel(o ExecutionOutcome) bool {
 		return o.ErrorKind == string(harnesses.OutcomeFailed) || o.ErrorKind == string(harnesses.OutcomeIdleTimeout)
 	case "no_changes":
 		return o.ErrorKind == "no_changes" || o.ErrorKind == "files_missing"
+	case PhaseModelDegenerate:
+		return true
 	}
 	return false
 }
@@ -68,7 +70,9 @@ func (s *Scheduler) retryOrStepUp(ctx context.Context, item *store.WorkItem, out
 	}
 	note := ""
 	switch next := nextOnLadder(item.AgentID, itemLadder(item)); {
-	case n < maxFailuresPerAgent:
+	case n < maxFailuresPerAgent && outcome.Phase != PhaseModelDegenerate:
+		// A model whose output degenerated already had its second chance
+		// (a fresh session); it is not run again (vap-39xd).
 		note = fmt.Sprintf("attempt %d of %d on %s failed (%s); trying again", n, maxFailuresPerAgent, item.AgentID, outcome.Phase)
 		outcome.FinalState, outcome.Phase = store.WorkStateQueued, "retry"
 	case next != "":

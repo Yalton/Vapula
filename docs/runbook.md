@@ -691,14 +691,32 @@ The only automatic stop is **Stop when quiet for** (Settings, Agents;
 activity for that long as hung; 0 turns it off. After an idle stop Vapula
 still collects whatever the worker changed and runs the verify command on it
 once (no session is left to repair in). The bead's
-hand-back comment says when the idle stop fired. A model stuck repeating
-itself is not activity: on an ACP agent (OpenCode), the same stream chunk
-more than 20 times in a row no longer resets the idle stop, and 500 in a row
-cancels the turn. A fresh session in the same agent and workspace then gets
-the task again, with a note to check the changes already made; the looping
-context is dropped. This is recorded as a `model_retry` event. If the fresh
-session loops too, the job is requeued at once as `model_unavailable`, not
-failed. Only one restart is made per run, even across a vapulad restart. A frontier worker's
+hand-back comment says when the idle stop fired.
+
+**Degenerate model output ends the job (vap-39xd).** A model stuck repeating
+itself is not activity. Two rules watch what a turn streams, on every agent:
+
+- Same chunk: on an ACP agent (OpenCode), the same stream chunk more than 20
+  times in a row no longer resets the idle stop, and 500 in a row cancels the
+  turn. Chunks of only one or two symbols ("/", "//") count as the same chunk.
+- Nothing new: on every agent (OpenCode, Claude Code, Antigravity), when the
+  last 8,000 characters streamed since the last tool call (whitespace
+  dropped) are less than 10% new 16-character text, the turn is cancelled.
+  This catches a sentence or paragraph repeated in a loop. Normal work,
+  repetitive code included, scores far above that.
+
+On OpenCode, the first time a fresh session in the same agent and workspace
+gets the task again, with a note to check the changes already made; the
+looping context is dropped. This is recorded as a `model_retry` event. Only
+one restart is made per run, even across a vapulad restart. If the fresh
+session degenerates too (or a Claude Code or Antigravity turn degenerates at
+all), the job fails as `model_degenerate`. Its reason names the agent, the
+model and what repeated, and it is not run on that model again. A direct or
+project job moves once to the next provider's agent (the usage fallback
+order, Claude, then Codex, then Antigravity); a local agent has none, so its
+job stays failed. A bead skips its second try on the same agent and moves
+straight up its repository's ladder, or is labelled `fleet:failed` at the
+top. A frontier worker's
 credential grant lasts 30 days and is revoked when the run ends, so it never
 cuts a run short. If Vapula's own broker refuses the agent anyway (a stale
 or spent grant, too many requests at once, a login or vendor outage; Claude

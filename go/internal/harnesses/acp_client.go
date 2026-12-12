@@ -2,6 +2,7 @@ package harnesses
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -196,6 +197,19 @@ func (s *ACPSession) sendJSON(v any) error {
 // OpenCode runtimes (with live steering via Registry) and streaming CLI output
 // for claude-code / antigravity runtimes.
 func (b ACPBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func(Event)) (string, error) {
+	last, err := b.runCLI(ctx, spec, onEvent)
+	if errors.Is(err, ErrModelDegenerate) {
+		// Name the model in the job's reason (vap-39xd).
+		model := spec.Model
+		if model == "" && (spec.Runtime == "opencode" || spec.Runtime == "") {
+			model = cmp.Or(b.ModelID, "deep")
+		}
+		err = fmt.Errorf("%s on model %s: %w", cmp.Or(spec.Runtime, "opencode"), cmp.Or(model, "(default)"), err)
+	}
+	return last, err
+}
+
+func (b ACPBackend) runCLI(ctx context.Context, spec RunSpec, onEvent func(Event)) (string, error) {
 	if spec.Runtime == "claude-code" || spec.Runtime == "claude" || spec.Runtime == "antigravity" {
 		return (DockerCLIBackend{
 			DockerBin:    b.DockerBin,

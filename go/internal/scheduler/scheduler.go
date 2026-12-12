@@ -266,6 +266,10 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
+	if outcome.Phase == PhaseModelDegenerate && item.SourceKind != "bead" {
+		s.moveOffDegenerateModel(ctx, item, &outcome, nowFn())
+	}
+
 	if outcome.Phase == PhaseBrokerRefused {
 		n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
 		if err == nil && n >= maxInfra {
