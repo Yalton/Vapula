@@ -1,18 +1,21 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"vapula.dev/vapula/internal/adapters"
 )
 
-// Read-only bead routes (vap-gl41), behind the jobs MCP's list_beads and
-// show_bead: a dispatching agent reads a repository's beads to pick work.
-// A scoped client reads only the repositories its api_clients entry
-// allows. Nothing here writes.
+// Bead routes behind the jobs MCP's list_beads and show_bead (vap-gl41) and
+// create_bead and add_label (vap-9hmq): a dispatching agent reads a
+// repository's beads to pick work, and files the work it splits out. A scoped
+// client reads only the repositories its api_clients entry allows, and writes
+// them only with may_write_beads (guardScope).
 
 // beadListItem is what list_beads shows of a bead.
 type beadListItem struct {
@@ -28,17 +31,25 @@ type beadListItem struct {
 func (s *Server) registerBeadRoutes() {
 	s.mux.Handle("GET /api/v1/beads", s.requireAuth(http.HandlerFunc(s.handleListBeads)))
 	s.mux.Handle("GET /api/v1/beads/{id}", s.requireAuth(http.HandlerFunc(s.handleShowBead)))
+	s.mux.Handle("POST /api/v1/beads", s.requireAuth(http.HandlerFunc(s.handleCreateBead)))
+	s.mux.Handle("POST /api/v1/beads/{id}/labels", s.requireAuth(http.HandlerFunc(s.handleAddBeadLabel)))
 }
 
 // beadsDatabase resolves the ?repo= of a bead request, or writes the refusal.
 func (s *Server) beadsDatabase(w http.ResponseWriter, r *http.Request) (string, bool) {
-	repo := strings.TrimSpace(r.URL.Query().Get("repo"))
+	return s.beadsDatabaseOf(w, r, r.URL.Query().Get("repo"))
+}
+
+// beadsDatabaseOf resolves repo to its enrolled beads database, or writes the
+// refusal.
+func (s *Server) beadsDatabaseOf(w http.ResponseWriter, r *http.Request, repo string) (string, bool) {
+	repo = strings.TrimSpace(repo)
 	if owner, name, ok := strings.Cut(repo, "/"); !ok || owner == "" || name == "" {
 		writeError(w, r, http.StatusBadRequest, "repo must be owner/name", "repo", nil)
 		return "", false
 	}
 	if c := requestClient(r); c.scoped() && !c.allowsRepo(repo) {
-		writeError(w, r, http.StatusForbidden, "this token may not read the beads of "+repo, "repo", nil)
+		writeError(w, r, http.StatusForbidden, "this token may not use the beads of "+repo, "repo", nil)
 		return "", false
 	}
 	db := resolveBeadsDir(repo)
@@ -122,6 +133,141 @@ func (s *Server) callBeadTool(outer *http.Request, name string, args map[string]
 			return nil, err
 		}
 		return out, nil
+	case "create_bead":
+		body := map[string]any{"repo": str("repo"), "title": str("title"), "description": args["description"],
+			"issue_type": str("issue_type"), "parent": str("parent"), "labels": args["labels"]}
+		if p, ok := args["priority"].(float64); ok {
+			body["priority"] = int(p)
+		}
+		var out map[string]any
+		if err := s.replay(outer, http.MethodPost, "/api/v1/beads", body, &out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	case "add_label":
+		id := str("id")
+		if id == "" {
+			return nil, errors.New("id is required")
+		}
+		var out map[string]any
+		if err := s.replay(outer, http.MethodPost, "/api/v1/beads/"+url.PathEscape(id)+"/labels",
+			map[string]any{"repo": str("repo"), "label": str("label")}, &out); err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 	return nil, errors.New("unknown bead tool " + name)
+}
+
+// beadText refuses a title, label or other one-line value with control
+// characters, which bd would store and every reader would show as is.
+func beadText(field, v string, required bool) string {
+	switch {
+	case required && strings.TrimSpace(v) == "":
+		return field + " is required"
+	case strings.IndexFunc(v, unicode.IsControl) >= 0:
+		return field + " may not contain control characters"
+	}
+	return ""
+}
+
+// createBeadRequest is the body of POST /api/v1/beads.
+type createBeadRequest struct {
+	Repo        string   `json:"repo"`
+	Title       string   `json:"title"`
+	Description string   `json:"description"`
+	Priority    *int     `json:"priority"`
+	IssueType   string   `json:"issue_type"`
+	Labels      []string `json:"labels"`
+	Parent      string   `json:"parent"`
+}
+
+// beadIssueTypes are the types create_bead accepts: bd's built-in ones.
+var beadIssueTypes = map[string]bool{"": true, "bug": true, "feature": true, "task": true, "epic": true,
+	"chore": true, "decision": true, "spike": true, "story": true, "milestone": true}
+
+// handleCreateBead files a bead in a repository's enrolled database.
+func (s *Server) handleCreateBead(w http.ResponseWriter, r *http.Request) {
+	var req createBeadRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "body must be JSON: "+err.Error(), "", nil)
+		return
+	}
+	refusal, field := beadText("title", req.Title, true), "title"
+	for _, l := range req.Labels {
+		if refusal == "" {
+			refusal, field = beadText("label", l, true), "labels"
+		}
+	}
+	if refusal == "" {
+		refusal, field = beadText("parent", req.Parent, false), "parent"
+	}
+	if refusal == "" && strings.IndexFunc(req.Description, func(c rune) bool {
+		return unicode.IsControl(c) && c != '\n' && c != '\t' && c != '\r'
+	}) >= 0 {
+		refusal, field = "description may not contain control characters other than newlines and tabs", "description"
+	}
+	if refusal == "" && !beadIssueTypes[req.IssueType] {
+		refusal, field = "issue_type must be one of bug, feature, task, epic, chore, decision, spike, story, milestone", "issue_type"
+	}
+	if refusal == "" && req.Priority != nil && (*req.Priority < 0 || *req.Priority > 4) {
+		refusal, field = "priority must be 0 to 4", "priority"
+	}
+	if refusal != "" {
+		writeError(w, r, http.StatusBadRequest, refusal, field, nil)
+		return
+	}
+	db, ok := s.beadsDatabaseOf(w, r, req.Repo)
+	if !ok {
+		return
+	}
+	bd := adapters.CLIBeadsClient{}
+	id, err := bd.Create(r.Context(), db, adapters.NewBead{Title: strings.TrimSpace(req.Title), Description: req.Description,
+		IssueType: req.IssueType, Priority: req.Priority, Labels: req.Labels, Parent: strings.TrimSpace(req.Parent)})
+	if err != nil {
+		writeError(w, r, http.StatusBadGateway, err.Error(), "", nil)
+		return
+	}
+	b, err := bd.Get(r.Context(), db, id)
+	if err != nil {
+		writeJSON(w, http.StatusCreated, map[string]any{"id": id})
+		return
+	}
+	writeJSON(w, http.StatusCreated, b)
+}
+
+// handleAddBeadLabel adds one label to a bead.
+func (s *Server) handleAddBeadLabel(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Repo  string `json:"repo"`
+		Label string `json:"label"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "body must be JSON: "+err.Error(), "", nil)
+		return
+	}
+	if refusal := beadText("label", req.Label, true); refusal != "" {
+		writeError(w, r, http.StatusBadRequest, refusal, "label", nil)
+		return
+	}
+	db, ok := s.beadsDatabaseOf(w, r, req.Repo)
+	if !ok {
+		return
+	}
+	bd := adapters.CLIBeadsClient{}
+	id := r.PathValue("id")
+	if _, err := bd.Get(r.Context(), db, id); err != nil {
+		writeError(w, r, http.StatusNotFound, err.Error(), "id", nil)
+		return
+	}
+	if err := bd.AddLabel(r.Context(), db, id, strings.TrimSpace(req.Label)); err != nil {
+		writeError(w, r, http.StatusBadGateway, err.Error(), "", nil)
+		return
+	}
+	b, err := bd.Get(r.Context(), db, id)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"id": id})
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
 }

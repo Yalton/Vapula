@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +19,11 @@ func fakeBeads(t *testing.T) {
 	}
 	bin := t.TempDir()
 	script := `#!/bin/sh
+echo "$*" >> "$HOME/bd.log"
 case "$*" in
+  "create --silent --title="*) echo 'warning: something'; echo r-4 ;;
+  "label add -- r-1 "*) ;;
+  "show r-4 --json") echo '[{"id":"r-4","title":"New one","status":"open","labels":["order:PC-7"]}]' ;;
   "ready --json") echo '[{"id":"r-1","title":"Ready one","status":"open","priority":1,"issue_type":"task","labels":["size:l"],"parent":"r-e"}]' ;;
   "list --json --status closed --limit 0") echo '[{"id":"r-3","title":"Done","status":"closed","priority":2}]' ;;
   "list --json --limit 0") echo '[{"id":"r-1","title":"Ready one","status":"open","priority":1,"parent":"r-e"},{"id":"r-2","title":"Blocked","status":"blocked","priority":2}]' ;;
@@ -67,7 +72,7 @@ func TestBeadToolsReadARepositorysBeads(t *testing.T) {
 		args map[string]any
 		want string
 	}{
-		{"list_beads", map[string]any{"repo": "yalt/r"}, "may not read the beads of yalt/r"},
+		{"list_beads", map[string]any{"repo": "yalt/r"}, "may not use the beads of yalt/r"},
 		{"list_beads", map[string]any{"repo": "vapula-bot/none"}, "no beads enrolled"},
 		{"list_beads", map[string]any{"repo": "r"}, "owner/name"},
 		{"show_bead", map[string]any{"repo": "vapula-bot/r", "id": "r-9"}, "no such bead"},
@@ -79,5 +84,86 @@ func TestBeadToolsReadARepositorysBeads(t *testing.T) {
 	owner := &mcpClient{t: t, url: url + "/mcp", token: "tok-owner"}
 	if _, text, isErr := owner.call("list_beads", map[string]any{"repo": "yalt/r"}); isErr {
 		t.Errorf("owner list_beads yalt/r = %s, want the beads", text)
+	}
+}
+
+// create_bead and add_label write an enrolled repository's beads: the owner
+// always, a scoped client only with may_write_beads and only in its own
+// repositories (vap-9hmq).
+func TestBeadToolsWriteARepositorysBeads(t *testing.T) {
+	fakeBeads(t)
+	srv, url, _ := scopeFixture(t)
+	bdLog := func() string {
+		raw, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), "bd.log"))
+		return string(raw)
+	}
+	owner := &mcpClient{t: t, url: url + "/mcp", token: "tok-owner"}
+	out, text, isErr := owner.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "New one",
+		"description": "Line one\nLine two", "priority": 1, "issue_type": "bug", "labels": []any{"order:PC-7", "fleet"}, "parent": "r-e"})
+	if isErr || out["id"] != "r-4" {
+		t.Fatalf("owner create_bead = %v %s, want r-4", out, text)
+	}
+	if want := "create --silent --title=New one --description=Line one\nLine two --type=bug --priority=1 --labels=order:PC-7,fleet --parent=r-e"; !strings.Contains(bdLog(), want) {
+		t.Errorf("bd calls = %q, want %q", bdLog(), want)
+	}
+	if out, text, isErr := owner.call("add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-1", "label": "order:PC-7"}); isErr || out["id"] != "r-1" {
+		t.Errorf("owner add_label = %v %s", out, text)
+	}
+	if !strings.Contains(bdLog(), "label add -- r-1 order:PC-7") {
+		t.Errorf("bd calls = %q, want the label added", bdLog())
+	}
+
+	// paperclip has no may_write_beads: refused before bd runs.
+	pc := &mcpClient{t: t, url: url + "/mcp", token: "tok-pc"}
+	before := bdLog()
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x"}},
+		{"add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-1", "label": "x"}},
+	} {
+		if _, text, isErr := pc.call(c.tool, c.args); !isErr || !strings.Contains(text, "may not write beads") {
+			t.Errorf("%s without may_write_beads = %q (error %v)", c.tool, text, isErr)
+		}
+	}
+	if status := doReq(t, http.MethodPost, url+"/api/v1/beads", "tok-pc", `{"repo":"vapula-bot/r","title":"x"}`); status != http.StatusForbidden {
+		t.Errorf("POST /api/v1/beads without may_write_beads = %d, want 403", status)
+	}
+	if bdLog() != before {
+		t.Errorf("a refused write ran bd: %q", strings.TrimPrefix(bdLog(), before))
+	}
+
+	// With may_write_beads, only in its own repositories, and only clean values.
+	for i := range srv.vapulaCfg.APIClients {
+		if srv.vapulaCfg.APIClients[i].Name == "paperclip" {
+			srv.vapulaCfg.APIClients[i].MayWriteBeads = true
+		}
+	}
+	if out, text, isErr := pc.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "New one"}); isErr || out["id"] != "r-4" {
+		t.Errorf("paperclip create_bead with may_write_beads = %v %s", out, text)
+	}
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"create_bead", map[string]any{"repo": "yalt/r", "title": "x"}, "may not use the beads of yalt/r"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/none", "title": "x"}, "no beads enrolled"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "bad\x1btitle"}, "control characters"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "labels": []any{"a\nb"}}, "control characters"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "issue_type": "weird"}, "issue_type must be"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "priority": 7}, "priority must be"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": " "}, "title is required"},
+		{"add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-1", "label": "bad\rlabel"}, "control characters"},
+		{"add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-9", "label": "x"}, "no such bead"},
+		{"add_label", map[string]any{"repo": "yalt/r", "id": "r-1", "label": "x"}, "may not use the beads of yalt/r"},
+	} {
+		if _, text, isErr := pc.call(c.tool, c.args); !isErr || !strings.Contains(text, c.want) {
+			t.Errorf("%s %v = %q (error %v), want an error with %q", c.tool, c.args, text, isErr, c.want)
+		}
+	}
+	if status := doReq(t, http.MethodPost, url+"/api/v1/beads/r-9/labels", "tok-pc", `{"repo":"vapula-bot/r","label":"x"}`); status != http.StatusNotFound {
+		t.Errorf("label a missing bead = %d, want 404", status)
 	}
 }
