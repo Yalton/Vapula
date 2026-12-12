@@ -89,6 +89,10 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 			continue
 		}
 		for _, b := range beads {
+			// An epic holds work; it is not work (vap-ygek.20).
+			if strings.EqualFold(b.IssueType, "epic") {
+				continue
+			}
 			er, holdReason := routeBead(b, group)
 			if hasLabel(b.Labels, "fleet:held") || hasLabel(b.Labels, "human") || hasLabel(b.Labels, "fleet:failed") || hasLabel(b.Labels, "needs-owner") || hasLabel(b.Labels, "plan:pending") {
 				continue
