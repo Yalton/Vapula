@@ -49,6 +49,7 @@ func WorkerContainerArgs(spec RunSpec) []string {
 		"--memory=" + WorkerMemoryLimit,
 		"--cpus=2",
 		"--pids-limit=512",
+		"--ulimit", "core=0", // a crash leaves no core file in the checkout
 		"--workdir", "/workspace",
 		"--env", "HOME=/tmp",
 		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/workspace", spec.WorkspaceDir),
