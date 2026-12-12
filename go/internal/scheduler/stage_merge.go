@@ -109,14 +109,23 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			}
 		}
 
-		mergeErr := g.Forge.MergePR(ctx, owner, repoName, adapters.MergeRequest{
-			PRNumber:      pr.Number,
-			HeadSHA:       headSHA,
-			SourceBranch:  branch,
-			TargetBranch:  baseBranch,
-			IsDefaultBase: true,
-			Method:        "merge",
-			Authority:     auth,
+		tries := 0
+		mergeErr := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
+			// A lost reply may hide a merge that went through: ask before merging again.
+			if tries++; tries > 1 {
+				if merged, known := g.prMergedNow(ctx, owner, repoName, pr.Number); known && merged {
+					return nil
+				}
+			}
+			return g.Forge.MergePR(ctx, owner, repoName, adapters.MergeRequest{
+				PRNumber:      pr.Number,
+				HeadSHA:       headSHA,
+				SourceBranch:  branch,
+				TargetBranch:  baseBranch,
+				IsDefaultBase: true,
+				Method:        "merge",
+				Authority:     auth,
+			})
 		})
 		if mergeErr != nil && g.prMerged(ctx, owner, repoName, pr.Number) {
 			mergeErr = nil // the reply was lost (a timeout or a proxy error) but the merge went through
@@ -213,8 +222,10 @@ func (g GitPipelineExecutor) rebaseAndReverify(
 	repoDir, askpass, branch, baseBranch string,
 	reverify func(context.Context) error,
 ) (string, error) {
-	if out, err := runGit(ctx, repoDir, askpass, "fetch", "origin", baseBranch); err != nil {
-		return "", fmt.Errorf("git fetch origin %s: %s", baseBranch, out)
+	if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
+		return gitOp(runGit(ctx, repoDir, askpass, "fetch", "origin", baseBranch))
+	}); err != nil {
+		return "", fmt.Errorf("git fetch origin %s: %v", baseBranch, err)
 	}
 	if out, err := runGit(ctx, repoDir, askpass, "rebase", "origin/"+baseBranch); err != nil {
 		_, _ = runGit(ctx, repoDir, askpass, "rebase", "--abort")
@@ -225,8 +236,10 @@ func (g GitPipelineExecutor) rebaseAndReverify(
 			return "", fmt.Errorf("post-rebase %v", err)
 		}
 	}
-	if out, err := runGit(ctx, repoDir, askpass, "push", "--force-with-lease", "origin", branch); err != nil {
-		return "", fmt.Errorf("git push --force-with-lease: %s", out)
+	if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
+		return gitOp(runGit(ctx, repoDir, askpass, "push", "--force-with-lease", "origin", branch))
+	}); err != nil {
+		return "", fmt.Errorf("git push --force-with-lease: %v", err)
 	}
 	sha, err := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD")
 	if err != nil {
@@ -243,7 +256,7 @@ func (g GitPipelineExecutor) resumeOpenedPR(ctx context.Context, pr adapters.Pul
 	if !ok {
 		return pr, ExecutionOutcome{}, false
 	}
-	cur, err := reader.GetPR(ctx, owner, repoName, pr.Number)
+	cur, err := g.readPR(ctx, reader, owner, repoName, pr.Number)
 	if err != nil {
 		return pr, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_check", ErrorKind: "env_error",
 			ErrorDetail: fmt.Sprintf("read PR #%d after a restart: %v", pr.Number, err), PRNumber: pr.Number, PRURL: pr.URL}, true
@@ -268,6 +281,27 @@ func (g GitPipelineExecutor) prMerged(ctx context.Context, owner, repoName strin
 	if !ok {
 		return false
 	}
-	cur, err := reader.GetPR(ctx, owner, repoName, number)
+	cur, err := g.readPR(ctx, reader, owner, repoName, number)
 	return err == nil && cur.Merged
+}
+
+// prMergedNow asks the forge once whether PR number is merged; known is
+// false when it cannot say.
+func (g GitPipelineExecutor) prMergedNow(ctx context.Context, owner, repoName string, number int) (merged, known bool) {
+	reader, ok := g.Forge.(adapters.PRReader)
+	if !ok {
+		return false, false
+	}
+	cur, err := reader.GetPR(ctx, owner, repoName, number)
+	return err == nil && cur.Merged, err == nil
+}
+
+// readPR reads PR number, retrying while the forge is down.
+func (g GitPipelineExecutor) readPR(ctx context.Context, reader adapters.PRReader, owner, repoName string, number int) (adapters.PullRequest, error) {
+	var cur adapters.PullRequest
+	err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
+		cur, e = reader.GetPR(ctx, owner, repoName, number)
+		return e
+	})
+	return cur, err
 }
