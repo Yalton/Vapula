@@ -152,7 +152,9 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 				item.State = store.WorkStateHeld
 				item.Phase = "repo_unresolved"
 			}
-			if err := w.Store.EnqueueWorkItem(ctx, item, now); err == nil {
+			// Enqueued counts new work only: a bead intake already had is
+			// left as it is (vap-yotc).
+			if added, err := w.Store.EnqueueNewWorkItem(ctx, item, now); err == nil && added {
 				rep.Enqueued++
 			}
 		}
