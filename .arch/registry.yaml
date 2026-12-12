@@ -221,6 +221,7 @@ concepts:
       - VAPULA_MODEL_BASE_URL
       - VAPULA_MODEL_ID
       - VAPULA_MODEL_API_KEY
+      - VAPULA_DEFAULT_MODELS  # the model a new Claude, Codex or Antigravity agent starts with; model names stay install config, not code
       - VAPULA_WORKER_IMAGE
       - VAPULA_REQUIRE_AUTH
   - id: go-cmd

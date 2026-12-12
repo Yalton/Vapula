@@ -36,9 +36,13 @@ type Config struct {
 	GitHubTokenFile     string
 	ModelBaseURL        string
 	ModelID             string
-	ModelAPIKey         string
-	WorkerImage         string
-	RequireAuth         bool
+	// DefaultModels is the model a new agent starts with, per provider
+	// (VAPULA_DEFAULT_MODELS="claude=<model>,codex=<model>"). A provider with
+	// none starts blank and the owner picks one from its list.
+	DefaultModels map[string]string
+	ModelAPIKey   string
+	WorkerImage   string
+	RequireAuth   bool
 	// FromEnv names the environment variables that were set; the others
 	// took their default. The effective-configuration view reads it.
 	FromEnv map[string]bool
@@ -87,6 +91,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		ModelBaseURL:        get("VAPULA_MODEL_BASE_URL", ""),
 		ModelID:             get("VAPULA_MODEL_ID", "deep"),
 		ModelAPIKey:         get("VAPULA_MODEL_API_KEY", ""),
+		DefaultModels:       providerModels(get("VAPULA_DEFAULT_MODELS", "")),
 		WorkerImage:         get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
 		RequireAuth:         strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
 	}
@@ -139,4 +144,16 @@ func ownerForgeTokenFile() string {
 		return ""
 	}
 	return filepath.Join(home, ".config", "agent-fleet", "owner-gitea-token")
+}
+
+// providerModels reads "provider=model,provider=model"; malformed pairs are skipped.
+func providerModels(raw string) map[string]string {
+	out := map[string]string{}
+	for _, pair := range strings.Split(raw, ",") {
+		provider, model, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if provider, model = strings.TrimSpace(provider), strings.TrimSpace(model); ok && provider != "" && model != "" {
+			out[provider] = model
+		}
+	}
+	return out
 }

@@ -1,7 +1,8 @@
 """Test-only: where a Playwright run keeps its scratch state.
 
 The default is one directory per checkout and port, so worktrees running the suite side
-by side never share agents or a database.
+by side never share agents or a database. It stays short on purpose: the backend binds
+home/agent-fleet/broker/admin.sock under it, and an AF_UNIX path longer than ~108 bytes is refused.
 """
 import hashlib, os
 from pathlib import Path

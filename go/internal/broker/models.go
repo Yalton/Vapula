@@ -81,7 +81,7 @@ func ListModels(creds *CredentialStore, provider, upstream string) ([]Model, err
 			}
 			id, _ = item["slug"].(string)
 		}
-		if !allowedModel(provider, id) {
+		if !ModelAllowed(provider, id) {
 			continue
 		}
 		name, _ := item["display_name"].(string)
@@ -93,11 +93,17 @@ func ListModels(creds *CredentialStore, provider, upstream string) ([]Model, err
 	return models, nil
 }
 
-func allowedModel(provider, id string) bool {
+// ModelAllowed reports whether the proxy lets provider's workers ask for id.
+func ModelAllowed(provider, id string) bool {
 	for _, pre := range modelPrefixes[provider] {
 		if strings.HasPrefix(id, pre) {
 			return true
 		}
 	}
 	return false
+}
+
+// ModelPrefixes lists the model id prefixes the proxy allows for provider.
+func ModelPrefixes(provider string) []string {
+	return append([]string(nil), modelPrefixes[provider]...)
 }
