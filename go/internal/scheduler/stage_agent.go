@@ -203,6 +203,12 @@ func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
 		// The provider is out of usage, not the job: the scheduler moves it
 		// to the next provider's agent.
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseUsageLimit, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	case harnesses.OutcomeBrokerRefused:
+		// Vapula's own broker, not the job: run again with a fresh grant.
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseBrokerRefused, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	case harnesses.OutcomeBrokerPolicy:
+		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: string(hRes.Outcome), ErrorKind: string(hRes.Outcome),
+			ErrorDetail: "the credential broker does not forward this request, so the fleet's broker rules need changing: " + hRes.ErrorDetail}
 	case harnesses.OutcomeModelUnavailable:
 		// Infrastructure, not the job: requeue it to run again later.
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
