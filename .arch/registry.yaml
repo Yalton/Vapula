@@ -113,7 +113,10 @@ concepts:
     summary: React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts.
     reason: A separate TypeScript build and runtime from the Go controller that serves it.
     paths: ["controller/vapula-ui/**"]
-    env: [PATH]  # scripts/playwright-backend.py puts stand-in docker and bd first on vapulad's PATH
+    # scripts/playwright-backend.py puts stand-in docker and bd first on
+    # vapulad's PATH; playwright.config.ts reads VAPULA_UI_TEST_PORT;
+    # NODE_ENV is Vite's build mode.
+    env: [NODE_ENV, PATH, VAPULA_UI_TEST_PORT]
   - id: runner
     name: Compute runner
     summary: Daemon on a pool host that runs `vapula run` tickets in hardened containers and speaks the data-port protocol.
@@ -125,12 +128,17 @@ concepts:
     reason: Harness-side client in plain Python, shipped separately from the controller.
     paths: ["adapters/coordination-bridge/**"]
     kind: entrypoint
-    env: [VAPULA_MAIL_CHECK_SECONDS, ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN, ANTIGRAVITY_CONVERSATION_ID]
+    # Coordination client settings, the mail signing key, and what the hook
+    # reads from each harness (Antigravity, Claude Code messaging, Codex home).
+    env: [ANTIGRAVITY_CONVERSATION_ID, ANTIGRAVITY_CSRF_TOKEN, ANTIGRAVITY_LS_ADDRESS, CLAUDE_CODE_MESSAGING_SOCKET, CLAUDE_CODE_MESSAGING_TOKEN, CODEX_HOME, VAPULA_CLIENT_CONFIG, VAPULA_COORD_REPO, VAPULA_COORD_STATE_DIR, VAPULA_COORD_TOKEN_FILE, VAPULA_MAIL_CHECK_SECONDS, VAPULA_MAIL_SIGNING_KEY_FILE, VAPULA_MAIL_SIGNING_KEY_ID]
+    storage: [nonces]  # mail_signing.py: signed-mail nonces already seen, so a replayed mail is refused
   - id: opencode-adapter
     name: OpenCode adapter
     summary: OpenCode plugin providing presence, mailbox, approvals, bead claiming and handoff against the Vapula API.
     reason: JavaScript plugin loaded inside OpenCode, a different runtime from the Python bridge.
     paths: ["adapters/opencode-vapula/**"]
+    # Coordination client settings and the handoff socket OpenCode is given.
+    env: [VAPULA_COORD_REPO, VAPULA_COORD_STATE_DIR, VAPULA_COORD_TOKEN_FILE, VAPULA_HANDOFF_SOCKET, VAPULA_HANDOFF_TOKEN]
   - id: cli
     name: Operator CLI and helpers
     summary: The `vapula` command (job submission, `vapula run` offload) plus beads and fleet helper scripts.
