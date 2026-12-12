@@ -67,6 +67,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/threads/{id}` — inspect a direct, ticket, or team thread.
 - `DELETE /api/threads/{id}` — delete a finished thread and its stored events.
 - `POST /api/threads/{id}/stop` — cancel an active ACP session and mark the thread stopped.
+- `POST /api/threads/{id}/release` — push the unpublished work a stopped direct job left on the host to `vapula/released/<id>-<sha8>` and end the chat (`released_branch` on the thread); 409 when there is nothing to release, 503 when the push fails. A released chat takes no message, retry or hand-off.
 - `POST /api/threads/{id}/retry` — requeue a failed or needs-owner thread under normal per-agent slot limits.
 - `POST /api/threads/{id}/handoff` — reassign a stopped, failed, or needs-owner thread to another agent and requeue it.
 - `POST /api/threads/{id}/messages` — steer a live ACP session mid-run or queue a follow-up turn.

@@ -30,6 +30,7 @@ type Server struct {
 	hub         *SSEHub
 	sessions    *harnesses.SessionRegistry
 	jobStops    JobStopper
+	releaser    ThreadReleaser
 	forge       adapters.Forge
 	forgeToken  string
 	githubToken string
