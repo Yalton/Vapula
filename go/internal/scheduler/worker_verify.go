@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"vapula.dev/vapula/internal/adapters"
@@ -78,7 +80,11 @@ type verifySession struct {
 	// baseAuthority is the base branch's git_authority, read with
 	// baseCommand before the agent changed the tree; the merge obeys it.
 	baseAuthority adapters.GitAuthority
-	maxRepairs    int
+	// baseFleet is the base branch's .fleet.json ("" when it has none),
+	// read with baseAuthority; the host-side smoke check comes from it
+	// (vap-ygek.28).
+	baseFleet  string
+	maxRepairs int
 
 	repairs int
 	// ciRepair starts a CI repair round for the PR (stage_ci.go); nil
@@ -109,7 +115,7 @@ func (v *verifySession) setStage(stage string) {
 
 func (v *verifySession) snapshot() verifySnapshot {
 	return verifySnapshot{
-		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit,
+		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, BaseFleetJSON: &v.baseFleet, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit,
 		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, PR: v.pr,
 	}
 }
@@ -125,12 +131,19 @@ func (v *verifySession) restore(s verifySnapshot) {
 		// be edited, so read the base branch's commit instead.
 		v.baseAuthority = baseBranchAuthority(v.repoDir, v.baseBranch)
 	}
+	if s.BaseFleetJSON != nil {
+		v.baseFleet = *s.BaseFleetJSON
+	} else {
+		v.baseFleet = baseBranchFleetJSON(v.repoDir, v.baseBranch)
+	}
 }
 
 func (g GitPipelineExecutor) newVerifySession(worker, repoDir, askpass, branch, baseBranch string, maxRepairs int) *verifySession {
 	cmd, _ := detectVerifyCommand(repoDir)
+	fleet, _ := os.ReadFile(filepath.Join(repoDir, ".fleet.json"))
 	return &verifySession{
-		g: g, worker: worker, repoDir: repoDir, askpass: askpass, branch: branch,
+		baseFleet: string(fleet),
+		g:         g, worker: worker, repoDir: repoDir, askpass: askpass, branch: branch,
 		baseBranch: baseBranch, baseCommand: cmd, baseAuthority: loadGitAuthority(repoDir), maxRepairs: maxRepairs,
 	}
 }
@@ -362,12 +375,21 @@ func (v *verifySession) recoverInterruptedRun(ctx context.Context, returnTo stri
 // branch as last fetched (origin/<base>), not in its working tree; none when
 // it cannot be read.
 func baseBranchAuthority(repoDir, baseBranch string) adapters.GitAuthority {
-	if baseBranch == "" {
-		return adapters.GitAuthority{}
-	}
-	raw, err := runGit(context.Background(), repoDir, "", "show", "refs/remotes/origin/"+baseBranch+":.fleet.json")
-	if err != nil {
+	raw := baseBranchFleetJSON(repoDir, baseBranch)
+	if raw == "" {
 		return adapters.GitAuthority{}
 	}
 	return ReadRepoPolicy([]byte(raw), func(string) bool { return false }).GitAuthority
+}
+
+// baseBranchFleetJSON is .fleet.json at origin/<base>, "" when there is none.
+func baseBranchFleetJSON(repoDir, baseBranch string) string {
+	if baseBranch == "" {
+		return ""
+	}
+	raw, err := runGit(context.Background(), repoDir, "", "show", "refs/remotes/origin/"+baseBranch+":.fleet.json")
+	if err != nil {
+		return ""
+	}
+	return raw
 }
