@@ -159,6 +159,7 @@ func (s *Server) registerRoutes() {
 	s.registerCoordV1Routes()
 	s.registerFeatureRoutes()
 	s.registerComputePoolRoutes()
+	s.registerBenchRoutes()
 	s.mux.HandleFunc("/", s.handleUI)
 }
 
