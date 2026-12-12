@@ -365,6 +365,11 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 			RecipientKey: to, Repo: sess.Repository, Body: body.Body, Priority: prio,
 			State: "queued", CreatedAt: now.Unix(), ExpiresAt: now.Add(life).Unix(),
 		}, address, body.ClientRef)
+		if errors.Is(err, store.ErrMailRateLimited) || errors.Is(err, store.ErrMailboxFull) {
+			w.Header().Set("Retry-After", "60")
+			writeError(w, r, http.StatusTooManyRequests, err.Error()+"; nothing was sent, try again later", "", nil)
+			return
+		}
 		if errors.Is(err, store.ErrClientRefReused) {
 			writeError(w, r, http.StatusConflict, err.Error()+"; send it with a new clientRef", "", nil)
 			return

@@ -250,10 +250,6 @@ const MailRefRetention = 7 * 24 * time.Hour
 // the recipient went offline in between. An empty clientRef always stores a
 // new message.
 func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, address, clientRef string) (string, bool, error) {
-	if clientRef == "" {
-		_, err := s.SendCoordMail(ctx, m)
-		return m.ID, err == nil, err
-	}
 	sum := sha256.Sum256([]byte(m.Body))
 	bodySHA := hex.EncodeToString(sum[:])
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -265,16 +261,21 @@ func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, address, cli
 		m.CreatedAt-int64(MailRefRetention/time.Second)); err != nil {
 		return "", false, err
 	}
-	var id, recipient, sha string
-	err = tx.QueryRowContext(ctx, `SELECT message_id, recipient_key, body_sha256 FROM vap_coord_mail_refs
-		WHERE sender_principal = ? AND client_ref = ?`, m.SenderPrincipal, clientRef).Scan(&id, &recipient, &sha)
-	switch {
-	case err == nil:
-		if recipient != address || sha != bodySHA {
-			return "", false, ErrClientRefReused
+	if clientRef != "" {
+		var id, recipient, sha string
+		err = tx.QueryRowContext(ctx, `SELECT message_id, recipient_key, body_sha256 FROM vap_coord_mail_refs
+			WHERE sender_principal = ? AND client_ref = ?`, m.SenderPrincipal, clientRef).Scan(&id, &recipient, &sha)
+		switch {
+		case err == nil:
+			if recipient != address || sha != bodySHA {
+				return "", false, ErrClientRefReused
+			}
+			return id, false, nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return "", false, err
 		}
-		return id, false, nil
-	case !errors.Is(err, sql.ErrNoRows):
+	}
+	if err := mailWithinLimits(ctx, tx, m); err != nil {
 		return "", false, err
 	}
 	if m.Priority == "" {
@@ -290,12 +291,52 @@ func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, address, cli
 	`, m.ID, m.SenderSession, m.SenderPrincipal, m.RecipientKey, m.Repo, m.Body, m.Priority, m.State, m.CreatedAt, m.ExpiresAt); err != nil {
 		return "", false, err
 	}
+	if clientRef == "" {
+		return m.ID, true, tx.Commit()
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO vap_coord_mail_refs
 		(sender_principal, client_ref, message_id, recipient_key, body_sha256, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
 		m.SenderPrincipal, clientRef, m.ID, address, bodySHA, m.CreatedAt); err != nil {
 		return "", false, err
 	}
 	return m.ID, true, tx.Commit()
+}
+
+// Mail limits (vap-ygek.9), as the Python coordinator had them: a session
+// sends at most MailSendsPerHour messages an hour, and a recipient holds at
+// most MailQueueLimit unread ones.
+const (
+	MailSendsPerHour = 60
+	MailQueueLimit   = 500
+)
+
+// ErrMailRateLimited is a send past the sender's MailSendsPerHour.
+var ErrMailRateLimited = errors.New("this session sent its limit of messages in the last hour")
+
+// ErrMailboxFull is a send to a recipient holding MailQueueLimit unread messages.
+var ErrMailboxFull = errors.New("the recipient has too many unread messages")
+
+// mailWithinLimits refuses m when its sender or recipient is at a limit.
+// Server-generated mail (no sender session) is not counted against a sender.
+func mailWithinLimits(ctx context.Context, tx *sql.Tx, m CoordMail) error {
+	var n int
+	if m.SenderSession != "" {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM vap_coord_mail WHERE sender_session = ? AND created_at > ?`,
+			m.SenderSession, m.CreatedAt-3600).Scan(&n); err != nil {
+			return err
+		}
+		if n >= MailSendsPerHour {
+			return ErrMailRateLimited
+		}
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM vap_coord_mail WHERE recipient_key = ? AND state != 'read' AND expires_at > ?`,
+		m.RecipientKey, m.CreatedAt).Scan(&n); err != nil {
+		return err
+	}
+	if n >= MailQueueLimit {
+		return ErrMailboxFull
+	}
+	return nil
 }
 
 // MailRetainAfterExpiry is how long an expired message is kept before

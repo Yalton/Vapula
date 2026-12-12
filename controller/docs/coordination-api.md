@@ -182,7 +182,10 @@ A send whose body is blank answers 400, one over 16 KB answers 413, and one
 the coordinator could not store answers 500 instead of `created`. A send that
 repeats a `clientRef` the sender used in the last 7 days, with the same
 recipient and body, answers 200 with the first message's `messageId` and
-`"created": false`; with another recipient or body it answers 409.
+`"created": false`; with another recipient or body it answers 409. A session
+sends at most 60 messages an hour, and a recipient holds at most 500 unread
+ones; a send past either limit answers 429 with `Retry-After` and stores
+nothing.
 `GET /api/v1/coordination/inbox?after=0` replays events in order and returns
 `nextCursor`; duplicate event IDs must be handled idempotently. Expired
 message bodies are removed after 30 days by heartbeat or mailbox maintenance;
