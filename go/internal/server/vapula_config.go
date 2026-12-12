@@ -45,6 +45,9 @@ type VapulaAPIClient struct {
 	MaySubmitJobs      *bool `json:"may_submit_jobs,omitempty"`
 	MayCreateRepo      bool  `json:"may_create_repo,omitempty"`
 	MayHandOffProjects bool  `json:"may_hand_off_projects,omitempty"`
+	// MayRunCompute lets a scoped client use the compute pool
+	// (/api/v1/compute/*); docs/compute-offload.md.
+	MayRunCompute bool `json:"may_run_compute,omitempty"`
 }
 
 // VapulaComputeConfig holds compute-pool runner registrations and policy.

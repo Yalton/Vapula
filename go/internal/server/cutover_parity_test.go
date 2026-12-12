@@ -45,7 +45,7 @@ func TestScryptAuthAndComputePoolV2Ticket(t *testing.T) {
 	srv := New(cfg, st, func(s *Server) {
 		s.vapulaCfg = VapulaConfig{
 			PasswordScrypt: stored,
-			APIClients:     []VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(cSum[:])}},
+			APIClients:     []VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(cSum[:]), MayRunCompute: true}},
 			Compute: VapulaComputeConfig{
 				Enabled: true,
 				Runners: []VapulaComputeRunner{{
