@@ -1,0 +1,137 @@
+package server
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestMain gives the package's tests an empty HOME, so no test reaches the
+// real ~/agent-fleet/beads stubs or, through them, the shared beads server.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "vapula-server-test-home-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Setenv("HOME", home)
+	code := m.Run()
+	os.RemoveAll(home)
+	os.Exit(code)
+}
+
+// serverBeads makes a HOME with one server-mode stub (the template) and a
+// fake bd whose server holds the databases tmpl and LocalIRS.
+func serverBeads(t *testing.T) (root string, bdLog func() string) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	serverDBCache.Lock()
+	serverDBCache.template = ""
+	serverDBCache.Unlock()
+	root = filepath.Join(home, "agent-fleet", "beads")
+	tmpl := filepath.Join(root, "server-tmpl", ".beads")
+	if err := os.MkdirAll(tmpl, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for f, body := range map[string]string{
+		"metadata.json":    `{"backend":"dolt","dolt_mode":"server","dolt_server_host":"10.0.0.1","dolt_server_user":"beads","dolt_database":"tmpl","project_id":"x"}`,
+		"dolt-server.port": "3307",
+	} {
+		if err := os.WriteFile(filepath.Join(tmpl, f), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := t.TempDir()
+	script := `#!/bin/sh
+echo "$(basename "$PWD") $*" >> "$HOME/bd.log"
+case "$*" in
+  "sql --json SHOW DATABASES") echo 'warning: x'; echo '[{"Database":"information_schema"},{"Database":"tmpl"},{"Database":"LocalIRS"},{"Database":"neon_asteroids"},{"Database":"broken"}]' ;;
+  "config get issue_prefix")
+    case "$(cat .beads/metadata.json)" in
+      *'"dolt_database": "LocalIRS"'*) echo localirs ;;
+      *'"dolt_database": "neon_asteroids"'*) echo na ;;
+      *) echo "database not found" >&2; exit 1 ;;
+    esac ;;
+  "sql --json SELECT "*"_project_id'"*)
+    case "$(cat .beads/metadata.json)" in
+      *'"dolt_database": "LocalIRS"'*) echo '[{"value":"pid-localirs"}]' ;;
+      *) echo '[]' ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	return root, func() string {
+		raw, _ := os.ReadFile(filepath.Join(home, "bd.log"))
+		return string(raw)
+	}
+}
+
+// A repository with no stub but a database on the shared server gets a
+// stub written for it, pointing at that database (vap-nc24).
+func TestResolveBeadsDirWritesAStubForAServerDatabase(t *testing.T) {
+	root, bdLog := serverBeads(t)
+	dir := resolveBeadsDir("ancilla/LocalIRS")
+	if dir != filepath.Join(root, "server-LocalIRS") {
+		t.Fatalf("resolveBeadsDir = %q, want the new stub", dir)
+	}
+	meta, err := readStubMetadata(dir)
+	if err != nil || meta["dolt_database"] != "LocalIRS" || meta["dolt_server_host"] != "10.0.0.1" || meta["project_id"] != "pid-localirs" {
+		t.Errorf("stub metadata = %v (%v)", meta, err)
+	}
+	if port, _ := os.ReadFile(filepath.Join(dir, ".beads", "dolt-server.port")); string(port) != "3307" {
+		t.Errorf("stub port = %q", port)
+	}
+	// The next lookup finds the stub without asking the server.
+	before := bdLog()
+	if again := resolveBeadsDir("ancilla/LocalIRS"); again != dir || bdLog() != before {
+		t.Errorf("second lookup = %q, bd calls %q", again, strings.TrimPrefix(bdLog(), before))
+	}
+	// Dashes match underscores, as in the server's database names. A
+	// database without a _project_id gets a stub without one.
+	if got := resolveBeadsDir("vapula-bot/neon-asteroids"); got != filepath.Join(root, "server-neon-asteroids") {
+		t.Errorf("neon-asteroids = %q", got)
+	} else if meta, _ := readStubMetadata(got); meta["dolt_database"] != "neon_asteroids" || meta["project_id"] != nil {
+		t.Errorf("neon-asteroids stub metadata = %v", meta)
+	}
+	// No database: nothing written, and the list is not fetched again.
+	before = bdLog()
+	if got := resolveBeadsDir("yalt/orchestrator"); got != "" {
+		t.Errorf("orchestrator = %q, want none", got)
+	}
+	if strings.Contains(strings.TrimPrefix(bdLog(), before), "SHOW DATABASES") {
+		t.Errorf("the database list was not cached: %q", bdLog())
+	}
+	entries, _ := os.ReadDir(root)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if got := strings.Join(names, ","); got != "server-LocalIRS,server-neon-asteroids,server-tmpl" {
+		t.Errorf("stubs = %s, want no leftovers", got)
+	}
+}
+
+// A database bd cannot read through the new stub leaves no stub behind.
+func TestResolveBeadsDirSkipsADatabaseBdCannotRead(t *testing.T) {
+	root, _ := serverBeads(t)
+	if got := resolveBeadsDir("yalt/broken"); got != "" {
+		t.Errorf("broken = %q, want none", got)
+	}
+	entries, _ := os.ReadDir(root)
+	if len(entries) != 1 {
+		t.Errorf("stubs after a failed check: %d entries, want only the template", len(entries))
+	}
+	if err := os.RemoveAll(filepath.Join(root, "server-tmpl")); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveBeadsDir("ancilla/LocalIRS"); got != "" {
+		t.Errorf("with no template stub, LocalIRS = %q, want none", got)
+	}
+}
