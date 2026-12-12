@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"vapula.dev/vapula/internal/maintenance"
 )
 
 // VapulaConfig mirrors ~/.config/vapula/config.json for seamless drop-in cutover.
@@ -22,6 +24,10 @@ type VapulaConfig struct {
 	// LargeJobs is the usage-aware daily budget for jobs submitted with
 	// large: true (vap-hms8; GET /api/v1/large-jobs/budget).
 	LargeJobs LargeJobsBudgetCfg `json:"large_jobs"`
+	// Canary names the throwaway repository the fleet is handed a small
+	// bead in on a schedule, so factory faults become Vapula beads
+	// (vap-yk2y.10, docs/beads.md "Canary"). Off unless set.
+	Canary maintenance.CanaryConfig `json:"canary"`
 }
 
 // LargeJobsBudgetCfg sizes the daily large-job budget:
@@ -120,4 +126,9 @@ func LoadVapulaConfig(path string) (VapulaConfig, bool) {
 		return VapulaConfig{}, false
 	}
 	return cfg, true
+}
+
+// CanaryConfig is config.json "canary", read when vapulad started.
+func (s *Server) CanaryConfig() maintenance.CanaryConfig {
+	return s.vapulaCfg.Canary
 }

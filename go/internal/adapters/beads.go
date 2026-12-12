@@ -181,6 +181,20 @@ func (c CLIBeadsClient) ListAll(ctx context.Context, database string) ([]SourceB
 	return append(beads, closed...), nil
 }
 
+// WithLabel lists the beads that carry label: those not closed, and with
+// all, the closed ones too (the canary, vap-yk2y.10).
+func (c CLIBeadsClient) WithLabel(ctx context.Context, database, label string, all bool) ([]SourceBead, error) {
+	args := []string{"list", "--json", "--limit", "0", "--label=" + label}
+	if all {
+		args = append(args, "--all")
+	}
+	out, err := c.run(ctx, database, args...)
+	if err != nil {
+		return nil, err
+	}
+	return decodeBeadList(out)
+}
+
 // ListOpenEpics lists the epics that are not closed.
 func (c CLIBeadsClient) ListOpenEpics(ctx context.Context, database string) ([]SourceBead, error) {
 	out, err := c.run(ctx, database, "list", "--json", "--type", "epic", "--status", "open,in_progress,blocked", "--limit", "0")

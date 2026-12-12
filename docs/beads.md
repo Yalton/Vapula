@@ -212,3 +212,24 @@ bin/stale-beads --repo PATH --close ID ...
 ```
 
 `--close` closes only beads the same listing names, each with its reason (`stale-beads: ...`), and refuses any other id. `bd reopen ID` undoes it. The listing is a list of candidates. A bead that ports deleted code on purpose names gone paths too, so read each one before closing it.
+
+## Canary
+
+The canary checks the factory end to end on a schedule (vap-yk2y.10). The benchmark cannot do this: it stops after the check stage on a pinned checkout and never pushes, opens a pull request, waits for CI or merges, and that is where faults such as permissions show up. So vapulad files a real bead in a throwaway repository, and the normal intake takes it. The bead is labelled `fleet` and `canary`, and its title is `Canary run <stamp>`. The task is small and fixed: set `CANARY` in `src/pulseboard/canary.py` to the stamp, with a test that checks it. The task is written for `agents/agent-integration-lab`; another canary repository needs that layout or a change to `canaryBead` in `go/internal/maintenance/canary.go`.
+
+Each hour vapulad checks every open canary bead's job (work item `bead:<repo>:<id>`):
+
+- **Done:** the canary is closed as passed.
+- **Failed, needs owner or held, with a factory error kind:** a fault bead is filed in `fault_database`. The factory kinds are `env_error`, `git`, `forge_unavailable`, `credential`, `config`, `tamper`, `files_missing`, `integration_branch` and `ci_error`. The fault bead is labelled `bug`, `canary-fault` and `canary-fault:<kind>`. While that bead is open, a repeat of the same kind adds a note to it instead of filing a second bead.
+- **Failed with any other kind** (`code_fail`, `no_changes`, `ci_failed`, ...): that is the model's work, not the factory's. The canary is closed and nothing is filed.
+- **Not taken, or not ended, within `every_hours`:** a `not_taken` or `not_finished` fault.
+
+After a canary ends, it is closed. A new one is filed when none is open and the newest canary started `every_hours` ago or more. The fault decision uses only the job's recorded error kind, never its log text.
+
+It is off unless set. In `~/.config/vapula/config.json`:
+
+```json
+"canary": {"repo": "agents/agent-integration-lab", "database": "ail", "fault_database": "vap", "every_hours": 24}
+```
+
+The repository runs on the agent its `.fleet.json` `tier` names, so keep the canary on the local tier. Read in at start, so a change needs a restart.

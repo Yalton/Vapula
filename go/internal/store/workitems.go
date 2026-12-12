@@ -477,6 +477,26 @@ func (s *Store) ListWorkItemsByEpic(ctx context.Context, epicID string) ([]WorkI
 	return out, rows.Err()
 }
 
+// WorkItemByID returns the work item with id, and whether there is one.
+func (s *Store) WorkItemByID(ctx context.Context, id string) (WorkItem, bool, error) {
+	var w WorkItem
+	var depsJSON string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, source_kind, repo, external_id, epic_id, agent_id, priority,
+		       state, phase, error_kind, error_detail, depends_on_json, payload_json
+		FROM work_items WHERE id = ?
+	`, id).Scan(&w.ID, &w.SourceKind, &w.Repo, &w.ExternalID, &w.EpicID, &w.AgentID,
+		&w.Priority, &w.State, &w.Phase, &w.ErrorKind, &w.ErrorDetail, &depsJSON, &w.PayloadJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkItem{}, false, nil
+	}
+	if err != nil {
+		return WorkItem{}, false, err
+	}
+	_ = json.Unmarshal([]byte(depsJSON), &w.DependsOn)
+	return w, true, nil
+}
+
 // ListInterruptedWorkItems returns the items a previous vapulad process
 // (ownerID) was running when it stopped.
 func (s *Store) ListInterruptedWorkItems(ctx context.Context, ownerID string) ([]WorkItem, error) {
