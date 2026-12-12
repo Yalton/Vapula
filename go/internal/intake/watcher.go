@@ -78,6 +78,7 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 	now := nowFn()
 
 	groups, order := groupByDatabase(repos)
+	marks := newMarkFinder(w.Beads)
 	for _, db := range order {
 		group := groups[db]
 		beads, err := w.Beads.ListReady(ctx, db)
@@ -96,8 +97,14 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 				continue
 			}
 			agent := agentFromLabels(b.Labels, er.DefaultAgent)
-			if er.MarkedOnly && agent == "" {
-				continue
+			if er.MarkedOnly {
+				// Only beads handed to the fleet, on the bead or an open bead above it
+				// (docs/beads.md, .fleet.json beads.intake "marked").
+				marked, ok := marks.find(ctx, er.Database, b)
+				if !ok {
+					continue
+				}
+				agent = marked
 			}
 			if agent == "" {
 				agent = "local"
