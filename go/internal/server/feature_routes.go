@@ -563,6 +563,8 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			Repo        string `json:"repo"`
 			Instruction string `json:"instruction"`
 			PastGate    string `json:"past_usage_gate"`
+			// Large is submit_job's large (large_budget.go).
+			Large bool `json:"large"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
@@ -570,9 +572,20 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 		}
 		repo := strings.TrimSpace(body.Repo)
 		newRepo := repo == "" || !strings.Contains(repo, "/")
-		if why := requestClient(r).submitRefusal(r.PathValue("contact"), repo, newRepo); why != "" {
+		contact := r.PathValue("contact")
+		if why := requestClient(r).submitRefusal(contact, repo, newRepo); why != "" {
 			writeError(w, r, http.StatusForbidden, why, "", nil)
 			return
+		}
+		// A new repository has no beads yet.
+		sizeL := !newRepo && s.namesLargeBead(r.Context(), repo, body.Instruction)
+		var large *largeBudget
+		if s.isLargeJob(contact, body.Large, sizeL) {
+			s.largeMu.Lock() // before submitMu
+			defer s.largeMu.Unlock()
+			if large = s.admitLargeREST(w, r, contact); large == nil {
+				return
+			}
 		}
 		if c := requestClient(r); c.scoped() {
 			s.submitMu.Lock()
@@ -595,12 +608,20 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			}
 			repo = createdRepo
 		}
-		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), repo, body.Instruction, body.PastGate, clientName(r))
+		th, err := directSvc.SubmitDirect(r.Context(), contact, repo, body.Instruction, body.PastGate, clientName(r))
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return
 		}
-		writeJSON(w, http.StatusOK, s.threadToUI(th))
+		view := s.threadToUI(th)
+		if large != nil {
+			if err := s.countLarge(r.Context(), th.ID, large); err != nil {
+				writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+				return
+			}
+			view["large_budget"] = large
+		}
+		writeJSON(w, http.StatusOK, view)
 	})
 }
 

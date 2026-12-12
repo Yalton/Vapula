@@ -138,3 +138,88 @@ func TestAScopedTokenReadsTheLargeBudget(t *testing.T) {
 		t.Fatalf("scoped budget = %d %v", code, b)
 	}
 }
+
+// largeBeads enrolls ancilla/hermes-ancilla with a bd on PATH that shows
+// x-1 as size:l and x-2 as an ordinary bead; any other bead is unknown.
+func largeBeads(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, "agent-fleet", "beads", "server-hermes-ancilla", ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := `#!/bin/sh
+case "$*" in
+  "show x-1 --json") echo '[{"id":"x-1","title":"Big","status":"open","labels":["size:l","fleet"]}]' ;;
+  "show x-2 --json") echo '[{"id":"x-2","title":"Small","status":"open","labels":["fleet"]}]' ;;
+  *) echo "no such bead" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+}
+
+func beadJob(ref, contact, bead string) map[string]any {
+	return map[string]any{"kind": "direct", "contact": contact, "repo": "ancilla/hermes-ancilla", "client_ref": ref,
+		"instruction": "Do the work.\nbead: " + bead, "base_branch": "main"}
+}
+
+// A job that names a size:l bead for a frontier agent is a large job whether
+// or not the client set large: true (vap-493h); Vapula reads the label.
+func TestLargeBeadsCountWithoutTheFlag(t *testing.T) {
+	largeBeads(t)
+	_, url := largeFixture(t, 80, 80, 10) // 20% headroom: 2 a day
+	budgetOf := func(job map[string]any) any {
+		lb, _ := job["large_budget"].(map[string]any)
+		return lb["remaining"]
+	}
+	code, job, _ := apiCall(t, "POST", url+"/api/v1/jobs", "tok-owner", beadJob("b-1", "frontier", "x-1"))
+	if code != http.StatusCreated || budgetOf(job) != 1.0 {
+		t.Fatalf("unflagged size:l = %d %v", code, job)
+	}
+	// Flag and label together count once.
+	flagged := beadJob("b-2", "frontier", "x-1")
+	flagged["large"] = true
+	if code, job, _ = apiCall(t, "POST", url+"/api/v1/jobs", "tok-owner", flagged); code != http.StatusCreated || budgetOf(job) != 0.0 {
+		t.Fatalf("flagged size:l = %d %v", code, job)
+	}
+	code, refusal, _ := apiCall(t, "POST", url+"/api/v1/jobs", "tok-owner", beadJob("b-3", "frontier", "x-1"))
+	if code != http.StatusTooManyRequests || refusal["code"] != "large_budget_exhausted" {
+		t.Fatalf("unflagged size:l over budget = %d %v", code, refusal)
+	}
+	// Not counted: an ordinary bead, an unknown bead, and a size:l bead sent
+	// to an agent that is not frontier.
+	for _, c := range []map[string]any{beadJob("b-4", "frontier", "x-2"), beadJob("b-5", "frontier", "x-9"), beadJob("b-6", "local", "x-1")} {
+		if code, job, _ := apiCall(t, "POST", url+"/api/v1/jobs", "tok-owner", c); code != http.StatusCreated || job["large_budget"] != nil {
+			t.Fatalf("%v = %d %v", c["client_ref"], code, job)
+		}
+	}
+}
+
+// The jobs MCP and the web app's submit route read the label too, so no way
+// in skips the budget.
+func TestLargeBeadsCountOverMCPAndTheWebRoute(t *testing.T) {
+	largeBeads(t)
+	_, url := largeFixture(t, 80, 80, 10) // 2 a day
+	c := &mcpClient{t: t, url: url + "/mcp", token: "tok-owner"}
+	job, text, isErr := c.call("submit_job", map[string]any{"repo": "ancilla/hermes-ancilla", "task": "Go.\nbead: x-1", "contact": "frontier"})
+	if lb, _ := job["large_budget"].(map[string]any); isErr || lb["remaining"] != 1.0 {
+		t.Fatalf("MCP unflagged size:l = %v %s %v", isErr, text, job)
+	}
+	code, view, _ := apiCall(t, "POST", url+"/api/contacts/frontier/threads", "tok-owner",
+		map[string]any{"repo": "ancilla/hermes-ancilla", "instruction": "Go.\nbead: x-1"})
+	if lb, _ := view["large_budget"].(map[string]any); code != http.StatusOK || lb["remaining"] != 0.0 {
+		t.Fatalf("web route unflagged size:l = %d %v", code, view)
+	}
+	_, text, isErr = c.call("submit_job", map[string]any{"repo": "ancilla/hermes-ancilla", "task": "Go.\nbead: x-1", "contact": "frontier"})
+	if !isErr || !strings.Contains(text, "large_budget_exhausted") || !strings.Contains(text, "next_day_at 2026-12-13T00:00:00-06:00") {
+		t.Fatalf("MCP over budget = %v %s", isErr, text)
+	}
+	// An ordinary job still goes through.
+	if _, text, isErr = c.call("submit_job", map[string]any{"repo": "ancilla/hermes-ancilla", "task": "Go.\nbead: x-2", "contact": "frontier"}); isErr {
+		t.Fatalf("ordinary bead refused: %s", text)
+	}
+}

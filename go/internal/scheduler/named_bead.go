@@ -36,6 +36,12 @@ func namedBead(item *store.WorkItem) string {
 		return ""
 	}
 	instr, _ := m["instruction"].(string)
+	return NamedBeadIn(instr)
+}
+
+// NamedBeadIn is the bead a direct job's task text names on a "bead: <id>"
+// line, or "" when it names none, or names more than one.
+func NamedBeadIn(instr string) string {
 	id := ""
 	for _, match := range namedBeadLine.FindAllStringSubmatch(instr, -1) {
 		if id != "" && match[1] != id {

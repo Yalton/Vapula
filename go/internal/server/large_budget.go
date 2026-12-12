@@ -3,13 +3,16 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/scheduler"
 )
 
 // The large-job budget (vap-hms8; the owner, 2026-12-12): jobs submitted
@@ -207,6 +210,40 @@ func (s *Server) admitLarge(ctx context.Context, contact string) (largeBudget, s
 	}
 	b, err := s.largeJobBudget(ctx)
 	return b, "", err
+}
+
+// largeBeadLabel marks a bead too big for the local agent (AGENTS.md).
+const largeBeadLabel = "size:l"
+
+// namesLargeBead reports whether instruction names, on a "bead: <id>" line,
+// a size:l bead of repo. A job that does a large bead's work on a frontier
+// agent is a large job whether or not the client said large: true
+// (vap-493h), so Vapula reads the label itself. A repository without
+// enrolled beads, or a bead bd cannot show, is not large: the bead line then
+// does nothing either (scheduler/named_bead.go leaves such a bead alone).
+// It runs bd, so callers ask before they take largeMu.
+func (s *Server) namesLargeBead(ctx context.Context, repo, instruction string) bool {
+	id := scheduler.NamedBeadIn(instruction)
+	if id == "" || !strings.Contains(repo, "/") {
+		return false
+	}
+	db := s.resolveBeadsDir(repo)
+	if db == "" {
+		return false
+	}
+	b, err := adapters.CLIBeadsClient{}.Get(ctx, db, id)
+	if err != nil {
+		log.Printf("vapulad: the job names bead %s in %s, which bd could not show, so it is not counted as large: %v", id, repo, err)
+		return false
+	}
+	return slices.Contains(b.Labels, largeBeadLabel)
+}
+
+// isLargeJob reports whether a submit to contact is a large job: flagged
+// large: true, or naming a size:l bead for a frontier agent. A size:l bead
+// sent to another agent is not counted.
+func (s *Server) isLargeJob(contact string, flagged, sizeL bool) bool {
+	return flagged || (sizeL && s.isFrontierAgent(contact))
 }
 
 // countLarge counts the submitted job threadID against b.
