@@ -91,3 +91,34 @@ func sorted(m map[string]string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// A repository's default agent (its .fleet.json tier) takes beads with the plain fleet mark; a
+// bead naming its own agent keeps it (vap-ygek.6).
+func TestAPlainFleetMarkGoesToTheRepositorysDefaultAgent(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ready := []adapters.SourceBead{
+		{ID: "plain", Labels: []string{"fleet"}},
+		{ID: "named", Labels: []string{"agent:clio"}},
+	}
+	src := readerSource{stubBeadsSource{ready: map[string][]adapters.SourceBead{"/beads/x": ready}}, nil}
+	w := Watcher{Beads: src, Store: st, Now: time.Now}
+	w.PollOnce(context.Background(), []EnrolledRepo{{Repo: "org/x", Database: "/beads/x", MarkedOnly: true, DefaultAgent: "nova"}})
+	got := map[string]string{}
+	for {
+		item, ok, err := st.ClaimNextWorkItem(context.Background(), "t", map[string]int{"nova": 9, "clio": 9, "local": 9}, time.Minute, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			break
+		}
+		got[item.ExternalID] = item.AgentID
+	}
+	if got["plain"] != "nova" || got["named"] != "clio" {
+		t.Fatalf("taken = %v; want plain=nova named=clio", got)
+	}
+}

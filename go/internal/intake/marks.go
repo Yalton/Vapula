@@ -29,8 +29,8 @@ func newMarkFinder(beads adapters.BeadsSource) *markFinder {
 	return &markFinder{beads: beads, parent: map[string]adapters.SourceBead{}}
 }
 
-// find returns the agent the bead was handed to ("local" for a plain fleet mark) and true, or
-// false when the bead was not handed to the fleet.
+// find returns the agent the bead was handed to ("" for a plain fleet mark: the repository's
+// default agent) and true, or false when the bead was not handed to the fleet.
 func (m *markFinder) find(ctx context.Context, database string, b adapters.SourceBead) (string, bool) {
 	fleet := false
 	current := b
@@ -55,7 +55,7 @@ func (m *markFinder) find(ctx context.Context, database string, b adapters.Sourc
 		current = next
 	}
 	if fleet {
-		return "local", true
+		return "", true
 	}
 	return "", false
 }

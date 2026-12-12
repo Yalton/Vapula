@@ -112,6 +112,25 @@ func decodeContent(content, encoding string) []byte {
 	return decoded
 }
 
+// fleetTierAgent returns the agent a .fleet.json "tier" sends unlabelled beads
+// to: the frontier agent for "frontier", the local agent for "local" and the
+// retired "local-coder", "" when the key is absent or unknown (vap-ygek.6).
+func fleetTierAgent(raw []byte) string {
+	var fj struct {
+		Tier string `json:"tier"`
+	}
+	if raw == nil || json.Unmarshal(raw, &fj) != nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(fj.Tier)) {
+	case "frontier":
+		return "frontier"
+	case "local", "local-coder":
+		return "local"
+	}
+	return ""
+}
+
 // fleetBeadsDatabase returns beads.database from a .fleet.json body.
 func fleetBeadsDatabase(raw []byte) string {
 	var fj struct {
