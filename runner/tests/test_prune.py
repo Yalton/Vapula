@@ -1028,3 +1028,20 @@ def test_real_unused_image_is_pruned_without_touching_shared_images(tmp_path):
     finally:
         for ref in (alias, tag):
             subprocess.run(["docker", "image", "rm", ref], capture_output=True, timeout=30)
+
+
+def test_missing_lists_only_the_allowed_images_docker_says_it_does_not_have(tmp_path, monkeypatch):
+    """vap-ynq7: a missing run image takes its label off the host; a Docker that fails otherwise does not."""
+    answers = {
+        "run-python:local": SimpleNamespace(returncode=0, stdout="sha256:ab\n", stderr=""),
+        "run-go:local": SimpleNamespace(returncode=1, stdout="", stderr="Error response from daemon: No such image: run-go:local"),
+        "run-dotnet8:local": SimpleNamespace(returncode=1, stdout="", stderr="Cannot connect to the Docker daemon"),
+    }
+
+    def fake_docker_call(_docker, args, _timeout):
+        assert args[:2] == ["image", "inspect"]
+        return answers[args[-1]]
+
+    monkeypatch.setattr(ex, "_docker_call", fake_docker_call)
+    tracker = prune.ImageUsage(tmp_path, allowed_images=tuple(answers))
+    assert tracker.missing() == ["run-go:local"]

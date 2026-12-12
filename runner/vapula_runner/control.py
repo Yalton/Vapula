@@ -241,6 +241,8 @@ class Control:
         self._unreported_path = Path(config.work_root) / "unreported.json"
         self._unreported: "OrderedDict[str, dict]" = self._load_unreported()
         self._registered = False
+        self._registered_labels: list = []     # the labels the last registration offered
+        self._was_missing: list = []            # the run images last found missing, for the log
         self._knows = FULL                  # what the controller takes, as far as its answers say
         self._retry_newer = clock()         # when a controller that takes less is next offered everything
         self._said_busy: Optional[str] = None   # the reason last sent to a controller that took it
@@ -432,7 +434,9 @@ class Control:
         # Two different numbers of cores: what the host gives the pool over all its runs, and
         # the most one run may ask for. With the limits of one run and the number of runs at
         # once, the controller sends here only what this runner will take.
-        base = {"labels": sorted(set(self.config.labels)), "cores": self.config.pool_cores,
+        labels = self._offered_labels()
+        self._registered_labels = labels
+        base = {"labels": labels, "cores": self.config.pool_cores,
                 "memory_mb": memory_mb(), "version": __version__, "data_url": self.address}
         facts = {**base, "max_runs": self.config.max_runs, "max_run_cpus": self.config.cpu_limit,
                  "max_run_memory_bytes": self.config.memory_limit}
@@ -482,9 +486,35 @@ class Control:
                  "" if answer.get("enabled", True) else " (disabled there: no runs will be sent)", self.interval)
         return ""
 
+    def _offered_labels(self) -> list:
+        """The configured labels less those whose run image is missing here (vap-ynq7): label X
+        goes with image run-X:TAG, so a host without run-python:local is not offered for python
+        runs. A change is said in the log once."""
+        try:
+            images = getattr(self.service, "images", None)
+            missing = list(images.missing()) if images is not None else []
+        except Exception:       # whatever Docker does, the host keeps its configured labels
+            log.exception("could not tell which run images this host has")
+            missing = []
+        lost = {image.split(":", 1)[0][len("run-"):] for image in missing if image.startswith("run-")}
+        labels = sorted(set(self.config.labels) - lost)
+        if missing != self._was_missing:
+            if missing:
+                log.warning("run images missing on this host: %s; not offering the labels %s until they are "
+                            "built (runner/install.sh --build-images)", ", ".join(missing),
+                            ", ".join(sorted(lost & set(self.config.labels))) or "(none)")
+            elif self._was_missing:
+                log.info("every run image is on this host again; offering all its labels")
+            self._was_missing = missing
+        return labels
+
     def _heartbeat(self) -> str:
         """Register if needed, heartbeat, and cancel what the answer says to stop. "" or why not."""
         self._in_use = self._measure()
+        # A run image that went missing, or came back, changes what the host offers: only a
+        # registration says the labels, so register again.
+        if self._registered and self._offered_labels() != self._registered_labels:
+            self._registered = False
         for attempt in (1, 2):
             if not self._registered:
                 why = self._register()
