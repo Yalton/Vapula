@@ -15,7 +15,7 @@ the section.
 
 | Concept | Owns paths | Storage | Env | Summary |
 |---|---|---|---|---|
-| ui (Web UI) | `controller/vapula-ui/**` |  | FLEET_OPENCODE_BASE_URL, FLEET_OPENCODE_MODEL | React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts. *Why:* A separate TypeScript build and runtime from the Go controller that serves it. |
+| ui (Web UI) | `controller/vapula-ui/**` |  | PATH | React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts. *Why:* A separate TypeScript build and runtime from the Go controller that serves it. |
 | runner (Compute runner) | `runner/**` |  |  | Daemon on a pool host that runs `vapula run` tickets in hardened containers and speaks the data-port protocol. *Why:* Deployed to different hosts from the controller and has its own wire protocol and install. |
 | coordination-bridge (Coordination bridge) | `adapters/coordination-bridge/**` |  | VAPULA_MAIL_CHECK_SECONDS, ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN, ANTIGRAVITY_CONVERSATION_ID | Standard-library CLI and hook that let a harness without a native adapter register, message peers and read its inbox via the coordination API. *Why:* Harness-side client in plain Python, shipped separately from the controller. *Kind:* entrypoint. |
 | opencode-adapter (OpenCode adapter) | `adapters/opencode-vapula/**` |  |  | OpenCode plugin providing presence, mailbox, approvals, bead claiming and handoff against the Vapula API. *Why:* JavaScript plugin loaded inside OpenCode, a different runtime from the Python bridge. |

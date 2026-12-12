@@ -1,0 +1,163 @@
+// Command vapula-uiseed fills a fresh store with the threads, events and
+// records the web UI's Playwright specs read
+// (controller/vapula-ui/scripts/playwright-backend.py runs it). Test only: it
+// writes through the store package, so a schema change breaks its build
+// instead of the specs.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"time"
+
+	"vapula.dev/vapula/internal/store"
+)
+
+const repo = "acme/agent-integration-lab"
+
+var at = time.Date(2026, 10, 1, 10, 0, 0, 0, time.UTC)
+
+func main() {
+	if len(os.Args) != 2 {
+		fmt.Fprintln(os.Stderr, "usage: vapula-uiseed DB")
+		os.Exit(2)
+	}
+	st, err := store.Open(os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "vapula-uiseed:", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+	if err := seed(context.Background(), st); err != nil {
+		fmt.Fprintln(os.Stderr, "vapula-uiseed:", err)
+		os.Exit(1)
+	}
+}
+
+func seed(ctx context.Context, st *store.Store) error {
+	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedAlerts} {
+		if err := step(ctx, st); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// seedTrackRecord: two settled fleet pull requests and one still open.
+func seedTrackRecord(ctx context.Context, st *store.Store) error {
+	for _, p := range []store.FleetPull{
+		{Repo: repo, Number: 101, Source: "vapula-direct", Tier: "local", Model: "seed-local-model", Risk: "low",
+			LinesChanged: 24, Evidence: true, FleetSHA: "seed"},
+		{Repo: repo, Number: 102, Source: "vapula-direct", Tier: "frontier", Model: "seed-frontier-model", Risk: "high",
+			LinesChanged: 24, FleetSHA: "seed"},
+		{Repo: repo, Number: 103, Source: "vapula-direct", FleetSHA: "seed"},
+	} {
+		if err := st.NoteFleetPull(ctx, p, at); err != nil {
+			return err
+		}
+	}
+	merge := int64(45 * 60)
+	for number, outcome := range map[int]string{101: "merged_unchanged", 102: "merged_owner_commits"} {
+		if _, err := st.SettleFleetPull(ctx, repo, number, outcome, &merge, at.Add(45*time.Minute)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func text(t string) []map[string]any { return []map[string]any{{"type": "text", "text": t}} }
+
+func message(source, t string) map[string]any {
+	role := "assistant"
+	if source == "user" {
+		role = "user"
+	}
+	return map[string]any{"source": source, "kind": "MessageEvent",
+		"llm_message": map[string]any{"role": role, "content": text(t)}, "activated_skills": []any{}, "extended_content": []any{}}
+}
+
+func addEvents(ctx context.Context, st *store.Store, thread string, events ...map[string]any) error {
+	for i, ev := range events {
+		id, _ := ev["id"].(string)
+		if id == "" {
+			id = fmt.Sprintf("%s-ev-%d", thread, i)
+			ev["id"] = id
+		}
+		if _, ok := ev["timestamp"]; !ok {
+			ev["timestamp"] = at.Add(time.Duration(i+1) * time.Second).Format(time.RFC3339)
+		}
+		body, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		if _, err := st.AddEvent(ctx, store.ThreadEvent{ThreadID: thread, EventID: id, BodyJSON: string(body),
+			CreatedAt: ev["timestamp"].(string)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func with(ev map[string]any, kv ...any) map[string]any {
+	for i := 0; i+1 < len(kv); i += 2 {
+		ev[kv[i].(string)] = kv[i+1]
+	}
+	return ev
+}
+
+// seedDirectThread: a stalled direct thread whose events cover every renderer.
+func seedDirectThread(ctx context.Context, st *store.Store) error {
+	const id = "d-seeded"
+	if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "local", Repo: repo,
+		Title: "Seeded direct task", Instruction: "Seeded direct task", State: "stalled", Reason: "seeded stall reason",
+		CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)}); err != nil {
+		return err
+	}
+	return addEvents(ctx, st, id,
+		with(message("agent", "seeded-agent-text"), "id", "ev-msg"),
+		map[string]any{"id": "ev-act", "source": "agent", "kind": "ActionEvent", "thought": text("run it"),
+			"thinking_blocks": []any{}, "tool_name": "terminal", "tool_call_id": "call-1",
+			"action": map[string]any{"kind": "TerminalAction", "command": "echo seeded-command", "is_input": false},
+			"tool_call": map[string]any{"id": "call-1", "name": "terminal",
+				"arguments": `{"command": "echo seeded-command"}`, "origin": "completion"},
+			"llm_response_id": "resp-1", "security_risk": "LOW"},
+		map[string]any{"id": "ev-obs", "source": "environment", "kind": "ObservationEvent", "tool_name": "terminal",
+			"tool_call_id": "call-1", "action_id": "ev-act",
+			"observation": map[string]any{"kind": "TerminalObservation", "content": text("seeded-output"),
+				"command": "echo seeded-command", "exit_code": 0, "is_error": false, "timeout": false, "metadata": map[string]any{}}},
+		map[string]any{"id": "ev-fallback", "source": "agent", "kind": "ActionEvent", "thought": []any{},
+			"thinking_blocks": []any{}, "tool_name": "finish", "tool_call_id": "call-fallback",
+			"action": map[string]any{"kind": "FinishAction", "message": "Warning: Falling back from WebSockets to HTTPS transport. " +
+				"unexpected status 403 Forbidden: protocol upgrade not allowed, " +
+				"url: ws://broker.invalid:8790/v1/responses\n\nPlanner finished safely."},
+			"tool_call":       map[string]any{"id": "call-fallback", "name": "finish", "arguments": "{}", "origin": "completion"},
+			"llm_response_id": "resp-fallback", "security_risk": "LOW"},
+		map[string]any{"id": "ev-opencode-error", "source": "agent", "type": "error", "error": "seeded-opencode-error"},
+		map[string]any{"id": "ev-agent-error", "source": "agent", "kind": "AgentErrorEvent", "error": "seeded-agent-error"},
+		map[string]any{"id": "ev-stream", "source": "agent", "kind": "StreamingDeltaEvent", "content": "seeded-streaming-text"},
+		map[string]any{"id": "ev-rich", "source": "agent", "kind": "MessageEvent", "activated_skills": []any{},
+			"extended_content": []any{}, "llm_message": map[string]any{"role": "assistant", "content": []any{
+				map[string]any{"type": "text", "text": "seeded-image-caption"},
+				map[string]any{"type": "image", "image_urls": []string{"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lAAAAABJRU5ErkJggg=="}},
+			}}},
+		with(message("user", "seeded-user-event"), "id", "ev-user"),
+		with(message("user", "seeded-delivered-message"), "id", "ev-echo"),
+	)
+}
+
+// seedAPIJob: a job an API client submitted; stalled so the engine leaves it alone.
+func seedAPIJob(ctx context.Context, st *store.Store) error {
+	return st.CreateThread(ctx, store.Thread{ID: "d-seeded-api", Kind: "direct", Contact: "local", Repo: repo,
+		Title: "Seeded API job", Instruction: "Seeded API job", State: "stalled", Reason: "seeded api stall",
+		Client: "cibot", CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)})
+}
+
+// seedAlerts: controller alerts, one naming a ticket the UI links.
+func seedAlerts(ctx context.Context, st *store.Store) error {
+	if err := st.RecordAlert(ctx, "Could not publish acme/agent-integration-lab#7: seeded-push-rejected", at.Add(-20*time.Minute)); err != nil {
+		return err
+	}
+	return st.RecordAlert(ctx, "Watchdog could not publish to Gitea (seeded-alert)", at.Add(-15*time.Minute))
+}
