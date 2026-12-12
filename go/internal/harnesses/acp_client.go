@@ -111,6 +111,10 @@ type ACPSession struct {
 	// afterTurn, when set, runs after a clean turn end with no steering
 	// queued; a non-empty result is sent as the next prompt in this session.
 	afterTurn func(ctx context.Context, emit func(Event)) string
+	// background holds the pids of background commands started this turn
+	// (acp_background.go); nudges counts the turns given to wait for them.
+	background []string
+	nudges     int
 	// sent holds the requests already written to the agent before this
 	// session attached (its request log); RunPromptLoop continues from them.
 	sent []map[string]any
@@ -415,6 +419,10 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			curPrompt = next
 			continue
 		}
+		if next, ok := s.backgroundWait(onEvent); ok {
+			curPrompt = next
+			continue
+		}
 		if s.afterTurn != nil {
 			if next := s.afterTurn(ctx, onEvent); next != "" && ctx.Err() == nil {
 				curPrompt = next
@@ -499,6 +507,9 @@ func (s *ACPSession) handleSessionUpdate(u map[string]any, msgBuf *strings.Build
 		}
 	case "tool_call", "tool_call_update":
 		flushMsg()
+		if pid := backgroundStarted(u); pid != "" {
+			s.background = append(s.background, pid)
+		}
 		if onEvent == nil {
 			return
 		}
