@@ -45,18 +45,12 @@ type FleetLimits struct {
 	OrgOwners      map[string]string `json:"org_owners,omitempty"`
 	// BotGrantSkip are repositories the bot is never added to; unset means
 	// maintenance.DefaultBotGrantSkip.
-<<<<<<< HEAD
 	BotGrantSkip []string `json:"bot_grant_skip,omitempty"`
-=======
-	BotGrantSkip  []string            `json:"bot_grant_skip,omitempty"`
-	TrustedLabels []string            `json:"trusted_labelers,omitempty"`
-	RepoTrust     map[string][]string `json:"repo_trusted_labelers,omitempty"`
 	// ReviewAgents names, per author agent ID, the agent that reviews the
 	// PRs that agent's jobs open; "*" is the default for every other author.
 	// An author with no entry, or one naming an unknown or archived agent,
 	// is reviewed by its own agent in a fresh session (vap-fx5p).
 	ReviewAgents map[string]string `json:"review_agents,omitempty"`
->>>>>>> 2abd511c (feat(scheduler): a reviewer agent reviews every job PR before it merges (vap-fx5p))
 }
 
 // FleetSettings mirrors controller/vapula-ui/src/api.ts FleetSettings.
