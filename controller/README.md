@@ -591,12 +591,9 @@ restart while workers still hold sessions; a `deploy PARTIAL` result is not a
 fully active upgrade. Follow the printed pending-restart instruction only
 after the live workers settle, then confirm `DEPLOYED.json` reports the new
 active commit and the user units are healthy. When only `vapula-broker.service`
-is pending, `bash controller/deploy.sh --finish-broker-restart` restarts it
-with the fleet quiesced and then finishes the deploy
-(`scripts/broker-restart.sh`). It refuses while any agent container runs. It
-stops the scan timer, waits up to 45 minutes for a running scan and stops
-Vapula, then starts again whatever was running; the watchdog keeps running. If
-you restarted the broker by hand instead, rerun `bash controller/deploy.sh`
+is pending, `bash controller/deploy.sh --finish-broker-restart` restarts it.
+The broker saves its grants, so running workers keep theirs. If you restarted
+the broker by hand instead, rerun `bash controller/deploy.sh`
 from the same or a newer commit, without `--force`: it sees the broker's new
 InvocationID and records the deploy active. Do not use `--force` to skip a
 stamp mismatch without comparing the running host's files with the checkout.
