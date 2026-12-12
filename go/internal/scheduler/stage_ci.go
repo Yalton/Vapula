@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"vapula.dev/vapula/internal/adapters"
@@ -33,6 +35,7 @@ func (g GitPipelineExecutor) startCIRepair(ctx context.Context, run *jobRun, pr 
 	}
 	logs := g.ciFailureText(ctx, js.ForgeOwner, js.RepoName, failedSHA)
 	js.CIRounds++
+	js.RepairKind = ""
 	js.CIFailedSHA = failedSHA
 	js.CIPrompt = ciRepairPrompt(js.Prompt, pr, js.CIRounds, max, logs)
 	js.CIResult = nil
@@ -85,7 +88,7 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	if vs.pr != nil {
 		pr.PRNumber, pr.PRURL = vs.pr.Number, vs.pr.URL
 	}
-	name := fmt.Sprintf("ci%d", js.CIRounds)
+	name, label, phase := js.repairRound()
 	tag := js.RunTag + "-" + name // event ids apart from the first run's
 	spec := js.runSpec(run.dir)
 	spec.Prompt, spec.RunName = js.CIPrompt, name
@@ -109,8 +112,8 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	if hRes.Outcome != harnesses.OutcomeCompleted && hRes.Outcome != harnesses.OutcomeIdleTimeout {
 		// The PR stays open: a requeue would start the task again beside it.
 		out := workerFailureOutcome(hRes)
-		out.FinalState, out.Phase = store.WorkStateNeedsOwner, "ci_repair_failed"
-		out.ErrorDetail = fmt.Sprintf("CI repair round %d did not finish (%s): %s", js.CIRounds, hRes.Outcome, hRes.ErrorDetail)
+		out.FinalState, out.Phase = store.WorkStateNeedsOwner, phase+"_repair_failed"
+		out.ErrorDetail = fmt.Sprintf("%s did not finish (%s): %s", label, hRes.Outcome, hRes.ErrorDetail)
 		out.PRNumber, out.PRURL = pr.PRNumber, pr.PRURL
 		return out
 	}
@@ -119,19 +122,25 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	}
 	if vs.state == verifyOOM {
 		pr.FinalState, pr.Phase, pr.ErrorKind = store.WorkStateNeedsOwner, "worker_oom", string(harnesses.OutcomeOOM)
-		pr.ErrorDetail = "the verify command was killed at the worker container's " + harnesses.WorkerMemoryLimit + " memory limit during CI repair round " + fmt.Sprint(js.CIRounds)
+		pr.ErrorDetail = "the verify command was killed at the worker container's " + harnesses.WorkerMemoryLimit + " memory limit during " + label
 		return pr
 	}
 	// The round's work-in-progress commits become one commit on the PR.
 	if out, err := runGit(ctx, run.repoDir, run.askpass, "reset", "-q", "--soft", js.CIFailedSHA); err != nil {
 		return g.ciRepairGitFailure(pr, "git reset", out)
 	}
-	removeTryItEvidence(run.repoDir) // the PR already carries the first record
+	removeTryItEvidence(run.repoDir)                            // the PR already carries the first record
+	_ = os.Remove(filepath.Join(run.repoDir, reviewResultFile)) // only the reviewer writes it (stage_review.go)
 	dropCoreDumps(ctx, run.repoDir, run.askpass)
 	dropNestedRepos(ctx, run.repoDir, run.askpass)
 	if st, _ := runGit(ctx, run.repoDir, run.askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
 		pr.FinalState, pr.Phase, pr.ErrorKind = store.WorkStateFailed, "ci_failed", "ci_failed"
 		pr.ErrorDetail = fmt.Sprintf("CI failed on PR #%d and repair round %d changed nothing", pr.PRNumber, js.CIRounds)
+		if js.RepairKind == repairReview {
+			// The PR stays open with the reviewer's findings on it.
+			pr.FinalState, pr.Phase, pr.ErrorKind = store.WorkStateNeedsOwner, PhaseReviewChangesRequested, PhaseReviewChangesRequested
+			pr.ErrorDetail = fmt.Sprintf("the reviewer asked for changes on PR #%d and %s changed nothing", pr.PRNumber, label)
+		}
 		if msg := strings.TrimSpace(hRes.FinalMessage); msg != "" {
 			pr.ErrorDetail += "; the agent said: " + tailText(msg, 1500)
 		}
@@ -143,10 +152,13 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	// Faking a test into passing is most tempting when CI is red.
 	if stop, ok := publicationGuard(ctx, run.repoDir, run.vs.secrets); !ok {
 		pr.FinalState, pr.Phase, pr.ErrorKind = stop.FinalState, stop.Phase, stop.ErrorKind
-		pr.ErrorDetail = fmt.Sprintf("CI repair round %d on PR #%d was not pushed: %s", js.CIRounds, pr.PRNumber, stop.ErrorDetail)
+		pr.ErrorDetail = fmt.Sprintf("%s on PR #%d was not pushed: %s", label, pr.PRNumber, stop.ErrorDetail)
 		return pr
 	}
 	msg := fmt.Sprintf("Fix CI on PR #%d (round %d)", pr.PRNumber, js.CIRounds)
+	if js.RepairKind == repairReview {
+		msg = fmt.Sprintf("Address review on PR #%d (round %d)", pr.PRNumber, js.Review.Repairs)
+	}
 	if phase, errKind, detail := commitAndPushBranch(ctx, run.repoDir, run.askpass, js.Branch, msg, true, g.publishRetryWindow()); phase != "" {
 		return g.ciRepairGitFailure(pr, phase+" "+errKind, detail)
 	}
@@ -163,4 +175,13 @@ func (g GitPipelineExecutor) ciRepairGitFailure(pr ExecutionOutcome, step, detai
 	pr.FinalState, pr.Phase, pr.ErrorKind = store.WorkStateNeedsOwner, "ci_repair_push", "git"
 	pr.ErrorDetail = step + ": " + detail
 	return pr
+}
+
+// repairRound names the current repair round: its run name, how messages
+// call it, and its phase prefix.
+func (js *jobState) repairRound() (name, label, phase string) {
+	if js.RepairKind == repairReview && js.Review != nil {
+		return fmt.Sprintf("revfix%d", js.Review.Repairs), fmt.Sprintf("review repair round %d", js.Review.Repairs), "review"
+	}
+	return fmt.Sprintf("ci%d", js.CIRounds), fmt.Sprintf("CI repair round %d", js.CIRounds), "ci"
 }

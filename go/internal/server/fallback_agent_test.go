@@ -26,3 +26,29 @@ func TestFallbackAgentFollowsTheProviderOrder(t *testing.T) {
 		}
 	}
 }
+
+// The reviewer of a PR comes from fleet.review_agents, by author then "*";
+// an unknown or archived reviewer, or none, means the author itself.
+func TestReviewAgentComesFromSettings(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	settings := `{"version":1,"agents":[
+		{"id":"local","engine":{"runtime":"opencode","provider":"local"}},
+		{"id":"claude","engine":{"runtime":"claude-code","provider":"claude"}},
+		{"id":"codex","engine":{"runtime":"opencode","provider":"codex"}},
+		{"id":"old","engine":{"runtime":"opencode","provider":"codex"},"archived":true}],
+		"fleet":{"review_agents":{"claude":"codex","codex":"old","*":"claude"}}}`
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for author, want := range map[string]string{"claude": "codex", "codex": "claude", "local": "claude"} {
+		if got := srv.ReviewAgent(author); got != want {
+			t.Errorf("ReviewAgent(%s) = %q, want %q", author, got, want)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(`{"version":1,"agents":[],"fleet":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.ReviewAgent("local"); got != "local" {
+		t.Errorf("ReviewAgent(local) with no setting = %q, want local", got)
+	}
+}

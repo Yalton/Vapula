@@ -52,6 +52,9 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	pr adapters.PullRequest,
 	reverify func(context.Context) error,
 	ciRepair func(context.Context, adapters.PullRequest, string) (ExecutionOutcome, bool),
+	// review reviews the PR at a head commit once CI is green (stage_review.go)
+	// and, when it returns true, has carried the job to its end; nil: none.
+	review func(context.Context, string) (ExecutionOutcome, bool),
 	// integrationBranch is the integration branch the job chose at its start,
 	// from the default branch's .fleet.json; "" when it has none. It is not
 	// read from the checkout, which the job's own commits may change.
@@ -99,10 +102,26 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		maxRebases = config.DefaultLimits().MaxRebases
 	}
 	hasCI, _ := g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
+	// Every PR is reviewed once its CI is green, whoever merges it
+	// (vap-fx5p). A rebase onto the base after a merge conflict is not
+	// reviewed again: it brings in only the base's commits.
+	reviewed := review == nil
+	gate := func() (ExecutionOutcome, bool) {
+		if reviewed {
+			return ExecutionOutcome{}, false
+		}
+		out, stop := review(ctx, headSHA)
+		reviewed = !stop
+		return out, stop
+	}
 	for rebaseAttempt := 0; rebaseAttempt <= maxRebases; rebaseAttempt++ {
 		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI, pollInterval, waitTimeout)
 		if ciErr != nil && ownerMerges && ctx.Err() == nil {
-			// CI that has not finished is the owner's to watch.
+			// CI that has not finished is the owner's to watch; the PR is
+			// still reviewed first.
+			if out, stop := gate(); stop {
+				return out
+			}
 			return handOver
 		}
 		if ciErr != nil {
@@ -118,35 +137,14 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		if ciState == adapters.CIFailure {
 			return g.ciFailedOutcome(ctx, pr, owner, repoName, headSHA, ownerMerges, ciRepair)
 		}
+		if out, stop := gate(); stop {
+			return out
+		}
 		if ownerMerges {
 			return handOver
 		}
 
-		tries := 0
-		mergeErr := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
-			// A lost reply may hide a merge that went through: ask before merging again.
-			if tries++; tries > 1 {
-				if merged, known := g.prMergedNow(ctx, owner, repoName, pr.Number); known && merged {
-					return nil
-				}
-			}
-			return g.Forge.MergePR(ctx, owner, repoName, adapters.MergeRequest{
-				PRNumber:      pr.Number,
-				HeadSHA:       headSHA,
-				SourceBranch:  branch,
-				TargetBranch:  baseBranch,
-				IsDefaultBase: true,
-				Method:        "merge",
-				Authority:     auth,
-			})
-		})
-		if mergeErr != nil {
-			// The reply was lost (a timeout or a proxy error) but the merge may have gone
-			// through. Asked once: the retries above already waited out the forge.
-			if merged, _ := g.prMergedNow(ctx, owner, repoName, pr.Number); merged {
-				mergeErr = nil
-			}
-		}
+		mergeErr := g.mergePR(ctx, owner, repoName, branch, baseBranch, pr.Number, headSHA, auth)
 		if mergeErr == nil {
 			return ExecutionOutcome{
 				FinalState: store.WorkStateDone,
@@ -185,6 +183,37 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		PRNumber:   pr.Number,
 		PRURL:      pr.URL,
 	}
+}
+
+// mergePR merges the PR at headSHA, riding out a forge that is down; a merge
+// whose reply was lost counts as done.
+func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branch, baseBranch string, number int, headSHA string, auth adapters.GitAuthority) error {
+	tries := 0
+	mergeErr := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
+		// A lost reply may hide a merge that went through: ask before merging again.
+		if tries++; tries > 1 {
+			if merged, known := g.prMergedNow(ctx, owner, repoName, number); known && merged {
+				return nil
+			}
+		}
+		return g.Forge.MergePR(ctx, owner, repoName, adapters.MergeRequest{
+			PRNumber:      number,
+			HeadSHA:       headSHA,
+			SourceBranch:  branch,
+			TargetBranch:  baseBranch,
+			IsDefaultBase: true,
+			Method:        "merge",
+			Authority:     auth,
+		})
+	})
+	if mergeErr != nil {
+		// The reply was lost (a timeout or a proxy error) but the merge may have gone
+		// through. Asked once: the retries above already waited out the forge.
+		if merged, _ := g.prMergedNow(ctx, owner, repoName, number); merged {
+			mergeErr = nil
+		}
+	}
+	return mergeErr
 }
 
 func (g GitPipelineExecutor) waitForCI(

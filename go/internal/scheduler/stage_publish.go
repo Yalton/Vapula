@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -52,6 +54,7 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 		vs.setStage(vs.stage)
 	}
 	removeTryItEvidence(repoDir)
+	_ = os.Remove(filepath.Join(repoDir, reviewResultFile)) // only the reviewer writes it (stage_review.go)
 	cores := dropCoreDumps(ctx, repoDir, askpass)
 	if nested := dropNestedRepos(ctx, repoDir, askpass); len(nested) > 0 {
 		vs.nestedRepos = nested
@@ -117,7 +120,7 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 	if smokeErr := g.runPostPRSmoke(ctx, vs.baseFleet, threadID); smokeErr != "" {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL}
 	}
-	return g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, vs.baseAuthority, pr, vs.reverify, vs.ciRepair, vs.integrationBranch)
+	return g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, vs.baseAuthority, pr, vs.reverify, vs.ciRepair, vs.review, vs.integrationBranch)
 }
 
 // prBody is the PR description. A failing PR says why it is marked WIP.

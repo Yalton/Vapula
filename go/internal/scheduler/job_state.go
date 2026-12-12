@@ -78,6 +78,12 @@ type jobState struct {
 	// CIResult is how the current round's agent run ended, saved when it
 	// ends so a restart does not run it again.
 	CIResult *harnesses.RunResult `json:"ci_result,omitempty"`
+	// RepairKind is what the current repair round fixes: "" for red CI,
+	// repairReview for review findings; both use the CI round fields above
+	// for the round's base commit, prompt and result.
+	RepairKind string `json:"repair_kind,omitempty"`
+	// Review is the PR review (stage_review.go).
+	Review *reviewState `json:"review,omitempty"`
 	// Outcome is how the job ended (stage finished). A vapulad stopped before
 	// recording it applies it on start instead of running the job again.
 	Outcome *ExecutionOutcome `json:"outcome,omitempty"`

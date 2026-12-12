@@ -216,3 +216,9 @@ func (g *GitHubClient) CanPush(ctx context.Context, owner, repo string) (bool, e
 	}
 	return raw.Permissions.Push, nil
 }
+
+// CommentPR adds a comment to pull request number (an issue comment).
+func (g *GitHubClient) CommentPR(ctx context.Context, owner, repo string, number int, body string) error {
+	_, err := g.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, number), map[string]string{"body": body}, nil)
+	return err
+}

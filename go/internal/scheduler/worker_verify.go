@@ -107,6 +107,9 @@ type verifySession struct {
 	// ciRepair starts a CI repair round for the PR (stage_ci.go); nil
 	// where the job cannot run one.
 	ciRepair func(ctx context.Context, pr adapters.PullRequest, failedSHA string) (ExecutionOutcome, bool)
+	// review reviews the PR at headSHA (stage_review.go); false means the
+	// PR may go on to merge. nil: no review.
+	review func(ctx context.Context, headSHA string) (ExecutionOutcome, bool)
 	// integrationBranch is the job's integration branch (jobState), if any.
 	integrationBranch string
 	state             verifyState

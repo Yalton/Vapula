@@ -50,6 +50,12 @@ type GitPipelineExecutor struct {
 	// MaxCIRepairs is how many agent rounds a PR whose CI failed gets
 	// before the job fails (0: the default limit).
 	MaxCIRepairs int
+	// MaxReviewRepairs is how many agent rounds fix what the PR reviewer
+	// asked to change (0: the default limit).
+	MaxReviewRepairs int
+	// ReviewAgent names the agent that reviews a PR the author agent opened
+	// (Server.ReviewAgent); nil turns the review off (tests only).
+	ReviewAgent func(author string) string
 	// IdleTimeout stops a worker with no activity for this long when its
 	// agent sets no idle_minutes; nil means the default, 0 never stops.
 	IdleTimeout *time.Duration
@@ -167,6 +173,9 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	vs.ciRepair = func(ctx context.Context, pr adapters.PullRequest, failedSHA string) (ExecutionOutcome, bool) {
 		return g.startCIRepair(ctx, run, pr, failedSHA)
 	}
+	vs.review = func(ctx context.Context, headSHA string) (ExecutionOutcome, bool) {
+		return g.reviewGate(ctx, run, headSHA)
+	}
 	return resumeHandler(js)(g, ctx, run)
 }
 
@@ -217,6 +226,7 @@ var stageHandlers = map[string]stageHandler{
 	stageAgentDone: GitPipelineExecutor.checkStage,
 	stagePublish:   GitPipelineExecutor.publishStage,
 	stageCIRepair:  GitPipelineExecutor.ciRepairStage,
+	stageReview:    GitPipelineExecutor.reviewStage,
 }
 
 // resumeHandler is the handler for the job's saved stage. A job without a

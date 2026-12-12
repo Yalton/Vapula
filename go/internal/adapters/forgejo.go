@@ -297,3 +297,9 @@ func (f *ForgejoClient) CanPush(ctx context.Context, owner, repo string) (bool, 
 	}
 	return raw.Permissions.Push, nil
 }
+
+// CommentPR adds a comment to pull request number (an issue comment).
+func (f *ForgejoClient) CommentPR(ctx context.Context, owner, repo string, number int, body string) error {
+	_, err := f.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, number), map[string]string{"body": body}, nil)
+	return err
+}
