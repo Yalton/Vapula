@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 
@@ -131,7 +132,28 @@ func LoadVapulaConfig(path string) (VapulaConfig, bool) {
 	return cfg, true
 }
 
-// CanaryConfig is config.json "canary", read when vapulad started.
+// CanaryConfig is config.json "canary", read when vapulad started, with
+// its database names turned into the stub workspaces bd is run in: bd
+// takes a beads directory, not a database name, so "ail" alone found
+// nothing. A name with no stub is left as it is, and the canary's bd calls
+// then fail with that in the log.
 func (s *Server) CanaryConfig() maintenance.CanaryConfig {
-	return s.vapulaCfg.Canary
+	c := s.vapulaCfg.Canary
+	resolve := func(repo, db string) string {
+		if db == "" {
+			return db
+		}
+		if st, err := os.Stat(db); err == nil && st.IsDir() {
+			return db
+		}
+		dir, err := s.coordBeadsStub(repo, db)
+		if err != nil {
+			log.Printf("canary: no beads workspace for database %s: %v", db, err)
+			return db
+		}
+		return dir
+	}
+	c.Database = resolve(c.Repo, c.Database)
+	c.FaultDatabase = resolve("agents/Vapula", c.FaultDatabase)
+	return c
 }
