@@ -272,6 +272,8 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		s.fallBack(ctx, item, &outcome, nowFn())
 	}
 
+	s.retryOrStepUp(ctx, item, &outcome, nowFn())
+
 	if outcome.PRNumber > 0 {
 		_ = s.Store.SetWorkItemPR(ctx, item.ID, outcome.PRNumber, outcome.PRURL, nowFn())
 	}

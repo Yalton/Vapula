@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -583,6 +584,23 @@ func nonNilSlice(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// BumpAgentFailures adds one to the count of failed attempts item id has had
+// on agentID, kept in its payload as agent_failures, and returns the new
+// count. Moving the item to another agent keeps the counts.
+func (s *Store) BumpAgentFailures(ctx context.Context, id, agentID string) (int, error) {
+	path := `$.agent_failures."` + strings.ReplaceAll(agentID, `"`, "") + `"`
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE work_items SET payload_json = json_set(
+			CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END,
+			?, COALESCE(json_extract(CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, ?), 0) + 1)
+		WHERE id = ?`, path, path, id); err != nil {
+		return 0, err
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(json_extract(payload_json, ?), 0) FROM work_items WHERE id = ?`, path, id).Scan(&n)
+	return n, err
 }
 
 // BumpInfraAttempts adds one to an item's count of attempts that ended for an
