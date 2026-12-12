@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -106,6 +108,34 @@ func beadsDirFromServer(root, name string) string {
 	if db == "" {
 		return ""
 	}
+	return beadsDirForDatabase(root, name, db)
+}
+
+// stubForDatabase is the stub under root that points at database db, or "".
+func stubForDatabase(root, db string) string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		dir := filepath.Join(root, e.Name())
+		if stubDatabase(dir) == db {
+			return dir
+		}
+	}
+	return ""
+}
+
+// beadsDirForDatabase writes and returns a stub server-<name> for database db when the
+// shared server has it, or returns "".
+func beadsDirForDatabase(root, name, db string) string {
+	template := serverStubTemplate(root)
+	if template == "" || !slices.Contains(serverDatabases(template), db) {
+		return ""
+	}
 	dir, err := writeServerStub(root, template, name, db)
 	if err != nil {
 		return ""
@@ -174,4 +204,44 @@ func writeServerStub(root, template, name, db string) (string, error) {
 		return "", err
 	}
 	return dest, nil
+}
+
+// declaredDBCacheTTL is how long a repository's declared beads database is reused.
+const declaredDBCacheTTL = 5 * time.Minute
+
+type declaredDB struct {
+	db string
+	at time.Time
+}
+
+var declaredDBCache struct {
+	sync.Mutex
+	repos map[string]declaredDB
+}
+
+// declaredBeadsDatabase is the database the repository's .fleet.json on its default branch
+// names as beads.database, or "" (no forge, no file, no such key, or a read that failed).
+func (s *Server) declaredBeadsDatabase(repo string) string {
+	if s.cfg.ForgeURL == "" || s.forgeToken == "" {
+		return ""
+	}
+	key := s.cfg.ForgeURL + " " + repo
+	declaredDBCache.Lock()
+	hit, ok := declaredDBCache.repos[key]
+	declaredDBCache.Unlock()
+	if ok && time.Since(hit.at) < declaredDBCacheTTL {
+		return hit.db
+	}
+	client := &http.Client{Timeout: 8 * time.Second}
+	info, err := fetchForgeRepoInfo(client, s.cfg.ForgeURL, s.forgeToken, repo, "")
+	if err != nil {
+		return "" // not cached: the next lookup tries again
+	}
+	declaredDBCache.Lock()
+	if declaredDBCache.repos == nil {
+		declaredDBCache.repos = map[string]declaredDB{}
+	}
+	declaredDBCache.repos[key] = declaredDB{db: info.database, at: time.Now()}
+	declaredDBCache.Unlock()
+	return info.database
 }

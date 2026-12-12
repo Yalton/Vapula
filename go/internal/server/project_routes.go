@@ -86,7 +86,7 @@ func (s *Server) registerProjectRoutes() {
 		repo := strings.TrimSpace(r.URL.Query().Get("repo"))
 		db := strings.TrimSpace(r.URL.Query().Get("database"))
 		if db == "" && strings.Contains(repo, "/") {
-			db = resolveBeadsDir(repo)
+			db = s.resolveBeadsDir(repo)
 		}
 		if db == "" && strings.Contains(repo, "/") {
 			dbLabel := repoBaseName(repo)
@@ -158,7 +158,7 @@ func (s *Server) registerProjectRoutes() {
 		if body.Epics == nil {
 			body.Epics = []string{}
 		}
-		db := resolveBeadsDir(body.Repo)
+		db := s.resolveBeadsDir(body.Repo)
 		if db == "" {
 			db = repoBaseName(body.Repo)
 		}
@@ -249,9 +249,9 @@ func (s *Server) handlePlanProject(w http.ResponseWriter, r *http.Request, ps *p
 			return
 		}
 	}
-	db := resolveBeadsDir(repoName)
+	db := s.resolveBeadsDir(repoName)
 	if db == "" {
-		if initDir, err := ensureBeadsWorkspace(r.Context(), repoName); err == nil {
+		if initDir, err := s.ensureBeadsWorkspace(r.Context(), repoName); err == nil {
 			db = initDir
 		} else {
 			db = repoBaseName(repoName)
@@ -326,7 +326,7 @@ func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 		}
 		db := pr.Database
 		if db == "" || !filepath.IsAbs(db) {
-			if resolved := resolveBeadsDir(pr.Repo); resolved != "" {
+			if resolved := s.resolveBeadsDir(pr.Repo); resolved != "" {
 				db = resolved
 			}
 		}
@@ -381,9 +381,6 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 	}
 	if len(byNorm) == 0 {
 		return nil
-	}
-	if vapDir, ok := byNorm["vap"]; ok {
-		byNorm["vapula"] = vapDir
 	}
 	client := &http.Client{Timeout: 8 * time.Second}
 	var out []intake.EnrolledRepo
@@ -524,6 +521,19 @@ func normRepoKey(s string) string {
 func ResolveBeadsDir(repo string) string { return resolveBeadsDir(repo) }
 
 func resolveBeadsDir(repo string) string {
+	return resolveBeadsDirDeclared(repo, nil)
+}
+
+// resolveBeadsDir is resolveBeadsDir that also follows the database a repository's
+// .fleet.json names (vap-1y7r).
+func (s *Server) resolveBeadsDir(repo string) string {
+	return resolveBeadsDirDeclared(repo, s.declaredBeadsDatabase)
+}
+
+// resolveBeadsDirDeclared finds repo's beads stub. declared, when not nil, returns the
+// database the repository's .fleet.json names (beads.database), or "": a repository whose
+// database is not named after it is then found without a stub made by hand.
+func resolveBeadsDirDeclared(repo string, declared func(repo string) string) string {
 	trimmed := strings.TrimSpace(repo)
 	if strings.HasPrefix(strings.ToLower(trimmed), "github.com/") {
 		trimmed = trimmed[len("github.com/"):]
@@ -542,13 +552,20 @@ func resolveBeadsDir(repo string) string {
 		"server-" + name,
 		"server-" + strings.ReplaceAll(name, "-", "_"),
 	}
-	if strings.EqualFold(name, "Vapula") {
-		candidates = append(candidates, "server-vap")
-	}
 	for _, c := range candidates {
 		p := filepath.Join(root, c)
 		if st, err := os.Stat(filepath.Join(p, ".beads")); err == nil && st.IsDir() {
 			return p
+		}
+	}
+	if declared != nil && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(repo)), "github.com/") {
+		if db := declared(owner + "/" + name); db != "" {
+			if dir := stubForDatabase(root, db); dir != "" {
+				return dir
+			}
+			if dir := beadsDirForDatabase(root, name, db); dir != "" {
+				return dir
+			}
 		}
 	}
 	want := normRepoKey(name)

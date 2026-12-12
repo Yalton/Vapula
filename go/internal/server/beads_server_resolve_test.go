@@ -1,11 +1,16 @@
 package server
 
 import (
+	"encoding/base64"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"vapula.dev/vapula/internal/config"
 )
 
 // TestMain gives the package's tests an empty HOME, so no test reaches the
@@ -133,5 +138,46 @@ func TestResolveBeadsDirSkipsADatabaseBdCannotRead(t *testing.T) {
 	}
 	if got := resolveBeadsDir("ancilla/LocalIRS"); got != "" {
 		t.Errorf("with no template stub, LocalIRS = %q, want none", got)
+	}
+}
+
+// vap-1y7r: a repository whose beads database is not named after it (slop/SlopSuite uses
+// "slop") is found through the database its .fleet.json names, with no stub made by hand.
+func TestResolveBeadsDirFollowsTheDatabaseFleetJSONNames(t *testing.T) {
+	root, _ := serverBeads(t)
+	declaredDBCache.Lock()
+	declaredDBCache.repos = nil
+	declaredDBCache.Unlock()
+	fleet := base64.StdEncoding.EncodeToString([]byte(`{"beads":{"database":"LocalIRS"}}`))
+	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/yalt/TaxTool/contents":
+			_, _ = w.Write([]byte(`[{"name":".fleet.json"},{"name":"src"}]`))
+		case "/api/v1/repos/yalt/TaxTool/contents/.fleet.json":
+			_, _ = w.Write([]byte(`{"content":"` + fleet + `","encoding":"base64"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer forge.Close()
+	srv := &Server{cfg: config.Config{ForgeURL: forge.URL}, forgeToken: "tok"}
+
+	if got := resolveBeadsDir("yalt/TaxTool"); got != "" {
+		t.Fatalf("without the declared database, resolveBeadsDir = %q, want none", got)
+	}
+	dir := srv.resolveBeadsDir("yalt/TaxTool")
+	if dir != filepath.Join(root, "server-TaxTool") || stubDatabase(dir) != "LocalIRS" {
+		t.Fatalf("resolveBeadsDir = %q (database %q), want a new stub for LocalIRS", dir, stubDatabase(dir))
+	}
+	// A stub already pointing at the database is used as it is.
+	if err := os.Rename(dir, filepath.Join(root, "server-localirs-by-hand")); err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.resolveBeadsDir("yalt/TaxTool"); got != filepath.Join(root, "server-localirs-by-hand") {
+		t.Fatalf("resolveBeadsDir = %q, want the existing stub for LocalIRS", got)
+	}
+	// A repository with no .fleet.json still falls back to the name match.
+	if got := srv.resolveBeadsDir("ancilla/LocalIRS"); stubDatabase(got) != "LocalIRS" {
+		t.Fatalf("name match: %q", got)
 	}
 }
