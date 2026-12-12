@@ -190,6 +190,11 @@ RUN if [ -f /tmp/arc-src/go.mod ]; then \
         echo "note: arc-src not staged; arc CLI omitted from worker image" >&2; \
     fi \
     && rm -rf /tmp/arc-src /root/.cache /root/go
+# A worker's HOME is /tmp (docker run --env HOME=/tmp, and uid 1000's passwd
+# entry below). Vapula installs a repository's declared Python dependencies
+# with pip --user (scheduler/worker_setup.go), whose console scripts land in
+# /tmp/.local/bin; put it first so a verify command finds them (vap-bc06).
+ENV PATH=/tmp/.local/bin:$PATH
 ENV OPENCODE_CONFIG=/etc/fleet/opencode.json \
     AGY_CLI_DISABLE_AUTO_UPDATE=1 \
     CARGO_HOME=/workspace/.fleet-cache/cargo \
