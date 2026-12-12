@@ -89,3 +89,53 @@ func TestAFailedFleetReadIsUnread(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// A repository whose .fleet.json declares a beads database that has no stub
+// on this host is still discovered: vapulad writes the stub itself
+// (vap-yk2y.1). The declared database wins over a stub that only matches the
+// repository's name, so agents/tmpl's beads come from LocalIRS, not tmpl.
+func TestDiscoverBeadsReposWritesTheStubADeclaredDatabaseNeeds(t *testing.T) {
+	root, _ := serverBeads(t)
+	forgeRepoInfos.mu.Lock()
+	forgeRepoInfos.repos = map[string]forgeRepoInfo{}
+	forgeRepoInfos.mu.Unlock()
+	declares := base64.StdEncoding.EncodeToString([]byte(`{"beads":{"database":"LocalIRS","intake":"marked"}}`))
+	missing := base64.StdEncoding.EncodeToString([]byte(`{"beads":{"database":"nowhere"}}`))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/search":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{
+				{"full_name": "agents/scratch", "name": "scratch", "updated_at": "t1", "default_branch": "main"},
+				{"full_name": "agents/tmpl", "name": "tmpl", "updated_at": "t1", "default_branch": "main"},
+				{"full_name": "agents/ghost", "name": "ghost", "updated_at": "t1", "default_branch": "main"},
+			}})
+		case "/api/v1/repos/agents/scratch/contents", "/api/v1/repos/agents/tmpl/contents", "/api/v1/repos/agents/ghost/contents":
+			_ = json.NewEncoder(w).Encode([]map[string]string{{"name": ".fleet.json"}})
+		case "/api/v1/repos/agents/scratch/contents/.fleet.json", "/api/v1/repos/agents/tmpl/contents/.fleet.json":
+			_ = json.NewEncoder(w).Encode(map[string]string{"content": declares, "encoding": "base64"})
+		case "/api/v1/repos/agents/ghost/contents/.fleet.json":
+			_ = json.NewEncoder(w).Encode(map[string]string{"content": missing, "encoding": "base64"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	got := map[string]string{}
+	for _, r := range discoverBeadsRepos(srv.URL, "tok", "") {
+		got[r.Repo] = r.Database
+		if !r.MarkedOnly {
+			t.Errorf("%s: discovered repos take only marked beads", r.Repo)
+		}
+	}
+	want := filepath.Join(root, "server-LocalIRS")
+	if got["agents/scratch"] != want || got["agents/tmpl"] != want {
+		t.Fatalf("databases = %v, want scratch and tmpl on %s", got, want)
+	}
+	if _, ok := got["agents/ghost"]; ok {
+		t.Fatalf("ghost declares a database the server lacks and has no stub; got %v", got)
+	}
+	if meta, err := readStubMetadata(want); err != nil || meta["dolt_database"] != "LocalIRS" {
+		t.Fatalf("stub metadata = %v (%v)", meta, err)
+	}
+}
