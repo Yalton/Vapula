@@ -226,8 +226,10 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	s.mux.HandleFunc("GET /api/v1/coordination/agents", func(w http.ResponseWriter, r *http.Request) {
 		var p CoordPrincipalSpec
+		callerRepo := ""
 		if sess, ok := cv.authSession(r); ok {
 			p, _ = cv.principalOf(sess)
+			callerRepo = sess.Repository
 		} else if p, ok = cv.authPrincipal(r); !ok {
 			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
@@ -243,6 +245,10 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 		}
 		out := make([]map[string]any, 0, len(rows))
 		for _, a := range rows {
+			visible, mailable := cv.rosterRow(p, callerRepo, a.ID, a.Repo)
+			if !visible {
+				continue
+			}
 			out = append(out, map[string]any{
 				"sessionId":  a.ID,
 				"agentId":    a.PrincipalID,
@@ -251,7 +257,7 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 				"status":     a.Status,
 				"beadId":     a.BeadID,
 				"online":     true,
-				"mailable":   true,
+				"mailable":   mailable,
 			})
 		}
 		if r.URL.Query().Get("recent") == "1" {
@@ -260,7 +266,16 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 				writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 				return
 			}
-			out = append(out, offline...)
+			for _, row := range offline {
+				id, _ := row["sessionId"].(string)
+				repo, _ := row["repository"].(string)
+				visible, mailable := cv.rosterRow(p, callerRepo, id, repo)
+				if !visible {
+					continue
+				}
+				row["mailable"] = mailable
+				out = append(out, row)
+			}
 		}
 		writeJSON(w, http.StatusOK, out)
 	})
