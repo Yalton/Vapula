@@ -34,11 +34,8 @@ def scrypt_hash(password):
 (home / ".config" / "vapula" / "config.json").write_text(json.dumps({"password_scrypt": scrypt_hash("pw")}))
 
 # The four agents the specs name, each with its portrait stored the way an upload stores it.
-AGENTS = [("local", "Forge", "forge", {"runtime": "opencode", "provider": "local", "model": "test-local-model"},
-           ["tickets", "direct"]),
-          ("claude", "Clio", "clio", {"runtime": "claude-code", "provider": "claude"}, ["direct"]),
-          ("codex", "Vector", "vector", {"runtime": "codex", "provider": "codex"}, ["direct"]),
-          ("frontier", "Nova", "nova", {"runtime": "opencode", "provider": "frontier"}, ["tickets", "direct"])]
+FIXTURE = json.loads((here / "tests" / "fixtures" / "playwright-backend.json").read_text())
+AGENTS = [(a["id"], a["name"], a["handle"], a["engine"], a["modes"]) for a in FIXTURE["agents"]]
 agents = []
 for agent_id, name, handle, engine, modes in AGENTS:
     picture = (here / "public" / "avatars" / f"{handle}.webp").read_bytes()
@@ -87,9 +84,47 @@ env.update({
     "VAPULA_BROKER_LISTEN": f"127.0.0.1:{free_port()}",
     "VAPULA_RUNNER_LISTEN": f"127.0.0.1:{free_port()}",
     "VAPULA_BROKER_UPSTREAM": "http://127.0.0.1:1",
+    # The install's local model server; .test never resolves, so nothing is reached.
+    "VAPULA_MODEL_BASE_URL": "http://model-host.test:8080/v1",
+    "VAPULA_MODEL_ID": FIXTURE["local_model"],
+    "VAPULA_DEFAULT_MODELS": ",".join(f"{k}={v}" for k, v in FIXTURE["default_models"].items()),
     "VAPULA_UI_DIR": str(here / "dist"),
     "VAPULA_REQUIRE_AUTH": "1",
     "VAPULA_OWNER_FORGE_TOKEN_FILE": str(root / "no-owner-token"),
 })
 os.chdir(root)
+# A stand-in for the credential broker's admin socket, which vapulad dials at
+# $HOME/agent-fleet/broker/admin.sock. It answers the read-only 'models' and
+# 'usage' ops the UI shows, until vapulad (our exec'd self) exits.
+LIVE_WORKER = "fleet-worker-live"
+broker_socket = home / "agent-fleet" / "broker" / "admin.sock"
+broker_socket.parent.mkdir(parents=True, exist_ok=True)
+listener = socket.socket(socket.AF_UNIX)
+listener.bind(str(broker_socket))
+listener.listen()
+parent = os.getpid()
+if os.fork() == 0:
+    listener.settimeout(1)
+    calls = 0
+    while os.getppid() == parent:
+        try:
+            client, _ = listener.accept()
+        except socket.timeout:
+            continue
+        with client:
+            request = json.loads(client.makefile().readline() or "null") or {}
+            op, provider = request.get("op"), request.get("provider")
+            if op == "usage":
+                calls += 1
+                reply = {"ok": True, "grants": {LIVE_WORKER: {
+                    "worker": LIVE_WORKER, "provider": "claude", "input_tokens": 12000 * calls,
+                    "output_tokens": 3400, "requests": 9, "denied": 0, "budget": 500000, "active": 1}}}
+            elif op == "models" and provider in FIXTURE["broker_models"]:
+                reply = {"ok": True, "models": FIXTURE["broker_models"][provider]}
+            else:
+                reply = {"ok": False, "error": "unknown op"}
+            client.sendall(json.dumps(reply).encode() + b"\n")
+    os._exit(0)
+listener.close()
+
 os.execve(str(vapulad), [str(vapulad)], env)

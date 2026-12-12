@@ -9,9 +9,14 @@ const PNG_1x1 = Buffer.from(
 
 async function openSettings(page: Page) {
   await page.goto("/");
-  await page.getByLabel("Password").fill("pw");
-  await page.getByRole("button", { name: "Sign in" }).click();
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  // The session cookie outlives a reload, so a second visit in one test is already signed in.
+  const settings = page.getByRole("button", { name: "Settings", exact: true });
+  await expect(page.getByLabel("Password").or(settings)).toBeVisible();
+  if (await page.getByLabel("Password").isVisible()) {
+    await page.getByLabel("Password").fill("pw");
+    await page.getByRole("button", { name: "Sign in" }).click();
+  }
+  await settings.click();
   await expect(page).toHaveURL(/\/settings$/);
   await expect(page.getByRole("heading", { name: "Fleet settings" })).toBeVisible();
 }
@@ -261,14 +266,16 @@ test("the auto engine saves each of its two models to its own provider", async (
   await expect(page.getByLabel("Custom model ID (local fallback)")).toHaveValue("test-alt-model");
 });
 
-test("the fleet tab edits the one local endpoint and shows its error", async ({ page }) => {
+// Local jobs use the endpoint vapulad runs with, so the page shows that one
+// and refuses to save another (vap-ygek.7).
+test("the fleet tab shows the one local endpoint and refuses a different one", async ({ page }) => {
   await openSettings(page);
   await page.getByRole("tab", { name: "Fleet" }).click();
   await expect(page.getByLabel("Local endpoint", { exact: true })).toHaveValue("http://model-host.test:8080/v1");
   await expect(page.getByLabel("Small local endpoint")).toHaveCount(0);
-  await page.getByLabel("Local endpoint", { exact: true }).fill("ftp://modelhost/v1");
+  await page.getByLabel("Local endpoint", { exact: true }).fill("http://other-host.test:8080/v1");
   await page.getByRole("button", { name: "Save fleet settings" }).click();
-  await expect(page.getByTestId("error-local_endpoint")).toHaveText("must be an http(s) URL with a host");
+  await expect(page.getByTestId("error-local_endpoint")).toContainText("VAPULA_MODEL_BASE_URL");
 });
 
 test("settings explains which changes save now and which need a deploy or restart", async ({ page }) => {
@@ -389,7 +396,7 @@ test("a refused field shows its error beside the field", async ({ page }) => {
   await page.getByLabel("Handle").fill("anvil");
   await page.getByLabel("Concurrent job limit").fill("0");
   await page.getByRole("button", { name: "Save agent" }).click();
-  await expect(page.getByTestId("error-max_concurrent")).toHaveText("must be an integer 1-16");
+  await expect(page.getByTestId("error-max_concurrent")).toHaveText("Concurrent job limit must be an integer between 1 and 16.");
   await page.getByLabel("Concurrent job limit").fill("4");
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");

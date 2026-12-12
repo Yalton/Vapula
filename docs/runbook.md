@@ -425,6 +425,8 @@ tier label does not revert the bead; it keeps the tier it has.
 
 A local OpenCode worker sends every request to `VAPULA_MODEL_ID`, including OpenCode's own short calls that title and summarise the session. Set `FLEET_OPENCODE_SMALL_MODEL` in vapulad's environment to the id of a smaller model on the same server (for example `fast`) and those calls go there instead (vap-3dfu). It is unset by default. The same id as the job's model does nothing.
 
+`VAPULA_DEFAULT_MODELS` in vapulad's environment names the model a new agent starts with on the Settings page, per provider: `VAPULA_DEFAULT_MODELS=claude=opus,codex=<codex model>,antigravity=<antigravity model>`. A provider it leaves out starts blank, and the owner picks a model from the provider's list. Agents already saved keep their own models.
+
 The Claude tier uses Claude Code itself because the Claude subscription serves
 only Claude Code. Logins live in the broker store and are created there with
 `vapula-broker login claude|codex`; they are never copied from another home,

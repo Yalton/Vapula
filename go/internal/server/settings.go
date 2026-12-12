@@ -214,17 +214,19 @@ func (s *Server) defaultEngineOptions() map[string]any {
 			{"value": "auto/frontier", "runtime": "auto", "provider": "frontier", "model_field": "models", "label": "Auto (frontier)"},
 		},
 		"default_models": map[string]string{
-			"local":       localModel,
-			"claude":      "frontier",
-			"codex":       "frontier",
-			"antigravity": "frontier",
+			"local": localModel,
+			// What a new agent starts with comes from the install
+			// (VAPULA_DEFAULT_MODELS); "frontier" is a provider, not a model.
+			"claude":      s.cfg.DefaultModels["claude"],
+			"codex":       s.cfg.DefaultModels["codex"],
+			"antigravity": s.cfg.DefaultModels["antigravity"],
 		},
 		"default_max_concurrent": map[string]int{
-			"local":       1,
-			"claude":      4,
-			"codex":       4,
-			"antigravity": 4,
-			"frontier":    4,
+			"local":       defaultMaxConcurrent("local"),
+			"claude":      defaultMaxConcurrent("claude"),
+			"codex":       defaultMaxConcurrent("codex"),
+			"antigravity": defaultMaxConcurrent("antigravity"),
+			"frontier":    defaultMaxConcurrent("frontier"),
 		},
 		"frontier_providers": []map[string]any{
 			{"id": "claude", "label": "Claude", "builtin": true, "required": false},
@@ -241,6 +243,13 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg.Fleet.LocalEndpoint = s.cfg.ModelBaseURL
+	// An agent saved without a limit shows the one it runs with, so the page
+	// can save it again unchanged.
+	for i := range cfg.Agents {
+		if cfg.Agents[i].MaxConcurrent <= 0 {
+			cfg.Agents[i].MaxConcurrent = defaultMaxConcurrent(cfg.Agents[i].Engine.Provider)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings": cfg,
 		"version":  cfg.Version,
@@ -266,7 +275,25 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, localEndpointFixed(s.cfg.ModelBaseURL), "fleet.local_endpoint", nil)
 		return
 	}
-	saved, curVer, err := s.settings.Save(body.Settings, body.Version)
+	current, err := s.settings.Load()
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+		return
+	}
+	if body.Version != current.Version {
+		writeError(w, r, http.StatusConflict, "settings changed concurrently; reload and retry", "version", &current.Version)
+		return
+	}
+	prepared, bad := prepareAgents(body.Settings, current)
+	if bad == nil {
+		bad = validateAgents(prepared)
+	}
+	if bad != nil {
+		writeError(w, r, http.StatusBadRequest, bad.message, bad.field, nil)
+		return
+	}
+	// Save refuses a version that moved since Load, so prepared stays valid.
+	saved, curVer, err := s.settings.Save(prepared, body.Version)
 	if errors.Is(err, ErrVersionConflict) {
 		writeError(w, r, http.StatusConflict, "settings changed concurrently; reload and retry", "version", &curVer)
 		return
@@ -278,7 +305,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings": saved,
 		"version":  saved.Version,
-		"warnings": []any{},
+		"warnings": modelWarnings(saved),
 	})
 }
 
@@ -299,16 +326,27 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filtered := make([]AgentSettings, 0, len(cfg.Agents))
-	found := false
-	for _, a := range cfg.Agents {
+	var gone *AgentSettings
+	for i, a := range cfg.Agents {
 		if a.ID == id {
-			found = true
+			gone = &cfg.Agents[i]
 			continue
 		}
 		filtered = append(filtered, a)
 	}
-	if !found {
+	if gone == nil {
 		writeError(w, r, http.StatusNotFound, "agent not found", "id", nil)
+		return
+	}
+	// Deleting an agent with threads would orphan them; archiving keeps them
+	// reachable.
+	threads, err := s.store.ListThreadsByContact(r.Context(), id)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+		return
+	}
+	if len(threads) > 0 {
+		writeError(w, r, http.StatusConflict, gone.Name+" has threads; archive it instead", "", nil)
 		return
 	}
 	cfg.Agents = filtered
@@ -401,7 +439,10 @@ func (s *Server) listModels(ctx context.Context, provider string) ([]harnesses.M
 	switch provider {
 	case "local":
 		return harnesses.ListLocalModels(ctx, s.cfg.ModelBaseURL, s.cfg.ModelAPIKey)
-	case "claude", "codex":
+	case "claude":
+		models, err := s.broker.Models(provider)
+		return withClaudeAliases(models), err
+	case "codex":
 		return s.broker.Models(provider)
 	default:
 		return nil, fmt.Errorf("Vapula cannot list %s models; type the model name", provider)
@@ -590,12 +631,7 @@ func (s *Server) AgentSlots() map[string]int {
 	for _, a := range cfg.Agents {
 		limit := a.MaxConcurrent
 		if limit <= 0 {
-			switch strings.ToLower(strings.TrimSpace(a.Engine.Runtime)) {
-			case "claude", "claude-code", "codex", "antigravity":
-				limit = 4
-			default:
-				limit = 1
-			}
+			limit = defaultMaxConcurrent(a.Engine.Provider)
 		}
 		if a.Paused {
 			limit = store.SlotsPaused

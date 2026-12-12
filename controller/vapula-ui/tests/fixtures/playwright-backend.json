@@ -1,0 +1,94 @@
+{
+  "_comment": "Test data for scripts/playwright-backend.py: the agents the specs name, the stand-in broker's model lists, and the install's default models.",
+  "agents": [
+    {
+      "id": "local",
+      "name": "Forge",
+      "handle": "forge",
+      "engine": {
+        "runtime": "opencode",
+        "provider": "local",
+        "model": "test-local-model"
+      },
+      "modes": [
+        "tickets",
+        "direct"
+      ]
+    },
+    {
+      "id": "claude",
+      "name": "Clio",
+      "handle": "clio",
+      "engine": {
+        "runtime": "claude-code",
+        "provider": "claude",
+        "model": "opus"
+      },
+      "modes": [
+        "direct"
+      ]
+    },
+    {
+      "id": "codex",
+      "name": "Vector",
+      "handle": "vector",
+      "engine": {
+        "runtime": "opencode",
+        "provider": "codex",
+        "model": "gpt-5.6-terra"
+      },
+      "modes": [
+        "direct"
+      ]
+    },
+    {
+      "id": "frontier",
+      "name": "Nova",
+      "handle": "nova",
+      "engine": {
+        "runtime": "auto",
+        "provider": "frontier",
+        "models": {
+          "claude": "opus",
+          "codex": "gpt-5.6-terra"
+        }
+      },
+      "modes": [
+        "tickets",
+        "direct"
+      ]
+    }
+  ],
+  "broker_models": {
+    "claude": [
+      {
+        "id": "claude-opus-5-5",
+        "name": "Claude Opus 5.5"
+      },
+      {
+        "id": "claude-sonnet-5-5",
+        "name": "Claude Sonnet 5.5"
+      },
+      {
+        "id": "claude-haiku-4-5-20251001",
+        "name": "Claude Haiku 4.5"
+      }
+    ],
+    "codex": [
+      {
+        "id": "gpt-6-sol",
+        "name": "GPT-6-Sol"
+      },
+      {
+        "id": "gpt-5.6-terra",
+        "name": "GPT-5.6-Terra"
+      }
+    ]
+  },
+  "default_models": {
+    "claude": "opus",
+    "codex": "gpt-5.6-terra",
+    "antigravity": "gemini-4-argon"
+  },
+  "local_model": "test-local-model"
+}
