@@ -99,6 +99,12 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 			if err := s.Beads.Claim(ctx, db, item.ExternalID, s.OwnerID); err != nil {
 				// Source claim failed (e.g. claimed elsewhere): immediately release store locks.
 				_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateHeld, "claim-conflict", "claim_conflict", err.Error(), nowFn())
+				// A held item is never retried on its own, so its job must not
+				// keep showing "queued" (vap-kr0t): hand it to the owner.
+				if threadID := itemThreadID(item); threadID != "" {
+					_ = s.Store.UpdateThreadResult(ctx, threadID, store.WorkStateNeedsOwner,
+						"Vapula could not claim bead "+item.ExternalID+", so the job did not start: "+err.Error(), item.PRNumber, item.PRURL)
+				}
 				continue
 			}
 		}
