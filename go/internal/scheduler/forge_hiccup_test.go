@@ -170,3 +170,38 @@ func TestConfiguredInfraRequeueCapApplies(t *testing.T) {
 		t.Fatalf("items = %+v; want needs_owner/forge_unavailable_exhausted after one requeue", items)
 	}
 }
+
+// The CI and merge stage rides out a forge that is down too: the merge and
+// the PR reads are retried, and a rejected merge still ends the stage (vap-poba).
+func TestMergeStageRetriesWhileTheForgeIsDown(t *testing.T) {
+	defer func(p time.Duration) { forgeRetryPause = p }(forgeRetryPause)
+	forgeRetryPause = time.Millisecond
+	repoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoDir, ".fleet.json"), []byte(`{"git_authority":{"merge":"agent","default_branch":"main"}}`), 0o644)
+	merge := func(forge *fakePublishForge) ExecutionOutcome {
+		g := GitPipelineExecutor{Forge: forge, CIPollInterval: time.Millisecond, CIWaitTimeout: time.Second, PublishRetryWindow: time.Minute}
+		return g.publishAndMergePR(context.Background(), &store.WorkItem{ExternalID: "b-1", Repo: "o/r"},
+			repoDir, "", "o", "r", "vapula/b-1", "main", adapters.PullRequest{Number: 3, URL: "u", HeadSHA: "abc"}, nil)
+	}
+	forge := &fakePublishForge{mergeErrors: []error{forge502(), forge502()}}
+	if out := merge(forge); out.Phase != "merged" || len(forge.mergeReqs) != 3 {
+		t.Fatalf("outcome = %+v after %d merge calls; want merged on the third", out, len(forge.mergeReqs))
+	}
+	// The merge went through but its reply was lost: the retry sees it merged and does not merge again.
+	forge = &fakePublishForge{mergeErrors: []error{forge502()}, prs: map[int]adapters.PullRequest{3: {Merged: true}}}
+	if out := merge(forge); out.Phase != "merged" || len(forge.mergeReqs) != 1 {
+		t.Fatalf("outcome = %+v after %d merge calls; want merged without a second merge", out, len(forge.mergeReqs))
+	}
+	forge = &fakePublishForge{mergeErrors: []error{&adapters.StatusError{Code: http.StatusForbidden}}}
+	if out := merge(forge); out.Phase == "merged" || len(forge.mergeReqs) != 1 {
+		t.Fatalf("outcome = %+v after %d merge calls; a rejected merge must not be retried", out, len(forge.mergeReqs))
+	}
+
+	g := GitPipelineExecutor{PublishRetryWindow: time.Minute}
+	forge = &fakePublishForge{prErrors: []error{forge502(), forge502()}, prs: map[int]adapters.PullRequest{3: {Merged: true}}}
+	g.Forge = forge
+	_, out, settled := g.resumeOpenedPR(context.Background(), adapters.PullRequest{Number: 3, URL: "u"}, "o", "r")
+	if !settled || out.Phase != "merged" || forge.prCalls != 3 {
+		t.Fatalf("resume = %+v settled=%v after %d reads; want merged on the third read", out, settled, forge.prCalls)
+	}
+}
