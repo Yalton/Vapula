@@ -196,3 +196,19 @@ A failed add or push makes the unit exit nonzero, but the remaining databases ar
 - Repo: <https://github.com/gastownhall/beads>
 - Docs: <https://beads.gascity.com/>
 - Dolt: <https://github.com/dolthub/dolt>
+
+## Stale beads
+
+`bin/stale-beads` lists open beads that look stale in one repository (vap-yk2y.11). It adds the two cases that `bd stale` (no update for N days) and `bd orphans` (named in a commit but still open) miss:
+
+- **Gone:** a bead names paths in the repository, and none of them exists any more. It predates a refactor. A path counts when its first segment is a top-level entry of the checkout. A glob (`run*.toml`) or brace list (`{a,b}.py`) counts when anything matches it. Paths in `git show REV:PATH` point at history on purpose and are not counted.
+- **Dead:** with `--dead STATE`, the repository's project is stopped (for example `abandoned` in Stolas), so every open bead is listed.
+
+Beads in progress are left alone. Listing changes nothing:
+
+```sh
+bin/stale-beads --repo PATH            # id, reason, title per line; --json for JSON
+bin/stale-beads --repo PATH --close ID ...
+```
+
+`--close` closes only beads the same listing names, each with its reason (`stale-beads: ...`), and refuses any other id. `bd reopen ID` undoes it. The listing is a list of candidates. A bead that ports deleted code on purpose names gone paths too, so read each one before closing it.

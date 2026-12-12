@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""List open beads that look stale, and close the ones you confirm (vap-yk2y.11).
+
+    stale-beads [--repo DIR] [--dead STATE] [--json]
+    stale-beads [--repo DIR] [--dead STATE] --close ID [ID ...]
+
+It adds to `bd stale` (not updated for N days) and `bd orphans` (named in a
+commit but still open) the two cases those miss:
+
+- gone: the bead names paths in this repository and none of them exists any
+  more, so it predates a refactor. A path counts when its first segment is a
+  top-level entry of the repository today. Paths in `git show REV:PATH` are
+  history the bead points at on purpose and are not counted.
+- dead: with --dead STATE, the repository's project is stopped (the caller
+  says so, for example from the project's state in Stolas), so every open
+  bead in it is listed.
+
+Beads someone is working (in_progress) are left alone. Listing changes
+nothing. --close closes only beads the same listing names, each with its
+reason, and refuses any other id; `bd reopen ID` undoes it. Standard
+library only; runs `bd` and `git` in --repo.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# A repository path: segments of word characters, dots and dashes, with at
+# least one slash; trailing punctuation from prose is stripped.
+PATH = re.compile(r"(?<![\w./:*-])((?:[\w.*-]+/)+[\w.*{},-]+/?)")
+HISTORY = re.compile(r"git show \S+:\S*")
+
+
+def named_paths(text: str, roots: set[str]) -> list[str]:
+    """The repository paths *text* names, in order, without history references."""
+    text = HISTORY.sub(" ", text)
+    out: list[str] = []
+    for match in PATH.finditer(text):
+        path = match.group(1).rstrip(".,;:)").rstrip("/")
+        if "://" in path or path.split("/", 1)[0] not in roots or path in out:
+            continue
+        out.append(path)
+    return out
+
+
+def exists(root: Path, path: str) -> bool:
+    """Whether *path* is in the checkout; a glob (`run*.toml`) or a brace list
+    (`{a,b}.py`) counts when anything matches it."""
+    if "{" in path:
+        head, _, rest = path.partition("{")
+        inner, _, tail = rest.partition("}")
+        return any(exists(root, head + part + tail) for part in inner.split(","))
+    if "*" in path:
+        return any(root.glob(path))
+    return (root / path).exists()
+
+
+def stale(beads: list[dict], root: Path, dead: str = "") -> list[dict]:
+    """The beads to list, each as {id, title, reason}."""
+    roots = {p.name for p in root.iterdir() if p.name != ".git"}
+    out = []
+    for bead in beads:
+        if bead.get("status") not in ("open", "blocked", "deferred"):
+            continue
+        if dead:
+            out.append({"id": bead["id"], "title": bead.get("title", ""), "reason": f"its project is {dead}"})
+            continue
+        text = "\n".join(str(bead.get(key) or "") for key in ("title", "description", "design", "acceptance_criteria"))
+        paths = named_paths(text, roots)
+        if paths and not any(exists(root, p) for p in paths):
+            shown = ", ".join(paths[:3]) + (f" and {len(paths) - 3} more" if len(paths) > 3 else "")
+            out.append({"id": bead["id"], "title": bead.get("title", ""),
+                        "reason": f"every path it names is gone: {shown}"})
+    return out
+
+
+def open_beads(repo: Path) -> list[dict]:
+    done = subprocess.run(["bd", "list", "--json", "-n", "0", "--status", "open,blocked,deferred"],
+                          cwd=repo, capture_output=True, text=True, check=True)
+    return json.loads(done.stdout or "[]")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="stale-beads", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--repo", type=Path, default=Path("."), help="repository checkout (default .)")
+    parser.add_argument("--dead", default="", metavar="STATE", help="the project is stopped in this state: list every open bead")
+    parser.add_argument("--json", action="store_true", help="print the listing as JSON")
+    parser.add_argument("--close", nargs="+", metavar="ID", help="close these listed beads with their reasons")
+    args = parser.parse_args(argv)
+    root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=args.repo, capture_output=True,
+                               text=True, check=True).stdout.strip())
+    found = stale(open_beads(args.repo), root, args.dead)
+    if args.close:
+        by_id = {b["id"]: b for b in found}
+        unknown = [i for i in args.close if i not in by_id]
+        if unknown:
+            print(f"stale-beads: not in the listing, nothing closed: {' '.join(unknown)}", file=sys.stderr)
+            return 1
+        for bead_id in args.close:
+            subprocess.run(["bd", "close", bead_id, "--reason", "stale-beads: " + by_id[bead_id]["reason"]],
+                           cwd=args.repo, check=True)
+        return 0
+    if args.json:
+        json.dump(found, sys.stdout, indent=2)
+        print()
+    else:
+        for b in found:
+            print(f"{b['id']}\t{b['reason']}\t{b['title']}")
+        print(f"{len(found)} stale", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
