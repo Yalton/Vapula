@@ -140,3 +140,19 @@ func (g GitPipelineExecutor) setupWorker(ctx context.Context, repoDir, worker st
 		note("vapula: dependencies installed\n")
 	}
 }
+
+// ensureDeps installs the repository's dependencies once per job, on a fresh
+// start and on a restart that came before the install finished. The job
+// state is saved first, so the install sits after it rather than in the
+// start stage (vap-1a3s).
+func (g GitPipelineExecutor) ensureDeps(ctx context.Context, js *jobState, dir, repoDir string) {
+	if js.DepsSetUp {
+		return
+	}
+	g.setupWorker(ctx, repoDir, js.WorkerName, func(ev harnesses.Event) { g.recordWorkerEvent(ctx, js.ThreadID, js.RunTag, ev) })
+	if ctx.Err() != nil {
+		return // stopped mid-install: the next start installs again
+	}
+	js.DepsSetUp = true
+	_ = js.save(dir)
+}

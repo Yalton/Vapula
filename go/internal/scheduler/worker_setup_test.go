@@ -121,3 +121,33 @@ func TestSetupWorkerInstallsOnlyWhenTheRepoDeclaresDependencies(t *testing.T) {
 		})
 	}
 }
+
+// The install runs once per job: again after a restart that came before it
+// finished, never after one that came after (vap-1a3s).
+func TestEnsureDepsRunsOncePerJobAcrossRestarts(t *testing.T) {
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "repo")
+	writeFiles(t, repoDir, map[string]string{"requirements.txt": "fastapi\n"})
+	rc := &recordingContainers{hostContainers: *newHostContainers()}
+	g := GitPipelineExecutor{Containers: rc}
+	js := &jobState{WorkerName: "w"}
+	g.ensureDeps(context.Background(), js, dir, repoDir)
+	if len(rc.runs) != 1 || !js.DepsSetUp {
+		t.Fatalf("first start: runs=%d set up=%v", len(rc.runs), js.DepsSetUp)
+	}
+	saved, err := loadJobState(dir)
+	if err != nil || !saved.DepsSetUp {
+		t.Fatalf("saved state = %+v, %v; want deps_set_up", saved, err)
+	}
+	g.ensureDeps(context.Background(), saved, dir, repoDir)
+	if len(rc.runs) != 1 {
+		t.Fatalf("a restart after the install ran it again: runs=%d", len(rc.runs))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	fresh := &jobState{WorkerName: "w"}
+	g.ensureDeps(ctx, fresh, dir, repoDir)
+	if fresh.DepsSetUp {
+		t.Fatal("an install cut short by a stop was recorded as done")
+	}
+}
