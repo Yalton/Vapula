@@ -29,6 +29,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/v1/bench/runs?run=ID` — results, newest run first: per run the pass, fail, error and queued counts and the wall time; per task the outcome, the verify state, whether fail_to_pass and pass_to_pass passed, the model, the worker image and the vapulad release (`vapula bench results`).
 - `GET /api/v1/beads?repo=OWNER/NAME[&ready=true][&status=S]` — read-only: the beads of a repository enrolled with Vapula (id, title, status, priority, issue_type, labels, parent); by default every bead that is not closed. A client token reads only the repositories its `api_clients` entry allows. The jobs MCP's `list_beads`.
 - `GET /api/v1/beads/{id}?repo=OWNER/NAME` — read-only: one bead with its description and dependencies. The jobs MCP's `show_bead`.
+- `POST /api/v1/beads` `{repo, title, description?, priority?, issue_type?, labels?, parent?}` — file a bead in an enrolled repository through `bd create`; returns the bead (201). A client token needs `may_write_beads` in its `api_clients` entry and writes only in its own repositories. Titles, labels and parents with control characters are refused. The jobs MCP's `create_bead`.
+- `POST /api/v1/beads/{id}/labels` `{repo, label}` — add one label to a bead; returns the bead. Same rules. The jobs MCP's `add_label`.
 - `GET /api/coordination/beads` — list connected repository bead summaries.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.

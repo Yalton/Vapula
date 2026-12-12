@@ -226,8 +226,50 @@ func (c CLIBeadsClient) Note(ctx context.Context, database, beadID, text string)
 
 // AddLabel adds label to the bead.
 func (c CLIBeadsClient) AddLabel(ctx context.Context, database, beadID, label string) error {
-	_, err := c.run(ctx, database, "label", "add", beadID, label)
+	_, err := c.run(ctx, database, "label", "add", "--", beadID, label)
 	return err
+}
+
+// NewBead is a bead to create. Zero fields take bd's defaults (type task,
+// priority 2).
+type NewBead struct {
+	Title       string
+	Description string
+	IssueType   string
+	Priority    *int
+	Labels      []string
+	Parent      string
+}
+
+// Create files a bead and returns its id. Every value goes in a --flag=value
+// argument, so none is read as a flag of its own.
+func (c CLIBeadsClient) Create(ctx context.Context, database string, b NewBead) (string, error) {
+	args := []string{"create", "--silent", "--title=" + b.Title}
+	if b.Description != "" {
+		args = append(args, "--description="+b.Description)
+	}
+	if b.IssueType != "" {
+		args = append(args, "--type="+b.IssueType)
+	}
+	if b.Priority != nil {
+		args = append(args, fmt.Sprintf("--priority=%d", *b.Priority))
+	}
+	if len(b.Labels) > 0 {
+		args = append(args, "--labels="+strings.Join(b.Labels, ","))
+	}
+	if b.Parent != "" {
+		args = append(args, "--parent="+b.Parent)
+	}
+	out, err := c.run(ctx, database, args...)
+	if err != nil {
+		return "", err
+	}
+	// --silent prints only the id, but bd may warn on lines before it.
+	lines := strings.Fields(strings.TrimSpace(string(out)))
+	if len(lines) == 0 {
+		return "", fmt.Errorf("bd create: no bead id in the output")
+	}
+	return lines[len(lines)-1], nil
 }
 
 // Get reads one bead, whatever its status.

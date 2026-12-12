@@ -24,7 +24,7 @@ const jobsMCPInstructions = "Dispatch coding jobs to the Vapula agent fleet and 
 	"submit_job queues a task in one repository (or a new one with new_repo); job_status shows its state, " +
 	"branch and PR; send_message steers it (a running job gets the text at once, a finished one runs again); " +
 	"stop_job stops it; list_jobs lists recent jobs. handoff_project enrolls a repository's beads epics so the " +
-	"fleet works them in order; list_beads and show_bead read a repository's beads.  A client token sees and acts only on the jobs it submitted, within the agents and " +
+	"fleet works them in order; list_beads and show_bead read a repository's beads; create_bead and add_label write them.  A client token sees and acts only on the jobs it submitted, within the agents and " +
 	"repositories its api_clients entry allows; the owner sees every job."
 
 var jobIDSchema = map[string]any{"type": "string", "description": "The job id submit_job returned, e.g. d-3f2a9c"}
@@ -97,6 +97,28 @@ func jobsMCPTools() []map[string]any {
 			"title":       "Show a bead",
 			"description": "Read-only. One bead with its description, labels, parent and dependencies.",
 			"inputSchema": obj(map[string]any{"repo": str("owner/name"), "id": str("The bead id, e.g. vap-gl41")}, "repo", "id"),
+		},
+		{
+			"name":  "create_bead",
+			"title": "File a bead",
+			"description": "File a bead (work item) in a repository enrolled with Vapula and return it. A client token " +
+				"needs may_write_beads and may write only in its own repositories. The fleet works fleet-marked beads " +
+				"(labels agent:<id> and fleet) on its own.",
+			"inputSchema": obj(map[string]any{
+				"repo":        str("owner/name"),
+				"title":       str("One-line title"),
+				"description": str("What to change, which files, and the test command that proves it is done"),
+				"priority":    map[string]any{"type": "integer", "minimum": 0, "maximum": 4, "description": "0 is highest; default 2"},
+				"issue_type":  str("bug, feature, task (default), epic, chore, decision, spike, story or milestone"),
+				"labels":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Labels to set"},
+				"parent":      str("Parent epic id, if any"),
+			}, "repo", "title"),
+		},
+		{
+			"name":        "add_label",
+			"title":       "Label a bead",
+			"description": "Add one label to a bead and return the bead. A client token needs may_write_beads and may label only in its own repositories.",
+			"inputSchema": obj(map[string]any{"repo": str("owner/name"), "id": str("The bead id"), "label": str("The label")}, "repo", "id", "label"),
 		},
 		{
 			"name":  "handoff_project",
@@ -247,7 +269,7 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 			return nil, err
 		}
 		return jobView(th), nil
-	case "list_beads", "show_bead":
+	case "list_beads", "show_bead", "create_bead", "add_label":
 		return s.callBeadTool(outer, name, args)
 	case "list_jobs":
 		var out struct {
