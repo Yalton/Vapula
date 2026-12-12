@@ -128,3 +128,13 @@ func TestLargeJobsOverMCP(t *testing.T) {
 		t.Fatalf("REST after MCP = %d %v", code, refusal)
 	}
 }
+
+// A scoped token that may not submit can still read the budget, so a
+// dispatcher can ask before it sends.
+func TestAScopedTokenReadsTheLargeBudget(t *testing.T) {
+	_, url := largeFixture(t, 20, 20, 10)
+	code, b, _ := apiCall(t, "GET", url+"/api/v1/large-jobs/budget", "tok-map", nil)
+	if code != http.StatusOK || b["remaining"] != 8.0 {
+		t.Fatalf("scoped budget = %d %v", code, b)
+	}
+}
