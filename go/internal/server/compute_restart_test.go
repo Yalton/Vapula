@@ -79,6 +79,17 @@ func TestComputeRunIsKnownAgainAfterARestart(t *testing.T) {
 	if code, _ := after("GET", "/api/v1/compute/runs/Not_A_Run", "client-tok", ""); code == http.StatusOK {
 		t.Fatal("a malformed run id was adopted")
 	}
+	// A run its client stops is named in its own runner's next heartbeat, and only there (vap-abki).
+	if code, beat := after("POST", "/api/v1/compute/hosts/heartbeat", "one-tok", `{"running_runs":["`+id+`"]}`); code != http.StatusOK || len(beat["stop"].([]any)) != 0 {
+		t.Fatalf("heartbeat before the stop: %d %v", code, beat)
+	}
+	after("POST", "/api/v1/compute/runs/"+id+"/stop", "client-tok", "")
+	if _, beat := after("POST", "/api/v1/compute/hosts/heartbeat", "two-tok", `{"running_runs":["`+id+`"]}`); len(beat["stop"].([]any)) != 0 {
+		t.Fatalf("another host was told to stop the run: %v", beat)
+	}
+	if _, beat := after("POST", "/api/v1/compute/hosts/heartbeat", "one-tok", `{"running_runs":["`+id+`"]}`); len(beat["stop"].([]any)) != 1 || beat["stop"].([]any)[0] != id {
+		t.Fatalf("heartbeat after the stop: %v, want stop [%s]", beat, id)
+	}
 	after("POST", "/api/v1/compute/runs/"+id+"/result", "two-tok", `{"exit_code":9,"state":"failed"}`)
 	after("POST", "/api/v1/compute/runs/"+id+"/result", "one-tok", `{"exit_code":0,"state":"succeeded"}`)
 	if code, run := after("GET", "/api/v1/compute/runs/"+id, "client-tok", ""); code != http.StatusOK || run["state"] != "succeeded" || run["exit_code"] != 0.0 {
