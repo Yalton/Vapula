@@ -44,6 +44,9 @@ type Server struct {
 	// under coordBeadsRoot (~/agent-fleet/beads when ""); tests set both.
 	coordBeads     adapters.CLIBeadsClient
 	coordBeadsRoot string
+	// projectBeads runs bd for the Projects page's reads and writes; the bd
+	// on PATH unless a test sets Bin.
+	projectBeads adapters.CLIBeadsClient
 	// usageStatus reads the providers' usage windows; the broker's status
 	// op unless a test sets it.
 	usageStatus func() (map[string]harnesses.BrokerProviderStatus, error)

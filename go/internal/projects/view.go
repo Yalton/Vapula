@@ -3,6 +3,7 @@ package projects
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,6 +31,10 @@ type ProjectView struct {
 	FinishedBeads  []ProjectBead  `json:"finished_beads"`
 	Totals         map[string]int `json:"totals"`
 	Complete       bool           `json:"complete"`
+	// PendingApproval is the open beads labelled plan:pending: nothing takes
+	// them until the owner approves (vap-dqju.3). The server drops the ones a
+	// project's planning chat owns.
+	PendingApproval []ProjectBead `json:"pending_approval"`
 }
 
 // ProjectEpic summarizes one epic lane in the Projects UI.
@@ -113,16 +118,17 @@ func (s Service) BuildRepoView(ctx context.Context, repo, database string) RepoV
 		Database: &dbLabel,
 		State:    "ok",
 		View: &ProjectView{
-			State:         runState,
-			Epics:         epics,
-			Beads:         outBeads,
-			Agents:        agents,
-			NeedsOwner:    []ProjectBead{},
-			Assumptions:   []ProjectBead{},
-			Finished:      []ProjectEpic{},
-			FinishedBeads: []ProjectBead{},
-			Totals:        map[string]int{"open": open, "closed": closed, "deferred": 0},
-			Complete:      open == 0,
+			State:           runState,
+			Epics:           epics,
+			Beads:           outBeads,
+			Agents:          agents,
+			NeedsOwner:      []ProjectBead{},
+			Assumptions:     []ProjectBead{},
+			Finished:        []ProjectEpic{},
+			FinishedBeads:   []ProjectBead{},
+			Totals:          map[string]int{"open": open, "closed": closed, "deferred": 0},
+			Complete:        open == 0,
+			PendingApproval: pendingApproval(beads),
 		},
 	}
 }
@@ -297,3 +303,23 @@ func beadAgent(labels []string) *string {
 	}
 	return nil
 }
+
+// PlanPendingLabel marks a bead that waits for the owner's approval.
+const PlanPendingLabel = "plan:pending"
+
+// pendingApproval lists the open beads labelled plan:pending, epics left out.
+func pendingApproval(beads []adapters.SourceBead) []ProjectBead {
+	out := []ProjectBead{}
+	for _, b := range beads {
+		if b.Status == "closed" || strings.EqualFold(b.IssueType, "epic") || !slices.Contains(b.Labels, PlanPendingLabel) {
+			continue
+		}
+		parent := resolveParent(b)
+		out = append(out, toProjectBead(b, parent, parent, beadAgent(b.Labels), beadUIState(b)))
+	}
+	return out
+}
+
+// ResolveParent is the bead's parent: its parent field, its parent-child
+// dependency, or the id before its last dot.
+func ResolveParent(b adapters.SourceBead) string { return resolveParent(b) }

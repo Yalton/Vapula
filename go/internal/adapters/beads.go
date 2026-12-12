@@ -245,6 +245,12 @@ func (c CLIBeadsClient) AddLabel(ctx context.Context, database, beadID, label st
 	return err
 }
 
+// RemoveLabel takes label off the bead.
+func (c CLIBeadsClient) RemoveLabel(ctx context.Context, database, beadID, label string) error {
+	_, err := c.run(ctx, database, "label", "remove", "--", beadID, label)
+	return err
+}
+
 // NewBead is a bead to create. Zero fields take bd's defaults (type task,
 // priority 2).
 type NewBead struct {
