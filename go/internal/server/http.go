@@ -40,6 +40,10 @@ type Server struct {
 	// broker is the credential broker's admin socket, which lists the
 	// vendors' models.
 	broker harnesses.BrokerAdminClient
+	// coordBeads runs bd for the coordination Beads routes, in the stubs
+	// under coordBeadsRoot (~/agent-fleet/beads when ""); tests set both.
+	coordBeads     adapters.CLIBeadsClient
+	coordBeadsRoot string
 	// usageStatus reads the providers' usage windows; the broker's status
 	// op unless a test sets it.
 	usageStatus func() (map[string]harnesses.BrokerProviderStatus, error)

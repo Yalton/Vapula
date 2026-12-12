@@ -132,6 +132,16 @@ func (c CLIBeadsClient) run(ctx context.Context, database string, args ...string
 	return stdout.Bytes(), nil
 }
 
+// RunAs runs bd in the beads workspace dir as actor (--actor, "" for the
+// default) and returns its stdout. Coordination claims call it so the
+// claim is recorded for the principal's own Beads assignee (vap-ygek.8.1).
+func (c CLIBeadsClient) RunAs(ctx context.Context, dir, actor string, args ...string) ([]byte, error) {
+	if actor != "" {
+		args = append([]string{"--actor", actor}, args...)
+	}
+	return c.run(ctx, dir, args...)
+}
+
 func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]SourceBead, error) {
 	out, err := c.run(ctx, database, "ready", "--json")
 	if err != nil {

@@ -208,6 +208,28 @@ CREATE TABLE IF NOT EXISTS vap_coord_mail_refs (
 );
 CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_refs_age ON vap_coord_mail_refs (created_at);
 
+-- One shared-Beads claim a coordination principal asked for under its
+-- clientRef (vap-ygek.8.1). The row is written, durably, with a fresh
+-- request_token before bd claims; bd records the token with the claim, so a
+-- lost reply is resolved from that receipt and never claimed twice. state is
+-- pending (bd's outcome unknown), claimed (bead_id) or empty (nothing ready).
+-- One pending row per principal blocks its new claims until it is resolved.
+CREATE TABLE IF NOT EXISTS vap_coord_claims (
+	principal_id TEXT NOT NULL,
+	client_ref TEXT NOT NULL,
+	repo TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	actor TEXT NOT NULL,
+	state TEXT NOT NULL,
+	bead_id TEXT NOT NULL DEFAULT '',
+	database_name TEXT NOT NULL,
+	request_token TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (principal_id, client_ref)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vap_coord_claims_pending ON vap_coord_claims (principal_id) WHERE state = 'pending';
+
 CREATE TABLE IF NOT EXISTS vap_bench_results (
 	run_id TEXT NOT NULL,
 	task_id TEXT NOT NULL,

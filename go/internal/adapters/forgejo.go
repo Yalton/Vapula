@@ -284,3 +284,16 @@ func (f *ForgejoClient) BranchExists(ctx context.Context, owner, repo, branch st
 	}
 	return false, err
 }
+
+// CanPush reports whether this client's account may push to owner/repo.
+func (f *ForgejoClient) CanPush(ctx context.Context, owner, repo string) (bool, error) {
+	var raw struct {
+		Permissions struct {
+			Push bool `json:"push"`
+		} `json:"permissions"`
+	}
+	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s", owner, repo), nil, &raw); err != nil {
+		return false, err
+	}
+	return raw.Permissions.Push, nil
+}

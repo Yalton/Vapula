@@ -14,6 +14,7 @@ const (
 	scopeDiscover   = "discover"         // list the connected agents
 	scopeMessage    = "message"          // mail, and questions for the owner
 	scopeMessageAny = "message:any-repo" // mail across repositories; any repository
+	scopeBeadsClaim = "beads:claim"      // read, claim and heartbeat shared Beads
 )
 
 func (p CoordPrincipalSpec) allows(scope string) bool {
