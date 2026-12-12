@@ -222,12 +222,16 @@ func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
 func (g GitPipelineExecutor) agentStage(ctx context.Context, run *jobRun) ExecutionOutcome {
 	js, vs := run.js, run.vs
 	runSpec := js.runSpec(run.dir)
-	runSpec.AfterTurn = func(turnCtx context.Context, emit func(harnesses.Event)) string {
-		next := vs.afterTurn(turnCtx, emit)
-		if next != "" {
-			g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, vs.repairs, next)
+	walk := itemWalk(run.item) != nil
+	// A walk tests and changes nothing, so no turn is verified.
+	if !walk {
+		runSpec.AfterTurn = func(turnCtx context.Context, emit func(harnesses.Event)) string {
+			next := vs.afterTurn(turnCtx, emit)
+			if next != "" {
+				g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, vs.repairs, next)
+			}
+			return next
 		}
-		return next
 	}
 	g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, 0, js.Prompt+js.TryIt)
 	hRes := g.Driver.Run(ctx, runSpec, func(ev harnesses.Event) {

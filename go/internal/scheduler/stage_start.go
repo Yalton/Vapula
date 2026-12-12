@@ -12,6 +12,7 @@ import (
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/store"
 	"vapula.dev/vapula/internal/verify"
 )
@@ -92,7 +93,14 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
 
 	tryIt := ""
-	if itemBench(item) == nil {
+	if walk := itemWalk(item); walk != nil {
+		// A walk is told how the program starts in its own prompt; its
+		// result file is never a change.
+		prompt = intake.WalkPrompt(item.Repo, *walk, readRepoPolicyFromDir(repoDir).TryCommand)
+		if err := excludeFromCommits(repoDir, "/"+intake.WalkResultFile); err != nil {
+			return envBlocked("could not set up the checkout: " + err.Error())
+		}
+	} else if itemBench(item) == nil {
 		// Read from the fresh clone of the base branch, before the agent runs.
 		tryIt = tryItInstruction(readRepoPolicyFromDir(repoDir).TryCommand)
 	}
@@ -315,7 +323,7 @@ func (g GitPipelineExecutor) startWorkerPresence(ctx context.Context, threadID s
 }
 
 func (g GitPipelineExecutor) ensureBeadThread(ctx context.Context, item *store.WorkItem, title, prompt, threadID string) string {
-	if threadID != "" || item.SourceKind != "bead" || g.Store == nil {
+	if threadID != "" || (item.SourceKind != "bead" && item.SourceKind != SourceKindWalk) || g.Store == nil {
 		return threadID
 	}
 	threadID = store.BeadThreadID(item.ExternalID)
@@ -361,7 +369,7 @@ func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 // payload names, or for a bead without one, "bead-<id>".
 func itemThreadID(item *store.WorkItem) string {
 	_, _, threadID := parseItemPrompt(item)
-	if threadID == "" && item.SourceKind == "bead" {
+	if threadID == "" && (item.SourceKind == "bead" || item.SourceKind == SourceKindWalk) {
 		threadID = store.BeadThreadID(item.ExternalID)
 	}
 	return threadID
