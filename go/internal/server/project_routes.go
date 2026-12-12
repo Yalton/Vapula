@@ -13,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/projects"
 	"vapula.dev/vapula/internal/store"
@@ -80,7 +79,7 @@ func (p *projectStore) save(items []projectRecord) error {
 
 func (s *Server) registerProjectRoutes() {
 	ps := &projectStore{path: filepath.Join(s.cfg.StateDir, "projects.json")}
-	projSvc := projects.Service{Beads: adapters.CLIBeadsClient{}}
+	projSvc := projects.Service{Beads: s.projectBeads}
 
 	s.mux.Handle("GET /api/projects/repo", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		repo := strings.TrimSpace(r.URL.Query().Get("repo"))
@@ -111,6 +110,7 @@ func (s *Server) registerProjectRoutes() {
 		}
 		rv := projSvc.BuildRepoView(r.Context(), repo, db)
 		s.attachBeadRuns(r.Context(), rv.View)
+		dropPlanOwned(rv.View, ps.load())
 		writeJSON(w, http.StatusOK, rv)
 	})))
 
@@ -198,6 +198,8 @@ func (s *Server) registerProjectRoutes() {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		s.updateProject(w, r, ps, func(pr *projectRecord) { pr.Agent = body.Agent })
 	})))
+
+	s.registerProjectBeadRoutes(ps)
 
 	s.mux.Handle("PUT /api/projects/{id}/usage-gate", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
