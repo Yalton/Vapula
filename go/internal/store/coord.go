@@ -298,6 +298,21 @@ func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, address, cli
 	return m.ID, true, tx.Commit()
 }
 
+// MailRetainAfterExpiry is how long an expired message is kept before
+// PruneCoordMail deletes it (vap-ygek.9).
+const MailRetainAfterExpiry = 30 * 24 * time.Hour
+
+// PruneCoordMail deletes messages that expired more than
+// MailRetainAfterExpiry ago and returns how many went.
+func (s *Store) PruneCoordMail(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM vap_coord_mail WHERE expires_at < ?`,
+		now.Add(-MailRetainAfterExpiry).Unix())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // AckCoordMailFor marks a message read if it was sent to one of recipients;
 // false when no such message is addressed to them.
 func (s *Store) AckCoordMailFor(ctx context.Context, msgID string, recipients ...string) (bool, error) {
