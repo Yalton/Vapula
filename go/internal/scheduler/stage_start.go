@@ -57,6 +57,17 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	} else {
 		err = g.cloneBase(ctx, dir, askpass, target.CloneURL, baseBranch, repoDir)
 	}
+	integrationBranch := ""
+	if err == nil && itemBench(item) == nil {
+		var problem string
+		integrationBranch, problem, err = g.switchToIntegrationBranch(ctx, dir, askpass, target.CloneURL, baseBranch, repoDir)
+		if integrationBranch != "" {
+			baseBranch = integrationBranch
+		}
+		if problem != "" {
+			return nil, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "integration_branch", ErrorKind: "integration_branch", ErrorDetail: problem}, false
+		}
+	}
 	if forgeDown(err) {
 		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "git clone failed: " + err.Error()}, false
 	}
@@ -77,7 +88,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	}
 	js := &jobState{
 		Layout: jobStateLayout, WorkerName: rtCfg.workerName, RunTag: fmt.Sprintf("r%d", time.Now().Unix()),
-		Branch: branch, BaseBranch: baseBranch, ForgeOwner: forgeOwner, RepoName: repoName,
+		Branch: branch, BaseBranch: baseBranch, IntegrationBranch: integrationBranch, ForgeOwner: forgeOwner, RepoName: repoName,
 		ThreadID: threadID, Title: title, Prompt: prompt, Engine: rtCfg.eng,
 		Runtime: rtCfg.runtimeName, Provider: rtCfg.provName, Model: rtCfg.modelName,
 		BrokerURL: rtCfg.brokerURL, BrokerToken: rtCfg.brokerToken, Env: rtCfg.workerEnv, IdleTimeout: rtCfg.idleTimeout,
@@ -104,6 +115,45 @@ func (g GitPipelineExecutor) workerImage() string {
 		return "fleet-worker:latest"
 	}
 	return g.WorkerImage
+}
+
+// switchToIntegrationBranch moves a checkout of the default branch to the
+// integration branch its .fleet.json names, and returns that branch ("" when
+// there is none). The default branch's tip is first pushed to it without
+// force: that makes a missing branch and brings one that is only behind up
+// to date, and is refused, harmlessly, when the branch holds work the default
+// branch does not. problem is set when .fleet.json names the default branch
+// itself: Vapula would then merge into it, past the owner.
+func (g GitPipelineExecutor) switchToIntegrationBranch(ctx context.Context, dir, askpass, cloneURL, defaultBranch, repoDir string) (string, string, error) {
+	ib := readRepoPolicyFromDir(repoDir).IntegrationBranch
+	if ib == "" {
+		return "", "", nil
+	}
+	if ib == defaultBranch {
+		return "", ".fleet.json integration_branch is " + ib + ", the default branch; Vapula never merges into the default branch, so name a separate integration branch", nil
+	}
+	err := retryWhileForgeDown(ctx, g.startRetryWindow(), func() error {
+		out, err := runGit(ctx, repoDir, askpass, "push", "-q", "origin", "HEAD:refs/heads/"+ib)
+		if err != nil && pushRefused(out) {
+			return nil
+		}
+		return gitOp(out, err)
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("integration branch %s: %w", ib, err)
+	}
+	return ib, "", g.cloneBase(ctx, dir, askpass, cloneURL, ib, repoDir)
+}
+
+// pushRefused reports whether git push output says the remote refused a
+// push that is not a fast-forward.
+func pushRefused(out string) bool {
+	for _, s := range []string{"[rejected]", "non-fast-forward", "fetch first"} {
+		if strings.Contains(out, s) {
+			return true
+		}
+	}
+	return false
 }
 
 // cloneBase makes the job's checkout: the tip of baseBranch at depth 1, in

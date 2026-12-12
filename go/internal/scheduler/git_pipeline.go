@@ -148,6 +148,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	vs.setStage(js.Stage)
 	g.ensureDeps(ctx, js, dir, repoDir)
 	run := &jobRun{item: item, js: js, vs: vs, dir: dir, repoDir: repoDir, askpass: askpass}
+	vs.integrationBranch = js.IntegrationBranch
 	vs.ciRepair = func(ctx context.Context, pr adapters.PullRequest, failedSHA string) (ExecutionOutcome, bool) {
 		return g.startCIRepair(ctx, run, pr, failedSHA)
 	}

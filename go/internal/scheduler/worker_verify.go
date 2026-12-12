@@ -80,14 +80,16 @@ type verifySession struct {
 	repairs int
 	// ciRepair starts a CI repair round for the PR (stage_ci.go); nil
 	// where the job cannot run one.
-	ciRepair    func(ctx context.Context, pr adapters.PullRequest, failedSHA string) (ExecutionOutcome, bool)
-	state       verifyState
-	lastOutput  string
-	lastExit    int
-	baseChecked bool
-	basePasses  bool                  // the base branch ran and passed
-	baseOutput  string                // the base branch's failing output, if it failed
-	pr          *adapters.PullRequest // the job's PR once it is open
+	ciRepair func(ctx context.Context, pr adapters.PullRequest, failedSHA string) (ExecutionOutcome, bool)
+	// integrationBranch is the job's integration branch (jobState), if any.
+	integrationBranch string
+	state             verifyState
+	lastOutput        string
+	lastExit          int
+	baseChecked       bool
+	basePasses        bool                  // the base branch ran and passed
+	baseOutput        string                // the base branch's failing output, if it failed
+	pr                *adapters.PullRequest // the job's PR once it is open
 
 	// onStage, when set, records the job's stage and this session's state
 	// (job.json), so a vapulad restart resumes where the job was.
