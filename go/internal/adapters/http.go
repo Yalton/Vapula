@@ -4,6 +4,8 @@ package adapters
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"time"
@@ -50,9 +52,25 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: requestIDTransport{base: base},
+		Timeout:       timeout,
+		Transport:     requestIDTransport{base: base},
+		CheckRedirect: followReadsOnly,
 	}
+}
+
+// followReadsOnly follows a redirect for GET and HEAD only. A forge answers a
+// renamed or transferred repository's old name with a redirect, and
+// net/http would re-send a POST or PATCH that got a 301 or 302 as a GET: a
+// merge would read the merge status and report success without merging. Any
+// other method fails and names the new location (vap-ygek.15.2).
+func followReadsOnly(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if m := via[0].Method; m != http.MethodGet && m != http.MethodHead {
+		return fmt.Errorf("%s %s was redirected to %s (was the repository renamed or transferred?); not following a redirect for %s", m, via[0].URL.Path, req.URL.Path, m)
+	}
+	return nil
 }
 
 type requestIDTransport struct {
