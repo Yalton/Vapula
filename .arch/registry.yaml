@@ -173,6 +173,7 @@ concepts:
       - vap_meta
       - vap_threads
       - vap_thread_clients  # which API client submitted each thread, for per-token job scoping (vap-g83q)
+      - vap_thread_releases  # the branch a released chat's unpublished work was pushed to (vap-dqju.5)
       # vap_web_sessions: owner browser logins (cookie SHA-256 only), so a vapulad
       # restart does not sign the owner out and drop an Inbox answer (vap-9qjw).
       - vap_web_sessions

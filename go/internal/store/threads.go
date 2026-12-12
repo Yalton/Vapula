@@ -25,10 +25,13 @@ type Thread struct {
 	TicketBead     string `json:"ticket_bead,omitempty"`
 	// Client is the API client that submitted the thread ("" for the owner
 	// or the fleet), from vap_thread_clients.
-	Client    string `json:"client,omitempty"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
-	Version   int    `json:"version"`
+	Client string `json:"client,omitempty"`
+	// ReleasedBranch is the branch the chat's work was released to (vap-dqju.5),
+	// from vap_thread_releases; only GetThread reads it.
+	ReleasedBranch string `json:"released_branch,omitempty"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+	Version        int    `json:"version"`
 }
 
 // ThreadEvent is one streamed event row backing /api/threads/{id}/events and SSE.
@@ -135,11 +138,12 @@ func (s *Store) GetThread(ctx context.Context, id string) (*Thread, error) {
 		SELECT id, kind, contact, repo, title, instruction, state, reason,
 			pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
 			created_at, updated_at, version,
-			COALESCE((SELECT client FROM vap_thread_clients WHERE thread_id = vap_threads.id), '')
+			COALESCE((SELECT client FROM vap_thread_clients WHERE thread_id = vap_threads.id), ''),
+			COALESCE((SELECT branch FROM vap_thread_releases WHERE thread_id = vap_threads.id), '')
 		FROM vap_threads WHERE id = ?
 	`, id).Scan(&th.ID, &th.Kind, &th.Contact, &th.Repo, &th.Title, &th.Instruction,
 		&th.State, &th.Reason, &th.PRNumber, &th.PRURL, &th.PastGate,
-		&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version, &th.Client)
+		&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version, &th.Client, &th.ReleasedBranch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -232,6 +236,7 @@ func (s *Store) ListThreadsByKind(ctx context.Context, kind string) ([]Thread, e
 func (s *Store) DeleteThread(ctx context.Context, id string) error {
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_events WHERE thread_id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_clients WHERE thread_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_releases WHERE thread_id = ?`, id)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_threads WHERE id = ?`, id)
 	return err
 }

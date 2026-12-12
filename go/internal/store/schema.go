@@ -84,6 +84,13 @@ CREATE TABLE IF NOT EXISTS vap_threads (
 );
 CREATE INDEX IF NOT EXISTS idx_vap_threads_kind ON vap_threads (kind, updated_at);
 
+-- The branch a released chat's unpublished work was pushed to (vap-dqju.5).
+CREATE TABLE IF NOT EXISTS vap_thread_releases (
+	thread_id TEXT PRIMARY KEY,
+	branch TEXT NOT NULL,
+	released_at TEXT NOT NULL
+);
+
 -- The API client that submitted each thread; a scoped client sees only its
 -- own (vap-g83q). Threads the owner or the fleet started have no row.
 CREATE TABLE IF NOT EXISTS vap_thread_clients (

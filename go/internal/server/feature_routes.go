@@ -144,6 +144,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		writeJSON(w, http.StatusOK, s.threadToUI(*th))
 	})))
 
+	s.mux.Handle("POST /api/threads/{id}/release", s.requireAuth(http.HandlerFunc(s.handleThreadRelease)))
 	s.mux.Handle("POST /api/threads/{id}/retry", s.requireAuth(http.HandlerFunc(s.handleThreadRetry)))
 	s.mux.Handle("POST /api/threads/{id}/handoff", s.requireAuth(http.HandlerFunc(s.handleThreadHandoff)))
 
@@ -207,6 +208,9 @@ func (s *Server) handleThreadMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
 		return
 	}
+	if releasedConflict(w, r, th) {
+		return
+	}
 	evID := "owner-" + time.Now().UTC().Format("20060102T150405.000000000")
 	evPayload := map[string]any{
 		"id":   evID,
@@ -267,6 +271,9 @@ func (s *Server) handleThreadRetry(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
 		return
 	}
+	if releasedConflict(w, r, th) {
+		return
+	}
 	extID := threadExternalID(*th)
 	now := time.Now()
 	requeued, err := s.store.RequeueWorkItemForThread(r.Context(), id, th.Repo, extID, now)
@@ -311,6 +318,9 @@ func (s *Server) handleThreadHandoff(w http.ResponseWriter, r *http.Request) {
 	th, err := s.store.GetThread(r.Context(), id)
 	if err != nil || th == nil {
 		writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
+		return
+	}
+	if releasedConflict(w, r, th) {
 		return
 	}
 	extID := strings.TrimPrefix(id, "bead-")
@@ -414,6 +424,9 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		teamObj, pieces := s.buildTeamUI(th)
 		out["team"] = teamObj
 		out["pieces"] = pieces
+	}
+	if th.ReleasedBranch != "" {
+		out["released_branch"] = th.ReleasedBranch
 	}
 	return out
 }

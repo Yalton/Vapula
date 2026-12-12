@@ -100,29 +100,33 @@ func main() {
 	}
 	coordURL := "http://host.docker.internal:" + listenPort
 
+	pipeline := scheduler.GitPipelineExecutor{
+		ForgeURL:      cfg.ForgeURL,
+		ForgeToken:    forgeToken,
+		GitHubToken:   ghToken,
+		WorkerImage:   cfg.WorkerImage,
+		DefaultModel:  cfg.ModelID,
+		CoordURL:      coordURL,
+		BrokerURL:     cfg.BrokerListen,
+		ResolveAgent:  srv.ResolveAgent,
+		Driver:        driver,
+		SmokeExecutor: smokeExec,
+		Forge:         forge,
+		Store:         st,
+		OnPublish:     srv.Hub().Publish,
+		JobsDir:       filepath.Join(cfg.StateDir, "jobs"),
+	}
+	// The release route pushes a stopped job's held checkout (vap-dqju.5).
+	srv.SetThreadReleaser(pipeline)
+
 	sched := &scheduler.Scheduler{
 		OwnerID: "vapulad",
 		Stops:   jobStops,
 		Store:   st,
 		Beads:   adapters.CLIBeadsClient{},
 		// The bead a direct job's task names is closed when its PR merges.
-		BeadsDirFor: server.ResolveBeadsDir,
-		Executor: executorWithLimits(scheduler.GitPipelineExecutor{
-			ForgeURL:      cfg.ForgeURL,
-			ForgeToken:    forgeToken,
-			GitHubToken:   ghToken,
-			WorkerImage:   cfg.WorkerImage,
-			DefaultModel:  cfg.ModelID,
-			CoordURL:      coordURL,
-			BrokerURL:     cfg.BrokerListen,
-			ResolveAgent:  srv.ResolveAgent,
-			Driver:        driver,
-			SmokeExecutor: smokeExec,
-			Forge:         forge,
-			Store:         st,
-			OnPublish:     srv.Hub().Publish,
-			JobsDir:       filepath.Join(cfg.StateDir, "jobs"),
-		}, lim),
+		BeadsDirFor:  server.ResolveBeadsDir,
+		Executor:     executorWithLimits(pipeline, lim),
 		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
 		ResolveSlots: srv.AgentSlots,
 		NextAgent:    srv.FallbackAgent,
