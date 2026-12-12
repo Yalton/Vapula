@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -250,6 +251,10 @@ func workerExitError(err error, exit agentExit, dockerBin, workerName, logTail s
 			workerName).CombinedOutput()
 		state := strings.TrimSpace(string(out))
 		switch {
+		case ierr != nil && strings.Contains(strings.ToLower(state), "no such"):
+			// Docker keeps no record of who removed it; vapulad itself removes
+			// only its own leftover workers at startup (vap-rv2y).
+			parts = append(parts, "the worker container was removed while the job ran, by something else on the Docker host (a docker rm or prune, or a host restart)")
 		case ierr != nil:
 			// Never leave an exit unexplained: say that the state was unreadable.
 			parts = append(parts, fmt.Sprintf("container state unavailable: %v %s", ierr, state))
@@ -436,11 +441,18 @@ func forceRemoveContainer(dockerBin, name string) {
 	_ = exec.CommandContext(rmCtx, dockerBin, "rm", "-f", name).Run()
 }
 
-// CleanupOrphanWorkers removes worker containers left over from prior runs,
-// except those named in keep (workers being reattached after a restart).
-// Workers are not started with --rm, so they outlive vapulad.
-func CleanupOrphanWorkers(dockerBin string, keep ...string) {
+// CleanupOrphanWorkers removes worker containers left over from this
+// vapulad's prior runs, except those named in keep (workers being reattached
+// after a restart). Workers are not started with --rm, so they outlive
+// vapulad. A worker is this vapulad's when the job directory it mounts at
+// /workspace is under jobsDir: another vapulad on the same Docker host (a
+// second install, a test or scratch instance) has its own jobs directory, and
+// its live workers are left alone (vap-rv2y).
+func CleanupOrphanWorkers(dockerBin, jobsDir string, keep ...string) {
 	dockerBin = dockerOrDefault(dockerBin)
+	if jobsDir == "" {
+		return
+	}
 	spare := map[string]bool{}
 	for _, k := range keep {
 		spare[k] = true
@@ -453,9 +465,26 @@ func CleanupOrphanWorkers(dockerBin string, keep ...string) {
 			continue
 		}
 		for _, name := range strings.Fields(string(out)) {
-			if !spare[name] {
-				_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", name).Run()
+			if spare[name] || !workerUnder(ctx, dockerBin, name, jobsDir) {
+				continue
 			}
+			_ = exec.CommandContext(ctx, dockerBin, "rm", "-f", name).Run()
 		}
 	}
+}
+
+// workerUnder reports whether container name mounts a directory under
+// jobsDir at /workspace.
+func workerUnder(ctx context.Context, dockerBin, name, jobsDir string) bool {
+	out, err := exec.CommandContext(ctx, dockerBin, "inspect", "--format",
+		`{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}`, name).Output()
+	if err != nil {
+		return false
+	}
+	src := strings.TrimSpace(string(out))
+	if src == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(jobsDir), filepath.Clean(src))
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

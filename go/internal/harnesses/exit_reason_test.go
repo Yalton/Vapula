@@ -2,6 +2,7 @@ package harnesses
 
 import (
 	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -28,6 +29,20 @@ func TestUninspectableContainerIsStillExplained(t *testing.T) {
 func TestStreamEndWithoutExitCodeIsExplained(t *testing.T) {
 	msg := workerExitError(io.EOF, agentExit{}, "false", "fleet-worker-gone", "", 0).Error()
 	if !strings.Contains(msg, "no exit code") {
+		t.Fatalf("diagnostics = %q", msg)
+	}
+}
+
+// vap-rv2y: a worker container that no longer exists is named as removed,
+// not only as uninspectable.
+func TestARemovedWorkerContainerIsNamedAsRemoved(t *testing.T) {
+	bin := t.TempDir() + "/docker"
+	script := "#!/bin/sh\necho 'error: no such object: '\"$5\" >&2\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	msg := workerExitError(io.EOF, agentExit{}, bin, "fleet-worker-gone", "", 0).Error()
+	if !strings.Contains(msg, "worker container was removed while the job ran") {
 		t.Fatalf("diagnostics = %q", msg)
 	}
 }
