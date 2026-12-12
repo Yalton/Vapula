@@ -94,11 +94,13 @@ type verifySession struct {
 	integrationBranch string
 	state             verifyState
 	lastOutput        string
-	lastExit          int
-	baseChecked       bool
-	basePasses        bool                  // the base branch ran and passed
-	baseOutput        string                // the base branch's failing output, if it failed
-	pr                *adapters.PullRequest // the job's PR once it is open
+	// flaky names the tests that failed and then passed when rerun alone.
+	flaky       []string
+	lastExit    int
+	baseChecked bool
+	basePasses  bool                  // the base branch ran and passed
+	baseOutput  string                // the base branch's failing output, if it failed
+	pr          *adapters.PullRequest // the job's PR once it is open
 
 	// onStage, when set, records the job's stage and this session's state
 	// (job.json), so a vapulad restart resumes where the job was.
@@ -115,13 +117,14 @@ func (v *verifySession) setStage(stage string) {
 
 func (v *verifySession) snapshot() verifySnapshot {
 	return verifySnapshot{
-		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, BaseFleetJSON: &v.baseFleet, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit,
+		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, BaseFleetJSON: &v.baseFleet, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit, Flaky: v.flaky,
 		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, PR: v.pr,
 	}
 }
 
 func (v *verifySession) restore(s verifySnapshot) {
 	v.baseCommand, v.repairs, v.state, v.lastOutput, v.lastExit = s.BaseCommand, s.Repairs, s.State, s.LastOutput, s.LastExit
+	v.flaky = s.Flaky
 	v.baseChecked, v.basePasses, v.baseOutput = s.BaseChecked, s.BasePasses, s.BaseOutput
 	v.pr = s.PR
 	if s.BaseAuthority != nil {
@@ -213,7 +216,29 @@ func (v *verifySession) check(ctx context.Context, emit func(harnesses.Event)) b
 		v.state = verifyPassed
 		return false
 	}
+	if v.rerunFlaky(ctx, emit) {
+		v.state = verifyPassed
+		return false
+	}
 	v.state = verifyFailing
+	return true
+}
+
+// rerunFlaky reruns, once, the tests a failed verify named (flaky.go), and
+// reports whether they then passed.
+func (v *verifySession) rerunFlaky(ctx context.Context, emit func(harnesses.Event)) bool {
+	rerun, tests := flakyRerun(v.commandText(), v.lastOutput)
+	if rerun == "" {
+		return false
+	}
+	res, err := v.g.containers().Run(ctx, v.worker, []string{"sh", "-c", rerun}, emit)
+	v.cleanTree(ctx)
+	if err != nil || res.OOM || res.ExitCode != 0 {
+		return false
+	}
+	v.flaky = tests
+	v.lastOutput = fmt.Sprintf("%s\n\nRerun on their own (%s), the failed tests passed: the failure was flaky.\n%s",
+		tailText(v.lastOutput, 6000), rerun, tailText(res.Output, 2000))
 	return true
 }
 

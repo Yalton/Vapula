@@ -930,6 +930,14 @@ dependencies stay.
 - **It passes:** the work-in-progress commits are squashed into one commit,
   force-pushed to `vapula/<bead>`, and the PR goes through the normal CI and
   merge path.
+- **It fails, but only on a host hiccup:** when the command's last step is
+  `go test ...` or `pytest ...` (also `python3 -m pytest`) and the output names
+  the failed tests (`--- FAIL: TestX` with its `FAIL\t<package>` line, or
+  `FAILED <id>`), those tests are rerun once on their own, keeping the
+  command's `cd` steps. If they pass, the run counts as passed and the PR body
+  names them as flaky. Build, setup, vet, collection and fixture errors, more
+  than 20 failed tests, and commands joined with anything other than `&&`
+  are never rerun.
 - **It fails:** the output goes back into the agent's same session as its next
   prompt (up to two repairs). On the first failure Vapula also runs the
   command on the base branch in the same container and tells the agent

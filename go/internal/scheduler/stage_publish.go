@@ -109,6 +109,10 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 // prBody is the PR description. A failing PR says why it is marked WIP.
 func prBody(vs *verifySession) string {
 	body := "Automated PR created by Vapula Go core (`vapulad`)."
+	if vs != nil && vs.state == verifyPassed && len(vs.flaky) > 0 {
+		body += fmt.Sprintf("\n\nThe verify command failed once, and the failed tests passed when rerun on their own, so the failure was taken as flaky: `%s`.",
+			strings.Join(vs.flaky, "`, `"))
+	}
 	if vs == nil || (vs.state != verifyFailing && vs.state != verifyIncomplete) {
 		return body
 	}
