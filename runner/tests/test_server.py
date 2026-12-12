@@ -1357,7 +1357,10 @@ def test_the_daemon_starts_from_its_configuration_file_and_stops_on_sigterm(tmp_
         line = daemon.stderr.readline()
         assert "listening on 127.0.0.1 port " in line and SECRET not in line
         number = int(line.split(" port ")[1].split(",")[0])
-        connection = http.client.HTTPConnection("127.0.0.1", number, timeout=10)
+        # The port is bound before Docker is asked where it keeps its data, and nothing is
+        # answered until Docker says or its bounded wait runs out: on a loaded host that is
+        # most of _DOCKER_ROOT_TIMEOUT (vap-wlhw).
+        connection = http.client.HTTPConnection("127.0.0.1", number, timeout=srv._DOCKER_ROOT_TIMEOUT + 10)
         connection.request("GET", "/v1/runs/r1", headers={"Authorization": "Vapula-Ticket nope"})
         assert connection.getresponse().status == 401
         connection.close()
