@@ -733,14 +733,20 @@ def test_a_pruner_over_a_whole_service_removes_an_old_slot_through_the_docker_co
         cache = docker.state / "labels-vrun-cache-pip"
         cache.write_text(json.dumps({"vapula.runner": "1", "vapula.runner.kind": "cache"}))
         (docker.state / "volume-vrun-cache-pip").write_text("1")
-        clock = [time.monotonic()]
+        # Both clocks are the test's: the pass judges age only once the wall clock has kept step
+        # with the monotonic one for CLOCK_SETTLE, so a real clock read in between (a slow or
+        # stepped CI host) must not decide it (vap-ddcj).
+        clock, wall = [time.monotonic()], [max(time.time(), slots._slots()[name]["last_used"])]
         slots._monotonic = lambda: clock[0]
+        slots._clock = lambda: wall[0]
         found = prune.Pruner(port.service)
-        assert found.prune().removed == []
+        first = found.prune()
+        assert first.removed == [] and not first.by_age, first
         clock[0] += warm.CLOCK_SETTLE
-        slots._clock = lambda: time.time() + warm.CLOCK_SETTLE
+        wall[0] += warm.CLOCK_SETTLE
         slots._slots()[name]["last_used"] -= 15 * DAY
-        assert found.prune().removed == [name]
+        second = found.prune()
+        assert second.removed == [name], (second, slots._slots())
         assert not (docker.state / f"volume-{name}").exists() and cache.exists()
         removed = [call for call in docker.calls() if call[:2] == ["volume", "rm"]]
         assert removed == [["volume", "rm", name]]
