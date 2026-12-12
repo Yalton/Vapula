@@ -232,59 +232,7 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 		writeJSON(w, http.StatusOK, out)
 	})
 
-	s.mux.HandleFunc("POST /api/v1/coordination/messages", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
-		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
-			return
-		}
-		var body struct {
-			To struct {
-				SessionID string `json:"sessionId"`
-				AgentID   string `json:"agentId"`
-			} `json:"to"`
-			Body     string `json:"body"`
-			Priority string `json:"priority"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
-			return
-		}
-		to := body.To.SessionID
-		if to == "" {
-			to = body.To.AgentID
-		}
-		if to == "" {
-			writeError(w, r, http.StatusBadRequest, "recipient required", "", nil)
-			return
-		}
-		if strings.TrimSpace(body.Body) == "" {
-			writeError(w, r, http.StatusBadRequest, "body must be a non-empty string", "", nil)
-			return
-		}
-		if len(body.Body) > maxMailBody {
-			writeError(w, r, http.StatusRequestEntityTooLarge,
-				fmt.Sprintf("body is %d bytes; a message may be up to %d", len(body.Body), maxMailBody), "", nil)
-			return
-		}
-		prio := body.Priority
-		if prio == "" {
-			prio = "normal"
-		}
-		b := make([]byte, 8)
-		_, _ = rand.Read(b)
-		msgID := "cm-" + hex.EncodeToString(b)
-		now := time.Now()
-		if _, err := s.store.SendCoordMail(r.Context(), store.CoordMail{
-			ID: msgID, SenderSession: sess.SessionID, SenderPrincipal: sess.AgentID,
-			RecipientKey: to, Repo: sess.Repository, Body: body.Body, Priority: prio,
-			State: "queued", CreatedAt: now.Unix(), ExpiresAt: now.Add(24 * time.Hour).Unix(),
-		}); err != nil {
-			writeError(w, r, http.StatusInternalServerError, "the message was not stored: "+err.Error(), "", nil)
-			return
-		}
-		writeJSON(w, http.StatusCreated, map[string]any{"messageId": msgID, "created": true})
-	})
+	s.mux.HandleFunc("POST /api/v1/coordination/messages", s.coordV1Send(cv))
 
 	s.mux.HandleFunc("GET /api/v1/coordination/inbox", func(w http.ResponseWriter, r *http.Request) {
 		sess, ok := cv.authSession(r)
@@ -347,6 +295,75 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"messageId": id, "state": body.State})
 	})
+}
+
+// coordV1Send stores one message from the calling session.
+func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := cv.authSession(r)
+		if !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		var body struct {
+			To struct {
+				SessionID string `json:"sessionId"`
+				AgentID   string `json:"agentId"`
+			} `json:"to"`
+			Body      string `json:"body"`
+			Priority  string `json:"priority"`
+			ClientRef string `json:"clientRef"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		to := body.To.SessionID
+		if to == "" {
+			to = body.To.AgentID
+		}
+		if to == "" {
+			writeError(w, r, http.StatusBadRequest, "recipient required", "", nil)
+			return
+		}
+		if strings.TrimSpace(body.Body) == "" {
+			writeError(w, r, http.StatusBadRequest, "body must be a non-empty string", "", nil)
+			return
+		}
+		if len(body.Body) > maxMailBody {
+			writeError(w, r, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("body is %d bytes; a message may be up to %d", len(body.Body), maxMailBody), "", nil)
+			return
+		}
+		prio := body.Priority
+		if prio == "" {
+			prio = "normal"
+		}
+		b := make([]byte, 8)
+		_, _ = rand.Read(b)
+		msgID := "cm-" + hex.EncodeToString(b)
+		now := time.Now()
+		// A retry with the same clientRef gets the first send's id back
+		// instead of a second copy.
+		msgID, created, err := s.store.SendCoordMailOnce(r.Context(), store.CoordMail{
+			ID: msgID, SenderSession: sess.SessionID, SenderPrincipal: sess.AgentID,
+			RecipientKey: to, Repo: sess.Repository, Body: body.Body, Priority: prio,
+			State: "queued", CreatedAt: now.Unix(), ExpiresAt: now.Add(24 * time.Hour).Unix(),
+		}, body.ClientRef)
+		if errors.Is(err, store.ErrClientRefReused) {
+			writeError(w, r, http.StatusConflict, err.Error()+"; send it with a new clientRef", "", nil)
+			return
+		}
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "the message was not stored: "+err.Error(), "", nil)
+			return
+		}
+		status := http.StatusCreated
+		if !created {
+			status = http.StatusOK
+		}
+		writeJSON(w, status, map[string]any{"messageId": msgID, "created": created})
+	}
 }
 
 func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {

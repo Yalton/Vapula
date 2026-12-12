@@ -152,6 +152,19 @@ CREATE TABLE IF NOT EXISTS vap_coord_mail (
 );
 CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_inbox ON vap_coord_mail (recipient_key, seq);
 
+-- A sender's clientRef names one message, so a retried send stores it once
+-- (vap-ygek.9). Kept a week.
+CREATE TABLE IF NOT EXISTS vap_coord_mail_refs (
+	sender_principal TEXT NOT NULL,
+	client_ref TEXT NOT NULL,
+	message_id TEXT NOT NULL,
+	recipient_key TEXT NOT NULL,
+	body_sha256 TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	PRIMARY KEY (sender_principal, client_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_refs_age ON vap_coord_mail_refs (created_at);
+
 CREATE TABLE IF NOT EXISTS vap_bench_results (
 	run_id TEXT NOT NULL,
 	task_id TEXT NOT NULL,

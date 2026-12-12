@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -163,6 +165,66 @@ func (s *Store) ListInboxMail(ctx context.Context, recipient string, afterSeq in
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// ErrClientRefReused is a send that repeats a clientRef with another
+// recipient or body.
+var ErrClientRefReused = errors.New("this clientRef was already used for a different message")
+
+// MailRefRetention is how long a clientRef keeps naming its message.
+const MailRefRetention = 7 * 24 * time.Hour
+
+// SendCoordMailOnce stores m unless m.SenderPrincipal already sent clientRef:
+// then it returns that message's id with created false, or
+// ErrClientRefReused when the recipient or body differ. An empty clientRef
+// always stores a new message.
+func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, clientRef string) (string, bool, error) {
+	if clientRef == "" {
+		_, err := s.SendCoordMail(ctx, m)
+		return m.ID, err == nil, err
+	}
+	sum := sha256.Sum256([]byte(m.Body))
+	bodySHA := hex.EncodeToString(sum[:])
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vap_coord_mail_refs WHERE created_at < ?`,
+		m.CreatedAt-int64(MailRefRetention/time.Second)); err != nil {
+		return "", false, err
+	}
+	var id, recipient, sha string
+	err = tx.QueryRowContext(ctx, `SELECT message_id, recipient_key, body_sha256 FROM vap_coord_mail_refs
+		WHERE sender_principal = ? AND client_ref = ?`, m.SenderPrincipal, clientRef).Scan(&id, &recipient, &sha)
+	switch {
+	case err == nil:
+		if recipient != m.RecipientKey || sha != bodySHA {
+			return "", false, ErrClientRefReused
+		}
+		return id, false, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return "", false, err
+	}
+	if m.Priority == "" {
+		m.Priority = "normal"
+	}
+	if m.State == "" {
+		m.State = "queued"
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO vap_coord_mail (
+			id, sender_session, sender_principal, recipient_key, repo, body, priority, state, created_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, m.ID, m.SenderSession, m.SenderPrincipal, m.RecipientKey, m.Repo, m.Body, m.Priority, m.State, m.CreatedAt, m.ExpiresAt); err != nil {
+		return "", false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO vap_coord_mail_refs
+		(sender_principal, client_ref, message_id, recipient_key, body_sha256, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		m.SenderPrincipal, clientRef, m.ID, m.RecipientKey, bodySHA, m.CreatedAt); err != nil {
+		return "", false, err
+	}
+	return m.ID, true, tx.Commit()
 }
 
 // AckCoordMailFor marks a message read if it was sent to one of recipients;
