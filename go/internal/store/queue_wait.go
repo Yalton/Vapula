@@ -17,7 +17,9 @@ type QueueWait struct {
 	Running int    `json:"running"` // the agent's jobs running now
 	Slots   int    `json:"slots"`   // the agent's slot limit; 0 means no limit
 	Ahead   int    `json:"ahead"`   // queued items for the same agent that go first
-	// Blocker is "slots", "dependencies", "lock" or "" (starts on the next tick).
+	// Blocker is "slots", "dependencies", "lock", "" (starts on the next
+	// tick), or the work item's own state when the thread says queued but its
+	// item is no longer queued (it will not start on its own).
 	Blocker string `json:"blocker"`
 	Reason  string `json:"reason"`
 }
@@ -44,7 +46,7 @@ func (s *Store) QueueWaitForThread(ctx context.Context, threadID, repo, external
 		}
 	}
 	if pos < 0 {
-		return nil, nil
+		return stuckItemTx(ctx, tx, threadID, repo, externalID)
 	}
 	item := candidates[pos]
 	active, err := activeAgentCountsTx(ctx, tx)
@@ -133,4 +135,27 @@ func payloadThread(raw string) string {
 	}
 	_ = json.Unmarshal([]byte(raw), &p)
 	return p.ThreadID
+}
+
+// stuckItemTx explains a thread that says queued but whose work item is not
+// (vap-kr0t): held, failed or needs_owner items are never retried on their
+// own. It returns nil when the thread has no unfinished item at all.
+func stuckItemTx(ctx context.Context, tx *sql.Tx, threadID, repo, externalID string) (*QueueWait, error) {
+	var w QueueWait
+	var kind, detail string
+	err := tx.QueryRowContext(ctx, `
+		SELECT id, agent_id, state, error_kind, error_detail FROM work_items
+		WHERE state IN (?, ?, ?)
+		  AND (external_id = ? OR (repo = ? AND LOWER(external_id) = LOWER(?)) OR payload_json LIKE ?)
+		ORDER BY updated_at DESC LIMIT 1
+	`, WorkStateHeld, WorkStateFailed, WorkStateNeedsOwner,
+		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`).Scan(&w.ItemID, &w.Agent, &w.Blocker, &kind, &detail)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	w.Reason = fmt.Sprintf("its work item is %s (%s) and will not start on its own: %s", w.Blocker, kind, detail)
+	return &w, nil
 }

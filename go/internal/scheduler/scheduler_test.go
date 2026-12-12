@@ -20,6 +20,7 @@ type fakeBeadsSource struct {
 	claimed  []string
 	closed   []string
 	released []string
+	claimErr error
 }
 
 func (f *fakeBeadsSource) ListReady(_ context.Context, db string) ([]adapters.SourceBead, error) {
@@ -34,6 +35,9 @@ func (f *fakeBeadsSource) ListReady(_ context.Context, db string) ([]adapters.So
 func (f *fakeBeadsSource) Claim(_ context.Context, _, id, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.claimErr != nil {
+		return f.claimErr
+	}
 	f.claimed = append(f.claimed, id)
 	return nil
 }
