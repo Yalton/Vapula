@@ -117,6 +117,9 @@ type ACPSession struct {
 	// loopLimit is how many identical stream chunks in a row cancel the
 	// turn as a model stuck repeating itself (tests shorten it).
 	loopLimit int
+	// restarted is set once a fresh session has taken over from one whose
+	// model kept repeating itself; a second loop then hands the job back.
+	restarted bool
 	// lineOff is the byte offset of the agent output line being handled;
 	// event ids derive from it, so replaying the log records nothing twice.
 	lineOff, readOff int64
@@ -308,7 +311,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 	curPrompt := initialPrompt
 	pendingPrompt := prior.promptID
 	var lastMsg string
-	var retryStart, loopStart time.Time
+	var retryStart time.Time
 	retries := 0
 	for {
 		if ctx.Err() != nil {
@@ -360,9 +363,6 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			// Any output means the model server is answering again, so a
 			// later failure starts a fresh retry window.
 			retryStart, retries = time.Time{}, 0
-			if kind, _ := u["sessionUpdate"].(string); kind == "tool_call" {
-				loopStart = time.Time{} // the model got unstuck
-			}
 			s.handleSessionUpdate(u, &msgBuf, &msgID, flushMsg, onEvent)
 		}, answerPermission)
 		flushMsg()
@@ -371,10 +371,10 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 				curPrompt = next
 				continue
 			}
-			if err := s.loopRetry(&loop, &loopStart, onEvent); err != nil {
+			if err := s.loopRestart(sc, cwd, &loop, onEvent); err != nil {
 				return lastMsg, err
 			}
-			curPrompt = modelLoopPrompt
+			curPrompt = modelLoopRestartNote + initialPrompt
 			continue
 		}
 		if err != nil {
@@ -568,7 +568,15 @@ func (s *ACPSession) openSession(sc *bufio.Scanner, cwd string, prior acpPrior) 
 		return fmt.Errorf("%w: acp initialize: %v", ErrStartupEnv, err)
 	}
 
-	newID := prior.newID
+	// A second session/new in the log is a fresh session that took over
+	// from a looping one (vap-c9rd); only one such restart is made.
+	s.restarted = prior.sessions > 1
+	return s.newSession(sc, cwd, prior.newID)
+}
+
+// newSession sends session/new (or, when newID is set, reads the answer to
+// the one already sent) and makes its session the current one.
+func (s *ACPSession) newSession(sc *bufio.Scanner, cwd string, newID int64) error {
 	if newID == 0 {
 		newID = s.nextID.Add(1)
 		if err := s.sendJSON(map[string]any{
@@ -593,6 +601,7 @@ func (s *ACPSession) openSession(sc *bufio.Scanner, cwd string, prior acpPrior) 
 // acpPrior is what an agent's request log says was already sent to it.
 type acpPrior struct {
 	maxID, initID, newID, promptID int64
+	sessions                       int             // session/new requests sent
 	prompts                        []int64         // every session/prompt sent, in order
 	answered                       map[string]bool // agent requests already answered
 }
@@ -627,6 +636,7 @@ func recoverACPRequests(sent []map[string]any) acpPrior {
 			p.initID = id
 		case "session/new":
 			p.newID = id
+			p.sessions++
 		case "session/prompt":
 			p.promptID = id
 			p.prompts = append(p.prompts, id)

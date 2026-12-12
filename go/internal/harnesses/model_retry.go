@@ -1,6 +1,7 @@
 package harnesses
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"slices"
@@ -61,9 +62,12 @@ const defaultLoopLimit = 500
 // loopQuiet is how many identical chunks in a row still count as activity.
 const loopQuiet = 20
 
-// modelLoopPrompt is sent into the same session after a turn was cancelled
-// because the model kept repeating itself.
-const modelLoopPrompt = "Your last turn was cancelled because the model kept repeating the same output. Nothing in the workspace was lost. Continue the task from where you left off, using tools to make progress."
+// modelLoopRestartNote heads the task when a fresh session takes over from
+// one whose model kept repeating itself: the looping context is dropped, the
+// workspace is not.
+const modelLoopRestartNote = "An earlier session on this task was stopped because the model kept repeating the same output. " +
+	"This is a fresh session in the same workspace: its changes so far are still there. " +
+	"Start by checking them (git status, git diff), then finish the task.\n\nThe task:\n\n"
 
 type chunkVerdict int
 
@@ -155,19 +159,21 @@ func (l *loopGuard) counts(u map[string]any, cancel func()) bool {
 	return true
 }
 
-// loopRetry decides what follows a turn cancelled for repeating itself: ask
-// again in the same session, like after a model server error, or, once the
-// model has kept looping for the whole retry window, hand the job back as
-// ErrModelUnavailable so it is requeued and never charged to it.
-func (s *ACPSession) loopRetry(loop *loopGuard, loopStart *time.Time, onEvent func(Event)) error {
-	if loopStart.IsZero() {
-		*loopStart = time.Now()
-	} else if time.Since(*loopStart) >= s.modelRetryWindow {
-		return fmt.Errorf("%w: the model kept repeating itself for %s (%d identical chunks in a row)", ErrModelUnavailable, s.modelRetryWindow, loop.limit)
+// loopRestart decides what follows a turn cancelled for repeating itself
+// (vap-c9rd): the first time, a fresh session takes over, since the same
+// context tends to loop again; if the fresh session loops too, the job is
+// handed back as ErrModelUnavailable so it is requeued and never charged.
+func (s *ACPSession) loopRestart(sc *bufio.Scanner, cwd string, loop *loopGuard, onEvent func(Event)) error {
+	if s.restarted {
+		return fmt.Errorf("%w: the model kept repeating itself in a fresh session too (%d identical chunks in a row)", ErrModelUnavailable, loop.limit)
 	}
+	if err := s.newSession(sc, cwd, 0); err != nil {
+		return fmt.Errorf("%w: fresh session after a model loop: %v", ErrModelUnavailable, err)
+	}
+	s.restarted = true
 	if onEvent != nil {
 		onEvent(Event{ID: fmt.Sprintf("model-loop-%d", time.Now().UnixNano()), Kind: "model_retry",
-			Text: fmt.Sprintf("the model repeated %q %d times in a row; cancelled the turn and continuing the same session", loop.text, loop.limit), Timestamp: time.Now()})
+			Text: fmt.Sprintf("the model repeated %q %d times in a row; stopped that session and started a fresh one in the same workspace", loop.text, loop.limit), Timestamp: time.Now()})
 	}
 	return nil
 }
