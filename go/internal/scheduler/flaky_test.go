@@ -38,6 +38,8 @@ func TestFlakyRerunOfGoTests(t *testing.T) {
 		"vet":           "# git.example/a/web\n./x.go:3:2: unreachable code\n",
 		"no test named": "FAIL\tgit.example/a/web\t1.0s\n",
 		"too many":      many.String() + "FAIL\tgit.example/a/web\t1s\n",
+		"a second package fails with no test named": flakyGoOutput + "panic: test timed out after 10m0s\nFAIL\tgit.example/a/internal/store\t600.1s\n",
+		"a package's failure follows an ok package": "--- FAIL: TestA (0.1s)\nFAIL\tgit.example/a/x\t1s\nok  \tgit.example/a/y\t1s\nFAIL\tgit.example/a/z\t1s\n",
 	} {
 		if rerun, _ := flakyRerun("go test ./...", output); rerun != "" {
 			t.Errorf("%s: rerun = %q; want none", name, rerun)

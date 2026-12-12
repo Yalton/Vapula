@@ -87,12 +87,23 @@ func flakyGo(output string) (string, []string) {
 	if flakyGoBroken.MatchString(output) {
 		return "", nil
 	}
+	// Each failed package must name a failed test since the previous
+	// package line: a package that failed with none (a timeout, log.Fatal,
+	// os.Exit in TestMain) would match no test on the rerun and pass.
 	var tests, packages []string
+	named := false
 	for _, line := range strings.Split(output, "\n") {
 		if m := flakyGoTest.FindStringSubmatch(line); m != nil {
 			tests = appendNew(tests, m[1])
+			named = true
 		} else if m := flakyGoPackage.FindStringSubmatch(line); m != nil {
+			if !named {
+				return "", nil
+			}
 			packages = appendNew(packages, m[1])
+			named = false
+		} else if strings.HasPrefix(line, "ok  \t") || strings.HasPrefix(line, "?   \t") {
+			named = false
 		}
 	}
 	if len(tests) == 0 || len(packages) == 0 || len(tests) > flakyMaxTests {
