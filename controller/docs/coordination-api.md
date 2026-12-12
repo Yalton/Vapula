@@ -264,7 +264,9 @@ it, and the asking session gets a mail at once saying how many questions went
 unanswered (and, if some were answered, to read those with the `GET` above). A
 batch whose every item the owner dismissed gets a mail saying so instead. A
 batch that is done (every item answered or dismissed, expired, or withdrawn) is
-kept; deleting done batches is not implemented in vapulad yet.
+deleted with its questions a day after it was done. A batch whose notice is
+still due is kept until the notice is sent. After that, the `GET` above
+returns `404`.
 
 A request the caller must correct returns `400` with the reason in `error`.
 A batch or item of another agent or repository returns `404`.

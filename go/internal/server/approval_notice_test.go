@@ -119,4 +119,14 @@ func TestOwnerAnswersAreAnnouncedToTheAskingSession(t *testing.T) {
 	if _, b := call("GET", "/api/v1/coordination/approvals/"+late["id"].(string), token, ""); b["expired"] != true {
 		t.Fatalf("batch after a day = %v", b)
 	}
+
+	// A finished batch is deleted a day after it finished (vap-ygek.19): the
+	// answered one went in the same sweep, the expired one a day later.
+	if code, _ := call("GET", "/api/v1/coordination/approvals/"+batchID, token, ""); code != http.StatusNotFound {
+		t.Fatalf("answered batch a day later: GET = %d, want 404", code)
+	}
+	sweep(time.Now().Add(50 * time.Hour))
+	if code, _ := call("GET", "/api/v1/coordination/approvals/"+late["id"].(string), token, ""); code != http.StatusNotFound {
+		t.Fatalf("expired batch a day after it expired: GET = %d, want 404", code)
+	}
 }

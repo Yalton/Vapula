@@ -159,7 +159,68 @@ func (s *Store) SweepApprovals(ctx context.Context, now time.Time) ([]string, er
 		}
 		sent = append(sent, b.ID)
 	}
+	if _, err := s.pruneApprovals(ctx, now); err != nil {
+		return sent, err
+	}
 	return sent, nil
+}
+
+// ApprovalRetainAfter is how long a finished batch is kept: every question
+// answered or dismissed, expired, or withdrawn.
+const ApprovalRetainAfter = 24 * time.Hour
+
+// approvalDoneAt is when a batch finished, or NULL while it is open.
+const approvalDoneAt = `CASE
+	WHEN b.withdrawn_at > 0 THEN b.withdrawn_at
+	WHEN b.expired_at > 0 THEN b.expired_at
+	WHEN NOT EXISTS (SELECT 1 FROM vap_approval_items i
+		WHERE i.batch_id = b.id AND i.answer = '' AND i.note = '' AND i.dismissed_at = 0)
+		AND EXISTS (SELECT 1 FROM vap_approval_items i WHERE i.batch_id = b.id)
+		THEN (SELECT MAX(MAX(i.answered_at, i.dismissed_at)) FROM vap_approval_items i WHERE i.batch_id = b.id)
+	END`
+
+// pruneApprovals deletes the batches finished over ApprovalRetainAfter ago,
+// with their questions and notice rows. A batch whose notice is still due is
+// kept until the notice is sent. It returns the ids deleted.
+func (s *Store) pruneApprovals(ctx context.Context, now time.Time) ([]string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT b.id FROM vap_approval_batches b
+		LEFT JOIN vap_approval_notices n ON n.batch_id = b.id
+		WHERE COALESCE(n.due_at, 0) = 0 AND (`+approvalDoneAt+`) <= ?
+	`, now.Add(-ApprovalRetainAfter).Unix())
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		for _, q := range []string{
+			`DELETE FROM vap_approval_items WHERE batch_id = ?`,
+			`DELETE FROM vap_approval_notices WHERE batch_id = ?`,
+			`DELETE FROM vap_approval_batches WHERE id = ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, id); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return ids, tx.Commit()
 }
 
 // approvalNoticeBody tells the asking session what became of its batch. It never carries the
