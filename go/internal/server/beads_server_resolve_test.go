@@ -174,7 +174,7 @@ func TestResolveBeadsDirFollowsTheDatabaseFleetJSONNames(t *testing.T) {
 	if got := resolveBeadsDir("yalt/TaxTool"); got != "" {
 		t.Fatalf("without the declared database, resolveBeadsDir = %q, want none", got)
 	}
-	dir := srv.resolveBeadsDir("yalt/TaxTool")
+	dir := srv.BeadsDirFor("yalt/TaxTool")
 	if dir != filepath.Join(root, "server-TaxTool") || stubDatabase(dir) != "LocalIRS" {
 		t.Fatalf("resolveBeadsDir = %q (database %q), want a new stub for LocalIRS", dir, stubDatabase(dir))
 	}

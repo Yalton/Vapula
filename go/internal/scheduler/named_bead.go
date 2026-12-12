@@ -105,6 +105,7 @@ func (s *Scheduler) namedBeadDB(item *store.WorkItem) (bead, db string) {
 		return "", ""
 	}
 	if db = s.BeadsDirFor(item.Repo); db == "" {
+		fmt.Printf("vapulad: job %s names bead %s, but %s has no beads enrolled; the bead is not claimed\n", item.ExternalID, bead, item.Repo)
 		return "", ""
 	}
 	return bead, db

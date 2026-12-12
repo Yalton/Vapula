@@ -536,9 +536,12 @@ func normRepoKey(s string) string {
 	return s
 }
 
-// ResolveBeadsDir is the beads database enrolled with Vapula for repo
-// ("owner/name"), or "" when it has none.
-func ResolveBeadsDir(repo string) string { return resolveBeadsDir(repo) }
+// BeadsDirFor is the beads database enrolled with Vapula for repo ("" when
+// none), following the database the repository's .fleet.json names, as the
+// project routes do. The scheduler settles and claims a direct job's named
+// bead there: a repository whose database is not named after it (agents/Vapula
+// uses server-vap) is found too.
+func (s *Server) BeadsDirFor(repo string) string { return s.resolveBeadsDir(repo) }
 
 func resolveBeadsDir(repo string) string {
 	return resolveBeadsDirDeclared(repo, nil)
