@@ -149,9 +149,14 @@ control files `ctl`. On start, vapulad reattaches every item it was running
 whose `job.json` and container are intact, and continues it where it was:
 
 - during the agent's work: it attaches to the running agent as above;
-- during a verify run: the run is stopped, the branch with its
-  work-in-progress commit is checked out clean, and the agent's finished
-  turn is read again from its log, so verify runs again;
+- during the job's main verify run: the run keeps going in the container,
+  writing `ctl/verify.out` and, when it ends, `ctl/verify.exit`. The new
+  vapulad follows it to its end, matched by run id, commit and command,
+  instead of starting it again. A long test suite therefore survives a
+  deploy. A different verify run (the base-branch comparison, a flaky
+  rerun) is stopped instead: the branch with its work-in-progress commit is
+  checked out clean, and the agent's finished turn is read again from its
+  log, so the verify runs again;
 - after the agent finished: it goes straight to opening or merging the PR,
   which is safe to repeat.
 

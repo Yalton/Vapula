@@ -25,6 +25,10 @@ type hostContainers struct {
 	// removed lists containers removed; stops counts StopRun calls.
 	removed []string
 	stops   int
+	// verifyStarts and verifyKills count main verify runs started and
+	// killed; verifyProcs are their host processes by run id.
+	verifyStarts, verifyKills int
+	verifyProcs               map[string]hostVerify
 }
 
 func newHostContainers() *hostContainers { return &hostContainers{dirs: map[string]string{}} }
@@ -87,6 +91,70 @@ func (h *hostContainers) StopRun(string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.stops++
+}
+
+// StartVerify runs the wrapped command detached on the host, with the
+// same files as the worker container's; it outlives the test's vapulad.
+func (h *hostContainers) StartVerify(_ context.Context, name, ctlDir, id string, argv []string) error {
+	h.mu.Lock()
+	dir := h.dirs[name]
+	h.runs = append(h.runs, argv)
+	h.verifyStarts++
+	h.mu.Unlock()
+	if err := os.MkdirAll(ctlDir, 0o755); err != nil {
+		return err
+	}
+	if err := harnesses.ClearVerifyRun(ctlDir); err != nil {
+		return err
+	}
+	full := harnesses.VerifyRunArgv(filepath.Join(ctlDir, harnesses.VerifyRunName), id, argv)
+	cmd := exec.Command(full[0], full[1:]...)
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	h.mu.Lock()
+	if h.verifyProcs == nil {
+		h.verifyProcs = map[string]hostVerify{}
+	}
+	h.verifyProcs[id] = hostVerify{pid: cmd.Process.Pid, done: done}
+	h.mu.Unlock()
+	return nil
+}
+
+type hostVerify struct {
+	pid  int
+	done chan struct{}
+}
+
+func (h *hostContainers) FollowVerify(ctx context.Context, name, ctlDir, id string, emit func(harnesses.Event)) (harnesses.ExecResult, error) {
+	h.mu.Lock()
+	p, ok := h.verifyProcs[id]
+	h.mu.Unlock()
+	alive := func() bool {
+		if !ok {
+			return false
+		}
+		select {
+		case <-p.done:
+			return false
+		default:
+			return true
+		}
+	}
+	kill := func() {
+		h.mu.Lock()
+		h.verifyKills++
+		h.mu.Unlock()
+		if ok {
+			_ = syscall.Kill(-p.pid, syscall.SIGKILL)
+			<-p.done
+		}
+	}
+	return harnesses.FollowVerifyFiles(ctx, ctlDir, id, alive, kill, emit)
 }
 
 // turnDriver plays an agent: each turn writes the files of turns[i], then
@@ -223,6 +291,10 @@ type errContainers struct{ *hostContainers }
 
 func (e errContainers) Run(context.Context, string, []string, func(harnesses.Event)) (harnesses.ExecResult, error) {
 	return harnesses.ExecResult{}, errors.New("docker exec: container gone")
+}
+
+func (e errContainers) StartVerify(context.Context, string, string, string, []string) error {
+	return errors.New("docker exec: container gone")
 }
 
 // A verify run that cannot finish is never treated as a pass.
