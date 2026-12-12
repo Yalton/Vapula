@@ -87,6 +87,11 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 		group := groups[db]
 		beads, err := w.Beads.ListReady(ctx, db)
 		if err != nil {
+			if ctx.Err() != nil {
+				// vapulad is stopping: the killed bd command is no
+				// repository's fault (vap-btqy).
+				return rep
+			}
 			for _, er := range group {
 				rep.RepoErrors[er.Repo] = err
 			}
