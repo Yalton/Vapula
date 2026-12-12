@@ -438,6 +438,24 @@ outcome and time to merge. The job API serves a read-only summary per risk,
 tier and model (`GET /api/v1/track-record`, see `controller/docs/job-api.md`);
 Settings shows it under Track record.
 
+**In Go (vap-dqju.10).** The table is `vap_fleet_pulls`.
+- **Noting:** when a job ends with a pull request, the scheduler notes it
+  with its source, agent, model and tier, the lines changed against the
+  base, and whether a try-it record was attached. It also notes the commit
+  the fleet pushed last; a later run on the same PR updates that commit
+  while the PR is open.
+- **Settling:** on each owner-PR pass, the scheduler reads each open PR
+  from the forge and settles it once:
+  - merged at the fleet's last commit: `merged_unchanged`;
+  - merged at another head: `merged_owner_commits`;
+  - closed without merging: `closed_unmerged`.
+
+  The time to merge counts from noting to the pass that saw the merge, so
+  it is accurate to one pass.
+- **Not detected yet:** Go reads no PR reviews and never closes its own PRs,
+  so `changes_requested` and `withdrawn` stay at 0. Review risk is
+  `unrated`. `GET /api/track-record` serves the summary.
+
 **Where the records live: Vapula's store, not bead metadata.** Both producers
 can reach it: Vapula writes in-process, the scanner through the job API it
 already uses for team handoff. It aggregates with one query, and the summary
