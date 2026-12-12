@@ -175,6 +175,7 @@ func (s *Server) registerRoutes() {
 	s.registerFeatureRoutes()
 	s.registerComputePoolRoutes()
 	s.registerBenchRoutes()
+	s.registerBeadRoutes()
 	s.mux.HandleFunc("/", s.handleUI)
 }
 

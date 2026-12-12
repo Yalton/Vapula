@@ -27,6 +27,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/v1/bench/suites` — the benchmark suites shipped with vapulad, with their tasks and configurations (`vapula bench suites`).
 - `POST /api/v1/bench/runs` `{suite, configuration, allow_paid}` — queue every task of a suite on one configuration's agent. Each task is a past bead pinned to the commit before its accepted fix; it runs through the pipeline up to the check stage, from a checkout with no remote, then the accepted tests are applied and run in the job's worker. Nothing is pushed and no PR is opened. Tasks wait behind all real work (priority 9). A configuration on a hosted Claude or Codex model needs `allow_paid` (`vapula bench start`).
 - `GET /api/v1/bench/runs?run=ID` — results, newest run first: per run the pass, fail, error and queued counts and the wall time; per task the outcome, the verify state, whether fail_to_pass and pass_to_pass passed, the model, the worker image and the vapulad release (`vapula bench results`).
+- `GET /api/v1/beads?repo=OWNER/NAME[&ready=true][&status=S]` — read-only: the beads of a repository enrolled with Vapula (id, title, status, priority, issue_type, labels, parent); by default every bead that is not closed. A client token reads only the repositories its `api_clients` entry allows. The jobs MCP's `list_beads`.
+- `GET /api/v1/beads/{id}?repo=OWNER/NAME` — read-only: one bead with its description and dependencies. The jobs MCP's `show_bead`.
 - `GET /api/coordination/beads` — list connected repository bead summaries.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.
