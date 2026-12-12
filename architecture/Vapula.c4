@@ -34,7 +34,7 @@ model {
     }
     deploy = component 'Deployment and operations' {
       description 'Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts.'
-      technology '38 files, 0 symbols'
+      technology '36 files, 0 symbols'
     }
   }
 
@@ -95,7 +95,7 @@ views {
 
   view Vapula_deploy of Vapula.deploy {
     title 'Deployment and operations — Component Focus'
-    description 'Focused view for deploy (38 files, 0 symbols)'
+    description 'Focused view for deploy (36 files, 0 symbols)'
     include Vapula.deploy
     autoLayout LeftRight
   }

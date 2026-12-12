@@ -38,7 +38,6 @@ ignore:
   - "**/test_*.gd"
   - "**/*_test.gd"
   - "controller/tests/**"
-  - "controller/broker/**"  # legacy fleet-broker.service until vapula-broker OAuth refresh lands
   - "controller/vapula-ui/tests/**"
   - "runner/tests/**"
   - "vendor/**"

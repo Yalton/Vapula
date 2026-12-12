@@ -23,7 +23,6 @@ COPY controller/vapula-requirements.txt /app/controller/vapula-requirements.txt
 RUN pip install --no-cache-dir -r /app/controller/vapula-requirements.txt
 
 COPY controller/agent-fleet-scan.py controller/agent-fleet-watchdog.py controller/docker-entrypoint.sh /app/controller/
-COPY controller/broker /app/controller/broker
 COPY controller/catalog /app/controller/catalog
 COPY controller/fleet /app/controller/fleet
 COPY controller/vapula /app/controller/vapula

@@ -47,8 +47,8 @@ model {
     credential_broker = component 'Credential Broker Core' {
       description 'HTTP proxy, grant store, credential vault, and usage metering for frontier agent subscriptions'
       metadata {
-        source 'controller/broker'
-        entry 'controller/broker/proxy.py'
+        source 'go/internal/broker, go/cmd/vapula-broker'
+        entry 'go/cmd/vapula-broker/main.go'
       }
     }
   }
@@ -119,13 +119,13 @@ model {
   vapula.broker_service.credential_broker -> anthropic_api 'proxies Claude API requests' {
     metadata {
       runtime 'yes'
-      source 'controller/broker/proxy.py'
+      source 'go/internal/broker/proxy.go'
     }
   }
   vapula.broker_service.credential_broker -> openai_api 'proxies OpenAI Codex API requests' {
     metadata {
       runtime 'yes'
-      source 'controller/broker/proxy.py'
+      source 'go/internal/broker/proxy.go'
     }
   }
   vapula.fleet_scanner.scanner_daemon -> gitea 'polls issues and updates PRs' {
