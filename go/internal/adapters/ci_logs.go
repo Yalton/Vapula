@@ -26,7 +26,7 @@ type CILogReader interface {
 // comes from /actions/runs, and the job id from /actions/runs/<id>/jobs.
 var (
 	ciJobURL       = regexp.MustCompile(`/actions/runs/(\d+)/jobs/(\d+)/?$`)
-	ciLogTimestamp = regexp.MustCompile(`^\d{4}-\d\d-\d\dT[\d:.]+Z `)
+	ciLogTimestamp = regexp.MustCompile(`^\d{4}-\d\d-\d\dT[\d:.]+Z( |$)`)
 	ciLogSignal    = regexp.MustCompile(`(?i)FAIL|Error|error:|panic|Traceback|assert|exceeded|timed out|exit code|not ok|failed`)
 )
 
