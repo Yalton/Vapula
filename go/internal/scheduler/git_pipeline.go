@@ -133,6 +133,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		maxRepairs = config.DefaultLimits().MaxRepairs
 	}
 	vs := g.newVerifySession(js.WorkerName, repoDir, askpass, js.Branch, js.BaseBranch, maxRepairs)
+	vs.secrets = []string{js.BrokerToken}
 	if js.Stage != "" {
 		vs.restore(js.Verify)
 	} else {

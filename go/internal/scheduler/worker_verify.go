@@ -98,6 +98,9 @@ type verifySession struct {
 	flaky []string
 	// triedIt is the worker's try-it record (tryit.go), for the PR body.
 	triedIt string
+	// secrets are the job's own credentials, never published
+	// (credentials.go); not saved, set from the job state on each run.
+	secrets []string
 	// nestedRepos are left out of the PR (nested_repos.go).
 	nestedRepos []string
 	lastExit    int

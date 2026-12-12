@@ -70,7 +70,7 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_add", ErrorKind: "git", ErrorDetail: out}
 	}
-	if stop, ok := tamperOutcome(ctx, repoDir); !ok {
+	if stop, ok := publicationGuard(ctx, repoDir, vs.secrets); !ok {
 		return stop
 	}
 	commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)

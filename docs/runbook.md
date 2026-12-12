@@ -987,6 +987,12 @@ dependencies stay.
 Before the squashed commit is made, and before a CI repair round's commit is
 pushed, Vapula checks the change itself:
 
+- **Credentials.** A change that adds a Google sign-in file
+  (`oauth_creds.json`, `google_accounts.json`, `mcp-oauth-tokens.json`), a
+  path in agy's credential home, or a line that holds a Google OAuth token or
+  the job's own broker grant is not published. The item goes to the owner as
+  `credential_check` / `credential`, naming the files but never the secret
+  (`go/internal/scheduler/credentials.go`).
 - **Standard-library fakes in tests.** Lines the change adds to Python test
   files (`test_*.py`, `*_test.py`, anything under `tests/`, `conftest.py`,
   `sitecustomize.py`) are read for fakes of the standard library under test:
