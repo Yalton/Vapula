@@ -33,7 +33,11 @@ func TestResolveModelLimitsFromEndpoint(t *testing.T) {
 		t.Fatalf("unmarshal config: %v", err)
 	}
 	prov := parsed["provider"].(map[string]any)["fleet"].(map[string]any)
-	lim := prov["models"].(map[string]any)["deep"].(map[string]any)["limit"].(map[string]any)
+	model := prov["models"].(map[string]any)["deep"].(map[string]any)
+	lim := model["limit"].(map[string]any)
+	if p := model["options"].(map[string]any)["presence_penalty"]; p != 1.5 {
+		t.Fatalf("presence_penalty = %v, want 1.5 against repetition loops (vap-8w9i)", p)
+	}
 	if int(lim["context"].(float64)) != 262144 || int(lim["output"].(float64)) != 32768 {
 		t.Fatalf("rendered opencode config limit = %+v, want 262144/32768", lim)
 	}

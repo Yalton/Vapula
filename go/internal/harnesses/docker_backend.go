@@ -19,6 +19,13 @@ import (
 // opencode mid-run (reported as "EOF"; vap-tilr).
 const WorkerMemoryLimit = "8g"
 
+// localPresencePenalty is sent with every request to the local model. With
+// no penalty a quantised thinking model (qwen4-35b-a3b Q4_K_M on agentbox)
+// fell into reasoning made of nothing but "/" chunks and went straight back
+// into it after each cancel; Qwen recommends 1-1.5 against such loops
+// (vap-8w9i). OpenCode passes a model's options into the request body.
+const localPresencePenalty = 1.5
+
 // BuildOpenCodeConfig builds headless OPENCODE_CONFIG_CONTENT JSON for an
 // OpenAI-compatible model endpoint, querying GET {baseURL}/models for context/output
 // limits with fallback to 131072/16384.
@@ -37,8 +44,9 @@ func BuildOpenCodeConfig(modelID, baseURL, apiKey string) string {
 				"options": opts,
 				"models": map[string]any{
 					modelID: map[string]any{
-						"name":  modelID,
-						"limit": map[string]int{"context": ctxLen, "output": outLen},
+						"name":    modelID,
+						"limit":   map[string]int{"context": ctxLen, "output": outLen},
+						"options": map[string]any{"presence_penalty": localPresencePenalty},
 					},
 				},
 			},
