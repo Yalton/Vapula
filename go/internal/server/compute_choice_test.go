@@ -81,11 +81,10 @@ func TestComputeRunGoesOnlyToARunnerThatTakesItsSize(t *testing.T) {
 			t.Fatalf("request %s: got %d %v, want host %s", tc.request, code, answer, tc.host)
 		}
 	}
-	for _, request := range []string{`{"cpus":12}`, `{"memory":"64g"}`} {
-		code, answer := lease(request)
-		if code != http.StatusServiceUnavailable || answer["reason"] != "no host can take the run" {
-			t.Fatalf("request %s: got %d %v, want 503 no host can take the run", request, code, answer)
-		}
+	// "old" is configured but has not registered: it may take a run too large
+	// for the others once it does, so the client is told to wait.
+	if code, answer := lease(`{"cpus":12}`); code != http.StatusServiceUnavailable || answer["reason"] != "no host free" {
+		t.Fatalf("cpus 12 before old registers: got %d %v, want 503 no host free", code, answer)
 	}
 	if code, answer := lease(`{"cpus":"eight"}`); code != http.StatusBadRequest {
 		t.Fatalf("cpus as a word: got %d %v, want 400", code, answer)
@@ -95,5 +94,21 @@ func TestComputeRunGoesOnlyToARunnerThatTakesItsSize(t *testing.T) {
 	register("old", `{"data_url":"http://old:8788","labels":["go"],"cores":32,"memory_mb":65536}`)
 	if code, answer := lease(`{"cpus":12}`); code != http.StatusCreated || answer["host"] != "old" {
 		t.Fatalf("cpus 12 with an old runner: got %d %v, want host old", code, answer)
+	}
+	// With every configured runner registered, a run no host can take fails at
+	// once instead of waiting out --wait: too large, a label no host has, or a
+	// pin to a host without the labels.
+	register("old", `{"data_url":"http://old:8788","labels":["go"],"cores":32,"memory_mb":65536,
+		"max_runs":2,"max_run_cpus":8,"max_run_memory_bytes":34359738368}`)
+	for _, body := range []string{
+		`{"request":{"cpus":12},"requires":["go"],"dry_run":true}`,
+		`{"request":{"memory":"64g"},"requires":["go"],"dry_run":true}`,
+		`{"request":{},"requires":["gpu"],"dry_run":true}`,
+		`{"request":{},"requires":["go"],"host":"nosuch","dry_run":true}`,
+	} {
+		code, answer := call("/api/v1/compute/runs", "client-tok", body)
+		if code != http.StatusServiceUnavailable || answer["reason"] != "no host can take the run" {
+			t.Fatalf("%s: got %d %v, want 503 no host can take the run", body, code, answer)
+		}
 	}
 }
