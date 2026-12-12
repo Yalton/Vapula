@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"vapula.dev/vapula/internal/store"
 
 	"vapula.dev/vapula/internal/harnesses"
 )
@@ -36,6 +37,9 @@ type AgentSettings struct {
 	MaxConcurrent int            `json:"max_concurrent,omitempty"`
 	IdleMinutes   *int           `json:"idle_minutes,omitempty"`
 	PastUsageGate bool           `json:"past_usage_gate,omitempty"`
+	// Paused stops new jobs starting for the agent: its queued jobs wait,
+	// and jobs already running carry on (for a model-server restart).
+	Paused bool `json:"paused,omitempty"`
 }
 
 // FleetLimits mirrors controller/vapula-ui/src/api.ts FleetLimits.
@@ -594,6 +598,9 @@ func (s *Server) AgentSlots() map[string]int {
 			default:
 				limit = 1
 			}
+		}
+		if a.Paused {
+			limit = store.SlotsPaused
 		}
 		if a.ID != "" {
 			slots[a.ID] = limit
