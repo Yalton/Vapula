@@ -940,8 +940,12 @@ branch, and vapulad waits for CI again. A round that changes nothing fails the
 job, quoting the agent; a round whose agent does not finish, or whose push
 fails, goes to the owner with the PR left open. The round count is saved in
 the job's `job.json` before the agent starts, so a restart follows the same
-round instead of starting another. CI failing on a pull request left for the
-owner to merge gets no repair round.
+round instead of starting another. A pull request left for the owner to
+merge waits for CI the same way and gets the same rounds, so the owner is
+handed it green; vapulad never merges it. If CI has not finished within
+`ci_wait_timeout`, it is handed over as it is. If the rounds run out, the
+job goes to the owner as `ci_failed` with the failing lines and the PR left
+open.
 
 A pull request that conflicts with its base and is also red gets no CI
 repair: a CI fix would still leave it unable to merge. Once it has conflicted

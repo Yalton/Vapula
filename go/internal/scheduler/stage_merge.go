@@ -57,13 +57,15 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			DefaultBranch: baseBranch,
 		}
 	}
-	if !canAutoMerge(auth) {
-		return ExecutionOutcome{
-			FinalState: store.WorkStateDone,
-			Phase:      store.PhasePROpened,
-			PRNumber:   pr.Number,
-			PRURL:      pr.URL,
-		}
+	// A PR left for the owner to merge still waits for CI, and a red one gets
+	// the same repair rounds, so the owner is handed a green PR or told why
+	// it is not (vap-ygek.21).
+	ownerMerges := !canAutoMerge(auth)
+	handOver := ExecutionOutcome{
+		FinalState: store.WorkStateDone,
+		Phase:      store.PhasePROpened,
+		PRNumber:   pr.Number,
+		PRURL:      pr.URL,
 	}
 
 	pollInterval := g.CIPollInterval
@@ -89,6 +91,10 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	hasCI, _ := g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
 	for rebaseAttempt := 0; rebaseAttempt <= maxRebases; rebaseAttempt++ {
 		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI, pollInterval, waitTimeout)
+		if ciErr != nil && ownerMerges && ctx.Err() == nil {
+			// CI that has not finished is the owner's to watch.
+			return handOver
+		}
 		if ciErr != nil {
 			return ExecutionOutcome{
 				FinalState:  store.WorkStateNeedsOwner,
@@ -100,20 +106,10 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			}
 		}
 		if ciState == adapters.CIFailure {
-			// An agent round fixes it while rounds are left (vap-ygek.3).
-			if ciRepair != nil {
-				if out, ok := ciRepair(ctx, pr, headSHA); ok {
-					return out
-				}
-			}
-			return ExecutionOutcome{
-				FinalState:  store.WorkStateFailed,
-				Phase:       "ci_failed",
-				ErrorKind:   "ci_failed",
-				ErrorDetail: fmt.Sprintf("CI failed on PR #%d (%s)", pr.Number, pr.URL),
-				PRNumber:    pr.Number,
-				PRURL:       pr.URL,
-			}
+			return g.ciFailedOutcome(ctx, pr, owner, repoName, headSHA, ownerMerges, ciRepair)
+		}
+		if ownerMerges {
+			return handOver
 		}
 
 		tries := 0
@@ -304,4 +300,36 @@ func (g GitPipelineExecutor) readPR(ctx context.Context, reader adapters.PRReade
 		return e
 	})
 	return cur, err
+}
+
+// ciFailedOutcome is what follows red CI on the job's PR: a repair round
+// while rounds are left (vap-ygek.3), else a failed job, or, when the owner
+// merges the PR, the owner told why it is red (vap-ygek.21).
+func (g GitPipelineExecutor) ciFailedOutcome(ctx context.Context, pr adapters.PullRequest, owner, repoName, headSHA string,
+	ownerMerges bool, ciRepair func(context.Context, adapters.PullRequest, string) (ExecutionOutcome, bool)) ExecutionOutcome {
+	// An agent round fixes it while rounds are left (vap-ygek.3).
+	if ciRepair != nil {
+		if out, ok := ciRepair(ctx, pr, headSHA); ok {
+			return out
+		}
+	}
+	if ownerMerges {
+		return ExecutionOutcome{
+			FinalState: store.WorkStateNeedsOwner,
+			Phase:      "ci_failed",
+			ErrorKind:  "ci_failed",
+			ErrorDetail: fmt.Sprintf("CI failed on PR #%d (%s) and the repair rounds did not fix it. %s",
+				pr.Number, pr.URL, g.ciFailureText(ctx, owner, repoName, headSHA)),
+			PRNumber: pr.Number,
+			PRURL:    pr.URL,
+		}
+	}
+	return ExecutionOutcome{
+		FinalState:  store.WorkStateFailed,
+		Phase:       "ci_failed",
+		ErrorKind:   "ci_failed",
+		ErrorDetail: fmt.Sprintf("CI failed on PR #%d (%s)", pr.Number, pr.URL),
+		PRNumber:    pr.Number,
+		PRURL:       pr.URL,
+	}
 }
