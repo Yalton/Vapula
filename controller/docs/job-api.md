@@ -11,7 +11,7 @@ Every route below except the runner routes takes either of two credentials, chec
 - a bearer token whose SHA-256 hex is listed under `api_clients` in `~/.config/vapula/config.json` (`{"name": "...", "token_sha256": "..."}`); or
 - the web app's session cookie.
 
-A missing or wrong credential gets 401. Only `name` and `token_sha256` are read from an `api_clients` entry. There are no per-client scopes, contact or repository limits, open-job caps or callbacks: every client can submit to any agent and repository, and can see, steer and stop every job (per-token scoping is vap-g83q). Restart `vapula.service` after editing `config.json`.
+A missing or wrong credential gets 401. An entry with `owner: true` acts as the owner. Any other entry is a scoped client (vap-g83q). A scoped client submits only to its `contacts` and `repos` (globs), sees and acts only on the jobs it submitted, and is held to `max_open_jobs` queued or running jobs (default 10; more gets 429 with `Retry-After: 60`). `may_submit_jobs: false` makes it read-only. Restart `vapula.service` after editing `config.json`.
 
 Errors are JSON, `{"error": "...", "field": "...", "request_id": "..."}`, with the HTTP status.
 
@@ -64,6 +64,38 @@ The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `chec
    ```
 
 Over plain HTTP the token travels in clear text; keep the port LAN-only.
+
+## Bearer job routes
+
+Three plain HTTP routes, for callers that do not speak MCP (vap-ygek.10): Ancilla's orchestrator, the operation map's status poll, `bin/vapula agents` and `bin/fleet-handoff`. Code: `go/internal/server/job_api_v1.go`. Only what those callers use was ported from the Python controller; team and goal jobs, `new_repo`, `callback_url`, `GET /api/v1/jobs/{id}` and `/api/v1/owner-merge` are not served.
+
+### GET /api/v1/agents
+
+The agents this client may name as `contact`, in its `contacts` order (every agent for the owner), as `{"agents": [...], "free_workers": n}`. Archived agents are left out unless `?archived=true`. Each agent has `id`, `name`, `handle`, `tier` (`local` for an agent on the local model, else `frontier`), `provider` (`claude`, `codex`, `antigravity` or null), `engine`, `modes`, `archived`, `running` (its work items claimed, running or verifying now), `available` and `waiting`. `available` is true when a direct job given to it now would start rather than wait; otherwise `waiting` says why: `archived`, `works tickets only` (no `direct` mode) or its slots being full. `free_workers` sums the unused slots of the usable agents listed.
+
+### GET /api/v1/jobs
+
+The client's own direct jobs (every direct and team job for the owner), newest first, as `{"jobs": [<job>, ...]}`. `?done=true` or `?done=false` filters; `?limit=` caps the count (1-100, default 20). A job has `id`, `kind`, `contact`, `repo`, `state`, `done`, `reason`, `pr_number`, `pr_url`, `pr_state` (`open`, `merged`, `closed` or `unknown` when the forge cannot be read; null without a PR), `branch`, `summary` (null), `client_ref`, `past_usage_gate`, `created_at`, `updated_at`, `url` (the thread in the UI when `VAPULA_PUBLIC_URL` is set, else null) and `base_branch` when the client chose one.
+
+`state` is `queued`, `running`, `pr-open` (it ended with a pull request not merged yet), `merged`, `needs-you` (it needs the owner, or its pull request was closed unmerged), `done` (it ended with an answer and no change), `failed` or `stopped`. `done` is false only while the job is queued (or held for room) or running. `branch` is the job's branch (`vapula/<id>`), null while it is queued.
+
+### POST /api/v1/jobs
+
+Queues a direct job and answers the job with 201.
+
+| Field | Required | Notes |
+| --- | --- | --- |
+| `contact` | one of | An agent id in the client's `contacts` that takes direct jobs and is not archived |
+| `tier` | one of | `local` or `frontier`: without `contact`, the first such agent the client may use |
+| `repo` | yes | `owner/name`, inside the client's `repos` |
+| `instruction` | yes | 1-8000 characters |
+| `kind` | no | `direct` only |
+| `client_ref` | no | The client's own id, up to 200 printable characters. A resend with the same `client_ref` answers the job it already made with 200, even at `max_open_jobs`. |
+| `handoff` | no | `true`: the instruction carries an orchestrator Work Order (contract 1.x) in a fenced `` ```json opmodel-handoff `` block. It is validated (400 names the bad field), its `work_id` becomes the `client_ref` (a different `client_ref` is 400), and a work order re-issued under a new `approval_id` after its job was stopped or failed starts a new job that takes the `client_ref` over. |
+| `base_branch` | no | An existing branch to start from; the pull request targets it, and the repository's integration branch is not used. Naming the default branch is the same as leaving it out. That branch's own `.fleet.json` decides whether Vapula merges. An unknown branch is 400 with field `base_branch`; 503 when the forge cannot say. |
+| `past_usage_gate` | no | `inherit` (default), `off`, or `on` (owner only) |
+
+Any other field is refused with 400 naming it. The `client_ref` lookup, the open-job count and the insert run under one lock, so a retried POST never makes a second job.
 
 ## Goal jobs
 

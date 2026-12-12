@@ -51,6 +51,18 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if baseBranch == "" {
 		baseBranch = "main"
 	}
+	// A job API client may choose the branch (vap-ygek.10): the job starts
+	// from it and its pull request targets it, instead of the integration
+	// branch. Choosing the default branch is no choice: callers send it when
+	// they mean "the usual place", which is the integration branch if the
+	// repository has one.
+	chosen := itemBaseBranch(item)
+	if chosen == baseBranch {
+		chosen = ""
+	}
+	if chosen != "" {
+		baseBranch = chosen
+	}
 	repoDir := filepath.Join(dir, "repo")
 	if bj := itemBench(item); bj != nil {
 		baseBranch = benchBaseBranch
@@ -59,7 +71,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		err = g.cloneBase(ctx, dir, askpass, target.CloneURL, baseBranch, repoDir)
 	}
 	integrationBranch := ""
-	if err == nil && itemBench(item) == nil {
+	if err == nil && itemBench(item) == nil && chosen == "" {
 		var problem string
 		integrationBranch, problem, err = g.switchToIntegrationBranch(ctx, dir, askpass, target.CloneURL, baseBranch, repoDir)
 		if integrationBranch != "" {
@@ -363,6 +375,19 @@ func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 		title = "Vapula automated update"
 	}
 	return store.FollowUpPrompt(prompt, m), title, threadID
+}
+
+// itemBaseBranch is the branch a direct job's submitter chose to start
+// from ("" for the default or integration branch).
+func itemBaseBranch(item *store.WorkItem) string {
+	if item == nil || item.SourceKind != "direct" {
+		return ""
+	}
+	var m struct {
+		BaseBranch string `json:"base_branch"`
+	}
+	_ = json.Unmarshal([]byte(item.PayloadJSON), &m)
+	return strings.TrimSpace(m.BaseBranch)
 }
 
 // itemThreadID is the thread a work item's job reports to: the one its

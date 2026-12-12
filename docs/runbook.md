@@ -1267,14 +1267,9 @@ To see why it stuck, read in this order:
 
 ### Using it from the job API
 
-A client with a bearer token creates a team job with `POST /api/v1/jobs` and
-`"kind": "team"`, an `instruction`, `repos` (one to five `owner/name`) and
-optionally a `team` (all five fields, or omitted for the default team). The
-rest, `GET /api/v1/jobs/<id>`, messages and callbacks, work as for a direct
-job. The client's `repos` globs must allow every repository and its `contacts`
-must include every agent in the team, the default team's agents too, or the
-request is refused naming the field. A team job counts toward the client's
-`max_open_jobs` with its direct jobs.
+`POST /api/v1/jobs` takes direct jobs only (vap-ygek.10;
+`controller/docs/job-api.md`, "Bearer job routes"). A team job is started from
+the Vapula UI or `bin/fleet-handoff`.
 
 ### Beads mirror
 

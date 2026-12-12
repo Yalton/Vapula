@@ -272,3 +272,15 @@ func (f *ForgejoClient) GetPR(ctx context.Context, owner, repo string, number in
 	}
 	return pr.toPullRequest(), nil
 }
+
+// BranchExists reports whether branch exists in owner/repo.
+func (f *ForgejoClient) BranchExists(ctx context.Context, owner, repo, branch string) (bool, error) {
+	status, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/branches/%s", owner, repo, url.PathEscape(branch)), nil, nil)
+	switch {
+	case status == http.StatusOK:
+		return true, nil
+	case status == http.StatusNotFound:
+		return false, nil
+	}
+	return false, err
+}

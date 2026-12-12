@@ -190,3 +190,52 @@ func TestAJobCannotNameItsOwnIntegrationBranch(t *testing.T) {
 		t.Fatalf("outcome = %+v, merges %d; want the PR left for the owner", out, len(forge.mergeReqs))
 	}
 }
+
+// A direct job whose submitter chose base_branch (the job API, vap-ygek.10)
+// starts from that branch and its PR targets it, even in a repository with
+// an integration branch.
+func TestADirectJobStartsFromTheBaseBranchItsSubmitterChose(t *testing.T) {
+	root, bare := seedRepo(t, `{"verify_command": "true", "integration_branch": "integration"}`)
+	for _, args := range [][]string{
+		{"-C", bare, "branch", "release", "main"},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	forge := &baseForge{fakePublishForge: &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}}
+	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
+
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+		ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
+		PayloadJSON: `{"thread_id":"d-1","instruction":"Add work.txt","base_branch":"release"}`,
+	})
+	if len(forge.bases) != 1 || forge.bases[0] != "release" {
+		t.Fatalf("PR bases = %v; want [release]", forge.bases)
+	}
+	// release's .fleet.json names no merge mode: the PR is the owner's.
+	if out.Phase != store.PhasePROpened || len(forge.mergeReqs) != 0 {
+		t.Fatalf("outcome = %+v, merges = %+v; want the PR left for the owner", out, forge.mergeReqs)
+	}
+	if out, err := exec.Command("git", "-C", bare, "rev-parse", "--verify", "refs/heads/integration").CombinedOutput(); err == nil {
+		t.Fatalf("integration branch was made for a job that chose its base: %s", out)
+	}
+}
+
+// Naming the default branch as base_branch is no choice: the job goes to the
+// integration branch as any other would.
+func TestABaseBranchThatIsTheDefaultBranchStillUsesTheIntegrationBranch(t *testing.T) {
+	root, _ := seedRepo(t, `{"verify_command": "true", "integration_branch": "integration"}`)
+	forge := &baseForge{fakePublishForge: &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}}
+	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
+
+	g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+		ID: "direct:d-2", SourceKind: "direct", ExternalID: "d-2", Repo: "org/r",
+		PayloadJSON: `{"thread_id":"d-2","instruction":"Add work.txt","base_branch":"main"}`,
+	})
+	if len(forge.bases) != 1 || forge.bases[0] != "integration" {
+		t.Fatalf("PR bases = %v; want [integration]", forge.bases)
+	}
+}

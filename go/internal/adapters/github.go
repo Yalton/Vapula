@@ -191,3 +191,15 @@ func (g *GitHubClient) GetPR(ctx context.Context, owner, repo string, number int
 	}
 	return pr.toPullRequest(), nil
 }
+
+// BranchExists reports whether branch exists in owner/repo.
+func (g *GitHubClient) BranchExists(ctx context.Context, owner, repo, branch string) (bool, error) {
+	status, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/branches/%s", owner, repo, url.PathEscape(branch)), nil, nil)
+	switch {
+	case status == http.StatusOK:
+		return true, nil
+	case status == http.StatusNotFound:
+		return false, nil
+	}
+	return false, err
+}

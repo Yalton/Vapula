@@ -35,31 +35,53 @@ func (d DirectService) stamp(th *store.Thread) {
 // the shared scheduler. client is the API client submitting it ("" for the
 // owner), recorded so a scoped client sees only its own jobs.
 func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruction, pastGate, client string) (store.Thread, error) {
-	if contact == "" || repo == "" || instruction == "" {
+	return d.SubmitDirectJob(ctx, DirectJob{Contact: contact, Repo: repo, Instruction: instruction, PastGate: pastGate, Client: client})
+}
+
+// DirectJob is a direct job submission. ClientRef, BaseBranch, Handoff and
+// ReplacesThread come from the job API (vap-ygek.10): see store.Thread.
+type DirectJob struct {
+	Contact, Repo, Instruction, PastGate, Client string
+	ClientRef, BaseBranch, ReplacesThread        string
+	Handoff                                      bool
+}
+
+// SubmitDirectJob is SubmitDirect with the job API's fields. A BaseBranch
+// travels in the work item's payload, where the scheduler starts from it.
+func (d DirectService) SubmitDirectJob(ctx context.Context, j DirectJob) (store.Thread, error) {
+	if j.Contact == "" || j.Repo == "" || j.Instruction == "" {
 		return store.Thread{}, errors.New("contact, repo, and instruction are required")
 	}
 	id := "d-" + randID(6)
 	th := store.Thread{
-		ID:          id,
-		Kind:        "direct",
-		Contact:     contact,
-		Repo:        repo,
-		Instruction: instruction,
-		State:       "queued",
-		PastGate:    pastGate,
-		Client:      client,
+		ID:             id,
+		Kind:           "direct",
+		Contact:        j.Contact,
+		Repo:           j.Repo,
+		Instruction:    j.Instruction,
+		State:          "queued",
+		PastGate:       j.PastGate,
+		Client:         j.Client,
+		ClientRef:      j.ClientRef,
+		BaseBranch:     j.BaseBranch,
+		Handoff:        j.Handoff,
+		ReplacesThread: j.ReplacesThread,
 	}
 	d.stamp(&th)
 	if err := d.Store.CreateThread(ctx, th); err != nil {
 		return store.Thread{}, err
 	}
-	payload, _ := json.Marshal(map[string]any{"thread_id": id, "instruction": instruction})
+	body := map[string]any{"thread_id": id, "instruction": j.Instruction}
+	if j.BaseBranch != "" {
+		body["base_branch"] = j.BaseBranch
+	}
+	payload, _ := json.Marshal(body)
 	if err := d.Store.EnqueueWorkItem(ctx, store.WorkItem{
 		ID:          "direct:" + id,
 		SourceKind:  "direct",
-		Repo:        repo,
+		Repo:        j.Repo,
 		ExternalID:  id,
-		AgentID:     contact,
+		AgentID:     j.Contact,
 		Priority:    1,
 		PayloadJSON: string(payload),
 	}, d.now()); err != nil {

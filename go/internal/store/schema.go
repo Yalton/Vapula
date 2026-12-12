@@ -99,6 +99,19 @@ CREATE TABLE IF NOT EXISTS vap_thread_clients (
 );
 CREATE INDEX IF NOT EXISTS idx_vap_thread_clients_client ON vap_thread_clients (client);
 
+-- What a job API submission named (vap-ygek.10): the client's own id for the
+-- job, so a resent POST returns the job it already made, the branch it chose
+-- to start from, and whether it carries an orchestrator work order. client is
+-- the submitting API client ('' for the owner).
+CREATE TABLE IF NOT EXISTS vap_thread_api (
+	thread_id TEXT PRIMARY KEY,
+	client TEXT NOT NULL DEFAULT '',
+	client_ref TEXT NOT NULL DEFAULT '',
+	base_branch TEXT NOT NULL DEFAULT '',
+	handoff INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vap_thread_api_ref ON vap_thread_api (client, client_ref) WHERE client_ref != '';
+
 CREATE TABLE IF NOT EXISTS vap_events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	thread_id TEXT NOT NULL,

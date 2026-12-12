@@ -31,6 +31,9 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/v1/beads/{id}?repo=OWNER/NAME` — read-only: one bead with its description and dependencies. The jobs MCP's `show_bead`.
 - `POST /api/v1/beads` `{repo, title, description?, priority?, issue_type?, labels?, parent?}` — file a bead in an enrolled repository through `bd create`; returns the bead (201). A client token needs `may_write_beads` in its `api_clients` entry and writes only in its own repositories. Titles, labels and parents with control characters are refused. The jobs MCP's `create_bead`.
 - `POST /api/v1/beads/{id}/labels` `{repo, label}` — add one label to a bead; returns the bead. Same rules. The jobs MCP's `add_label`.
+- `GET /api/v1/agents[?archived=true]` — the agents a token may submit to, with tier, running, available and waiting, and free_workers (vap-ygek.10; `controller/docs/job-api.md`, "Bearer job routes"). `bin/vapula agents`, `bin/fleet-handoff` and Ancilla's local idle check.
+- `GET /api/v1/jobs[?done=true|false][&limit=N]` — a token's own direct jobs, newest first, with state, done, client_ref and the pull request's state. The operation map's and Ancilla's status poll.
+- `POST /api/v1/jobs` `{contact|tier, repo, instruction, client_ref?, handoff?, base_branch?, past_usage_gate?}` — queue a direct job (201); a repeated client_ref returns its job (200). `handoff: true` validates the fenced Work Order and uses its work_id as client_ref. Ancilla's orchestrator dispatch.
 - `GET /api/coordination/beads` — list connected repository bead summaries.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.
