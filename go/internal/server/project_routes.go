@@ -436,6 +436,7 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 						Repo:         r.FullName,
 						Database:     dir,
 						DefaultAgent: fleetTierAgent(info.fleet),
+						Ladder:       fleetLadder(info.fleet),
 						MarkedOnly:   true,
 						RootEntries:  info.roots,
 						OwnsDatabase: byNorm[key] == dir,

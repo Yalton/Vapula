@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -129,6 +130,33 @@ func fleetTierAgent(raw []byte) string {
 		return "local"
 	}
 	return ""
+}
+
+// fleetLadder returns .fleet.json ladder as agent IDs, bottom first, with
+// tier names mapped as fleetTierAgent maps tier and repeats dropped:
+// [local-coder, local] is [local]. Python counted claude, codex and
+// antigravity as frontier too. Unknown names are skipped.
+func fleetLadder(raw []byte) []string {
+	var fj struct {
+		Ladder []string `json:"ladder"`
+	}
+	if raw == nil || json.Unmarshal(raw, &fj) != nil {
+		return nil
+	}
+	var out []string
+	for _, tier := range fj.Ladder {
+		agent := ""
+		switch strings.ToLower(strings.TrimSpace(tier)) {
+		case "local", "local-coder", "local-small":
+			agent = "local"
+		case "frontier", "claude", "codex", "antigravity":
+			agent = "frontier"
+		}
+		if agent != "" && !slices.Contains(out, agent) {
+			out = append(out, agent)
+		}
+	}
+	return out
 }
 
 // fleetBeadsDatabase returns beads.database from a .fleet.json body.

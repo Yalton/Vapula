@@ -21,6 +21,10 @@ type EnrolledRepo struct {
 	Epics        []string
 	Archived     bool
 	MarkedOnly   bool
+	// Ladder is .fleet.json ladder as agent IDs, bottom first: the agents a
+	// repeatedly failing bead moves up through (scheduler ladder.go). Empty
+	// when the repository names none.
+	Ladder []string
 	// RootEntries lists the names at the top of the repository (files and
 	// directories). Only needed when the database is shared: it decides
 	// which repository a bead's named paths belong to.
@@ -101,6 +105,7 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 				continue
 			}
 			agent := agentFromLabels(b.Labels, er.DefaultAgent)
+			pinned := pinnedByLabel(b.Labels)
 			if er.MarkedOnly {
 				// Only beads handed to the fleet, on the bead or an open bead above it
 				// (docs/beads.md, .fleet.json beads.intake "marked").
@@ -108,7 +113,7 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 				if !ok {
 					continue
 				}
-				agent = marked
+				agent, pinned = marked, marked != ""
 				if agent == "" {
 					agent = er.DefaultAgent
 				}
@@ -125,6 +130,10 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 			}
 			if holdReason != "" {
 				fields["hold_reason"] = holdReason
+			}
+			// A bead pinned to an agent is that agent's to finish: no ladder.
+			if len(er.Ladder) > 0 && !pinned {
+				fields["ladder"] = er.Ladder
 			}
 			payload, _ := json.Marshal(fields)
 			item := store.WorkItem{
@@ -154,6 +163,16 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 func hasLabel(labels []string, target string) bool {
 	for _, l := range labels {
 		if strings.EqualFold(strings.TrimSpace(l), target) {
+			return true
+		}
+	}
+	return false
+}
+
+// pinnedByLabel reports whether an agent:<id> label names the bead's agent.
+func pinnedByLabel(labels []string) bool {
+	for _, l := range labels {
+		if after, ok := strings.CutPrefix(l, "agent:"); ok && after != "" {
 			return true
 		}
 	}

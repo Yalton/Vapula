@@ -743,8 +743,14 @@ ladder failures climb:
 }
 ```
 
-That is also the default. A ladder that still lists `local-small` reads it as
-`local`, so `["local-small", "local", "frontier"]` becomes `["local", "frontier"]`.
+The Go scheduler reads tier names as agents (`local-small` and `local-coder`
+are `local`; `claude`, `codex` and `antigravity` are `frontier`) and drops
+repeats, so `["local-small", "local", "frontier"]` becomes `["local", "frontier"]`
+and `["local-coder", "local"]` is `["local"]`. A repository with no `ladder`
+has none: its failing bead is tried twice on its own agent and then stops.
+Python's default was `["local", "frontier"]`; whether Go should default to it
+again is the owner's call (vap-ygek.27). A bead pinned to an agent, by an
+`agent:` label or an agent mark, never moves.
 
 All tiers use one image, `fleet-worker:latest`, built from
 `controller/worker-image/Dockerfile` (`python:3.13-slim-trixie`, Node 22,
@@ -969,7 +975,11 @@ Attempts are counted per tier (`MAX_ATTEMPTS_PER_TIER`, 2). A worker that
 ends without a usable candidate is a failed attempt (a bug report the worker
 shows does not reproduce is not; see below); two on a tier move the bead to the next rung of its ladder.
 Failing at the top of the ladder stops the bead and marks it `agent-stuck` for
-a person. The usage threshold already stops escalation once a subscription
+a person. In Go (`go/internal/scheduler/ladder.go`) the label is
+`fleet:failed`, which intake skips. What counts is the agent failing at the
+work: the worker failing or going idle, or no usable change. Running out of
+memory, an environment, forge, broker or git problem, and a PR whose CI
+repair rounds ran out do not count. The usage threshold already stops escalation once a subscription
 window is spent. Failure is a better signal than a prediction, and it is free
 to collect.
 
