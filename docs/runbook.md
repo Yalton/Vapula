@@ -237,6 +237,13 @@ reach. `vapula-firewall` (`/usr/local/sbin`, from
 at boot without a login. Check with `loginctl show-user <fleet account>
 --property=Linger`.
 
+A job's directory (`<state dir>/jobs/<job>`) is removed once its outcome is
+recorded. Before that, vapulad copies the agent's output from its `ctl`
+directory to `<state dir>/worker-transcripts/<job>/`: the prompt (`*.in`), the
+last 2 MB of each stream (`*.out`) and the last 64 KB of stderr (`*.err`), with
+the worker's broker grant replaced by `[redacted]`. It keeps the newest 300,
+none older than 14 days. Look there when a job failed or a worker was killed.
+
 ## Fleet limits
 
 How long a job waits, retries and repairs before it gives up is set in the
