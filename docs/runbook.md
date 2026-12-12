@@ -554,6 +554,16 @@ A broker that is down, or a provider that needs login, gives that provider no
 capacity, so frontier work stays queued rather than running blind. Each scan
 logs `usage: claude 5h ..% / 7d ..%` and the codex figures.
 
+**The frontier agent (Nova) picks its provider by usage.** Each time a
+frontier agent (runtime `auto` or provider `frontier`) is resolved for a job
+or a PR review, vapulad reads the broker's usage, cached for 30 s. It drops
+every provider in the agent's `models` that is at or over
+`fleet.usage_threshold` on its five-hour or seven-day window, and runs on the
+first one left, Claude before Codex. When every provider is over, it runs on
+its `fallback_model` on the local model server (the owner, 2026-12-12). A
+provider whose usage cannot be read is kept. An agent with a fixed provider
+is never moved.
+
 ## Shared skills
 
 Fleet workers can get skills from one versioned Git repository,
@@ -999,7 +1009,10 @@ vapulad merges it, or before it is handed to the owner where git authority
 leaves the merge to the owner. Direct jobs from the jobs MCP are reviewed the
 same way. A WIP PR (verify still failing) goes to the owner unreviewed.
 
-- **Who reviews.** `fleet.review_agents` in `settings.json` maps an author
+- **Who reviews.** On devbox it is Nova (the frontier agent) for every job,
+  local jobs included (`{"*": "frontier"}`, the owner, 2026-12-12), so the
+  reviewer follows the usage rule under Usage gating.
+  `fleet.review_agents` in `settings.json` maps an author
   agent ID to its reviewer, with `"*"` for every other author, for example
   `{"local": "claude", "*": "codex"}`. With no entry, or one naming an
   unknown or archived agent, the author's own agent reviews in a fresh

@@ -498,7 +498,7 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 	}
 	for _, a := range cfg.Agents {
 		if a.ID == agentID || a.Handle == agentID {
-			return harnesses.AgentEngine{
+			return s.withUsageLeft(harnesses.AgentEngine{
 				AgentID:       a.ID,
 				Name:          a.Name,
 				Runtime:       a.Engine.Runtime,
@@ -507,7 +507,7 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 				Models:        a.Engine.Models,
 				FallbackModel: a.Engine.FallbackModel,
 				IdleMinutes:   a.IdleMinutes,
-			}
+			}, cfg.Fleet.UsageThreshold)
 		}
 	}
 	return harnesses.AgentEngine{AgentID: agentID}
