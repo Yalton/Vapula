@@ -136,9 +136,10 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		js.Stage, js.Verify = stage, vs.snapshot()
 		_ = js.save(dir)
 	}
-	if js.Stage != "" && js.Stage != stageAgent {
+	if js.Stage != "" && js.Stage != stageAgent && !(js.Stage == stageCIRepair && js.CIResult == nil) {
 		// vapulad's own git may have been killed mid-command; the agent is
-		// not working at these stages, so no lock is held legitimately.
+		// not working at these stages (a CI round's agent is, until its
+		// result is saved), so no lock is held legitimately.
 		_ = os.Remove(filepath.Join(repoDir, ".git", "index.lock"))
 	}
 	if js.Stage == stageVerify {

@@ -19,6 +19,25 @@ type ciForge struct {
 	*fakePublishForge
 	excerpt  string
 	logReads []string // the commits whose logs were read
+	red      map[string]bool
+	polled   []string
+	onPoll   func(sha string)
+}
+
+// GetCIStatus is red for the commits in red and green for any other, when
+// red is set; it records the commits polled.
+func (f *ciForge) GetCIStatus(ctx context.Context, owner, repo, sha string) (adapters.CIState, error) {
+	f.polled = append(f.polled, sha)
+	if f.onPoll != nil {
+		f.onPoll(sha)
+	}
+	if f.red == nil {
+		return f.fakePublishForge.GetCIStatus(ctx, owner, repo, sha)
+	}
+	if f.red[sha] {
+		return adapters.CIFailure, nil
+	}
+	return adapters.CISuccess, nil
 }
 
 func (f *ciForge) FailedCILogs(_ context.Context, _, _, sha string) (string, string, error) {
@@ -164,6 +183,72 @@ func TestRestartDuringACIRepairRoundCarriesOnWithIt(t *testing.T) {
 
 	if len(d.runs) != 1 || d.runs[0].RunName != "ci1" || d.runs[0].Prompt != "fix CI" {
 		t.Fatalf("runs = %+v; want round ci1 followed again", d.runs)
+	}
+	if got := f.state(t); got.State != store.WorkStateDone || got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s; want done/merged", got.State, got.Phase, got.ErrorDetail)
+	}
+	if !strings.Contains(f.publishedFiles(), "fix.txt") {
+		t.Fatalf("published files = %q; want the fix", f.publishedFiles())
+	}
+}
+
+// The forge still names the red commit as the PR's head right after the
+// round's push: CI is polled, and the merge made, on the pushed fix.
+func TestCIRepairPollsThePushedCommitNotTheStalePRHead(t *testing.T) {
+	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}, "ci1": {"fix.txt": "fixed\n"}}}
+	f, cf := newCIFixture(t, d)
+	cf.red = map[string]bool{}
+	// The first poll's commit is red, and the PR keeps naming it.
+	first := true
+	cf.onPoll = func(sha string) {
+		if first {
+			first = false
+			cf.red[sha] = true
+			f.forge.prs[7] = adapters.PullRequest{State: "open", HeadSHA: sha}
+		}
+	}
+	f.restart(t)
+
+	if got := f.state(t); got.State != store.WorkStateDone || got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s; want done/merged", got.State, got.Phase, got.ErrorDetail)
+	}
+	fix, _ := exec.Command("git", "-C", filepath.Join(f.forgeRoot, "org", "r.git"), "rev-parse", "vapula/r-1").Output()
+	want := strings.TrimSpace(string(fix))
+	if len(cf.polled) != 2 || cf.polled[1] != want {
+		t.Fatalf("polled %v; want the red commit, then the pushed fix %s", cf.polled, want)
+	}
+	if len(f.forge.mergeReqs) != 1 || f.forge.mergeReqs[0].HeadSHA != want {
+		t.Fatalf("merges %+v; want one, of %s", f.forge.mergeReqs, want)
+	}
+	if len(d.runs) != 2 {
+		t.Fatalf("runs = %d; want the first run and one round", len(d.runs))
+	}
+}
+
+// vapulad stops after the round's agent finished but before the push: on
+// start the agent is not run again, and its work is pushed and merged.
+func TestRestartAfterTheRoundsAgentFinishedDoesNotRunItAgain(t *testing.T) {
+	d := &ciDriver{}
+	f, _ := newCIFixture(t, d, adapters.CISuccess)
+	_ = os.WriteFile(filepath.Join(f.repo(), "work.txt"), []byte("x\n"), 0o644)
+	f.commitWIP(t)
+	head, _ := exec.Command("git", "-C", f.repo(), "rev-parse", "HEAD").Output()
+	if out, err := exec.Command("git", "-C", f.repo(), "push", "-q", "-u", "origin", "vapula/r-1").CombinedOutput(); err != nil {
+		t.Fatalf("push: %s", out)
+	}
+	_ = os.WriteFile(filepath.Join(f.repo(), "fix.txt"), []byte("fixed\n"), 0o644)
+	f.js.Stage = stageCIRepair
+	f.js.CIRounds, f.js.CIFailedSHA, f.js.CIPrompt = 1, strings.TrimSpace(string(head)), "fix CI"
+	f.js.CIResult = &harnesses.RunResult{Outcome: harnesses.OutcomeCompleted}
+	f.js.Verify.State = verifyPassed
+	f.js.Verify.PR = &adapters.PullRequest{Number: 7, URL: "https://forge.example/pulls/7"}
+	if err := f.js.save(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(t)
+
+	if len(d.runs) != 0 {
+		t.Fatalf("runs = %+v; want the finished round not run again", d.runs)
 	}
 	if got := f.state(t); got.State != store.WorkStateDone || got.Phase != "merged" {
 		t.Fatalf("item = %s/%s %s; want done/merged", got.State, got.Phase, got.ErrorDetail)

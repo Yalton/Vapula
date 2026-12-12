@@ -35,6 +35,7 @@ func (g GitPipelineExecutor) startCIRepair(ctx context.Context, run *jobRun, pr 
 	js.CIRounds++
 	js.CIFailedSHA = failedSHA
 	js.CIPrompt = ciRepairPrompt(js.Prompt, pr, js.CIRounds, max, logs)
+	js.CIResult = nil
 	// Each round gets the verify repairs a first run gets.
 	run.vs.repairs, run.vs.state = 0, verifyNotRun
 	run.vs.setStage(stageCIRepair) // saves the round before the agent starts
@@ -90,11 +91,16 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 		}
 		return next
 	}
-	g.recordPromptEvent(ctx, js.ThreadID, tag, 0, js.CIPrompt)
-	hRes := g.Driver.Run(ctx, spec, func(ev harnesses.Event) { g.recordWorkerEvent(ctx, js.ThreadID, tag, ev) })
-	if stopped(ctx) {
-		return stoppedOutcome(pr)
+	if js.CIResult == nil {
+		g.recordPromptEvent(ctx, js.ThreadID, tag, 0, js.CIPrompt)
+		hRes := g.Driver.Run(ctx, spec, func(ev harnesses.Event) { g.recordWorkerEvent(ctx, js.ThreadID, tag, ev) })
+		if stopped(ctx) {
+			return stoppedOutcome(pr)
+		}
+		js.CIResult = &hRes
+		vs.setStage(stageCIRepair) // saves the result: a restart now goes on to the push
 	}
+	hRes := *js.CIResult
 	if hRes.Outcome != harnesses.OutcomeCompleted && hRes.Outcome != harnesses.OutcomeIdleTimeout {
 		// The PR stays open: a requeue would start the task again beside it.
 		out := workerFailureOutcome(hRes)
@@ -105,6 +111,11 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	}
 	if vs.state == verifyNotRun {
 		vs.finalCheck(ctx, js.IdleTimeout)
+	}
+	if vs.state == verifyOOM {
+		pr.FinalState, pr.Phase, pr.ErrorKind = store.WorkStateNeedsOwner, "worker_oom", string(harnesses.OutcomeOOM)
+		pr.ErrorDetail = "the verify command was killed at the worker container's " + harnesses.WorkerMemoryLimit + " memory limit during CI repair round " + fmt.Sprint(js.CIRounds)
+		return pr
 	}
 	// The round's work-in-progress commits become one commit on the PR.
 	if out, err := runGit(ctx, run.repoDir, run.askpass, "reset", "-q", "--soft", js.CIFailedSHA); err != nil {
@@ -121,6 +132,11 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	msg := fmt.Sprintf("Fix CI on PR #%d (round %d)", pr.PRNumber, js.CIRounds)
 	if phase, errKind, detail := commitAndPushBranch(ctx, run.repoDir, run.askpass, js.Branch, msg, true, g.publishRetryWindow()); phase != "" {
 		return g.ciRepairGitFailure(pr, phase+" "+errKind, detail)
+	}
+	// The forge updates a PR's head after a push in its own time: CI is
+	// polled on the commit pushed here, not on what the PR says yet.
+	if sha, err := runGit(ctx, run.repoDir, run.askpass, "rev-parse", "HEAD"); err == nil && vs.pr != nil {
+		vs.pr.HeadSHA = strings.TrimSpace(sha)
 	}
 	vs.setStage(stagePublish)
 	return g.publishStage(ctx, run)

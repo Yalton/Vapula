@@ -36,6 +36,9 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 		if settled {
 			return out
 		}
+		if vs.pr.HeadSHA != "" {
+			pr.HeadSHA = vs.pr.HeadSHA // what this job last pushed (stage_ci.go)
+		}
 		return g.afterPROpened(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID, pr)
 	}
 	// The verify turns left work-in-progress commits; publish one commit.

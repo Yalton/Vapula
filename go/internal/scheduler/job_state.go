@@ -69,6 +69,9 @@ type jobState struct {
 	CIRounds    int    `json:"ci_rounds,omitempty"`
 	CIFailedSHA string `json:"ci_failed_sha,omitempty"`
 	CIPrompt    string `json:"ci_prompt,omitempty"`
+	// CIResult is how the current round's agent run ended, saved when it
+	// ends so a restart does not run it again.
+	CIResult *harnesses.RunResult `json:"ci_result,omitempty"`
 	// Outcome is how the job ended (stage finished). A vapulad stopped before
 	// recording it applies it on start instead of running the job again.
 	Outcome *ExecutionOutcome `json:"outcome,omitempty"`
