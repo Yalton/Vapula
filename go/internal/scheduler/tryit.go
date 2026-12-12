@@ -65,6 +65,22 @@ func readTryItRecord(repoDir string) string {
 	return record
 }
 
+// excludeTryItEvidence keeps the evidence directory out of the checkout's
+// status, so a record alone is no change, and out of every commit.
+func excludeTryItEvidence(repoDir string) error {
+	p := filepath.Join(repoDir, ".git", "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString("\n/" + tryItRoot + "/\n")
+	return err
+}
+
 // removeTryItEvidence deletes the evidence directory from the checkout, so
 // it is never committed.
 func removeTryItEvidence(repoDir string) { _ = os.RemoveAll(filepath.Join(repoDir, tryItRoot)) }

@@ -81,6 +81,9 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
 		return envBlocked("git checkout failed: " + out)
 	}
+	if err := excludeTryItEvidence(repoDir); err != nil {
+		return envBlocked("could not set up the checkout: " + err.Error())
+	}
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
 

@@ -53,7 +53,7 @@ func TestTheWorkersTriedItRecordGoesOnThePRAndIsNotCommitted(t *testing.T) {
 }
 
 // Without try_command the worker is told to find how the program starts; a
-// change that is only evidence is no change.
+// record alone is no change.
 func TestAChangeThatIsOnlyATriedItRecordIsNoChange(t *testing.T) {
 	out, d, _, _ := tryItJob(t, `{"verify_command": "true", "git_authority": {"merge": "agent", "default_branch": "main"}}`,
 		map[string]string{".fleet-evidence/tried-it.md": "## Tried it\nnothing\n"})
@@ -62,5 +62,20 @@ func TestAChangeThatIsOnlyATriedItRecordIsNoChange(t *testing.T) {
 	}
 	if out.FinalState != store.WorkStateFailed || out.ErrorKind != "no_changes" {
 		t.Fatalf("outcome = %+v; want failed no_changes", out)
+	}
+}
+
+// A direct question the agent answers without changing anything still ends
+// done with its answer when it also writes a record.
+func TestARecordAloneLeavesADirectJobsAnswerStanding(t *testing.T) {
+	root, _ := seedRepo(t, `{"verify_command": "false"}`)
+	d := &ciDriver{files: map[string]map[string]string{"": {".fleet-evidence/tried-it.md": "Not user-reachable: a question\n"}}}
+	g := GitPipelineExecutor{ForgeURL: root, Forge: &fakePublishForge{}, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+		ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
+		PayloadJSON: `{"instruction":"Is the cache warm?"}`,
+	})
+	if out.FinalState != store.WorkStateDone || out.Phase != PhaseNoChangeNeeded {
+		t.Fatalf("outcome = %+v; want done %s", out, PhaseNoChangeNeeded)
 	}
 }
