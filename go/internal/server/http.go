@@ -36,6 +36,9 @@ type Server struct {
 	mux         *http.ServeMux
 	// limits are the limits vapulad loaded (WithLimits); nil in tests.
 	limits *config.LoadedLimits
+	// broker is the credential broker's admin socket, which lists the
+	// vendors' models.
+	broker harnesses.BrokerAdminClient
 }
 
 // New constructs a Server wired to cfg and st.
@@ -52,6 +55,7 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 		settings:  NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json")),
 		auth:      auth,
 		hub:       NewSSEHub(),
+		broker:    harnesses.DefaultBrokerAdminClient(""),
 		mux:       http.NewServeMux(),
 	}
 	for _, opt := range opts {

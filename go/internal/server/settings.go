@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -323,8 +325,35 @@ func (s *Server) handleTrackRecord(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"models": []any{}, "error": ""})
+// handleModels lists the models Settings offers for an agent: the local
+// model server's for "local", the vendor's (through the credential broker)
+// for claude and codex. A list that cannot be read comes back empty with
+// the reason, so the owner can still type a model by hand.
+func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
+	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
+	if provider == "" {
+		provider = "local"
+	}
+	models, err := s.listModels(r.Context(), provider)
+	reply := map[string]any{"models": models, "error": ""}
+	if models == nil {
+		reply["models"] = []harnesses.ModelInfo{}
+	}
+	if err != nil {
+		reply["error"] = err.Error()
+	}
+	writeJSON(w, http.StatusOK, reply)
+}
+
+func (s *Server) listModels(ctx context.Context, provider string) ([]harnesses.ModelInfo, error) {
+	switch provider {
+	case "local":
+		return harnesses.ListLocalModels(ctx, s.cfg.ModelBaseURL, s.cfg.ModelAPIKey)
+	case "claude", "codex":
+		return s.broker.Models(provider)
+	default:
+		return nil, fmt.Errorf("Vapula cannot list %s models; type the model name", provider)
+	}
 }
 
 func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
