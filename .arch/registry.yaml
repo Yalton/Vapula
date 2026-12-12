@@ -172,6 +172,7 @@ concepts:
       - vap_meta
       - vap_threads
       - vap_thread_clients  # which API client submitted each thread, for per-token job scoping (vap-g83q)
+      - vap_orchestrator_baselines  # each frontier provider's 7-day usage at the start of the orchestrator's day, for GET /api/v1/orchestrator/budget (vap-ygek.12)
       - vap_thread_api  # a job API submission's client_ref, base_branch and handoff flag, so a resent POST /api/v1/jobs returns its job (vap-ygek.10)
       - vap_thread_releases  # the branch a released chat's unpublished work was pushed to (vap-dqju.5)
       # vap_web_sessions: owner browser logins (cookie SHA-256 only), so a vapulad

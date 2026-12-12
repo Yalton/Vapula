@@ -126,3 +126,28 @@ func BuildCodexOpenCodeConfig(modelID, brokerURL, token string) string {
 	raw, _ := json.Marshal(cfg)
 	return string(raw)
 }
+
+// BrokerProviderStatus is one provider's login state and usage window, as
+// the broker's status op reports it (broker.ProviderStatus).
+type BrokerProviderStatus struct {
+	State  string         `json:"state"`
+	Window map[string]any `json:"window"`
+	Detail string         `json:"detail"`
+}
+
+// Status asks the broker for each provider's login state and usage window.
+func (c BrokerAdminClient) Status() (map[string]BrokerProviderStatus, error) {
+	reply, err := c.call(map[string]any{"op": "status"})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(reply["providers"])
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]BrokerProviderStatus{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("broker status: %w", err)
+	}
+	return out, nil
+}
