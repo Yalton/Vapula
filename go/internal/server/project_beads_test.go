@@ -169,6 +169,7 @@ func TestABeadUnderARunningProjectIsPinnedToAnAgent(t *testing.T) {
 	f.bead("lab-1.2", "open", "task", "lab-1", "", "agent:anvil", "fleet:failed", "human")
 	f.bead("lab-1.3", "in_progress", "task", "lab-1", "someone")
 	f.bead("lab-1.4", "open", "task", "lab-1", "", "fleet:held")
+	f.bead("lab-1.5", "open", "task", "lab-1", "", "human")
 	f.bead("lab-2.1", "open", "task", "lab-2", "")
 	pin := func(project, bead, agent string) (int, map[string]any) {
 		return call(t, "POST", f.url+"/api/projects/"+project+"/beads/"+bead+"/agent", "tok-owner", `{"agent":`+agent+`}`)
@@ -193,6 +194,12 @@ func TestABeadUnderARunningProjectIsPinnedToAnAgent(t *testing.T) {
 	code, out = pin("p1", "lab-1.2", `"forge"`)
 	if got := f.labels("lab-1.2"); code != http.StatusOK || out["retried"] != true || !slices.Equal(got, []string{"agent:forge"}) {
 		t.Fatalf("retry pin = %d %v, labels %v", code, out, got)
+	}
+
+	// A bead waiting on the owner stays held: the pin only names its agent.
+	code, out = pin("p1", "lab-1.5", `"forge"`)
+	if got := f.labels("lab-1.5"); code != http.StatusOK || out["retried"] != false || !slices.Equal(got, []string{"human", "agent:forge"}) {
+		t.Fatalf("human pin = %d %v, labels %v", code, out, got)
 	}
 
 	for _, c := range []struct{ project, bead, agent string }{

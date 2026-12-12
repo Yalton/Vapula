@@ -22,7 +22,6 @@ const (
 	labelHeld    = "fleet:held"
 	labelFailed  = "fleet:failed"
 	labelHuman   = "human"
-	labelAsk     = "fleet:ask"
 	dismissedWhy = "dismissed by owner"
 )
 
@@ -208,13 +207,11 @@ func pinLabels(b adapters.SourceBead, agent string) (add, remove []string, retri
 				remove = append(remove, l)
 			}
 		}
-	case pin != "" && slices.Contains(b.Labels, labelHuman):
-		// It waited on the owner: its run first asks what it needs.
-		remove = append(remove, labelHuman)
-		if !slices.Contains(b.Labels, labelAsk) {
-			add = append(add, labelAsk)
-		}
 	}
+	// A human bead that is not retried keeps human: the pin names who runs it
+	// once the owner lifts the hold, and lifts nothing itself (nothing in the
+	// fleet asks the owner first, so trading human for another label would
+	// start it unasked).
 	return add, remove, retried, before
 }
 
