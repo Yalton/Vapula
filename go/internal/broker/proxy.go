@@ -46,7 +46,7 @@ func NewProxyHandler(grants *GrantTable, creds *CredentialStore, upstreamURL str
 			return
 		}
 
-		hdrName, hdrVal, err := creds.AuthHeader(grant.Provider)
+		headers, err := creds.Headers(grant.Provider)
 		if err != nil {
 			grants.Finish(grant, 0, 0, 0)
 			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
@@ -56,7 +56,9 @@ func NewProxyHandler(grants *GrantTable, creds *CredentialStore, upstreamURL str
 		reqClone := r.Clone(r.Context())
 		reqClone.Header.Del("Authorization")
 		reqClone.Header.Del("x-api-key")
-		reqClone.Header.Set(hdrName, hdrVal)
+		for name, val := range headers {
+			reqClone.Header.Set(name, val)
+		}
 
 		meter := &meteringWriter{ResponseWriter: w}
 		rp.ServeHTTP(meter, reqClone)
