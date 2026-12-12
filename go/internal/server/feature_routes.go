@@ -423,7 +423,7 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"pr_number":       prNum,
 		"pr_url":          prURL,
 		"followups":       0,
-		"repo_created":    false,
+		"repo_created":    th.RepoCreated,
 		"created_at":      th.CreatedAt,
 		"updated_at":      th.UpdatedAt,
 		"readonly":        false,
@@ -601,18 +601,28 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 				return
 			}
 		}
+		created := false
 		if newRepo {
-			createdRepo, _, err := s.ensureRepo(r.Context(), repo, body.Instruction)
+			createdRepo, made, err := s.ensureRepo(r.Context(), repo, body.Instruction)
 			if err != nil {
 				writeError(w, r, http.StatusBadGateway, "create repository failed: "+err.Error(), "repo", nil)
 				return
 			}
-			repo = createdRepo
+			repo, created = createdRepo, made
 		}
 		th, err := directSvc.SubmitDirect(r.Context(), contact, repo, body.Instruction, body.PastGate, clientName(r))
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return
+		}
+		if created && s.store != nil {
+			// The job page marks the repository new and links to it once
+			// merged (vap-wbar.6).
+			if err := s.store.MarkRepoCreated(r.Context(), th.ID, repo); err != nil {
+				writeError(w, r, http.StatusInternalServerError, "could not record the created repository: "+err.Error(), "", nil)
+				return
+			}
+			th.RepoCreated = true
 		}
 		view := s.threadToUI(th)
 		if large != nil {
