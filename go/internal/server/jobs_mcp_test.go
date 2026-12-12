@@ -115,7 +115,7 @@ func TestJobsMCPOverHTTPWithBearerAuth(t *testing.T) {
 			t.Fatalf("tool %v lacks an object inputSchema", tool["name"])
 		}
 	}
-	if got := strings.Join(names, ","); got != "submit_job,job_status,send_message,stop_job,list_jobs,list_beads,show_bead,create_bead,add_label,handoff_project" {
+	if got := strings.Join(names, ","); got != "submit_job,job_status,send_message,stop_job,list_jobs,list_beads,show_bead,create_bead,add_label,handoff_project,wait_for_job,list_agents" {
 		t.Fatalf("tools = %s", got)
 	}
 

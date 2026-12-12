@@ -38,7 +38,7 @@ func jobsMCPTools() []map[string]any {
 		return s
 	}
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
-	return []map[string]any{
+	return append([]map[string]any{
 		{
 			"name":  "submit_job",
 			"title": "Submit a fleet job",
@@ -131,7 +131,7 @@ func jobsMCPTools() []map[string]any {
 				"agent": str("Agent id to work the beads (default local)"),
 			}, "repo"),
 		},
-	}
+	}, jobsWaitTools()...)
 }
 
 // registerMCPRoutes serves the jobs MCP at /mcp and the vapula-mail MCP at
@@ -259,6 +259,14 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 			return nil, err
 		}
 		return out, nil
+	case "wait_for_job":
+		id, err := jobID()
+		if err != nil {
+			return nil, err
+		}
+		return s.waitForJob(outer, id, args)
+	case "list_agents":
+		return s.listAgents(outer, args)
 	case "stop_job":
 		id, err := jobID()
 		if err != nil {
