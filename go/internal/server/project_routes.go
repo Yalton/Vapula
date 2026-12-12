@@ -362,7 +362,8 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 	if err != nil || home == "" {
 		return nil
 	}
-	entries, err := os.ReadDir(filepath.Join(home, "agent-fleet", "beads"))
+	root := filepath.Join(home, "agent-fleet", "beads")
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
@@ -372,7 +373,7 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), "server-") {
 			continue
 		}
-		dir := filepath.Join(home, "agent-fleet", "beads", e.Name())
+		dir := filepath.Join(root, e.Name())
 		if st, err := os.Stat(filepath.Join(dir, ".beads")); err != nil || !st.IsDir() {
 			continue
 		}
@@ -427,6 +428,18 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 				// step 6); the repo-name match is the fallback for repos
 				// without one.
 				dir, ok := byDatabase[info.database]
+				if !ok && info.database != "" {
+					// A declared database with no stub yet gets one, so a repository
+					// needs no hand-made folder on the host (vap-yk2y.1). It wins
+					// over a stub that only matches the repository's name.
+					if made := beadsDirForDatabase(root, info.database, info.database); made != "" && stubDatabase(made) == info.database {
+						dir, ok = made, true
+						byDatabase[info.database] = made
+						if normRepoKey(info.database) == key {
+							byNorm[key] = made
+						}
+					}
+				}
 				if !ok {
 					dir, ok = byNorm[key]
 				}
