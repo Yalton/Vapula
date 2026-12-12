@@ -351,7 +351,7 @@ func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 		seen[strings.ToLower(disc.Repo)] = true
 		out = append(out, disc)
 	}
-	return out
+	return s.projectStates.filter(out)
 }
 
 func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.EnrolledRepo {

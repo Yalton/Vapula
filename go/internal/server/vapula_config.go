@@ -16,6 +16,9 @@ type VapulaConfig struct {
 	// Orchestrator is the daily brake GET /api/v1/orchestrator/budget
 	// reports to an orchestrator (vap-ygek.12).
 	Orchestrator OrchestratorBudgetCfg `json:"orchestrator"`
+	// ProjectStates names where stopped projects are read from, so intake
+	// does not offer them (vap-yk2y.8; project_states.go).
+	ProjectStates ProjectStatesCfg `json:"project_states"`
 }
 
 // OrchestratorBudgetCfg caps unattended orchestrator work per day: at most
