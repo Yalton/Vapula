@@ -33,6 +33,16 @@ type computeHostState struct {
 	// registration; 0 when the runner is older and says nothing.
 	MaxRunCPUs        float64 `json:"max_run_cpus"`
 	MaxRunMemoryBytes int64   `json:"max_run_memory_bytes"`
+	// Live is whether the host heartbeated within hostLiveWindow, so a run may be
+	// placed on it; set when the pool is listed. bin/vapula's --dry-run reads it.
+	Live bool `json:"live"`
+}
+
+// hostLiveWindow is how long after its last heartbeat a host still takes runs.
+const hostLiveWindow = 5 * time.Minute
+
+func (h *computeHostState) live(now time.Time) bool {
+	return now.Sub(time.Unix(h.LastSeenAt, 0)) <= hostLiveWindow
 }
 
 type computeRunRecord struct {
@@ -153,9 +163,12 @@ func (s *Server) registerComputePoolRoutes() {
 
 	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		cp.mu.RLock()
-		hosts := make([]*computeHostState, 0, len(cp.hosts))
+		hosts := make([]computeHostState, 0, len(cp.hosts))
+		now := time.Now()
 		for _, h := range cp.hosts {
-			hosts = append(hosts, h)
+			c := *h
+			c.Live = h.live(now)
+			hosts = append(hosts, c)
 		}
 		configured := len(cp.secrets)
 		cp.mu.RUnlock()
@@ -422,7 +435,7 @@ func (cp *computePoolState) choose(pin string, requires []string, size runSize) 
 		if !h.Enabled || !hostHasLabels(h.Labels, requires) {
 			continue
 		}
-		if time.Since(time.Unix(h.LastSeenAt, 0)) > 5*time.Minute {
+		if !h.live(time.Now()) {
 			later = true
 			continue
 		}
