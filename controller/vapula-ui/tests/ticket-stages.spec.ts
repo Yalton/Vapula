@@ -24,5 +24,5 @@ test("a bead run several times is one ticket whose stages each open their own ru
   await expect(stages.nth(2)).toHaveAttribute("aria-current", "page");
   await expect(page.getByText(/discuss on the Gitea issue/)).toBeVisible();
   // The older single-run tickets, with no stage recorded, still show as before.
-  await expect(page.getByRole("button", { name: /#7 Seeded ticket/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /lab-7: Seeded ticket/ })).toBeVisible();
 });

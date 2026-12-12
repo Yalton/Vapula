@@ -1,0 +1,59 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"vapula.dev/vapula/internal/store"
+)
+
+// A bead ticket as the scheduler makes it (ensureBeadThread): kind ticket,
+// id from store.BeadThreadID, title "<bead>: <title>", the prompt as its
+// instruction and, for a run that started, a fleet.prompt kickoff event
+// (recordPromptEvent).
+type ticket struct {
+	bead, title, state, prompt string
+	events                     []map[string]any
+}
+
+var longPrompt = "Work on bead lab-9 in " + repo + ": Add Public Holidays capability\n" +
+	func() string {
+		var b strings.Builder
+		for n := 1; n <= 24; n++ {
+			fmt.Fprintf(&b, "%d. seeded fleet instruction %d\n", n, n)
+		}
+		return b.String()
+	}() + "Report when done.\nprompt-final-line"
+
+var tickets = []ticket{
+	{bead: "lab-7", title: "Seeded ticket", state: "done", prompt: "Seeded ticket"},
+	// Running, with no work item, so the scheduler leaves it running.
+	{bead: "lab-8", title: "Live usage ticket", state: "running", prompt: "Live usage ticket"},
+	{bead: "lab-9", title: "Add Public Holidays capability", state: "done", prompt: longPrompt,
+		events: []map[string]any{{"id": "prompted-token", "source": "agent", "type": "token",
+			"messageId": "turn-1", "partId": "p1", "content": "I'll start by exploring the workspace."}}},
+	{bead: "lab-10", title: "Short prompt ticket", state: "done", prompt: "Fix the typo in README.md, then run the tests."},
+	// Deleted by its own spec, so it must not be one another spec opens.
+	{bead: "lab-11", title: "Deletable finished ticket", state: "done", prompt: "Deletable finished ticket"},
+}
+
+// seedTickets: bead tickets for the ticket, prompt and delete specs.
+func seedTickets(ctx context.Context, st *store.Store) error {
+	for i, tk := range tickets {
+		id := store.BeadThreadID(tk.bead)
+		started := at.Add(-time.Duration(len(tickets)-i) * time.Hour)
+		if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "ticket", Contact: "local", Repo: repo,
+			Title: tk.bead + ": " + tk.title, Instruction: tk.prompt, State: tk.state,
+			CreatedAt: started.Format(time.RFC3339), UpdatedAt: started.Add(30 * time.Minute).Format(time.RFC3339)}); err != nil {
+			return err
+		}
+		kickoff := map[string]any{"id": "prompt-" + tk.bead + "-a1", "type": "fleet.prompt", "text": tk.prompt,
+			"timestamp": started.Format(time.RFC3339)}
+		if err := addEvents(ctx, st, id, append([]map[string]any{kickoff}, tk.events...)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
