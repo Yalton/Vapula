@@ -61,12 +61,40 @@ func isolateGitDir(ctx context.Context, repoDir string) error {
 	return nil
 }
 
+// hostGitSafety is configuration for every git command vapulad runs on a
+// job's checkout, in the environment so the git processes it starts get it
+// too. Hooks and fsmonitor never run, even in a job from before the git
+// directory moved, and git never descends into a repository the worker made
+// inside the checkout: a child git there would read that repository's
+// config, which the worker wrote (core.fsmonitor, filters).
+var hostGitSafety = []string{
+	"core.hooksPath", "/dev/null",
+	"core.fsmonitor", "false",
+	"diff.ignoreSubmodules", "all",
+	"submodule.recurse", "false",
+	"status.submoduleSummary", "false",
+}
+
+// hostGitSafetyEnv is hostGitSafety as GIT_CONFIG_COUNT entries.
+func hostGitSafetyEnv() []string {
+	n := len(hostGitSafety) / 2
+	env := []string{fmt.Sprintf("GIT_CONFIG_COUNT=%d", n)}
+	for i := 0; i < n; i++ {
+		env = append(env, fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, hostGitSafety[2*i]), fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, hostGitSafety[2*i+1]))
+	}
+	return env
+}
+
+// hostGitCmdEnv is the environment for a host git command on repoDir.
+func hostGitCmdEnv(repoDir string) []string {
+	return append(hostGitSafetyEnv(), hostGitEnv(repoDir)...)
+}
+
 func runGit(ctx context.Context, dir, askpass string, args ...string) (string, error) {
-	// Hooks never run, even in a job from before the git directory moved.
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
+	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+askpass)
-	cmd.Env = append(cmd.Env, hostGitEnv(dir)...)
+	cmd.Env = append(cmd.Env, hostGitCmdEnv(dir)...)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }

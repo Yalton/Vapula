@@ -39,6 +39,16 @@ func TestAWorkersGitDirectoryNeverRunsOnTheHost(t *testing.T) {
 			_, _ = f.WriteString("[core]\n\tfsmonitor = " + script + "\n")
 			f.Close()
 		},
+		"nested repository with fsmonitor": func(gitDir, marker string) {
+			sub := filepath.Join(filepath.Dir(gitDir), "sub")
+			_ = exec.Command("git", "init", "-q", sub).Run()
+			_ = os.WriteFile(filepath.Join(sub, "f.txt"), []byte("x\n"), 0o644)
+			_ = exec.Command("git", "-C", sub, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x").Run()
+			script := filepath.Join(sub, ".git", "mon.sh")
+			_ = os.WriteFile(script, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755)
+			_ = exec.Command("git", "-C", sub, "config", "core.fsmonitor", script).Run()
+			_ = os.WriteFile(filepath.Join(sub, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755)
+		},
 		"commondir to a hostile git directory": func(gitDir, marker string) {
 			evil := filepath.Join(gitDir, "evil") // inside the mount, never published
 			_ = exec.Command("cp", "-a", gitDir, evil).Run()

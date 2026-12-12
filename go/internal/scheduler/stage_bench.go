@@ -84,7 +84,7 @@ func (g GitPipelineExecutor) benchStage(ctx context.Context, run *jobRun, bj *Be
 	if err == nil {
 		// The agent has finished: what it left uncommitted is part of its
 		// result, and the accepted test files replace whatever it wrote there.
-		git := bench.Git{Env: append([]string{"GIT_ASKPASS=" + run.askpass}, hostGitEnv(run.repoDir)...)}
+		git := bench.Git{Env: append([]string{"GIT_ASKPASS=" + run.askpass}, hostGitCmdEnv(run.repoDir)...)}
 		err = git.OverlayFiles(ctx, target.CloneURL, t.ReferenceSHA, run.repoDir, t.TestFiles)
 	}
 	if err != nil {
