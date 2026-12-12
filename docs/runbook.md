@@ -551,14 +551,29 @@ Optional remote MCP servers for writing workers are configured in
 
 ## Usage gating
 
-The scanner asks the broker for each provider's measured windows before it
-claims frontier work. A provider is usable while its seven-day window is under
-the usage threshold (default 70%; `fleet.usage_threshold` in
-`fleet-settings.json`, editable on the settings page; `FLEET_USAGE_THRESHOLD`
-is only a test fallback), and Claude also needs its five-hour window under it.
-A broker that is down, or a provider that needs login, gives that provider no
-capacity, so frontier work stays queued rather than running blind. Each scan
-logs `usage: claude 5h ..% / 7d ..%` and the codex figures.
+**An agent pinned to a provider waits for its usage.** Before each claim,
+vapulad reads the broker's measured usage (cached for 30 s). An agent pinned
+to Claude or Codex whose provider is at or over `fleet.usage_threshold`
+(settings.json, editable on the settings page) on its five-hour or seven-day
+window starts no new job. Its queued jobs stay queued, are passed over so the
+jobs behind them start, and start on a later tick once the window has reset.
+`GET /api/threads/{id}` shows such a job's `queue.blocker` as `usage`, and
+`queue.reason` gives the provider, the percentage, the gate and when the
+window resets. This keeps the rest of the subscription free for the owner.
+
+- A job whose `past_usage_gate` is `on`, or `inherit` from an agent with
+  `past_usage_gate: true`, waits only when the window is at 100%. `off`
+  keeps the gate even when the agent waives it. API clients cannot set `on`;
+  it is the owner's.
+- Local agents never wait. The frontier agent (Nova) does not wait either: it
+  moves to another provider, or to local (below).
+- Nothing waits when the broker cannot be read, or reports a provider without
+  measured usage (needs login, for one). Such a job starts, and a refusal
+  sends it to the next agent as before.
+- A job already running is not stopped. When its provider refuses it at the
+  limit, it moves to the next agent (`usage_limit`).
+- A project's `weekly_budget_pct` and `daily_pace_pct` are stored but not
+  enforced (vap-dqju.16).
 
 **The frontier agent (Nova) picks its provider by usage.** Each time a
 frontier agent (runtime `auto` or provider `frontier`) is resolved for a job
