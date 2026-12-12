@@ -14,6 +14,10 @@ import (
 // provider's agent (vap-eg1v).
 const PhaseUsageLimit = "usage_limit"
 
+// PhaseBrokerRefused is a job requeued because Vapula's own credential
+// broker refused its agent; counted with the other infrastructure requeues.
+const PhaseBrokerRefused = "broker_refused"
+
 // fallBack moves a job stopped by its provider's usage limit to the next
 // agent, requeued, and says so in the job's thread. With no agent left, the
 // job goes to the owner instead of failing.

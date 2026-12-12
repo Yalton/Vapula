@@ -27,6 +27,14 @@ const (
 	// OutcomeUsageLimit means the provider refused the agent for its usage
 	// or rate limit; the job moves to another provider's agent.
 	OutcomeUsageLimit RunOutcome = "usage_limit"
+	// OutcomeBrokerRefused means Vapula's own credential broker refused the
+	// agent's request (a stale or spent grant, too many requests at once, a
+	// vendor outage); the job runs again with a fresh grant.
+	OutcomeBrokerRefused RunOutcome = "broker_refused"
+	// OutcomeBrokerPolicy means the broker refused a request the fleet's own
+	// rules do not allow (a model or route it does not forward). Running
+	// again cannot help, so the job goes to the owner with the reason.
+	OutcomeBrokerPolicy RunOutcome = "broker_policy"
 )
 
 // ErrStartupEnv marks a container/plugin/auth boot failure (never charged to the model).
@@ -173,6 +181,11 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeOOM, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrModelUnavailable):
 		return RunResult{Outcome: OutcomeModelUnavailable, ErrorDetail: err.Error()}
+	case brokerRefusal(err.Error()) == OutcomeBrokerPolicy:
+		return RunResult{Outcome: OutcomeBrokerPolicy, ErrorDetail: err.Error()}
+	case brokerRefusal(err.Error()) == OutcomeBrokerRefused:
+		// Before the usage check: the broker's 429 is not the provider's.
+		return RunResult{Outcome: OutcomeBrokerRefused, ErrorDetail: err.Error()}
 	case IsUsageLimit(err.Error()):
 		return RunResult{Outcome: OutcomeUsageLimit, ErrorDetail: err.Error()}
 	default:
@@ -202,4 +215,37 @@ func IsUsageLimit(detail string) bool {
 		}
 	}
 	return false
+}
+
+// brokerRefusalMarker is the error type Vapula's credential broker gives
+// every refusal (go/internal/broker proxy.go); Claude Code copies it into
+// its result line as "api_error_type":"fleet_broker".
+const brokerRefusalMarker = "fleet_broker"
+
+// brokerPolicyReasons are the broker's refusals of requests the fleet does
+// not forward at all; any other refusal (a stale or spent grant, too many
+// requests at once, a login or vendor outage) may pass on a later run.
+var brokerPolicyReasons = []string{
+	"model not allowed",
+	"path not allowed",
+	"invalid request target",
+	"chunked request body not allowed",
+	"request body too large",
+	"request body is not json",
+	"max_tokens required",
+}
+
+// brokerRefusal says whether an agent's failure was a refusal from Vapula's
+// own broker, and which kind; "" when it was not.
+func brokerRefusal(detail string) RunOutcome {
+	d := strings.ToLower(detail)
+	if !strings.Contains(d, brokerRefusalMarker) {
+		return ""
+	}
+	for _, m := range brokerPolicyReasons {
+		if strings.Contains(d, m) {
+			return OutcomeBrokerPolicy
+		}
+	}
+	return OutcomeBrokerRefused
 }

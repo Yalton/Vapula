@@ -685,7 +685,14 @@ cancels the turn and asks again in the same session, recorded as a
 `model_retry` event. If the model keeps looping for `model_retry_window`, the
 job is requeued as `model_unavailable`, not failed. A frontier worker's
 credential grant lasts 30 days and is revoked when the run ends, so it never
-cuts a run short. An older settings file that still has `max_runtime_minutes`
+cuts a run short. If Vapula's own broker refuses the agent anyway (a stale
+or spent grant, too many requests at once, a login or vendor outage; Claude
+Code reports these with `"api_error_type":"fleet_broker"`), the job is
+requeued as `broker_refused` and gets a fresh grant on its next run; after
+the infrastructure requeue limit it goes to the owner as
+`broker_refused_exhausted`. A request the broker never forwards (a model or
+route it does not allow) goes to the owner at once as `broker_policy`. An
+older settings file that still has `max_runtime_minutes`
 loads with the key ignored.
 
 ### Bot access on the owner's new repositories

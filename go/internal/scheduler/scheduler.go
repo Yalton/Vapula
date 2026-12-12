@@ -259,6 +259,15 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
+	if outcome.Phase == PhaseBrokerRefused {
+		n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
+		if err == nil && n >= maxInfra {
+			outcome.FinalState = store.WorkStateNeedsOwner
+			outcome.Phase = PhaseBrokerRefused + "_exhausted"
+			outcome.ErrorDetail = fmt.Sprintf("the credential broker kept refusing across %d attempts: %s", n, outcome.ErrorDetail)
+		}
+	}
+
 	if outcome.Phase == PhaseUsageLimit {
 		s.fallBack(ctx, item, &outcome, nowFn())
 	}
