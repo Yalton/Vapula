@@ -169,18 +169,6 @@ if [ -f "$ui_dir/package.json" ]; then
   fi
 fi
 
-# 4. Install Go vapula.service unit and restart it, when step 1b deployed.
-if [ "$restart_vapulad" = no ]; then
-  echo "vapulad: unchanged (${vapulad_hash}), not restarted"
-  exit 0
-fi
-scp -q "$SRC/systemd/vapula.service" "$HOST:/tmp/vapula.service"
-ssh "$HOST" "mkdir -p \$HOME/.config/systemd/user \
-  && install -m 0644 /tmp/vapula.service \$HOME/.config/systemd/user/vapula.service \
-  && rm -f /tmp/vapula.service \
-  && systemctl --user daemon-reload \
-  && systemctl --user enable vapula.service"
-
 write_deployed_json() {
   local status="$1" pending_json="$2"
   local full_sha branch dirty now_utc payload
@@ -192,6 +180,22 @@ write_deployed_json() {
   payload="{\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"deployed_at\": \"${now_utc}\", \"status\": \"${status}\", \"staged\": {\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"deployed_at\": \"${now_utc}\"}, \"active\": {\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"status\": \"running\", \"verified_at\": \"${now_utc}\"}, \"pending_restarts\": ${pending_json}}"
   ssh "$HOST" "mkdir -p \$HOME/agent-fleet/controller && printf '%s\n' '${payload}' > \$HOME/agent-fleet/controller/DEPLOYED.json && printf '%s\n' '${payload}' > \$HOME/agent-fleet/current/DEPLOYED.json"
 }
+
+# 4. Install Go vapula.service unit and restart it, when step 1b deployed.
+if [ "$restart_vapulad" = no ]; then
+  echo "vapulad: unchanged (${vapulad_hash}), not restarted"
+  # The running vapulad is built from this commit's go/ tree, so this commit is
+  # what is active; Jenkins checks the stamp names it (vap-1i4j).
+  write_deployed_json "active" "[]"
+  exit 0
+fi
+scp -q "$SRC/systemd/vapula.service" "$HOST:/tmp/vapula.service"
+ssh "$HOST" "mkdir -p \$HOME/.config/systemd/user \
+  && install -m 0644 /tmp/vapula.service \$HOME/.config/systemd/user/vapula.service \
+  && rm -f /tmp/vapula.service \
+  && systemctl --user daemon-reload \
+  && systemctl --user enable vapula.service"
+
 
 # Running jobs are not waited for: their agents keep working in their worker
 # containers and the restarted vapulad reattaches them.
