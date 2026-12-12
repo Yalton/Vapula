@@ -420,13 +420,21 @@ func (s *Server) listModels(ctx context.Context, provider string) ([]harnesses.M
 
 func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 	name := filepath.Base(r.PathValue("name"))
-	if name == "" || name == "." || name == ".." || s.cfg.UIDir == "" {
+	if name == "" || name == "." || name == ".." {
 		http.NotFound(w, r)
 		return
 	}
-	candidates := []string{
-		filepath.Join(filepath.Dir(s.cfg.UIDir), "avatars", name),
-		filepath.Join(s.cfg.UIDir, "avatars", name),
+	var candidates []string
+	if avatarName.MatchString(name) && s.cfg.StateDir != "" {
+		// An uploaded picture (vap-dqju.8): its name carries its hash, so it never changes.
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		candidates = append(candidates, filepath.Join(s.avatarDir(), name))
+	}
+	if s.cfg.UIDir != "" {
+		candidates = append(candidates,
+			filepath.Join(filepath.Dir(s.cfg.UIDir), "avatars", name),
+			filepath.Join(s.cfg.UIDir, "avatars", name))
 	}
 	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
