@@ -134,13 +134,33 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			hashHex := hex.EncodeToString(sum[:])
 			s.auth.mu.RLock()
 			_, okRaw := s.auth.tokens[tok]
-			_, okHash := s.auth.tokenHashes[hashHex]
+			name, okHash := s.auth.tokenHashes[hashHex]
 			s.auth.mu.RUnlock()
 			if okRaw || okHash {
-				next.ServeHTTP(w, r)
+				var c *VapulaAPIClient
+				if okHash {
+					c = s.apiClient(name)
+				}
+				if c.scoped() {
+					if status, msg := s.guardScope(r, c); status != 0 {
+						writeError(w, r, status, msg, "", nil)
+						return
+					}
+				}
+				next.ServeHTTP(w, withClient(r, c))
 				return
 			}
 		}
 		writeError(w, r, http.StatusUnauthorized, "login required", "", nil)
 	})
+}
+
+// apiClient is the api_clients entry named name, or nil.
+func (s *Server) apiClient(name string) *VapulaAPIClient {
+	for i := range s.vapulaCfg.APIClients {
+		if s.vapulaCfg.APIClients[i].Name == name {
+			return &s.vapulaCfg.APIClients[i]
+		}
+	}
+	return nil
 }

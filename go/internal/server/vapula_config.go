@@ -30,10 +30,21 @@ type CoordPrincipalSpec struct {
 	BeadsActor  string   `json:"beads_actor"`
 }
 
-// VapulaAPIClient is one bearer-token API client entry in config.json.
+// VapulaAPIClient is one bearer-token API client entry in config.json. See
+// client_scope.go for what the scope fields allow.
 type VapulaAPIClient struct {
 	Name        string `json:"name"`
 	TokenSHA256 string `json:"token_sha256"`
+	// Owner makes the token act as the owner: every job, no limits.
+	Owner bool `json:"owner,omitempty"`
+	// Contacts are the agent ids a scoped client may submit to.
+	Contacts []string `json:"contacts,omitempty"`
+	// Repos are owner/name globs a scoped client may work in.
+	Repos []string `json:"repos,omitempty"`
+	// MaySubmitJobs false forbids submitting; absent allows it.
+	MaySubmitJobs      *bool `json:"may_submit_jobs,omitempty"`
+	MayCreateRepo      bool  `json:"may_create_repo,omitempty"`
+	MayHandOffProjects bool  `json:"may_hand_off_projects,omitempty"`
 }
 
 // VapulaComputeConfig holds compute-pool runner registrations and policy.

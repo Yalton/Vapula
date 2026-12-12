@@ -33,8 +33,10 @@ func (d DirectService) stamp(th *store.Thread) {
 	th.CreatedAt, th.UpdatedAt = now, now
 }
 
-// SubmitDirect creates a direct thread row and queues a matching WorkItem on the shared scheduler.
-func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruction, pastGate string) (store.Thread, error) {
+// SubmitDirect creates a direct thread row and queues a matching WorkItem on
+// the shared scheduler. client is the API client submitting it ("" for the
+// owner), recorded so a scoped client sees only its own jobs.
+func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruction, pastGate, client string) (store.Thread, error) {
 	if contact == "" || repo == "" || instruction == "" {
 		return store.Thread{}, errors.New("contact, repo, and instruction are required")
 	}
@@ -47,6 +49,7 @@ func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruct
 		Instruction: instruction,
 		State:       "queued",
 		PastGate:    pastGate,
+		Client:      client,
 	}
 	d.stamp(&th)
 	if err := d.Store.CreateThread(ctx, th); err != nil {

@@ -71,7 +71,7 @@ func (s *Server) registerFeatureRoutes() {
 		} else if body.Kind == "team" {
 			th, err = directSvc.SubmitTeam(r.Context(), repo, body.Instruction, body.StandingTeamID)
 		} else {
-			th, err = directSvc.SubmitDirect(r.Context(), "local", repo, body.Instruction, "inherit")
+			th, err = directSvc.SubmitDirect(r.Context(), "local", repo, body.Instruction, "inherit", "")
 		}
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
@@ -113,7 +113,12 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			return
 		}
 		repo := strings.TrimSpace(body.Repo)
-		if repo == "" || !strings.Contains(repo, "/") {
+		newRepo := repo == "" || !strings.Contains(repo, "/")
+		if why := requestClient(r).submitRefusal(r.PathValue("contact"), repo, newRepo); why != "" {
+			writeError(w, r, http.StatusForbidden, why, "", nil)
+			return
+		}
+		if newRepo {
 			createdRepo, _, err := s.ensureRepo(r.Context(), repo, body.Instruction)
 			if err != nil {
 				writeError(w, r, http.StatusBadGateway, "create repository failed: "+err.Error(), "repo", nil)
@@ -121,7 +126,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			}
 			repo = createdRepo
 		}
-		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), repo, body.Instruction, body.PastGate)
+		th, err := directSvc.SubmitDirect(r.Context(), r.PathValue("contact"), repo, body.Instruction, body.PastGate, clientName(r))
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return
@@ -214,9 +219,18 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 			return
 		}
+		var own map[string]bool // a scoped client lists only its own jobs
+		if c := requestClient(r); c.scoped() {
+			if own, err = s.store.ThreadIDsOfClient(r.Context(), c.Name); err != nil {
+				writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+				return
+			}
+		}
 		out := make([]map[string]any, 0, len(threads))
 		for _, th := range threads {
-			out = append(out, s.threadToUI(th))
+			if own == nil || own[th.ID] {
+				out = append(out, s.threadToUI(th))
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"threads": out})
 	})))

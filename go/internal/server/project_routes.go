@@ -138,6 +138,16 @@ func (s *Server) registerProjectRoutes() {
 			writeError(w, r, http.StatusBadRequest, "repo is required", "repo", nil)
 			return
 		}
+		if c := requestClient(r); c.scoped() {
+			agent := body.Agent
+			if agent == "" {
+				agent = "local"
+			}
+			if !c.allowsRepo(body.Repo) || !c.allowsContact(agent) {
+				writeError(w, r, http.StatusForbidden, "this token may not hand off "+body.Repo+" to agent "+agent, "repo", nil)
+				return
+			}
+		}
 		if body.PastGate == "" {
 			body.PastGate = "inherit"
 		}

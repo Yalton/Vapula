@@ -67,6 +67,17 @@ func WithPassword(password string) Option {
 	}
 }
 
+// WithAPIClients adds bearer-token API clients, as config.json's
+// api_clients does (tests).
+func WithAPIClients(clients ...VapulaAPIClient) Option {
+	return func(s *Server) {
+		for _, c := range clients {
+			s.vapulaCfg.APIClients = append(s.vapulaCfg.APIClients, c)
+			s.auth.AddBearerHash(c.TokenSHA256, c.Name)
+		}
+	}
+}
+
 // WithSessions binds a live ACP SessionRegistry for real-time steering and stop.
 func WithSessions(reg *harnesses.SessionRegistry) Option {
 	return func(s *Server) {
