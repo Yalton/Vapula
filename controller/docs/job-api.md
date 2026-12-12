@@ -126,7 +126,7 @@ The run as recorded: `{"id", "host", "data_url", "state", "command", "exit_code"
 
 ### POST /api/v1/compute/runs/{id}/stop
 
-Marks the run `stopped` and answers `{"ok": true}`. The runner is not told; the client cancels on the runner with its ticket.
+Marks the run `stopped` and answers `{"ok": true}`. Its runner is told at its next heartbeat that still lists the run, and cancels it. No ticket is needed, so this works however long the run has gone on.
 
 ### POST /api/v1/compute/runs/{id}/ticket
 
@@ -142,7 +142,7 @@ Runner only. `{"data_url", "labels", "cores", "memory_mb", "runner_version", "ma
 
 ### POST /api/v1/compute/hosts/heartbeat
 
-Runner only. `{"active_runs", "load_1m", "free_cores"}`; a `free_cores` of 0 or less leaves the last value. 409 for a host that has not registered since vapulad started (register again). Answers `{"ok": true, "stop": []}`: stops are never relayed.
+Runner only. `{"active_runs", "load_1m", "free_cores", "running_runs"}`; a `free_cores` of 0 or less leaves the last value. 409 for a host that has not registered since vapulad started (register again). `running_runs` lists the runs the runner holds, from upload until their result is reported. Answers `{"ok": true, "stop": [ids]}`: those of the listed runs that a client stopped, which the runner then cancels.
 
 ### POST /api/v1/compute/runs/{id}/result
 

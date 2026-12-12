@@ -140,11 +140,15 @@ func (s *Server) registerComputePoolRoutes() {
 			h.FreeCores = body.FreeCores
 		}
 		h.LastSeenAt = time.Now().Unix()
+		// A run its client gave up (POST .../stop) is stopped by its runner here (vap-abki).
+		stop := []string{}
 		for _, id := range body.RunningRuns {
-			cp.adopt(rn.Name, id, "running")
+			if rec := cp.adopt(rn.Name, id, "running"); rec != nil && rec.Host == rn.Name && rec.State == "stopped" {
+				stop = append(stop, id)
+			}
 		}
 		cp.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stop": []string{}})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stop": stop})
 	})
 
 	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

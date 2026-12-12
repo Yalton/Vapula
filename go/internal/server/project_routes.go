@@ -20,20 +20,20 @@ import (
 )
 
 type projectRecord struct {
-	ID              string            `json:"id"`
-	Repo            string            `json:"repo"`
-	Database        string            `json:"database"`
-	Epics           []string          `json:"epics"`
-	Agent           string            `json:"agent"`
-	PastGate        string            `json:"past_gate"`
-	WeeklyBudgetPct *float64          `json:"weekly_budget_pct,omitempty"`
-	DailyPacePct    *float64          `json:"daily_pace_pct,omitempty"`
-	NeedsApproval   bool              `json:"needs_approval"`
-	Source          string            `json:"source"`
-	State           string            `json:"state"`
-	Labels          string            `json:"labels"`
-	LabelsFailed    []any             `json:"labels_failed"`
-	Writing         bool              `json:"writing"`
+	ID              string                 `json:"id"`
+	Repo            string                 `json:"repo"`
+	Database        string                 `json:"database"`
+	Epics           []string               `json:"epics"`
+	Agent           string                 `json:"agent"`
+	PastGate        string                 `json:"past_gate"`
+	WeeklyBudgetPct *float64               `json:"weekly_budget_pct,omitempty"`
+	DailyPacePct    *float64               `json:"daily_pace_pct,omitempty"`
+	NeedsApproval   bool                   `json:"needs_approval"`
+	Source          string                 `json:"source"`
+	State           string                 `json:"state"`
+	Labels          string                 `json:"labels"`
+	LabelsFailed    []any                  `json:"labels_failed"`
+	Writing         bool                   `json:"writing"`
 	CreatedAt       string                 `json:"created_at"`
 	UpdatedAt       string                 `json:"updated_at"`
 	Brief           string                 `json:"brief,omitempty"`
