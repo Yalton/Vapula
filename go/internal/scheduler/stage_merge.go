@@ -127,8 +127,12 @@ func (g GitPipelineExecutor) publishAndMergePR(
 				Authority:     auth,
 			})
 		})
-		if mergeErr != nil && g.prMerged(ctx, owner, repoName, pr.Number) {
-			mergeErr = nil // the reply was lost (a timeout or a proxy error) but the merge went through
+		if mergeErr != nil {
+			// The reply was lost (a timeout or a proxy error) but the merge may have gone
+			// through. Asked once: the retries above already waited out the forge.
+			if merged, _ := g.prMergedNow(ctx, owner, repoName, pr.Number); merged {
+				mergeErr = nil
+			}
 		}
 		if mergeErr == nil {
 			return ExecutionOutcome{
@@ -272,17 +276,6 @@ func (g GitPipelineExecutor) resumeOpenedPR(ctx context.Context, pr adapters.Pul
 			ErrorDetail: fmt.Sprintf("PR #%d was closed without merging", cur.Number), PRNumber: cur.Number, PRURL: cur.URL}, true
 	}
 	return cur, ExecutionOutcome{}, false
-}
-
-// prMerged reports whether the forge says PR number is merged; false when
-// the forge cannot say.
-func (g GitPipelineExecutor) prMerged(ctx context.Context, owner, repoName string, number int) bool {
-	reader, ok := g.Forge.(adapters.PRReader)
-	if !ok {
-		return false
-	}
-	cur, err := g.readPR(ctx, reader, owner, repoName, number)
-	return err == nil && cur.Merged
 }
 
 // prMergedNow asks the forge once whether PR number is merged; known is

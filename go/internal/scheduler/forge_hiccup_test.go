@@ -204,9 +204,4 @@ func TestMergeStageRetriesWhileTheForgeIsDown(t *testing.T) {
 	if !settled || out.Phase != "merged" || forge.prCalls != 3 {
 		t.Fatalf("resume = %+v settled=%v after %d reads; want merged on the third read", out, settled, forge.prCalls)
 	}
-	forge = &fakePublishForge{prErrors: []error{forge502()}, prs: map[int]adapters.PullRequest{3: {Merged: true}}}
-	g.Forge = forge
-	if !g.prMerged(context.Background(), "o", "r", 3) {
-		t.Fatal("prMerged gave up on a forge that came back")
-	}
 }
