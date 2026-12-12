@@ -53,6 +53,13 @@ type WorkItem struct {
 
 // EnqueueWorkItem inserts a new queued WorkItem or ignores if already present.
 func (s *Store) EnqueueWorkItem(ctx context.Context, item WorkItem, now time.Time) error {
+	_, err := s.EnqueueNewWorkItem(ctx, item, now)
+	return err
+}
+
+// EnqueueNewWorkItem is EnqueueWorkItem, and reports whether the item was new:
+// one already present is left as it is and reports false.
+func (s *Store) EnqueueNewWorkItem(ctx context.Context, item WorkItem, now time.Time) (bool, error) {
 	if item.State == "" {
 		item.State = WorkStateQueued
 	}
@@ -61,11 +68,11 @@ func (s *Store) EnqueueWorkItem(ctx context.Context, item WorkItem, now time.Tim
 	}
 	depJSON, err := json.Marshal(nonNilSlice(item.DependsOn))
 	if err != nil {
-		return err
+		return false, err
 	}
 	lockJSON, err := json.Marshal(nonNilSlice(item.LockKeys))
 	if err != nil {
-		return err
+		return false, err
 	}
 	ts := now.Unix()
 	if item.CreatedAt == 0 {
@@ -73,7 +80,7 @@ func (s *Store) EnqueueWorkItem(ctx context.Context, item WorkItem, now time.Tim
 	}
 	item.UpdatedAt = ts
 
-	_, err = s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO work_items (
 			id, source_kind, repo, external_id, epic_id, agent_id, tier, priority,
 			state, phase, depends_on_json, lock_keys_json, payload_json, created_at, updated_at
@@ -82,7 +89,11 @@ func (s *Store) EnqueueWorkItem(ctx context.Context, item WorkItem, now time.Tim
 	`, item.ID, item.SourceKind, item.Repo, item.ExternalID, item.EpicID, item.AgentID,
 		item.Tier, item.Priority, item.State, item.Phase, string(depJSON), string(lockJSON),
 		item.PayloadJSON, item.CreatedAt, item.UpdatedAt)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
 }
 
 // RequeueWorkItemForThread resets a failed/needs_owner/held work item matching

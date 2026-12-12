@@ -121,3 +121,21 @@ func TestSharedDatabaseBeadWithNoOwnerIsHeldWithReason(t *testing.T) {
 		t.Fatalf("items = %+v, want one held repo_unresolved item with the reason", items)
 	}
 }
+
+// A second poll of the same ready bead adds nothing and says so (vap-yotc).
+func TestPollingTheSameBeadAgainCountsNothingNew(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	src := stubBeadsSource{ready: map[string][]adapters.SourceBead{"/b": {{ID: "b-1", Title: "t"}}}}
+	w := Watcher{Beads: src, Store: st, Now: time.Now}
+	repos := []EnrolledRepo{{Repo: "org/r", Database: "/b", DefaultAgent: "local"}}
+	if n := w.PollOnce(context.Background(), repos).Enqueued; n != 1 {
+		t.Fatalf("first poll enqueued %d, want 1", n)
+	}
+	if n := w.PollOnce(context.Background(), repos).Enqueued; n != 0 {
+		t.Fatalf("second poll enqueued %d, want 0", n)
+	}
+}
