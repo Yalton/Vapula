@@ -168,6 +168,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
 	s.mux.HandleFunc("POST /login", s.handleLogin)
 	s.mux.HandleFunc("GET /avatars/{name}", s.handleAvatar)
+	s.mux.Handle("POST /api/agents/{id}/avatar", s.requireAuth(http.HandlerFunc(s.handleAvatarUpload)))
 
 	s.mux.Handle("GET /api/contacts", s.requireAuth(http.HandlerFunc(s.handleContacts)))
 	s.mux.Handle("GET /api/settings", s.requireAuth(http.HandlerFunc(s.handleGetSettings)))

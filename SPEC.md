@@ -11,7 +11,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 
 - `GET /healthz` — readiness probe verifying SQLite WAL store connectivity.
 - `POST /login` — operator password authentication issuing an `HttpOnly` session cookie.
-- `GET /avatars/{name}` — serve configured agent avatar images.
+- `GET /avatars/{name}` — serve agent pictures: an uploaded one from the state directory's `avatars/` (immutable caching; its name carries its hash), else the UI's built-in ones.
+- `POST /api/agents/{id}/avatar` — `{"image": "<base64 or data: URL>"}`: a WebP or PNG of at most 512 KB and 1024x1024, checked by its own header. It is stored as `<id>-<12 hex of SHA-256>.<webp|png>`, set as the agent's `avatar` and saved to settings; pictures no agent names are removed. Replies `{avatar, version}`; 400 for a bad picture, 404 for an unknown agent, 409 on a settings version conflict. The owner's only.
 - `GET /api/contacts` — list configured agents formatted as Web UI contacts.
 - `GET /api/settings` — read fleet settings (`version`, `agents`, `fleet`, `team`), team limits, and `engine_options`.
 - `PUT /api/settings` — optimistic-versioned update of fleet settings (`409` on stale version).
