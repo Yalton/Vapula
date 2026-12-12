@@ -28,12 +28,17 @@ func TestAFrontierAgentRunsOnAProviderWithUsageLeft(t *testing.T) {
 		"claude's 5 h is over":   {map[string]any{"five_hour": 95.0, "seven_day": 10.0}, map[string]any{"seven_day": 0.0}, "codex"},
 		"every provider is over": {map[string]any{"seven_day": 90.0}, map[string]any{"five_hour": 80.0}, "local"},
 		"usage unknown":          {nil, nil, "claude"},
+		"claude needs login":     {map[string]any{"state": "needs-login"}, map[string]any{"seven_day": 0.0}, "codex"},
 	} {
 		srv.usage = usageCache{}
 		srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
 			out := map[string]harnesses.BrokerProviderStatus{}
 			if tc.claude != nil {
-				out["claude"] = harnesses.BrokerProviderStatus{State: "ok", Window: tc.claude}
+				if st, _ := tc.claude["state"].(string); st != "" {
+					out["claude"] = harnesses.BrokerProviderStatus{State: st}
+				} else {
+					out["claude"] = harnesses.BrokerProviderStatus{State: "ok", Window: tc.claude}
+				}
 				out["codex"] = harnesses.BrokerProviderStatus{State: "ok", Window: tc.codex}
 			}
 			return out, nil
