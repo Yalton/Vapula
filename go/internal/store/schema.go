@@ -241,6 +241,14 @@ CREATE TABLE IF NOT EXISTS vap_approval_items (
 	UNIQUE (batch_id, position)
 );
 
+-- An agent's clientRef names one batch, so a retried ask_owner queues it once (vap-dqju.15).
+CREATE TABLE IF NOT EXISTS vap_approval_batch_refs (
+	principal_id TEXT NOT NULL,
+	client_ref TEXT NOT NULL,
+	batch_id TEXT NOT NULL,
+	PRIMARY KEY (principal_id, client_ref)
+);
+
 CREATE TABLE IF NOT EXISTS vap_approval_images (
 	id TEXT PRIMARY KEY,
 	principal_id TEXT NOT NULL,

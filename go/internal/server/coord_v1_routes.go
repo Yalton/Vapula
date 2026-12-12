@@ -399,54 +399,7 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 
 func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 	s.mux.HandleFunc("POST /api/v1/coordination/approvals", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
-		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
-			return
-		}
-		var body struct {
-			Label string `json:"label"`
-			Items []struct {
-				Title   string           `json:"title"`
-				Body    []string         `json:"body"`
-				Options []map[string]any `json:"options"`
-				Hands   bool             `json:"hands"`
-				Images  []string         `json:"images"`
-			} `json:"items"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
-			return
-		}
-		b := make([]byte, 6)
-		_, _ = rand.Read(b)
-		batchID := "ab-" + hex.EncodeToString(b)
-		items := make([]store.ApprovalItem, 0, len(body.Items))
-		itemIDs := make([]string, 0, len(body.Items))
-		for idx, it := range body.Items {
-			// The clients take a question id as "ai-" and hex digits only (vap-fc8t).
-			ib := make([]byte, 6)
-			_, _ = rand.Read(ib)
-			id := "ai-" + hex.EncodeToString(ib)
-			items = append(items, store.ApprovalItem{
-				ID: id, BatchID: batchID, Position: idx, Title: it.Title, Body: it.Body, Options: it.Options,
-				Hands: it.Hands, ImageIDs: it.Images,
-			})
-			itemIDs = append(itemIDs, id)
-		}
-		// A batch that was not saved must not look queued: the asking session would wait on
-		// questions the owner never sees (vap-9qjw).
-		if err := s.store.CreateApprovalBatch(r.Context(), store.ApprovalBatch{
-			ID: batchID, SessionID: sess.SessionID, PrincipalID: sess.AgentID,
-			Repo: sess.Repository, SessionLabel: body.Label, CreatedAt: time.Now().Unix(), Items: items,
-		}); errors.Is(err, store.ErrApprovalImage) {
-			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
-			return
-		} else if err != nil {
-			writeError(w, r, http.StatusInternalServerError, "could not save the questions: "+err.Error(), "", nil)
-			return
-		}
-		writeJSON(w, http.StatusCreated, map[string]any{"id": batchID, "items": itemIDs})
+		s.createApprovalBatch(cv, w, r)
 	})
 
 	s.mux.HandleFunc("GET /api/v1/coordination/approvals", func(w http.ResponseWriter, r *http.Request) {
@@ -589,4 +542,72 @@ func coordSessionID(principalID, instanceID string) string {
 	}
 	sum := sha256.Sum256([]byte(principalID + "\x00" + instanceID))
 	return "cs-" + hex.EncodeToString(sum[:8])
+}
+
+// createApprovalBatch queues an agent's questions for the owner: POST /api/v1/coordination/approvals.
+func (s *Server) createApprovalBatch(cv *coordV1State, w http.ResponseWriter, r *http.Request) {
+	sess, ok := cv.authSession(r)
+	if !ok {
+		writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+		return
+	}
+	var body struct {
+		Label     string `json:"label"`
+		ClientRef string `json:"clientRef"`
+		Items     []struct {
+			Title   string           `json:"title"`
+			Body    []string         `json:"body"`
+			Options []map[string]any `json:"options"`
+			Hands   bool             `json:"hands"`
+			Images  []string         `json:"images"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+		return
+	}
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	batchID := "ab-" + hex.EncodeToString(b)
+	items := make([]store.ApprovalItem, 0, len(body.Items))
+	itemIDs := make([]string, 0, len(body.Items))
+	for idx, it := range body.Items {
+		// The clients take a question id as "ai-" and hex digits only (vap-fc8t).
+		ib := make([]byte, 6)
+		_, _ = rand.Read(ib)
+		id := "ai-" + hex.EncodeToString(ib)
+		items = append(items, store.ApprovalItem{
+			ID: id, BatchID: batchID, Position: idx, Title: it.Title, Body: it.Body, Options: it.Options,
+			Hands: it.Hands, ImageIDs: it.Images,
+		})
+		itemIDs = append(itemIDs, id)
+	}
+	// A batch that was not saved must not look queued: the asking session would wait on
+	// questions the owner never sees (vap-9qjw).
+	existing, err := s.store.CreateApprovalBatch(r.Context(), store.ApprovalBatch{
+		ID: batchID, SessionID: sess.SessionID, PrincipalID: sess.AgentID, Repo: sess.Repository,
+		SessionLabel: body.Label, ClientRef: body.ClientRef, CreatedAt: time.Now().Unix(), Items: items,
+	})
+	if errors.Is(err, store.ErrApprovalRequest) {
+		writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
+		return
+	} else if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "could not save the questions: "+err.Error(), "", nil)
+		return
+	}
+	if existing != "" {
+		// A retry of a request that was stored: answer with the first batch (vap-dqju.15).
+		first, found, err := s.store.GetApprovalBatch(r.Context(), existing)
+		if err != nil || !found {
+			writeError(w, r, http.StatusInternalServerError, "could not read the earlier batch", "", nil)
+			return
+		}
+		ids := make([]string, 0, len(first.Items))
+		for _, it := range first.Items {
+			ids = append(ids, it.ID)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": existing, "items": ids})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"id": batchID, "items": itemIDs})
 }

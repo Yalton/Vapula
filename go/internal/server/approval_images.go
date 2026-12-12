@@ -74,7 +74,7 @@ func (s *Server) registerApprovalImageRoutes(cv *coordV1State) {
 			return
 		}
 		id, err := s.store.AddApprovalImage(r.Context(), sess.AgentID, data, r.URL.Query().Get("alt"), time.Now())
-		if errors.Is(err, store.ErrApprovalImage) {
+		if errors.Is(err, store.ErrApprovalRequest) {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return
 		}
