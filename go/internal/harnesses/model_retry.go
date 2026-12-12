@@ -49,3 +49,96 @@ func (e *acpRPCError) permanent() bool {
 	}
 	return e.Code == -32601 || e.Code == -32602
 }
+
+// defaultLoopLimit is how many identical stream chunks in a row mark a model
+// stuck repeating itself. On 2026-12-11 a local model streamed the thought
+// chunk "/////" 18,682 times; real reasoning does not repeat one chunk this
+// often.
+const defaultLoopLimit = 500
+
+// loopQuiet is how many identical chunks in a row still count as activity.
+const loopQuiet = 20
+
+// modelLoopPrompt is sent into the same session after a turn was cancelled
+// because the model kept repeating itself.
+const modelLoopPrompt = "Your last turn was cancelled because the model kept repeating the same output. Nothing in the workspace was lost. Continue the task from where you left off, using tools to make progress."
+
+type chunkVerdict int
+
+const (
+	chunkNew chunkVerdict = iota
+	chunkRepeated
+	chunkLoopDetected
+)
+
+// loopGuard spots one turn's stream repeating a single chunk.
+type loopGuard struct {
+	limit   int
+	last    string // kind and text of the chunk being repeated
+	text    string // its text, for the event
+	repeats int
+	tripped bool
+}
+
+// see classifies one session update. Only message and thought chunks with
+// text can repeat; anything else (a tool call) starts over.
+func (l *loopGuard) see(u map[string]any) chunkVerdict {
+	kind, _ := u["sessionUpdate"].(string)
+	text := ""
+	if content, ok := u["content"].(map[string]any); ok {
+		text, _ = content["text"].(string)
+	}
+	if (kind != "agent_thought_chunk" && kind != "agent_message_chunk") || text == "" {
+		l.last, l.repeats = "", 0
+		return chunkNew
+	}
+	key := kind + "\x00" + text
+	if key != l.last {
+		l.last, l.text, l.repeats = key, text, 1
+		return chunkNew
+	}
+	l.repeats++
+	switch {
+	case l.tripped:
+		return chunkRepeated
+	case l.limit > 0 && l.repeats >= l.limit:
+		l.tripped = true
+		return chunkLoopDetected
+	case l.repeats > loopQuiet:
+		return chunkRepeated
+	}
+	return chunkNew
+}
+
+// counts handles one session update for the loop guard and reports whether
+// it is progress. A repeated chunk is not: it neither resets the model retry
+// window nor counts as activity, so the idle stop still fires if the agent
+// ignores the cancel. The update that trips the guard sends cancel.
+func (l *loopGuard) counts(u map[string]any, cancel func()) bool {
+	switch l.see(u) {
+	case chunkLoopDetected:
+		go cancel()
+		return false
+	case chunkRepeated:
+		kind, _ := u["sessionUpdate"].(string)
+		return kind != "agent_thought_chunk"
+	}
+	return true
+}
+
+// loopRetry decides what follows a turn cancelled for repeating itself: ask
+// again in the same session, like after a model server error, or, once the
+// model has kept looping for the whole retry window, hand the job back as
+// ErrModelUnavailable so it is requeued and never charged to it.
+func (s *ACPSession) loopRetry(loop *loopGuard, loopStart *time.Time, onEvent func(Event)) error {
+	if loopStart.IsZero() {
+		*loopStart = time.Now()
+	} else if time.Since(*loopStart) >= s.modelRetryWindow {
+		return fmt.Errorf("%w: the model kept repeating itself for %s (%d identical chunks in a row)", ErrModelUnavailable, s.modelRetryWindow, loop.limit)
+	}
+	if onEvent != nil {
+		onEvent(Event{ID: fmt.Sprintf("model-loop-%d", time.Now().UnixNano()), Kind: "model_retry",
+			Text: fmt.Sprintf("the model repeated %q %d times in a row; cancelled the turn and continuing the same session", loop.text, loop.limit), Timestamp: time.Now()})
+	}
+	return nil
+}

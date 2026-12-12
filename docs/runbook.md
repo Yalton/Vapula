@@ -665,7 +665,12 @@ The only automatic stop is **Stop when quiet for** (Settings, Agents;
 activity for that long as hung; 0 turns it off. After an idle stop Vapula
 still collects whatever the worker changed and runs the verify command on it
 once (no session is left to repair in). The bead's
-hand-back comment says when the idle stop fired. A frontier worker's
+hand-back comment says when the idle stop fired. A model stuck repeating
+itself is not activity: on an ACP agent (OpenCode), the same stream chunk
+more than 20 times in a row no longer resets the idle stop, and 500 in a row
+cancels the turn and asks again in the same session, recorded as a
+`model_retry` event. If the model keeps looping for `model_retry_window`, the
+job is requeued as `model_unavailable`, not failed. A frontier worker's
 credential grant lasts 30 days and is revoked when the run ends, so it never
 cuts a run short. An older settings file that still has `max_runtime_minutes`
 loads with the key ignored.
