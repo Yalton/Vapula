@@ -182,6 +182,15 @@ CREATE TABLE IF NOT EXISTS vap_web_sessions (
 	expires_at INTEGER NOT NULL
 );
 
+-- When to tell an asking session that the owner finished its approval batch, and what it was
+-- last told, so a later change tells it again (vap-ygek.18). due_at 0: nothing to send.
+CREATE TABLE IF NOT EXISTS vap_approval_notices (
+	batch_id TEXT PRIMARY KEY,
+	due_at INTEGER NOT NULL DEFAULT 0,
+	notified_at INTEGER NOT NULL DEFAULT 0,
+	notified_state TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS vap_approval_batches (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL,

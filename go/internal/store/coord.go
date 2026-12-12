@@ -275,6 +275,9 @@ func (s *Store) AnswerApprovalItem(ctx context.Context, itemID string, change Ap
 	`, answer, note, answeredAt, dismissedAt, itemID); err != nil {
 		return "", err
 	}
+	if err := scheduleApprovalNotice(ctx, tx, itemID, ts); err != nil {
+		return "", err
+	}
 	return ApprovalAnswered, tx.Commit()
 }
 

@@ -149,6 +149,9 @@ concepts:
       - vap_alerts
       - vap_approval_batches
       - vap_approval_items
+      # vap_approval_notices: when to tell an asking session the owner finished its batch, and
+      # what it was last told (vap-ygek.18).
+      - vap_approval_notices
       # vap_bench_results: one row per task of a benchmark run (vap-fl20), so
       # setups can be compared by pass rate and time across releases.
       - vap_bench_results

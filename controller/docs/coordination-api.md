@@ -250,10 +250,13 @@ session with no repository reads only batches asked with none.
 Once every item of a batch is answered, and 60 seconds have passed since the
 owner's last change to it, the live session of the harness that asked (the same
 `instanceId`, under whatever session id it has now) gets one mail from
-`{"agentId": "vapula:owner", "sessionId": null}`. No configured principal can
+`{"agentId": "vapula:owner", "sessionId": ""}`. No configured principal can
 have that id. The mail only says the batch is answered; the answers are read
-with the `GET` above. If no such session is live, nothing is sent and the
-answers wait. A later change to an answer sends one more mail the same way.
+with the `GET` above. The mail goes to the session id that asked, which the
+same `instanceId` gets back when it registers again, so a session that is
+offline finds it when it returns; it is kept for 7 days. A later change to an
+answer sends one more mail the same way. vapulad checks for due mail every 15
+seconds.
 
 Nothing is kept for long. A batch with an item still unanswered a day after it
 was created expires: it leaves the owner's page, the owner can no longer answer
@@ -261,8 +264,7 @@ it, and the asking session gets a mail at once saying how many questions went
 unanswered (and, if some were answered, to read those with the `GET` above). A
 batch whose every item the owner dismissed gets a mail saying so instead. A
 batch that is done (every item answered or dismissed, expired, or withdrawn) is
-deleted with its items and images a day after it was done, after which its `GET`
-returns `404`.
+kept; deleting done batches is not implemented in vapulad yet.
 
 A request the caller must correct returns `400` with the reason in `error`.
 A batch or item of another agent or repository returns `404`.
