@@ -156,6 +156,8 @@ seconds), and `nonce` (32 lowercase hexadecimal characters). The mailbox
 preserves this object and returns it in the inbox. It retains the first
 envelope when a retry uses the same client reference, content and key ID.
 Recipient hooks verify standing orders against their local trusted signers.
+A `metadata` object of any other shape answers 400. The coordinator stores it
+but does not verify it.
 
 Mail to a session that has gone offline is held for its agent (vap-z4yi). When
 an exact-session address names a session that ended or lapsed within the last

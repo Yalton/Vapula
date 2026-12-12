@@ -154,6 +154,14 @@ CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_inbox ON vap_coord_mail (recipient
 CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_expiry ON vap_coord_mail (expires_at);
 CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_sender ON vap_coord_mail (sender_session, created_at);
 
+-- A signed message's envelope (keyId, signature, sentAt, nonce), kept as the
+-- sender gave it and returned in the inbox; recipients verify it
+-- (vap-ygek.9).
+CREATE TABLE IF NOT EXISTS vap_coord_mail_meta (
+	message_id TEXT PRIMARY KEY,
+	metadata_json TEXT NOT NULL
+);
+
 -- A sender's clientRef names one message, so a retried send stores it once
 -- (vap-ygek.9). Kept a week.
 CREATE TABLE IF NOT EXISTS vap_coord_mail_refs (

@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
+	"strconv"
 	"time"
 
 	"vapula.dev/vapula/internal/store"
@@ -98,4 +101,37 @@ func (s *Server) offlineAgents(ctx context.Context, now time.Time) ([]map[string
 		})
 	}
 	return out, nil
+}
+
+var (
+	envelopeKeyID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+	envelopeNonce = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// signatureEnvelope checks a send's optional signature metadata and returns
+// it as compact JSON ("" when absent). The coordinator does not verify the
+// signature: it keeps the envelope and hands it to the recipient, whose hook
+// checks it against its own trusted signers (mail_signing.verify). The shape
+// is the one that check accepts: exactly keyId, signature (88 base64
+// characters), sentAt (integer seconds) and nonce (32 lowercase hex).
+func signatureEnvelope(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return "", nil
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &env); err != nil || len(env) != 4 {
+		return "", errors.New("metadata must be an object with keyId, signature, sentAt and nonce")
+	}
+	var keyID, signature, nonce string
+	var sentAt json.Number
+	dec := func(k string, v any) bool { return env[k] != nil && json.Unmarshal(env[k], v) == nil }
+	if !dec("keyId", &keyID) || !dec("signature", &signature) || !dec("nonce", &nonce) || !dec("sentAt", &sentAt) {
+		return "", errors.New("metadata must be an object with keyId, signature, sentAt and nonce")
+	}
+	if _, err := strconv.ParseInt(sentAt.String(), 10, 64); err != nil ||
+		!envelopeKeyID.MatchString(keyID) || !envelopeNonce.MatchString(nonce) || len(signature) != 88 {
+		return "", errors.New("metadata has a malformed keyId, signature, sentAt or nonce")
+	}
+	out, _ := json.Marshal(map[string]any{"keyId": keyID, "signature": signature, "sentAt": json.Number(sentAt.String()), "nonce": nonce})
+	return string(out), nil
 }

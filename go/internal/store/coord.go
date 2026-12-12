@@ -43,6 +43,8 @@ type CoordMail struct {
 	State           string `json:"state"`
 	CreatedAt       int64  `json:"created_at"`
 	ExpiresAt       int64  `json:"expires_at"`
+	// Metadata is the sender's signature envelope as JSON, "" when unsigned.
+	Metadata string `json:"metadata,omitempty"`
 }
 
 // ApprovalBatch is one batch of owner questions queued via ask_owner.
@@ -215,10 +217,11 @@ func (s *Store) SendCoordMail(ctx context.Context, m CoordMail) (int64, error) {
 // ListInboxMail returns unexpired queued messages for recipient after seq.
 func (s *Store) ListInboxMail(ctx context.Context, recipient string, afterSeq int64, now time.Time) ([]CoordMail, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, id, sender_session, sender_principal, recipient_key, repo, body, priority, state, created_at, expires_at
-		FROM vap_coord_mail
-		WHERE recipient_key = ? AND seq > ? AND state != 'read' AND expires_at > ?
-		ORDER BY seq ASC
+		SELECT m.seq, m.id, m.sender_session, m.sender_principal, m.recipient_key, m.repo, m.body,
+			m.priority, m.state, m.created_at, m.expires_at, COALESCE(x.metadata_json, '')
+		FROM vap_coord_mail m LEFT JOIN vap_coord_mail_meta x ON x.message_id = m.id
+		WHERE m.recipient_key = ? AND m.seq > ? AND m.state != 'read' AND m.expires_at > ?
+		ORDER BY m.seq ASC
 	`, recipient, afterSeq, now.Unix())
 	if err != nil {
 		return nil, err
@@ -228,7 +231,7 @@ func (s *Store) ListInboxMail(ctx context.Context, recipient string, afterSeq in
 	for rows.Next() {
 		var m CoordMail
 		if err := rows.Scan(&m.Seq, &m.ID, &m.SenderSession, &m.SenderPrincipal, &m.RecipientKey,
-			&m.Repo, &m.Body, &m.Priority, &m.State, &m.CreatedAt, &m.ExpiresAt); err != nil {
+			&m.Repo, &m.Body, &m.Priority, &m.State, &m.CreatedAt, &m.ExpiresAt, &m.Metadata); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -291,6 +294,12 @@ func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, address, cli
 	`, m.ID, m.SenderSession, m.SenderPrincipal, m.RecipientKey, m.Repo, m.Body, m.Priority, m.State, m.CreatedAt, m.ExpiresAt); err != nil {
 		return "", false, err
 	}
+	if m.Metadata != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vap_coord_mail_meta (message_id, metadata_json) VALUES (?, ?)`,
+			m.ID, m.Metadata); err != nil {
+			return "", false, err
+		}
+	}
 	if clientRef == "" {
 		return m.ID, true, tx.Commit()
 	}
@@ -351,7 +360,14 @@ func (s *Store) PruneCoordMail(ctx context.Context, now time.Time) (int64, error
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, _ := res.RowsAffected()
+	if n > 0 {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM vap_coord_mail_meta
+			WHERE message_id NOT IN (SELECT id FROM vap_coord_mail)`); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 // AckCoordMailFor marks a message read if it was sent to one of recipients;
