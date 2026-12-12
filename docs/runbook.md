@@ -192,8 +192,9 @@ and git runs hooks and config (`core.fsmonitor`, filter drivers,
 on the worker's copy. After the clone it moves the job's git directory to
 `<job dir>/git`, outside the worker's mount, and gives the worker a copy as
 `/workspace/.git`. Every git command vapulad runs on the checkout uses
-`<job dir>/git` through `GIT_DIR` and `GIT_WORK_TREE`, with hooks off
-(`core.hooksPath=/dev/null`). What the agent does to its own copy changes
+`<job dir>/git` through `GIT_DIR` and `GIT_WORK_TREE`, with hooks and fsmonitor off, and without descending into a
+repository the worker made inside the checkout (`GIT_CONFIG_COUNT` entries in
+the environment, so git's own child processes get them too). What the agent does to its own copy changes
 nothing vapulad commits or pushes; the worker's files are what count. A job
 that started before this change keeps its git directory in the checkout, with
 hooks off.

@@ -87,7 +87,7 @@ func (f *restartFixture) repo() string { return filepath.Join(f.dir, "repo") }
 // host git directory, not the worker's copy.
 func hostGitCommand(repo string, args ...string) *exec.Cmd {
 	cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
-	cmd.Env = append(os.Environ(), hostGitEnv(repo)...)
+	cmd.Env = append(os.Environ(), hostGitCmdEnv(repo)...)
 	return cmd
 }
 
