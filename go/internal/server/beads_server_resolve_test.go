@@ -14,7 +14,8 @@ import (
 )
 
 // TestMain gives the package's tests an empty HOME, so no test reaches the
-// real ~/agent-fleet/beads stubs or, through them, the shared beads server.
+// real ~/agent-fleet/beads stubs or, through them, the shared beads server,
+// and a git config without automatic maintenance.
 func TestMain(m *testing.M) {
 	home, err := os.MkdirTemp("", "vapula-server-test-home-")
 	if err != nil {
@@ -22,6 +23,14 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Setenv("HOME", home)
+	// No detached "git maintenance run --auto" after a test's push or fetch,
+	// still writing in a repository t.TempDir removes (vap-u30h).
+	cfg := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(cfg, []byte("[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n"), 0o600); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Setenv("GIT_CONFIG_GLOBAL", cfg)
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

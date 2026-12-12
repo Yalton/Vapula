@@ -66,8 +66,13 @@ func isolateGitDir(ctx context.Context, repoDir string) error {
 // too. Hooks and fsmonitor never run, even in a job from before the git
 // directory moved, and git never descends into a repository the worker made
 // inside the checkout: a child git there would read that repository's
-// config, which the worker wrote (core.fsmonitor, filters).
+// config, which the worker wrote (core.fsmonitor, filters). Nor does a fetch
+// or push leave a detached "git maintenance run --auto" behind, which would
+// still be writing in the checkout while vapulad moves or removes it
+// (vap-u30h).
 var hostGitSafety = []string{
+	"maintenance.auto", "false",
+	"gc.auto", "0",
 	"core.hooksPath", "/dev/null",
 	"core.fsmonitor", "false",
 	"diff.ignoreSubmodules", "all",
