@@ -232,6 +232,9 @@ func repoPolicyValues(branch string, info forgeRepoInfo) []ConfigValue {
 		}
 	}
 	out = append(out, verify)
+	if agent := fleetTierAgent(info.fleet); agent != "" {
+		out = append(out, ConfigValue{Key: "tier", Value: agent, Source: sourceFleet, Note: "the agent beads marked only fleet go to"})
+	}
 	if p.IntegrationBranch != "" {
 		out = append(out, ConfigValue{Key: "integration_branch", Value: p.IntegrationBranch, Source: sourceFleet, Note: "jobs start from it and their PRs target it"})
 	}

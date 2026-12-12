@@ -109,6 +109,9 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 					continue
 				}
 				agent = marked
+				if agent == "" {
+					agent = er.DefaultAgent
+				}
 			}
 			if agent == "" {
 				agent = "local"

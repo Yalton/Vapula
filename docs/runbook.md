@@ -282,6 +282,15 @@ repository part uses the same code as the pipeline, so it cannot disagree
 with what a job does. GitHub repositories are not read; the view says so.
 `--json` prints the API's body.
 
+### Default agent: `tier`
+
+A repository's `.fleet.json` `"tier"` names the agent its beads marked only
+`fleet` go to: `"frontier"` the frontier agent, `"local"` (or the retired
+`"local-coder"`) the local agent. A bead's own `agent:<id>` label still wins,
+and a tier naming an agent that is not configured, or is archived, falls back
+to the local agent. The older `ladder` key, which moved a failed bead up to the
+next tier, is not read by vapulad.
+
 ### Integration branch
 
 A repository whose `.fleet.json` on the default branch sets

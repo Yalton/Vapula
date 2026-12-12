@@ -344,6 +344,7 @@ func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 		if seen[strings.ToLower(disc.Repo)] {
 			continue
 		}
+		disc.DefaultAgent = s.configuredAgent(disc.DefaultAgent)
 		seen[strings.ToLower(disc.Repo)] = true
 		out = append(out, disc)
 	}
@@ -434,6 +435,7 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 					out = append(out, intake.EnrolledRepo{
 						Repo:         r.FullName,
 						Database:     dir,
+						DefaultAgent: fleetTierAgent(info.fleet),
 						MarkedOnly:   true,
 						RootEntries:  info.roots,
 						OwnsDatabase: byNorm[key] == dir,
@@ -583,4 +585,23 @@ func (s *Server) attachBeadRuns(ctx context.Context, view *projects.ProjectView)
 			list[i].Ticket = ticket
 		}
 	}
+}
+
+// configuredAgent returns id when settings has an agent with that ID that is
+// not archived, and "" (the local agent) otherwise, so a repository's tier
+// never sends work to an agent that does not exist.
+func (s *Server) configuredAgent(id string) string {
+	if id == "" {
+		return ""
+	}
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return ""
+	}
+	for _, a := range cfg.Agents {
+		if a.ID == id && !a.Archived {
+			return id
+		}
+	}
+	return ""
 }
