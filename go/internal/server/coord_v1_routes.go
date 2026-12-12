@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -31,6 +33,10 @@ type coordV1State struct {
 	sessionsByID map[string]*coordV1Session
 	byToken      map[string]*coordV1Session
 }
+
+// maxMailBody is the largest message body the coordinator accepts, the
+// 16 KB the mail tools advertise.
+const maxMailBody = 16 << 10
 
 func newCoordV1State(cfg CoordPrincipalsCfg) *coordV1State {
 	st := &coordV1State{
@@ -252,6 +258,15 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 			writeError(w, r, http.StatusBadRequest, "recipient required", "", nil)
 			return
 		}
+		if strings.TrimSpace(body.Body) == "" {
+			writeError(w, r, http.StatusBadRequest, "body must be a non-empty string", "", nil)
+			return
+		}
+		if len(body.Body) > maxMailBody {
+			writeError(w, r, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("body is %d bytes; a message may be up to %d", len(body.Body), maxMailBody), "", nil)
+			return
+		}
 		prio := body.Priority
 		if prio == "" {
 			prio = "normal"
@@ -260,11 +275,14 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 		_, _ = rand.Read(b)
 		msgID := "cm-" + hex.EncodeToString(b)
 		now := time.Now()
-		_, _ = s.store.SendCoordMail(r.Context(), store.CoordMail{
+		if _, err := s.store.SendCoordMail(r.Context(), store.CoordMail{
 			ID: msgID, SenderSession: sess.SessionID, SenderPrincipal: sess.AgentID,
 			RecipientKey: to, Repo: sess.Repository, Body: body.Body, Priority: prio,
 			State: "queued", CreatedAt: now.Unix(), ExpiresAt: now.Add(24 * time.Hour).Unix(),
-		})
+		}); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "the message was not stored: "+err.Error(), "", nil)
+			return
+		}
 		writeJSON(w, http.StatusCreated, map[string]any{"messageId": msgID, "created": true})
 	})
 
@@ -275,8 +293,12 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 			return
 		}
 		now := time.Now()
-		msgs1, _ := s.store.ListInboxMail(r.Context(), sess.SessionID, 0, now)
-		msgs2, _ := s.store.ListInboxMail(r.Context(), sess.AgentID, 0, now)
+		msgs1, err1 := s.store.ListInboxMail(r.Context(), sess.SessionID, 0, now)
+		msgs2, err2 := s.store.ListInboxMail(r.Context(), sess.AgentID, 0, now)
+		if err := errors.Join(err1, err2); err != nil {
+			writeError(w, r, http.StatusInternalServerError, "could not read the inbox: "+err.Error(), "", nil)
+			return
+		}
 		seen := map[string]bool{}
 		out := make([]map[string]any, 0, len(msgs1)+len(msgs2))
 		for _, m := range append(msgs1, msgs2...) {
@@ -299,7 +321,8 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	})
 
 	s.mux.HandleFunc("POST /api/v1/coordination/messages/{id}/ack", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := cv.authSession(r); !ok {
+		sess, ok := cv.authSession(r)
+		if !ok {
 			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
@@ -311,7 +334,17 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 			body.State = "read"
 		}
 		id := r.PathValue("id")
-		_ = s.store.AckCoordMail(r.Context(), id)
+		// A session acks only mail its inbox shows: sent to its session or
+		// its agent id.
+		found, err := s.store.AckCoordMailFor(r.Context(), id, sess.SessionID, sess.AgentID)
+		if err != nil {
+			writeError(w, r, http.StatusInternalServerError, "could not mark the message read: "+err.Error(), "", nil)
+			return
+		}
+		if !found {
+			writeError(w, r, http.StatusNotFound, "no message "+id+" in this session's inbox", "", nil)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"messageId": id, "state": body.State})
 	})
 }

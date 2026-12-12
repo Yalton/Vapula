@@ -165,6 +165,24 @@ func (s *Store) ListInboxMail(ctx context.Context, recipient string, afterSeq in
 	return out, rows.Err()
 }
 
+// AckCoordMailFor marks a message read if it was sent to one of recipients;
+// false when no such message is addressed to them.
+func (s *Store) AckCoordMailFor(ctx context.Context, msgID string, recipients ...string) (bool, error) {
+	for _, r := range recipients {
+		if r == "" {
+			continue
+		}
+		res, err := s.db.ExecContext(ctx, `UPDATE vap_coord_mail SET state = 'read' WHERE id = ? AND recipient_key = ?`, msgID, r)
+		if err != nil {
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // AckCoordMail marks a message as read.
 func (s *Store) AckCoordMail(ctx context.Context, msgID string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE vap_coord_mail SET state = 'read' WHERE id = ?`, msgID)
