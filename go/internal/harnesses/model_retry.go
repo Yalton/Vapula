@@ -3,8 +3,10 @@ package harnesses
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 var defaultModelRetryBackoff = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second, 2 * time.Minute}
@@ -92,7 +94,7 @@ func (l *loopGuard) see(u map[string]any) chunkVerdict {
 		l.last, l.repeats = "", 0
 		return chunkNew
 	}
-	key := kind + "\x00" + text
+	key := kind + "\x00" + loopKey(text)
 	if key != l.last {
 		l.last, l.text, l.repeats = key, text, 1
 		return chunkNew
@@ -108,6 +110,33 @@ func (l *loopGuard) see(u map[string]any) chunkVerdict {
 		return chunkRepeated
 	}
 	return chunkNew
+}
+
+// loopKey is what a chunk is compared by. A chunk made only of one or two
+// symbols (and spaces), with no letters or digits, is keyed by those symbols, so "/",
+// "//" and "/////" count as one chunk repeating. On 2026-12-11 a local model
+// streamed these mixed, and never more than 153 identical chunks in a row.
+func loopKey(text string) string {
+	var set []rune
+	for _, r := range text {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return text
+		}
+		if !slices.Contains(set, r) {
+			if len(set) == 2 {
+				return text
+			}
+			set = append(set, r)
+		}
+	}
+	if len(set) == 0 {
+		return text
+	}
+	slices.Sort(set)
+	return "\x01" + string(set)
 }
 
 // counts handles one session update for the loop guard and reports whether
