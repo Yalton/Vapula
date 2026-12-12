@@ -150,10 +150,7 @@ func main() {
 
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 
-	go runApprovalSweep(ctx, st)
-	go runDiskWatch(ctx, st, cfg.StateDir)
-
-	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
+	startMaintenance(ctx, cfg, st, srv, forgeToken)
 
 	go func() {
 		<-ctx.Done()
@@ -228,6 +225,15 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // runApprovalSweep tells asking sessions when the owner has finished their questions,
 // expires questions left unanswered for a day (vap-ygek.18), and deletes mail that
 // expired a month ago (vap-ygek.9).
+// startMaintenance starts the background upkeep loops: approval sweeps, the
+// disk watch, the bot's repository access and the canary.
+func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string) {
+	go runApprovalSweep(ctx, st)
+	go runDiskWatch(ctx, st, cfg.StateDir)
+	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
+	go runCanary(ctx, maintenance.Canary{Cfg: srv.CanaryConfig(), Beads: adapters.CLIBeadsClient{}, Items: st, Now: time.Now})
+}
+
 func runApprovalSweep(ctx context.Context, st *store.Store) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
