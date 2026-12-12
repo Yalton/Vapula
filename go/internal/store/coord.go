@@ -3,8 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 )
 
@@ -57,18 +58,18 @@ type ApprovalBatch struct {
 
 // ApprovalItem is one question inside an ApprovalBatch.
 type ApprovalItem struct {
-	ID          string              `json:"id"`
-	BatchID     string              `json:"batch_id"`
-	Position    int                 `json:"position"`
-	Title       string              `json:"title"`
-	Body        []string            `json:"body"`
-	Options     []map[string]any    `json:"options"`
-	Hands       bool                `json:"hands"`
-	Answer      string              `json:"answer"`
-	Note        string              `json:"note"`
-	AnsweredAt  int64               `json:"answered_at"`
-	DismissedAt int64               `json:"dismissed_at"`
-	Acted       string              `json:"acted"`
+	ID          string           `json:"id"`
+	BatchID     string           `json:"batch_id"`
+	Position    int              `json:"position"`
+	Title       string           `json:"title"`
+	Body        []string         `json:"body"`
+	Options     []map[string]any `json:"options"`
+	Hands       bool             `json:"hands"`
+	Answer      string           `json:"answer"`
+	Note        string           `json:"note"`
+	AnsweredAt  int64            `json:"answered_at"`
+	DismissedAt int64            `json:"dismissed_at"`
+	Acted       string           `json:"acted"`
 }
 
 // UpsertCoordSession registers or updates a connected agent session.
@@ -201,19 +202,91 @@ func (s *Store) CreateApprovalBatch(ctx context.Context, b ApprovalBatch) error 
 	return tx.Commit()
 }
 
-// AnswerApprovalItem records an owner answer or dismissal on an approval item.
-func (s *Store) AnswerApprovalItem(ctx context.Context, itemID, answer, note string, dismissed bool, now time.Time) error {
-	ts := now.Unix()
-	if dismissed {
-		_, err := s.db.ExecContext(ctx, `
-			UPDATE vap_approval_items SET dismissed_at = ?, note = ? WHERE id = ?
-		`, ts, note, itemID)
-		return err
+// ApprovalChange is one edit the owner makes to a question on the Inbox page. A nil field keeps
+// what is stored, because the page sends only what changed: picking an option sends Answer, saving
+// a note sends Note (vap-9qjw). Answer "" clears the picked option. Dismissed true dismisses the
+// question unanswered and clears both; false takes that back, as giving an answer or note does.
+type ApprovalChange struct {
+	Answer    *string
+	Note      *string
+	Dismissed *bool
+}
+
+// Results of AnswerApprovalItem.
+const (
+	ApprovalAnswered = "ok"
+	ApprovalMissing  = "missing" // no such question, or its batch was withdrawn or expired
+	ApprovalActed    = "acted"   // the agent already acted on it, which locks it
+	ApprovalInvalid  = "invalid" // the answer is not one of the question's options
+)
+
+// AnswerApprovalItem applies the owner's change to a question and says what happened.
+func (s *Store) AnswerApprovalItem(ctx context.Context, itemID string, change ApprovalChange, now time.Time) (string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
 	}
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE vap_approval_items SET answer = ?, note = ?, answered_at = ?, dismissed_at = 0 WHERE id = ?
-	`, answer, note, ts, itemID)
-	return err
+	defer func() { _ = tx.Rollback() }()
+	var answer, note, optRaw, acted string
+	var dismissedAt, withdrawnAt, expiredAt int64
+	err = tx.QueryRowContext(ctx, `
+		SELECT i.answer, i.note, i.options_json, i.acted, i.dismissed_at, b.withdrawn_at, b.expired_at
+		FROM vap_approval_items i JOIN vap_approval_batches b ON b.id = i.batch_id WHERE i.id = ?
+	`, itemID).Scan(&answer, &note, &optRaw, &acted, &dismissedAt, &withdrawnAt, &expiredAt)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (withdrawnAt > 0 || expiredAt > 0)) {
+		return ApprovalMissing, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if acted != "" {
+		return ApprovalActed, nil
+	}
+	if change.Answer != nil && *change.Answer != "" && !hasOption(optRaw, *change.Answer) {
+		return ApprovalInvalid, nil
+	}
+	if change.Answer != nil {
+		answer = *change.Answer
+	}
+	if change.Note != nil {
+		note = strings.TrimSpace(*change.Note)
+	}
+	dismissed := dismissedAt > 0
+	if change.Dismissed != nil {
+		dismissed = *change.Dismissed
+	}
+	if change.Dismissed != nil && *change.Dismissed {
+		answer, note = "", ""
+	} else if answer != "" || note != "" {
+		dismissed = false
+	}
+	ts := now.Unix()
+	answeredAt := int64(0)
+	if answer != "" || note != "" || dismissed {
+		answeredAt = ts
+	}
+	if !dismissed {
+		dismissedAt = 0
+	} else if dismissedAt == 0 {
+		dismissedAt = ts
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE vap_approval_items SET answer = ?, note = ?, answered_at = ?, dismissed_at = ? WHERE id = ?
+	`, answer, note, answeredAt, dismissedAt, itemID); err != nil {
+		return "", err
+	}
+	return ApprovalAnswered, tx.Commit()
+}
+
+func hasOption(optionsJSON, key string) bool {
+	var options []map[string]any
+	_ = json.Unmarshal([]byte(optionsJSON), &options)
+	for _, o := range options {
+		if k, _ := o["key"].(string); k == key {
+			return true
+		}
+	}
+	return false
 }
 
 // MarkApprovalActed records what the agent did with the owner's answer.

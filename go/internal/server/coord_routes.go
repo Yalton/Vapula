@@ -87,17 +87,30 @@ func (s *Server) registerCoordRoutes() {
 	})))
 
 	s.mux.Handle("POST /api/approvals/items/{id}/answer", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A field left out keeps what is stored: the page sends only what the owner changed.
 		var body struct {
-			Answer    string `json:"answer"`
-			Note      string `json:"note"`
-			Dismissed bool   `json:"dismissed"`
+			Answer    *string `json:"answer"`
+			Note      *string `json:"note"`
+			Dismissed *bool   `json:"dismissed"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 			return
 		}
-		if err := s.store.AnswerApprovalItem(r.Context(), r.PathValue("id"), body.Answer, body.Note, body.Dismissed, time.Now()); err != nil {
+		result, err := s.store.AnswerApprovalItem(r.Context(), r.PathValue("id"),
+			store.ApprovalChange{Answer: body.Answer, Note: body.Note, Dismissed: body.Dismissed}, time.Now())
+		switch {
+		case err != nil:
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		case result == store.ApprovalMissing:
+			writeError(w, r, http.StatusNotFound, "that question was withdrawn, expired or does not exist", "id", nil)
+			return
+		case result == store.ApprovalActed:
+			writeError(w, r, http.StatusConflict, "the agent already acted on this answer", "id", nil)
+			return
+		case result == store.ApprovalInvalid:
+			writeError(w, r, http.StatusBadRequest, "that is not one of the question's options", "answer", nil)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})

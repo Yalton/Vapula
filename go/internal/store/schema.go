@@ -174,6 +174,14 @@ CREATE TABLE IF NOT EXISTS vap_bench_results (
 	PRIMARY KEY (run_id, task_id)
 );
 
+-- Owner browser logins by the SHA-256 of their cookie, so a vapulad restart does not sign the
+-- owner out mid-answer (vap-9qjw).
+CREATE TABLE IF NOT EXISTS vap_web_sessions (
+	token_sha256 TEXT PRIMARY KEY,
+	created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS vap_approval_batches (
 	id TEXT PRIMARY KEY,
 	session_id TEXT NOT NULL,
