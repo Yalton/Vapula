@@ -61,7 +61,7 @@ func (g GitPipelineExecutor) keepTranscript(dir, secret string) {
 		}
 		_ = os.WriteFile(filepath.Join(dest, filepath.Base(f)), b, 0o600)
 	}
-	pruneTranscripts(root, time.Now())
+	pruneDirs(root, transcriptKeep, transcriptMaxAge, time.Now())
 }
 
 // readTail is the last limit bytes of a regular file.
@@ -82,9 +82,8 @@ func readTail(path string, limit int64) []byte {
 	return b
 }
 
-// pruneTranscripts keeps the newest transcriptKeep transcripts younger than
-// transcriptMaxAge.
-func pruneTranscripts(root string, now time.Time) {
+// pruneDirs keeps the newest keep directories in root younger than maxAge.
+func pruneDirs(root string, keep int, maxAge time.Duration, now time.Time) {
 	entries, _ := os.ReadDir(root)
 	type kept struct {
 		name string
@@ -98,7 +97,7 @@ func pruneTranscripts(root string, now time.Time) {
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].mod.After(all[j].mod) })
 	for i, k := range all {
-		if i >= transcriptKeep || now.Sub(k.mod) > transcriptMaxAge {
+		if i >= keep || now.Sub(k.mod) > maxAge {
 			_ = os.RemoveAll(filepath.Join(root, k.name))
 		}
 	}

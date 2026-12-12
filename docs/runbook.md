@@ -244,6 +244,14 @@ last 2 MB of each stream (`*.out`) and the last 64 KB of stderr (`*.err`), with
 the worker's broker grant replaced by `[redacted]`. It keeps the newest 300,
 none older than 14 days. Look there when a job failed or a worker was killed.
 
+A job that ends waiting for the owner (`needs_owner`) also keeps its checkout
+in `<state dir>/held-checkouts/<job>/`, and its outcome names that path. This
+covers, for example, a change the tamper guard stopped, which is never pushed.
+Its `.git` is vapulad's own git directory, not the one the worker could
+write, so `git status` and `git diff` there run nothing the agent planted. The
+work-tree files are the agent's, unchanged, so do not run them. It keeps the
+newest 20, none older than 14 days.
+
 ## Fleet limits
 
 How long a job waits, retries and repairs before it gives up is set in the
