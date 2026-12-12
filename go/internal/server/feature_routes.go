@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -15,38 +14,12 @@ import (
 
 func (s *Server) registerFeatureRoutes() {
 	directSvc := jobs.DirectService{Store: s.store, Now: time.Now}
-	router := jobs.NewComputeRouter()
 	teamEng := teams.Engine{Store: s.store, Now: time.Now}
 
 	s.registerThreadRoutes(directSvc)
 	s.registerMaintenanceRoutes()
 	s.registerProjectRoutes()
 	s.registerRepoResolveRoute()
-
-	s.mux.Handle("POST /api/v1/compute/lease", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			RequestB64 string `json:"request_b64"`
-			Repo       string `json:"repo"`
-			Tree       string `json:"tree"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
-			return
-		}
-		rawReq, err := base64.RawURLEncoding.DecodeString(body.RequestB64)
-		if err != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid request_b64", "request_b64", nil)
-			return
-		}
-		runID, host, runnerURL, tok, err := router.Lease("cli", body.Repo, body.Tree, rawReq, time.Now())
-		if err != nil {
-			writeError(w, r, http.StatusServiceUnavailable, err.Error(), "", nil)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"run_id": runID, "host": host, "runner_url": runnerURL, "ticket": tok,
-		})
-	})))
 
 	s.mux.Handle("POST /api/threads", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {

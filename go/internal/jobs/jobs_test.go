@@ -6,11 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/store"
 )
 
-func TestDirectSubmitGoalKeepBestAndComputeRouterWarmAffinity(t *testing.T) {
+func TestDirectSubmitAndGoalKeepBest(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "jobs.db"))
 	if err != nil {
@@ -40,16 +39,4 @@ func TestDirectSubmitGoalKeepBestAndComputeRouterWarmAffinity(t *testing.T) {
 		t.Fatalf("GoalOutcome = (%+v, %v)", out, err)
 	}
 
-	// ComputeRouter prefers warm-slot host over host with more free slots.
-	const sec = "0123456789abcdef0123456789abcdef"
-	cr := NewComputeRouter()
-	warmKey := runner.SlotKey("cli", "org/app", "main")
-	cr.RegisterHost(PoolHost{Name: "cold-big", RunnerURL: "http://cold:8795", Secret: sec, FreeSlots: 8})
-	cr.RegisterHost(PoolHost{Name: "warm-small", RunnerURL: "http://warm:8795", Secret: sec, FreeSlots: 2, WarmSlots: map[string]bool{warmKey: true}})
-
-	canon, _ := runner.CanonicalRequest(map[string]any{"cmd": []string{"go", "test"}})
-	_, host, _, tok, err := cr.Lease("cli", "org/app", "main", canon, time.Now())
-	if err != nil || host != "warm-small" || tok == "" {
-		t.Fatalf("Lease = (host=%q, tok=%q, err=%v), want warm-small", host, tok, err)
-	}
 }
