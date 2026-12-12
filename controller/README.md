@@ -510,11 +510,11 @@ login itself. To add one, on the host as the fleet account, in an interactive
 SSH session (`ssh -t`):
 
 ```bash
-cd ~/agent-fleet/controller
-python3 -m broker.login claude    # or: python3 -m broker.login codex
+~/agent-fleet/current/bin/vapula-broker login claude    # or: ... login codex
 ```
 
-The command runs the vendor CLI (versions pinned in `broker/login.py`) in a
+The command runs the vendor CLI (versions pinned in
+`go/cmd/vapula-broker/login.go`) in a
 throwaway `fleet-worker:latest` container, so run it after the first deploy.
 For `claude`, run `/login` in the session, finish it in your browser, then
 `/exit`; for `codex`, follow the device code it prints. Only the resulting

@@ -20,6 +20,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapula-broker config error: %v\n", err)
 		os.Exit(1)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "login" {
+		os.Exit(runLogin(os.Args[2:], cfg, runInteractive))
+	}
 	if err := ensureBrokerDirs(cfg.BrokerHome); err != nil {
 		fmt.Fprintf(os.Stderr, "vapula-broker dir error: %v\n", err)
 		os.Exit(1)

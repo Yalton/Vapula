@@ -14,11 +14,15 @@ import (
 // Config holds runtime configuration shared by vapulad, vapula-broker,
 // vapula-runner, and operator CLI entrypoints.
 type Config struct {
-	ListenAddr      string
-	StateDir        string
-	DBPath          string
-	BrokerListen    string
-	BrokerHome      string
+	ListenAddr   string
+	StateDir     string
+	DBPath       string
+	BrokerListen string
+	BrokerHome   string
+	// BrokerLoginHome is where `vapula-broker login` stores a login: the
+	// installed broker's home (VAPULA_BROKER_HOME, which its unit sets, else
+	// ~/agent-fleet/broker), not a test or dev state dir.
+	BrokerLoginHome string
 	BrokerUpstream  string
 	RunnerListen    string
 	UIDir           string
@@ -67,6 +71,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		// which vapula-broker.service reads).
 		BrokerListen:    get("VAPULA_BROKER_LISTEN", get("FLEET_BROKER_LISTEN", "127.0.0.1:8790")),
 		BrokerHome:      get("VAPULA_BROKER_HOME", filepath.Join(stateDir, "broker")),
+		BrokerLoginHome: get("VAPULA_BROKER_HOME", installedBrokerHome()),
 		BrokerUpstream:  get("VAPULA_BROKER_UPSTREAM", get("FLEET_BROKER_UPSTREAM", "http://127.0.0.1:8787")),
 		RunnerListen:    get("VAPULA_RUNNER_LISTEN", "127.0.0.1:8795"),
 		UIDir:           get("VAPULA_UI_DIR", filepath.Join("controller", "vapula-ui", "dist")),
@@ -111,4 +116,14 @@ func userStateHome() string {
 		return filepath.Join(os.TempDir(), "vapula-state")
 	}
 	return filepath.Join(home, ".local", "state")
+}
+
+// installedBrokerHome is the broker home deploy.sh installs
+// (controller/systemd/vapula-broker.service).
+func installedBrokerHome() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(os.TempDir(), "agent-fleet", "broker")
+	}
+	return filepath.Join(home, "agent-fleet", "broker")
 }
