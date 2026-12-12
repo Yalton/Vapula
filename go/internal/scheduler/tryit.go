@@ -51,18 +51,22 @@ the way a user would.
 // readTryItRecord reads the worker's record from the checkout. A link or
 // anything but a regular file reads as no record.
 func readTryItRecord(repoDir string) string {
-	record := ""
-	if f, err := os.OpenFile(filepath.Join(repoDir, tryItNote), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); err == nil {
-		if st, err := f.Stat(); err == nil && st.Mode().IsRegular() {
-			b, _ := io.ReadAll(io.LimitReader(f, tryItNoteChars+1))
-			record = strings.TrimSpace(strings.ToValidUTF8(string(b), "�"))
-			if len(record) > tryItNoteChars {
-				record = record[:tryItNoteChars]
-			}
-		}
-		f.Close()
+	return strings.TrimSpace(readWorkerFile(repoDir, tryItNote, tryItNoteChars))
+}
+
+// readWorkerFile reads up to limit bytes of a file the worker wrote in the
+// checkout, as valid UTF-8. A link or anything but a regular file reads as "".
+func readWorkerFile(repoDir, name string, limit int) string {
+	f, err := os.OpenFile(filepath.Join(repoDir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return ""
 	}
-	return record
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		return ""
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, int64(limit)))
+	return strings.ToValidUTF8(string(b), "\uFFFD")
 }
 
 // excludeTryItEvidence keeps the evidence directory out of the checkout's
