@@ -265,7 +265,7 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 				continue
 			}
 			seen[m.ID] = true
-			out = append(out, map[string]any{
+			msg := map[string]any{
 				"messageId":  m.ID,
 				"to":         m.RecipientKey,
 				"state":      m.State,
@@ -274,7 +274,11 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 				"body":       m.Body,
 				"priority":   m.Priority,
 				"createdAt":  float64(m.CreatedAt),
-			})
+			}
+			if m.Metadata != "" {
+				msg["metadata"] = json.RawMessage(m.Metadata)
+			}
+			out = append(out, msg)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"messages": out})
 	})
@@ -320,9 +324,10 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 				SessionID string `json:"sessionId"`
 				AgentID   string `json:"agentId"`
 			} `json:"to"`
-			Body      string `json:"body"`
-			Priority  string `json:"priority"`
-			ClientRef string `json:"clientRef"`
+			Body      string          `json:"body"`
+			Priority  string          `json:"priority"`
+			ClientRef string          `json:"clientRef"`
+			Metadata  json.RawMessage `json:"metadata"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
@@ -345,6 +350,11 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 				fmt.Sprintf("body is %d bytes; a message may be up to %d", len(body.Body), maxMailBody), "", nil)
 			return
 		}
+		metadata, err := signatureEnvelope(body.Metadata)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
+			return
+		}
 		prio := body.Priority
 		if prio == "" {
 			prio = "normal"
@@ -362,7 +372,7 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 		// instead of a second copy.
 		msgID, created, err := s.store.SendCoordMailOnce(r.Context(), store.CoordMail{
 			ID: msgID, SenderSession: sess.SessionID, SenderPrincipal: sess.AgentID,
-			RecipientKey: to, Repo: sess.Repository, Body: body.Body, Priority: prio,
+			RecipientKey: to, Repo: sess.Repository, Body: body.Body, Priority: prio, Metadata: metadata,
 			State: "queued", CreatedAt: now.Unix(), ExpiresAt: now.Add(life).Unix(),
 		}, address, body.ClientRef)
 		if errors.Is(err, store.ErrMailRateLimited) || errors.Is(err, store.ErrMailboxFull) {
