@@ -93,8 +93,8 @@ func (s *Server) ensureRepo(ctx context.Context, repoInput, description string) 
 
 // ensureBeadsWorkspace returns the beads directory for fullRepo, initializing
 // ~/agent-fleet/beads/server-<name> via `bd init` if it does not exist yet.
-func ensureBeadsWorkspace(ctx context.Context, fullRepo string) (string, error) {
-	if existing := resolveBeadsDir(fullRepo); existing != "" {
+func (s *Server) ensureBeadsWorkspace(ctx context.Context, fullRepo string) (string, error) {
+	if existing := s.resolveBeadsDir(fullRepo); existing != "" {
 		return existing, nil
 	}
 	home, err := os.UserHomeDir()

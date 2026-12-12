@@ -122,7 +122,7 @@ func (s *Server) handleCreateProjectBeads(w http.ResponseWriter, r *http.Request
 			writeError(w, r, http.StatusBadRequest, "project has no breakdown yet", "breakdown", nil)
 			return
 		}
-		dbDir, err := ensureBeadsWorkspace(r.Context(), all[i].Repo)
+		dbDir, err := s.ensureBeadsWorkspace(r.Context(), all[i].Repo)
 		if err != nil || dbDir == "" {
 			writeError(w, r, http.StatusBadRequest, "beads workspace unavailable for "+all[i].Repo+": "+err.Error(), "repo", nil)
 			return
@@ -160,7 +160,7 @@ func (s *Server) handleApproveProject(w http.ResponseWriter, r *http.Request, ps
 		}
 		dbDir := all[i].Database
 		if dbDir == "" || !strings.HasPrefix(dbDir, "/") {
-			dbDir = resolveBeadsDir(all[i].Repo)
+			dbDir = s.resolveBeadsDir(all[i].Repo)
 		}
 		ids := make([]string, 0, len(all[i].PlanBeads))
 		for _, bid := range all[i].PlanBeads {
