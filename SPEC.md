@@ -38,6 +38,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/v1/coordination/beads/ready?repository=` and `GET /api/v1/coordination/beads/{id}?repository=` — a coordination session with `beads:claim` reads its repository's shared Beads.
 - `POST /api/v1/coordination/beads/claim` `{repository, clientRef}` — claims the first ready non-epic bead as the principal's `beads_actor`, once per clientRef, recorded in `vap_coord_claims`.
 - `POST /api/v1/coordination/beads/{id}/heartbeat` `{repository}` — renews the actor's Beads lease.
+- `POST /api/v1/coordination/delegations` `{repository, beadId, toSessionId, reason, clientRef}` — the bead's holder (`delegate:offer`) offers it to another live session (`delegate:accept`); one live offer per bead, 15 minutes, recorded in `vap_coord_delegations`.
+- `GET /api/v1/coordination/delegations/{id}` and `POST /api/v1/coordination/delegations/{id}/decline` — the sender and recipient read an offer; the recipient declines it. `/accept` and `/publish` answer 501 `UNSUPPORTED` until they are ported.
 - `GET /api/coordination/beads` — list connected repository bead summaries.
 - `GET /api/threads/{id}/events` — fetch stored thread events after `seq`.
 - `GET /api/threads/{id}/stream` — Server-Sent Events stream of thread state and live events.

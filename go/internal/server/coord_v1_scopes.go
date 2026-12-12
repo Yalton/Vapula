@@ -15,6 +15,8 @@ const (
 	scopeMessage    = "message"          // mail, and questions for the owner
 	scopeMessageAny = "message:any-repo" // mail across repositories; any repository
 	scopeBeadsClaim = "beads:claim"      // read, claim and heartbeat shared Beads
+	scopeDelegOffer = "delegate:offer"   // offer a held bead to another session
+	scopeDelegTake  = "delegate:accept"  // receive, decline (and later accept) offers
 )
 
 func (p CoordPrincipalSpec) allows(scope string) bool {

@@ -29,14 +29,25 @@ operator; a session's reported `beadId` is never used as ownership evidence.
 {"repository":"example-owner/watchtower","beadId":"watchtower-1","toSessionId":"cs-...","reason":"Implement the parser","clientRef":"parser-handoff-1"}
 ```
 
-Vapula resolves the origin repository, requires its existing Beads server database, and
-checks the sender's authoritative Beads assignee. One active offer per origin Bead is
-persisted for 15 minutes. A matching `clientRef` replays the same offer; a different
-request using it returns `CLIENT_REF_CONFLICT`. Sender and recipient can read
-`GET /api/v1/coordination/delegations/{id}`; the recipient can call
-`POST /api/v1/coordination/delegations/{id}/decline`.
+The sender's session must be registered to that repository. Vapula needs push access to
+it, reads the bead from the database its `.fleet.json` `beads.database` names, and requires
+the bead to be `in_progress` with the sender's `beads_actor` as assignee (`NOT_BEAD_OWNER`
+otherwise). The recipient must be another live session whose principal has
+`delegate:accept`, its own unique `beads_actor` and the repository in its scope
+(`RECIPIENT_UNAVAILABLE` otherwise). One live offer per origin Bead is kept
+(`BEAD_DELEGATION_BUSY`); a proposed offer expires after 15 minutes. A matching `clientRef`
+replays the same offer; a different request using it returns `CLIENT_REF_CONFLICT`.
+Sender and recipient can read `GET /api/v1/coordination/delegations/{id}`; the recipient
+can call `POST /api/v1/coordination/delegations/{id}/decline`. Offers live in the
+`vap_coord_delegations` table. Code: `go/internal/server/coord_v1_delegations.go`
+(vap-ygek.8.2).
 
-`POST /api/v1/coordination/delegations/{id}/accept` releases only a trusted
+`POST /api/v1/coordination/delegations/{id}/accept` and `/publish` are not ported to the Go
+coordinator yet. They answer 501 with code `UNSUPPORTED` and leave the offer and the bead
+unchanged (vap-ygek.8.3 and vap-ygek.8.4). Below is how the retired Python coordinator did
+them, which those ports follow.
+
+The retired accept released only a trusted
 local OpenCode handoff sender after its supervised writes drain, the origin
 Bead transfer succeeds, and the recipient starts in an isolated origin checkout.
 Other runtimes return `UNSUPPORTED_RUNTIME` without changing ownership.
@@ -51,18 +62,6 @@ branch identity. `GET /api/v1/coordination/delegations/{id}` includes the
 publication stage, PR URL, CI state, and any error. A PR remains for normal
 review and merge; green CI alone does not merge it. Handoffs bound before the
 origin branch and starting commit were recorded cannot publish automatically.
-
-The local `python3 -m vapula.handoff_runner` prototype provides a narrower
-checkpoint proof for commands submitted through it. `register` binds a sender,
-origin Bead, immutable Docker image and workspace to a durable ledger outside
-that workspace. `admit` reserves a command before starting its container.
-`checkpoint` permanently fences new admissions, waits for the command and any
-detached descendants, then removes its verified stopped container. A restart
-reads the same ledger; ambiguous starts and unavailable Docker stay blocked.
-The real Docker/Beads test performs guarded transfer only after this checkpoint
-returns `drained`. The strict OpenCode host adapter mounts the project read-only
-and routes writes through this runner. It uses one trusted ledger per workspace
-host; separate ledgers cannot fence one another.
 
 ## Shared Beads claims
 

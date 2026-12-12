@@ -98,6 +98,7 @@ func (s *Server) registerCoordV1Routes() {
 	s.registerCoordV1ApprovalRoutes(cv)
 	s.registerApprovalImageRoutes(cv)
 	s.registerCoordV1BeadRoutes(cv)
+	s.registerCoordV1DelegationRoutes(cv)
 }
 
 func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
