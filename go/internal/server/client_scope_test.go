@@ -97,6 +97,35 @@ func TestScopedClientSeesOnlyItsOwnThreads(t *testing.T) {
 	}
 }
 
+// Outside its jobs a scoped client reaches only the jobs MCP and the agent
+// and model lists; settings, agents, maintenance, alerts, mail and compute
+// are the owner's (vap-pb5u).
+func TestScopedClientCannotUseOwnerRoutes(t *testing.T) {
+	_, url, _ := scopeFixture(t)
+	for _, rt := range []struct{ method, path string }{
+		{"GET", "/api/settings"}, {"PUT", "/api/settings"}, {"DELETE", "/api/agents/local"},
+		{"GET", "/api/alerts"}, {"POST", "/api/alerts/dismiss"}, {"GET", "/api/v1/config/effective"},
+		{"GET", "/api/maintenance/repos"}, {"POST", "/api/maintenance/repos"},
+		{"POST", "/api/v1/compute/runs"}, {"GET", "/api/v1/compute/pool"},
+		{"POST", "/mail-mcp"}, {"GET", "/api/operator-credentials"}, {"POST", "/api/coordination/sessions"},
+	} {
+		if code := doReq(t, rt.method, url+rt.path, "tok-pc", `{}`); code != http.StatusForbidden {
+			t.Errorf("paperclip %s %s = %d, want 403", rt.method, rt.path, code)
+		}
+	}
+	for _, rt := range []struct{ method, path, body string }{
+		{"GET", "/api/contacts", ""}, {"GET", "/api/models", ""},
+		{"POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`},
+	} {
+		if code := doReq(t, rt.method, url+rt.path, "tok-pc", rt.body); code != http.StatusOK {
+			t.Errorf("paperclip %s %s = %d, want 200", rt.method, rt.path, code)
+		}
+	}
+	if code := doReq(t, "GET", url+"/api/settings", "tok-owner", ""); code != http.StatusOK {
+		t.Errorf("owner token GET settings = %d", code)
+	}
+}
+
 // Submissions outside the client's agents, repos or grants are refused
 // before anything is created; an allowed one is recorded as the client's.
 func TestScopedClientSubmitsOnlyWithinItsLimits(t *testing.T) {
