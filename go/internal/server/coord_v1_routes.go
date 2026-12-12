@@ -91,6 +91,7 @@ func (s *Server) registerCoordV1Routes() {
 	s.registerCoordV1SessionRoutes(cv)
 	s.registerCoordV1MailRoutes(cv)
 	s.registerCoordV1ApprovalRoutes(cv)
+	s.registerApprovalImageRoutes(cv)
 }
 
 func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
@@ -409,6 +410,8 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 				Title   string           `json:"title"`
 				Body    []string         `json:"body"`
 				Options []map[string]any `json:"options"`
+				Hands   bool             `json:"hands"`
+				Images  []string         `json:"images"`
 			} `json:"items"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -427,6 +430,7 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 			id := "ai-" + hex.EncodeToString(ib)
 			items = append(items, store.ApprovalItem{
 				ID: id, BatchID: batchID, Position: idx, Title: it.Title, Body: it.Body, Options: it.Options,
+				Hands: it.Hands, ImageIDs: it.Images,
 			})
 			itemIDs = append(itemIDs, id)
 		}
@@ -435,7 +439,10 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 		if err := s.store.CreateApprovalBatch(r.Context(), store.ApprovalBatch{
 			ID: batchID, SessionID: sess.SessionID, PrincipalID: sess.AgentID,
 			Repo: sess.Repository, SessionLabel: body.Label, CreatedAt: time.Now().Unix(), Items: items,
-		}); err != nil {
+		}); errors.Is(err, store.ErrApprovalImage) {
+			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
+			return
+		} else if err != nil {
 			writeError(w, r, http.StatusInternalServerError, "could not save the questions: "+err.Error(), "", nil)
 			return
 		}
@@ -550,9 +557,13 @@ func approvalBatchView(b store.ApprovalBatch) map[string]any {
 		if it.AnsweredAt == 0 && it.DismissedAt == 0 {
 			answered = false
 		}
+		images := it.Images
+		if images == nil {
+			images = []store.ApprovalImage{}
+		}
 		item := map[string]any{
 			"id": it.ID, "title": it.Title, "answer": it.Answer, "note": it.Note,
-			"dismissed": it.DismissedAt > 0,
+			"dismissed": it.DismissedAt > 0, "hands": it.Hands, "images": images,
 		}
 		if it.Acted != "" {
 			item["acted"] = it.Acted
