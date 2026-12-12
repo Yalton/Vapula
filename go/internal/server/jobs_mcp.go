@@ -24,7 +24,7 @@ const jobsMCPInstructions = "Dispatch coding jobs to the Vapula agent fleet and 
 	"submit_job queues a task in one repository (or a new one with new_repo); job_status shows its state, " +
 	"branch and PR; send_message steers it (a running job gets the text at once, a finished one runs again); " +
 	"stop_job stops it; list_jobs lists recent jobs. handoff_project enrolls a repository's beads epics so the " +
-	"fleet works them in order. A client token sees and acts only on the jobs it submitted, within the agents and " +
+	"fleet works them in order; list_beads and show_bead read a repository's beads.  A client token sees and acts only on the jobs it submitted, within the agents and " +
 	"repositories its api_clients entry allows; the owner sees every job."
 
 var jobIDSchema = map[string]any{"type": "string", "description": "The job id submit_job returned, e.g. d-3f2a9c"}
@@ -79,6 +79,24 @@ func jobsMCPTools() []map[string]any {
 				"state": str("Only jobs in this state, e.g. running"),
 				"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
 			}),
+		},
+		{
+			"name":  "list_beads",
+			"title": "List a repository's beads",
+			"description": "Read-only. The beads (work items) of a repository enrolled with Vapula: id, title, status, " +
+				"priority, issue_type, labels and parent epic. By default every bead that is not closed; ready true lists only " +
+				"the beads ready to work, status only beads in that status (e.g. closed).",
+			"inputSchema": obj(map[string]any{
+				"repo":   str("owner/name"),
+				"status": str("Only beads in this status: open, in_progress, blocked, deferred or closed"),
+				"ready":  map[string]any{"type": "boolean", "description": "Only beads ready to work (no open blockers)"},
+			}, "repo"),
+		},
+		{
+			"name":        "show_bead",
+			"title":       "Show a bead",
+			"description": "Read-only. One bead with its description, labels, parent and dependencies.",
+			"inputSchema": obj(map[string]any{"repo": str("owner/name"), "id": str("The bead id, e.g. vap-gl41")}, "repo", "id"),
 		},
 		{
 			"name":  "handoff_project",
@@ -222,6 +240,8 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 			return nil, err
 		}
 		return jobView(th), nil
+	case "list_beads", "show_bead":
+		return s.callBeadTool(outer, name, args)
 	case "list_jobs":
 		var out struct {
 			Threads []map[string]any `json:"threads"`

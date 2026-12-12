@@ -94,6 +94,7 @@ func (c *VapulaAPIClient) submitRefusal(contact, repo string, newRepo bool) stri
 // guardScope checks a scoped client's request against its scope before the
 // handler runs. It returns the refusal's status and message, or 0. A scoped
 // client may use only its own jobs (REST or /mcp), the agent and model lists,
+// the beads of its repositories,
 // projects with may_hand_off_projects and the compute pool with
 // may_run_compute; every other authenticated route (settings, agents,
 // maintenance, alerts, mail, benchmarks) is the owner's (vap-pb5u).
@@ -126,6 +127,8 @@ func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
 		return http.StatusForbidden, "this token may not run or read benchmarks"
 	case strings.HasPrefix(route, "/api/v1/compute/") && c.MayRunCompute:
 		// A compute client: the pool checks its runs and limits.
+	case strings.HasPrefix(route, "/api/v1/beads"):
+		// Read-only; the handler holds the client to its repositories.
 	case route == "/mcp", route == "/api/contacts" && r.Method == http.MethodGet,
 		route == "/api/models" && r.Method == http.MethodGet:
 		// The jobs MCP checks each call; the lists are what a submitter reads.
