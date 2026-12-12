@@ -146,6 +146,9 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 				out["queue"] = qw
 			}
 		}
+		if th.PRNumber > 0 {
+			out["pr_state"] = s.prState(r.Context(), *th)
+		}
 		writeJSON(w, http.StatusOK, out)
 	})))
 

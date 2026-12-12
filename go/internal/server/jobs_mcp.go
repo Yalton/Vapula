@@ -54,7 +54,7 @@ func jobsMCPTools() []map[string]any {
 		{
 			"name":        "job_status",
 			"title":       "Job status",
-			"description": "The job's state (queued, running, done, failed, stopped, needs-you, ...), done (true once it is neither queued nor running), its branch, PR url and reason. A queued job also has queue: why it has not started (blocker slots, dependencies or lock; reason in words; running and slots of its agent; ahead, the jobs for that agent queued before it).",
+			"description": "The job's state (queued, running, done, failed, stopped, needs-you, ...), done (true once it is neither queued nor running), its branch, PR url, pr_state (open, merged, closed or unknown when the forge cannot be read; null without a PR) and reason. A queued job also has queue: why it has not started (blocker slots, dependencies or lock; reason in words; running and slots of its agent; ahead, the jobs for that agent queued before it).",
 			"inputSchema": obj(map[string]any{"job_id": jobIDSchema}, "job_id"),
 		},
 		{
@@ -348,6 +348,6 @@ func jobView(th map[string]any) map[string]any {
 		"title": th["title"], "state": state, "done": done, "reason": th["reason"],
 		"branch": branch, "pr_number": th["pr_number"], "pr_url": th["pr_url"],
 		"created_at": th["created_at"], "updated_at": th["updated_at"],
-		"queue": th["queue"],
+		"queue": th["queue"], "pr_state": th["pr_state"],
 	}
 }
