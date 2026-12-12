@@ -144,7 +144,14 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
 			return
 		}
-		writeJSON(w, http.StatusOK, s.threadToUI(*th))
+		out := s.threadToUI(*th)
+		if th.State == "queued" {
+			// Why it has not started, so a dispatcher can tell waiting from broken.
+			if qw, err := s.store.QueueWaitForThread(r.Context(), th.ID, th.Repo, threadExternalID(*th), s.AgentSlots(), time.Now()); err == nil && qw != nil {
+				out["queue"] = qw
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	})))
 
 	s.mux.Handle("DELETE /api/threads/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

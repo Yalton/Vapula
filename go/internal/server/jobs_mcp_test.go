@@ -192,6 +192,55 @@ func TestJobsMCPOverHTTPWithBearerAuth(t *testing.T) {
 	}
 }
 
+// vap-q350: job_status says why a queued job has not started, so a
+// dispatcher can tell a job waiting for a slot from a broken one.
+func TestJobStatusSaysWhyAQueuedJobWaits(t *testing.T) {
+	srv, ts, st := newTestServer(t, WithPassword("s3cr3t"))
+	srv.auth.AddBearerToken("tok-1", "waygate")
+	writeAgents(t, srv.cfg.StateDir)
+	c := &mcpClient{t: t, url: ts.URL + "/mcp", token: "tok-1"}
+	submit := func(task string) string {
+		t.Helper()
+		job, text, isErr := c.call("submit_job", map[string]any{"repo": "o/r", "task": task})
+		if isErr {
+			t.Fatalf("submit_job: %s", text)
+		}
+		return job["job_id"].(string)
+	}
+	queue := func(id string) map[string]any {
+		t.Helper()
+		status, text, isErr := c.call("job_status", map[string]any{"job_id": id})
+		if isErr {
+			t.Fatalf("job_status: %s", text)
+		}
+		q, _ := status["queue"].(map[string]any)
+		return q
+	}
+
+	first := submit("Fix the typo in README")
+	if q := queue(first); q == nil || q["blocker"] != "" {
+		t.Fatalf("queue of a job nothing blocks = %v", q)
+	}
+	second := submit("Fix the typo in CHANGELOG")
+	// One job takes the local agent's only slot; the other must wait.
+	item, ok, err := st.ClaimNextWorkItem(t.Context(), "test", map[string]int{"local": 1}, time.Hour, time.Now())
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	running, waiting := first, second
+	if item.ExternalID == second {
+		running, waiting = second, first
+	}
+	q := queue(waiting)
+	if q == nil || q["blocker"] != "slots" || q["running"] != float64(1) || q["slots"] != float64(1) ||
+		q["reason"] != "waiting for a slot on agent local: 1 of 1 in use" {
+		t.Fatalf("queue of a job waiting for a slot = %v", q)
+	}
+	if q := queue(running); q != nil {
+		t.Fatalf("a claimed job still reports a queue: %v", q)
+	}
+}
+
 func TestMailMCPMovedToItsOwnPath(t *testing.T) {
 	srv, ts, _ := newTestServer(t, WithPassword("s3cr3t"))
 	srv.auth.AddBearerToken("tok-1", "agent")
