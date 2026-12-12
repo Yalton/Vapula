@@ -109,6 +109,27 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 	return n > 0, nil
 }
 
+// ActiveExternalIDForThread is the external id of the work item running for
+// threadID or (repo, externalID), or "" when none is.
+func (s *Store) ActiveExternalIDForThread(ctx context.Context, threadID, repo, externalID string) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT external_id FROM work_items
+		WHERE state IN (?, ?, ?)
+		  AND (
+		    external_id = ?
+		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
+		    OR payload_json LIKE ?
+		  )
+		ORDER BY updated_at DESC LIMIT 1
+	`, WorkStateClaimed, WorkStateRunning, WorkStateVerifying,
+		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
 // StopQueuedWorkItemForThread hands a work item matching threadID or (repo,
 // externalID) that is still waiting for a slot back to the owner as stopped,
 // so it never launches. A running item is stopped through its job instead.

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/jobs"
 	"vapula.dev/vapula/internal/store"
 	"vapula.dev/vapula/internal/teams"
@@ -96,6 +97,9 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		}
 		if th.PRNumber > 0 {
 			out["pr_state"] = s.prState(r.Context(), *th)
+		}
+		if u := s.liveUsage(r.Context(), *th); u != nil {
+			out["live_usage"] = u
 		}
 		writeJSON(w, http.StatusOK, out)
 	})))
@@ -543,4 +547,23 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 		}
 		writeJSON(w, http.StatusOK, s.threadToUI(th))
 	})
+}
+
+// liveUsage is the running worker's broker grant usage, for the thread's
+// live usage bar; nil when no frontier worker runs for it.
+func (s *Server) liveUsage(ctx context.Context, th store.Thread) *harnesses.LiveUsage {
+	switch th.State {
+	case "starting", "planning", "running":
+	default:
+		return nil
+	}
+	ext, err := s.store.ActiveExternalIDForThread(ctx, th.ID, th.Repo, threadExternalID(th))
+	if err != nil || ext == "" {
+		return nil
+	}
+	u, err := s.broker.Usage(harnesses.WorkerName(ext))
+	if err != nil {
+		return nil
+	}
+	return u
 }

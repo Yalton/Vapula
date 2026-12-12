@@ -2,8 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -171,8 +169,7 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 	if provName == "local" && g.DefaultModel != "" {
 		modelName = g.DefaultModel
 	}
-	sum := sha256.Sum256([]byte(item.ExternalID))
-	workerName := "fleet-worker-" + hex.EncodeToString(sum[:8])
+	workerName := harnesses.WorkerName(item.ExternalID)
 	cleanup := func() {}
 	brokerURL, brokerToken := "", ""
 	if provName == "claude" || provName == "codex" {

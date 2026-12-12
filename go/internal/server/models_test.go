@@ -1,0 +1,155 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
+)
+
+func getModels(t *testing.T, url, provider string) map[string]any {
+	t.Helper()
+	resp, err := http.Get(url + "/api/models?provider=" + provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var reply map[string]any
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&reply) != nil {
+		t.Fatalf("GET models %s = %d", provider, resp.StatusCode)
+	}
+	return reply
+}
+
+func ids(reply map[string]any) string {
+	var out []string
+	list, _ := reply["models"].([]any)
+	for _, m := range list {
+		mm, _ := m.(map[string]any)
+		out = append(out, mm["id"].(string)+"="+mm["name"].(string))
+	}
+	return strings.Join(out, ",")
+}
+
+// Settings offers the local model server's models (vap-ygek.22).
+func TestModelsListsTheLocalModelServer(t *testing.T) {
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer k" {
+			http.Error(w, "no", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"deep"},{"id":"fast","name":"Fast one"}]}`))
+	}))
+	defer model.Close()
+	srv, ts, _ := newTestServer(t)
+	srv.cfg.ModelBaseURL, srv.cfg.ModelAPIKey = model.URL+"/v1", "k"
+	if got := ids(getModels(t, ts.URL, "local")); got != "deep=deep,fast=Fast one" {
+		t.Fatalf("local models = %q", got)
+	}
+	model.Close()
+	if reply := getModels(t, ts.URL, "local"); ids(reply) != "" || reply["error"] == "" {
+		t.Fatalf("model server down: %+v; want an empty list and the reason", reply)
+	}
+}
+
+// Claude's and Codex's models come from the credential broker's models op.
+func TestModelsAsksTheBrokerForTheVendorsModels(t *testing.T) {
+	sock := fakeBroker(t, func(req map[string]any) map[string]any {
+		if req["op"] == "models" && req["provider"] == "codex" {
+			return map[string]any{"ok": true, "models": []map[string]string{{"id": "gpt-x", "name": "GPT X"}}}
+		}
+		return map[string]any{"ok": false, "error": "claude needs login"}
+	})
+	srv, ts, _ := newTestServer(t)
+	srv.broker = harnesses.BrokerAdminClient{SocketPath: sock}
+	if got := ids(getModels(t, ts.URL, "codex")); got != "gpt-x=GPT X" {
+		t.Fatalf("codex models = %q", got)
+	}
+	if reply := getModels(t, ts.URL, "claude"); ids(reply) != "" || reply["error"] != "claude needs login" {
+		t.Fatalf("claude = %+v; want the broker's reason", reply)
+	}
+	if reply := getModels(t, ts.URL, "antigravity"); reply["error"] == "" {
+		t.Fatalf("antigravity = %+v; want why it cannot be listed", reply)
+	}
+}
+
+// fakeBroker answers the broker admin socket protocol with reply.
+func fakeBroker(t *testing.T, reply func(map[string]any) map[string]any) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "vm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "admin.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			var req map[string]any
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			_ = json.Unmarshal([]byte(line), &req)
+			_ = json.NewEncoder(c).Encode(reply(req))
+			c.Close()
+		}
+	}()
+	return sock
+}
+
+// A running frontier job's thread shows its grant's live usage; a job with
+// no grant (local model) shows none.
+func TestRunningThreadShowsItsWorkersLiveUsage(t *testing.T) {
+	ctx := context.Background()
+	srv, ts, st := newTestServer(t)
+	worker := harnesses.WorkerName("d-run")
+	srv.broker = harnesses.BrokerAdminClient{SocketPath: fakeBroker(t, func(req map[string]any) map[string]any {
+		return map[string]any{"ok": true, "grants": map[string]any{worker: map[string]any{
+			"worker": worker, "provider": "claude", "input_tokens": 1200, "output_tokens": 80, "requests": 3, "denied": 0, "budget": nil, "active": 1}}}
+	})}
+	for _, id := range []string{"d-run", "d-local"} {
+		if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "claude", Repo: "org/r", State: "running"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "w-" + id, SourceKind: "direct", ExternalID: id, Repo: "org/r",
+			AgentID: "claude", PayloadJSON: `{"thread_id":"` + id + `"}`}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.TransitionWorkItem(ctx, "w-"+id, store.WorkStateRunning, "agent", "", "", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(id string) map[string]any {
+		resp, err := http.Get(ts.URL + "/api/threads/" + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	u, _ := get("d-run")["live_usage"].(map[string]any)
+	if u == nil || u["provider"] != "claude" || u["input_tokens"] != 1200.0 || u["requests"] != 3.0 || u["active"] != 1.0 {
+		t.Fatalf("live_usage = %+v", u)
+	}
+	if lu, ok := get("d-local")["live_usage"]; ok {
+		t.Fatalf("local job live_usage = %+v; want none", lu)
+	}
+}
