@@ -298,7 +298,17 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
-	if err := s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail, nowFn()); err == nil && outcome.Cleanup != nil {
+	// A requeued job is cleaned up before it is queued: once queued, the
+	// next attempt can start in the same job directory, and a cleanup
+	// running after it deleted that attempt's clone half way (vap-iexu).
+	// If vapulad stops in between, the restart finds no job and starts it
+	// afresh, as the requeue would have. Any other outcome is recorded
+	// first, so a restart never runs a finished job again.
+	requeue := outcome.FinalState == store.WorkStateQueued
+	if requeue && outcome.Cleanup != nil {
+		outcome.Cleanup()
+	}
+	if err := s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail, nowFn()); err == nil && !requeue && outcome.Cleanup != nil {
 		outcome.Cleanup()
 	}
 }
