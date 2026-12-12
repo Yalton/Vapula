@@ -845,6 +845,15 @@ the agent installed, inside `/workspace` and outside it, with the same
 network. There is no second, offline test environment and no classifier
 sorting failures into kinds: CI and the pull request are the independent check.
 
+Before the agent starts, Vapula installs the Python dependencies the
+repository declares, read from its files with no per-repository setting:
+`pyproject.toml` (`dependencies`, every `optional-dependencies` extra and every
+`dependency-groups` group) and `requirements*.txt` (top level and
+`requirements/`). They go into the worker's user site with pip in one run; if
+that fails, each part is installed on its own. The project itself is not
+installed. The output streams to the thread as `verify` tool events. A failed
+install does not stop the job: the agent can still install what it needs.
+
 When the agent ends a turn with changes on disk, Vapula commits them as a
 work-in-progress commit and runs the verify command (`verify_command` in
 `.fleet.json`, else `pytest` for a `tests/` folder or `go test ./...` for a
