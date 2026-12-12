@@ -125,7 +125,7 @@ func TestWorkerContainerArgsHardening(t *testing.T) {
 		BrokerToken:  "secret-token",
 	})
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"--detach", "--init", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512", "sleep infinity"} {
+	for _, want := range []string{"--detach", "--init", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=512", "core=0", "sleep infinity"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("worker container args missing %q: %s", want, joined)
 		}

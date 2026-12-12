@@ -45,8 +45,13 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	if out, err := runGit(ctx, repoDir, askpass, "reset", "-q", "--soft", "origin/"+baseBranch); err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_commit", ErrorKind: "git", ErrorDetail: out}
 	}
+	cores := dropCoreDumps(ctx, repoDir, askpass)
 	if st, _ := runGit(ctx, repoDir, askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
-		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: "the worker's changes cancel out against the base branch"}
+		detail := "the worker's changes cancel out against the base branch"
+		if len(cores) > 0 {
+			detail = "the worker's only change was a core dump (" + strings.Join(cores, ", ") + "), which is never published"
+		}
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: detail}
 	}
 	commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)
 	if phase, errKind, detail := commitAndPushBranch(ctx, repoDir, askpass, branch, commitMsg, true, g.publishRetryWindow()); phase != "" {
