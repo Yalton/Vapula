@@ -125,8 +125,9 @@ func main() {
 		Stops:   jobStops,
 		Store:   st,
 		Beads:   adapters.CLIBeadsClient{},
-		// The bead a direct job's task names is closed when its PR merges.
-		BeadsDirFor:  server.ResolveBeadsDir,
+		// The bead a direct job's task names is claimed when the job runs and
+		// closed when its PR merges.
+		BeadsDirFor:  srv.BeadsDirFor,
 		Executor:     executorWithLimits(pipeline, lim),
 		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
 		ResolveSlots: srv.AgentSlots,
