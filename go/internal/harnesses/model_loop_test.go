@@ -227,35 +227,34 @@ func TestLoopKeyGroupsOnlySymbolRuns(t *testing.T) {
 	}
 }
 
-// After a reattach the whole log is replayed from the start. An earlier turn
-// that looped (and was cancelled) must not trip the guard of the turn still
-// in progress.
+// After a reattach the agent's log is replayed from its start. An earlier
+// turn that the guard cancelled for repeating itself must not trip the guard
+// again during the replay: that sent a real cancel to the live turn, whose
+// cancelled answer then ended the job as if the agent had finished.
 func TestReplayedLoopOfAnEarlierTurnDoesNotCancelTheCurrentOne(t *testing.T) {
 	thought := func(text string) string {
 		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
 			"update": map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": text}}}})
 		return string(b) + "\n"
 	}
-	log := ""
-	for range 300 {
+	log := `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n" + `{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses-1"}}` + "\n"
+	for range 600 {
 		log += thought("/////")
 	}
 	log += `{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}` + "\n"
 	for range 300 {
-		log += thought("/////")
+		log += thought("//")
 	}
+	log += `{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"done"}}}}` + "\n"
 	log += `{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}` + "\n"
-	s := NewACPSession(nil, io.Discard, nil)
-	loop := loopGuard{limit: 500}
-	cancels := 0
-	_, err := s.waitForResponse(bufio.NewScanner(strings.NewReader(log)), 4, func(u map[string]any) {
-		if u == nil {
-			loop = loopGuard{limit: 500}
-			return
-		}
-		loop.counts(u, func() { cancels++ })
-	}, nil)
-	if err != nil || cancels != 0 || loop.tripped {
-		t.Fatalf("err=%v cancels=%d tripped=%v: 300+300 repeats across two turns tripped the guard", err, cancels, loop.tripped)
+	var wrote strings.Builder
+	s := NewACPSession(strings.NewReader(log), &wrote, nil)
+	s.sent = []map[string]any{
+		{"id": 1.0, "method": "initialize"}, {"id": 2.0, "method": "session/new"},
+		{"id": 3.0, "method": "session/prompt"}, {"method": "session/cancel"}, {"id": 4.0, "method": "session/prompt"},
+	}
+	last, err := s.RunPromptLoop(context.Background(), "/workspace", "unused", nil)
+	if err != nil || last != "done" || wrote.Len() != 0 {
+		t.Fatalf("RunPromptLoop = %q, %v; wrote %q", last, err, wrote.String())
 	}
 }

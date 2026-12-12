@@ -120,6 +120,10 @@ type ACPSession struct {
 	// lineOff is the byte offset of the agent output line being handled;
 	// event ids derive from it, so replaying the log records nothing twice.
 	lineOff, readOff int64
+	// earlier holds the prompts sent before this session attached whose
+	// answers the log replay has not reached: output read until then
+	// belongs to those turns, not to the one in progress.
+	earlier map[int64]bool
 }
 
 // NewACPSession constructs an ACPSession over raw reader/writer pipes.
@@ -281,6 +285,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 	// answers are read from the agent's output log, from its start.
 	prior := recoverACPRequests(s.sent)
 	s.nextID.Store(prior.maxID)
+	s.earlier = prior.earlierPrompts()
 	answered := prior.answered
 	answerPermission := func(reqID any, method string) {
 		if method != "session/request_permission" || answered[fmt.Sprint(reqID)] {
@@ -344,13 +349,9 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 
 		loop := loopGuard{limit: s.loopLimit}
 		_, err := s.waitForResponse(sc, pID, func(u map[string]any) {
-			if u == nil {
-				// An earlier turn ended: when replaying the log after a
-				// reattach, its repeats must not cancel the turn in progress.
-				loop = loopGuard{limit: s.loopLimit}
-				return
-			}
-			if !loop.counts(u, s.sendCancel) {
+			// An earlier turn replayed after a reattach was already handled;
+			// its repeats must not cancel the turn in progress.
+			if len(s.earlier) == 0 && !loop.counts(u, s.sendCancel) {
 				return
 			}
 			// Any output means the model server is answering again, so a
@@ -432,8 +433,8 @@ func (s *ACPSession) steered() (string, bool) {
 }
 
 // waitForResponse reads until the response to wantID. Session updates go to
-// onUpdate; a response to any other request (an earlier turn, replayed after
-// a reattach) is passed as nil.
+// onUpdate; a response to an earlier prompt (replayed after a reattach) ends
+// that prompt's turn in s.earlier.
 func (s *ACPSession) waitForResponse(sc *bufio.Scanner, wantID int64, onUpdate func(map[string]any), onRequest func(any, string)) (map[string]any, error) {
 	for sc.Scan() {
 		s.lineOff = s.readOff
@@ -459,9 +460,7 @@ func (s *ACPSession) waitForResponse(sc *bufio.Scanner, wantID int64, onUpdate f
 			continue
 		}
 		idFloat, ok := msg["id"].(float64)
-		if ok && int64(idFloat) != wantID && onUpdate != nil {
-			onUpdate(nil) // a response to an earlier request
-		}
+		delete(s.earlier, int64(idFloat))
 		if ok && int64(idFloat) == wantID {
 			if errObj, hasErr := msg["error"]; hasErr && errObj != nil {
 				return nil, newACPRPCError(errObj)
@@ -591,7 +590,19 @@ func (s *ACPSession) openSession(sc *bufio.Scanner, cwd string, prior acpPrior) 
 // acpPrior is what an agent's request log says was already sent to it.
 type acpPrior struct {
 	maxID, initID, newID, promptID int64
+	prompts                        []int64         // every session/prompt sent, in order
 	answered                       map[string]bool // agent requests already answered
+}
+
+// earlierPrompts are the prompts sent before the last one.
+func (p acpPrior) earlierPrompts() map[int64]bool {
+	m := map[int64]bool{}
+	for _, id := range p.prompts {
+		if id != p.promptID {
+			m[id] = true
+		}
+	}
+	return m
 }
 
 // recoverACPRequests reads a request log in order.
@@ -615,6 +626,7 @@ func recoverACPRequests(sent []map[string]any) acpPrior {
 			p.newID = id
 		case "session/prompt":
 			p.promptID = id
+			p.prompts = append(p.prompts, id)
 		}
 	}
 	return p
