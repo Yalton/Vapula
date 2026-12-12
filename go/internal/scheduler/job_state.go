@@ -56,6 +56,10 @@ type jobState struct {
 	Env         map[string]string     `json:"env"`
 	IdleTimeout time.Duration         `json:"idle_timeout"`
 	Stage       string                `json:"stage"`
+	// DepsSetUp records that the repository's declared dependencies were
+	// installed in the worker, so a restart during the install runs it again
+	// and one after it does not (worker_setup.go).
+	DepsSetUp bool `json:"deps_set_up,omitempty"`
 	// VerifyFrom is the stage a verify run started from, where an
 	// interrupted run returns to.
 	VerifyFrom  string               `json:"verify_from,omitempty"`

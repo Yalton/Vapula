@@ -142,6 +142,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		vs.recoverInterruptedRun(ctx, js.VerifyFrom)
 	}
 	vs.setStage(js.Stage)
+	g.ensureDeps(ctx, js, dir, repoDir)
 	run := &jobRun{item: item, js: js, vs: vs, dir: dir, repoDir: repoDir, askpass: askpass}
 	return resumeHandler(js)(g, ctx, run)
 }

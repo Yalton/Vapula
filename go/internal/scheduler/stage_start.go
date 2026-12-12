@@ -97,7 +97,6 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		g.containers().Remove(js.WorkerName)
 		return envBlocked("save job state: " + err.Error())
 	}
-	g.setupWorker(ctx, repoDir, js.WorkerName, func(ev harnesses.Event) { g.recordWorkerEvent(ctx, threadID, js.RunTag, ev) })
 	return js, ExecutionOutcome{}, true
 }
 

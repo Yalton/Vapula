@@ -851,7 +851,8 @@ repository declares, read from its files with no per-repository setting:
 `dependency-groups` group) and `requirements*.txt` (top level and
 `requirements/`). They go into the worker's user site with pip in one run; if
 that fails, each part is installed on its own. The project itself is not
-installed. The output streams to the thread as `verify` tool events. A failed
+installed. The output streams to the thread as `verify` tool events. A restart
+during the install runs it again (`deps_set_up` in job.json). A failed
 install does not stop the job: the agent can still install what it needs.
 
 When the agent ends a turn with changes on disk, Vapula commits them as a
