@@ -561,8 +561,11 @@ every provider in the agent's `models` that is at or over
 `fleet.usage_threshold` on its five-hour or seven-day window, and runs on the
 first one left, Claude before Codex. When every provider is over, it runs on
 its `fallback_model` on the local model server (the owner, 2026-12-12). A
-provider whose usage cannot be read is kept. An agent with a fixed provider
-is never moved.
+provider the broker reports as not usable (needs login, error) is left out
+too. When the broker cannot be read at all, every provider is kept. An agent
+with a fixed provider is never moved. A job picks its provider once, when it
+starts, and a PR review once per review, so a restart or repair round never
+moves it to another provider mid-run.
 
 ## Shared skills
 

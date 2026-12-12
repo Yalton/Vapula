@@ -24,6 +24,9 @@ type reviewDriver struct {
 	later   map[string]string
 	outcome harnesses.RunOutcome
 	follow  []string // follow-up prompts AfterTurn returned
+	// die ends the job's goroutine at the next reviewer run, as vapulad
+	// being killed while the reviewer runs would.
+	die bool
 }
 
 var promptNonce = regexp.MustCompile(`"nonce": "([0-9a-f]+)"`)
@@ -31,6 +34,10 @@ var promptNonce = regexp.MustCompile(`"nonce": "([0-9a-f]+)"`)
 func (d *reviewDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harnesses.EventSink) harnesses.RunResult {
 	if v, ok := d.verdicts[spec.RunName]; ok {
 		d.runs = append(d.runs, spec)
+		if d.die {
+			d.die = false
+			runtime.Goexit()
+		}
 		nonce := ""
 		if m := promptNonce.FindStringSubmatch(spec.Prompt); m != nil {
 			nonce = m[1]
@@ -320,4 +327,36 @@ type dyingForge struct{ *commentForge }
 func (f *dyingForge) CommentPR(context.Context, string, string, int, string) error {
 	runtime.Goexit()
 	return nil
+}
+
+// A frontier reviewer picks its provider by usage when its review starts;
+// a vapulad killed while the reviewer runs reattaches it on the same
+// provider and grant, even if usage has moved since.
+func TestARestartedReviewKeepsItsProvider(t *testing.T) {
+	d := &reviewDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}, verdicts: map[string]string{"review1": approve}, die: true}
+	f, _ := newReviewFixture(t, "agent", d)
+	grants := &fakeGrants{}
+	f.g.ReviewBroker = grants
+	f.g.ReviewAgent = func(string) string { return "frontier" }
+	prov := "claude"
+	f.g.ResolveAgent = func(id string) harnesses.AgentEngine {
+		if id == "frontier" {
+			return harnesses.AgentEngine{AgentID: "frontier", Name: "Nova", Runtime: "auto", Provider: "frontier", Models: map[string]string{prov: prov + "-model"}}
+		}
+		return harnesses.AgentEngine{}
+	}
+	f.restart(t) // dies while the claude reviewer runs
+	prov = "codex"
+	f.restart(t)
+	if got := f.state(t); got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s", got.State, got.Phase, got.ErrorDetail)
+	}
+	for _, r := range d.runs[1:] {
+		if r.Runtime != "claude-code" || r.Model != "claude-model" || r.BrokerToken != "tok-review" {
+			t.Fatalf("reviewer ran on %s %s with token %q", r.Runtime, r.Model, r.BrokerToken)
+		}
+	}
+	if len(grants.registered) != 1 {
+		t.Fatalf("grants registered %v; want the first one kept", grants.registered)
+	}
 }

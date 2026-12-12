@@ -69,6 +69,12 @@ type reviewState struct {
 	// restart reattaches the reviewer with it instead of replacing it.
 	Grant      string `json:"grant,omitempty"`
 	GrantToken string `json:"grant_token,omitempty"`
+	// Runtime, Provider and Model are where the reviewer runs, chosen once
+	// per review: a frontier reviewer picks its provider by usage, and a
+	// restart must not move it to another provider than its grant's.
+	Runtime  string `json:"runtime,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
 	// Result is how the reviewer run ended, Verdict what it decided; Posted
 	// records that the verdict is on the PR.
 	Result  *harnesses.RunResult `json:"result,omitempty"`
@@ -228,6 +234,7 @@ func (g GitPipelineExecutor) reviewGate(ctx context.Context, run *jobRun, headSH
 	if rs.SHA != headSHA {
 		rs.Reviews++
 		rs.SHA, rs.Nonce, rs.Reviewer = headSHA, newRunID(), g.ReviewAgent(run.item.AgentID)
+		rs.Runtime, rs.Provider, rs.Model = "", "", ""
 		rs.Result, rs.Verdict, rs.Posted = nil, nil, false
 	}
 	run.vs.setStage(stageReview) // saves the review before the reviewer starts
@@ -350,10 +357,15 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 		}
 	}
 	broker := g.reviewBroker()
-	rt, prov, model := harnesses.ResolveRuntime(eng, g.DefaultModel, broker.Available())
-	if prov == "local" && g.DefaultModel != "" {
-		model = g.DefaultModel
+	if rs.Runtime == "" {
+		rt, prov, model := harnesses.ResolveRuntime(eng, g.DefaultModel, broker.Available())
+		if prov == "local" && g.DefaultModel != "" {
+			model = g.DefaultModel
+		}
+		rs.Runtime, rs.Provider, rs.Model = rt, prov, model
+		run.vs.setStage(stageReview)
 	}
+	rt, prov, model := rs.Runtime, rs.Provider, rs.Model
 	spec.Runtime, spec.Model, spec.BrokerURL, spec.BrokerToken = rt, model, "", ""
 	spec.IdleTimeout = harnesses.ResolveIdleTimeout(eng, js.IdleTimeout)
 	if spec.Env == nil {

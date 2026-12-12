@@ -15,8 +15,10 @@ import (
 // resolved, the providers whose usage is at or over fleet.usage_threshold on
 // their five-hour or seven-day window are left out, so it runs on a provider
 // with usage left; when every one of them is over, it has no provider left
-// and runs on its local fallback model (harnesses.ResolveRuntime). A
-// provider whose usage cannot be read is kept (the owner, 2026-12-12).
+// and runs on its local fallback model (harnesses.ResolveRuntime). The
+// owner decided this on 2026-12-12. A provider the broker reports as not
+// usable (needs login, error) is left out too. When the broker cannot be
+// read at all, every provider is kept, as before this rule.
 
 // usageWindows are the windows a provider's usage is checked on.
 var usageWindows = []string{"five_hour", "seven_day"}
@@ -49,11 +51,19 @@ func (s *Server) providerStatuses() (map[string]harnesses.BrokerProviderStatus, 
 	return c.data, c.err
 }
 
-// overUsage reports whether provider's usage is at or over threshold
-// percent on any of usageWindows; false when it cannot be read.
+// overUsage reports whether provider cannot take work: the broker reports
+// it in a state other than ok, or its usage is at or over threshold percent
+// on any of usageWindows. A provider the broker does not list, or lists
+// without a usage window, is not over.
 func overUsage(statuses map[string]harnesses.BrokerProviderStatus, provider string, threshold float64) bool {
 	st, ok := statuses[provider]
-	if !ok || st.State != "ok" || st.Window == nil || threshold <= 0 {
+	if !ok {
+		return false
+	}
+	if st.State != "ok" {
+		return true
+	}
+	if st.Window == nil || threshold <= 0 {
 		return false
 	}
 	for _, w := range usageWindows {
