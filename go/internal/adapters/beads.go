@@ -135,12 +135,31 @@ func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]Sourc
 	return beads, nil
 }
 
-// ListAll returns all open/in-progress beads including epics and dependency edges.
+// ListAll returns every bead that is not closed, with epics and dependency
+// edges, followed by the closed ones, so a project view can count an epic's
+// finished children (vap-ca3i). Open beads are listed on their own, without a
+// limit: one list with closed beads mixed in could crowd them out.
 func (c CLIBeadsClient) ListAll(ctx context.Context, database string) ([]SourceBead, error) {
-	out, err := c.run(ctx, database, "list", "--json", "--limit", "250")
+	out, err := c.run(ctx, database, "list", "--json", "--limit", "0")
 	if err != nil {
 		return c.ListReady(ctx, database)
 	}
+	beads, err := decodeBeadList(out)
+	if err != nil {
+		return nil, err
+	}
+	closedOut, err := c.run(ctx, database, "list", "--json", "--status", "closed", "--limit", "0")
+	if err != nil {
+		return beads, nil // the open beads still make a useful view
+	}
+	closed, err := decodeBeadList(closedOut)
+	if err != nil {
+		return beads, nil
+	}
+	return append(beads, closed...), nil
+}
+
+func decodeBeadList(out []byte) ([]SourceBead, error) {
 	if len(bytes.TrimSpace(out)) == 0 {
 		return nil, nil
 	}
