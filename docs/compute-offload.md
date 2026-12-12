@@ -721,9 +721,10 @@ must be checked before the worker step. If they cannot, the controller
 relays for them: the worker uploads its snapshot to the controller and
 reads output from it, and the controller forwards both to the runner
 (owner decision, 2026-11-13). The worker network is not opened to pool
-hosts. The relay is used only for clients flagged as needing it;
-workstation clients keep the direct path. A relayed run is lost if the
-controller restarts, and the worker sees exit 69.
+hosts. The relay was never built: workers reach the pool hosts' data ports and
+use the direct path like workstation clients. A direct run carries on
+through a controller restart; the restarted controller learns the run
+again from its runner's next heartbeat or result (vap-696t).
 
 Workers are not gated (owner decision, 2026-11-13). They get the command
 and instructions, nothing enforced inside the container. Separately, the

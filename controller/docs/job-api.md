@@ -67,7 +67,7 @@ Jenkins runs `controller/deploy.sh` on every merge to `master`; `docs/runbook.md
 
 `bin/vapula run` (`docs/compute-offload.md`) asks vapulad for a pool host and a ticket, then sends the working tree straight to that host's runner; the tree and the output never pass through vapulad. The runner's wire protocol and ticket format are in `runner/README.md`. Code: `go/internal/server/compute_routes.go`.
 
-The routes are always registered; `compute.enabled` is only reported by `GET /api/v1/compute/pool`. The router keeps hosts and runs in memory only, so a vapulad restart forgets every registration and run: runners get 409 on their next heartbeat and register again.
+The routes are always registered; `compute.enabled` is only reported by `GET /api/v1/compute/pool`. The router keeps hosts and runs in memory only, so a vapulad restart forgets every registration and run: runners get 409 on their next heartbeat and register again. A run's data goes straight between the client and its runner, so the run itself carries on through a restart. A run the runner still lists in its heartbeat's `running_runs`, or reports a result for, is recorded again under that host (a run recorded under another host is left alone), so its client can renew its ticket to fetch outputs.
 
 ### Configuration
 
@@ -122,7 +122,7 @@ Not used. A `warm` key in `request` reaches the runner unchanged (`runner/README
 
 ### GET /api/v1/compute/runs/{id}
 
-The run as recorded: `{"id", "host", "data_url", "state", "command", "exit_code", "created_at"}`. `state` is `leased` when the run was handed out, `stopped` after a stop, and then whatever the runner's result says. 404 for a run vapulad does not hold (including every run from before its last restart).
+The run as recorded: `{"id", "host", "data_url", "state", "command", "exit_code", "created_at"}`. `state` is `leased` when the run was handed out, `stopped` after a stop, and then whatever the runner's result says. 404 for a run vapulad does not hold: one from before its last restart is held again once its runner lists it in a heartbeat or reports its result.
 
 ### POST /api/v1/compute/runs/{id}/stop
 

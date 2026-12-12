@@ -121,9 +121,10 @@ func (s *Server) registerComputePoolRoutes() {
 			return
 		}
 		var body struct {
-			ActiveRuns int     `json:"active_runs"`
-			Load1m     float64 `json:"load_1m"`
-			FreeCores  float64 `json:"free_cores"`
+			ActiveRuns  int      `json:"active_runs"`
+			Load1m      float64  `json:"load_1m"`
+			FreeCores   float64  `json:"free_cores"`
+			RunningRuns []string `json:"running_runs"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		cp.mu.Lock()
@@ -139,6 +140,9 @@ func (s *Server) registerComputePoolRoutes() {
 			h.FreeCores = body.FreeCores
 		}
 		h.LastSeenAt = time.Now().Unix()
+		for _, id := range body.RunningRuns {
+			cp.adopt(rn.Name, id, "running")
+		}
 		cp.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "stop": []string{}})
 	})
@@ -262,7 +266,8 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 	})))
 
 	s.mux.HandleFunc("POST /api/v1/compute/runs/{id}/result", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := cp.authRunner(r); !ok {
+		rn, ok := cp.authRunner(r)
+		if !ok {
 			writeError(w, r, http.StatusUnauthorized, "invalid runner token", "", nil)
 			return
 		}
@@ -272,13 +277,33 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		cp.mu.Lock()
-		if rec := cp.runs[r.PathValue("id")]; rec != nil {
+		if rec := cp.adopt(rn.Name, r.PathValue("id"), body.State); rec != nil && rec.Host == rn.Name {
 			rec.Exit = &body.ExitCode
 			rec.State = body.State
 		}
 		cp.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
+}
+
+var computeRunID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+// adopt returns the run *id*, recording it as host's run in *state* when
+// vapulad does not know it. Runs are kept only in memory, so after a restart
+// a run that is still going, or finished but not yet reported, is known again
+// from its runner's heartbeat or result; its client can then renew its ticket
+// to fetch the outputs (vap-696t). A run another host holds is returned as is.
+// The caller holds cp.mu.
+func (cp *computePoolState) adopt(host, id, state string) *computeRunRecord {
+	if rec := cp.runs[id]; rec != nil || !computeRunID.MatchString(id) {
+		return rec
+	}
+	rec := &computeRunRecord{ID: id, Host: host, State: state, Created: time.Now().Unix()}
+	if h := cp.hosts[host]; h != nil {
+		rec.DataURL = h.DataURL
+	}
+	cp.runs[id] = rec
+	return rec
 }
 
 func hostHasLabels(have, need []string) bool {
