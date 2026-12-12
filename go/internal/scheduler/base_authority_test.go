@@ -84,3 +84,21 @@ func TestAJobCannotPickItsOwnSmokeCheckURL(t *testing.T) {
 		t.Fatalf("smoke probes: base %d, job's URL %d; want 1 and 0", baseHits.Load(), agentHits.Load())
 	}
 }
+
+// A repo whose base branch declares no verify command has nothing that
+// tests a change, so its PR is left for the owner even where Vapula may
+// merge; the job cannot add a command to earn the merge (vap-yk2y.4).
+func TestAPRWithNoVerifyCommandIsLeftForTheOwner(t *testing.T) {
+	selfGrant := `{"verify_command": "true", "git_authority": {"merge": "agent", "default_branch": "main"}}`
+	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n", ".fleet.json": selfGrant}}}
+	f, _ := newCIFixtureFleet(t, `{"git_authority": {"merge": "agent", "default_branch": "main"}}`, d, adapters.CISuccess)
+	f.restart(t)
+
+	got := f.state(t)
+	if got.State != store.WorkStateDone || got.Phase != store.PhasePROpened || got.ErrorDetail != noVerifyCommandNote {
+		t.Fatalf("item = %s/%s %q; want done/pr_opened with the reason", got.State, got.Phase, got.ErrorDetail)
+	}
+	if len(f.forge.mergeReqs) != 0 {
+		t.Fatalf("merges = %d; a PR nothing tested must not be merged", len(f.forge.mergeReqs))
+	}
+}

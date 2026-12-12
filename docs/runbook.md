@@ -379,6 +379,12 @@ branch's last fetched commit. The `smoke_check` that vapulad probes from the
 host after the PR opens is read the same way, so a job cannot point that
 probe at another URL or remove it.
 
+Vapula merges only a PR that something tested. When the base branch has no
+verify command (no `verify_command` in `.fleet.json`, no `tests/` folder and no
+`go.mod`), the PR is left open for you to merge even when `git_authority` lets
+Vapula merge, and the job says why. A job cannot add a command to earn the
+merge: the command is read from the base branch, like `git_authority`.
+
 ### Keys vapulad does not read
 
 The Python controller also read these `.fleet.json` keys. No repository set

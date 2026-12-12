@@ -181,6 +181,12 @@ func (v *verifySession) restore(s verifySnapshot) {
 		v.baseFleet = *s.BaseFleetJSON
 	} else {
 		v.baseFleet = baseBranchFleetJSON(v.repoDir, v.baseBranch)
+		if len(v.baseCommand) == 0 {
+			// Saved before the base .fleet.json was: no saved command may
+			// mean an older layout, so read it from the base branch's
+			// .fleet.json (the merge needs it, vap-yk2y.4).
+			v.baseCommand = ReadRepoPolicy([]byte(v.baseFleet), func(string) bool { return false }).VerifyCommand
+		}
 	}
 }
 
