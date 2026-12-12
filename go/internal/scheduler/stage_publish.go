@@ -60,7 +60,7 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	if st, _ := runGit(ctx, repoDir, askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
 		detail := "the worker's changes cancel out against the base branch"
 		if len(cores) > 0 {
-			detail = "the worker's only change was a core dump (" + strings.Join(cores, ", ") + "), which is never published"
+			detail = "the worker's only change was core dumps or generated files (" + strings.Join(cores, ", ") + "), which are never published"
 		}
 		if len(vs.nestedRepos) > 0 {
 			detail = "the worker's only change was " + nestedReposNote(vs.nestedRepos)

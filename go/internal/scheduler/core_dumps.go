@@ -40,6 +40,19 @@ func elfCore(path string) bool {
 	return false
 }
 
+// generatedArtifact is a file a tool writes beside the source: Python
+// bytecode and packaging metadata. A new one is dropped like a core dump, so
+// a repository without a .gitignore does not get them in its PR
+// (vap-ygek.33, Python recovery._generated_artifact); a tracked one stays.
+func generatedArtifact(name string) bool {
+	for _, part := range strings.Split(name, "/") {
+		if part == "__pycache__" || strings.HasSuffix(part, ".egg-info") {
+			return true
+		}
+	}
+	return strings.HasSuffix(name, ".pyc") || strings.HasSuffix(name, ".pyo")
+}
+
 // isCoreDump is true for a regular file named core or core.<digits>, or one
 // holding an ELF core.
 func isCoreDump(path string) bool {
@@ -50,7 +63,7 @@ func isCoreDump(path string) bool {
 	return coreName.MatchString(filepath.Base(path)) || elfCore(path)
 }
 
-// dropCoreDumps removes core dumps from the changes staged against HEAD in
+// dropCoreDumps removes core dumps and new generated files from the changes staged against HEAD in
 // repoDir and returns their paths. A new core dump is deleted; a tracked file
 // overwritten with an ELF core is restored from HEAD; a tracked file merely
 // named core keeps its change, since it was source before the agent ran.
@@ -68,7 +81,7 @@ func dropCoreDumps(ctx context.Context, repoDir, askpass string) []string {
 		status, name := fields[i], fields[i+1]
 		path := filepath.Join(repoDir, name)
 		switch {
-		case status == "A" && isCoreDump(path):
+		case status == "A" && (isCoreDump(path) || generatedArtifact(name)):
 			_, _ = runGit(ctx, repoDir, askpass, "rm", "-q", "--cached", "--", name)
 			_ = os.Remove(path)
 			dropped = append(dropped, name)
