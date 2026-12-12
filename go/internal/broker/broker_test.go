@@ -50,7 +50,7 @@ func TestProxyInjectsAuthMetersJSONAndSSEAndEnforcesBudget(t *testing.T) {
 
 	now := time.Unix(1700000000, 0)
 	grants := NewGrantTable(usageDir, func() time.Time { return now })
-	creds := NewCredentialStore(credDir, nil, time.Minute)
+	creds := NewCredentialStore(credDir, time.Minute)
 	handler, err := NewProxyHandler(grants, creds, upstream.URL)
 	if err != nil {
 		t.Fatalf("NewProxyHandler: %v", err)
@@ -125,7 +125,7 @@ func TestAdminUnixSocketRegisterUsageRevoke(t *testing.T) {
 	seedCred(t, credDir, "codex", "codex-secret")
 
 	grants := NewGrantTable(filepath.Join(tmp, "usage"), time.Now)
-	creds := NewCredentialStore(credDir, nil, time.Minute)
+	creds := NewCredentialStore(credDir, time.Minute)
 	sockPath := filepath.Join(tmp, "admin.sock")
 
 	ctx, cancel := context.WithCancel(context.Background())

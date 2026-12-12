@@ -29,7 +29,7 @@ func main() {
 	defer stop()
 
 	grants := broker.NewGrantTable(filepath.Join(cfg.BrokerHome, "usage"), time.Now)
-	creds := broker.NewCredentialStore(filepath.Join(cfg.BrokerHome, "credentials"), nil, 2*time.Minute)
+	creds := broker.NewCredentialStore(filepath.Join(cfg.BrokerHome, "credentials"), 2*time.Minute)
 
 	sockPath := filepath.Join(cfg.BrokerHome, "admin.sock")
 	if _, err := broker.ServeAdmin(ctx, sockPath, grants, creds); err != nil {
