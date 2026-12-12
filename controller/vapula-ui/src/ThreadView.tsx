@@ -920,7 +920,8 @@ function PublishingStatus({ thread }: { thread: Thread }) {
       ? <>{what}: running <code className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-xs text-violet-100">{thread.verify_command}</code>…</>
       : <>{what}…</>;
   } else if (stage === "committed") text = "Pushing…";
-  else if (stage === "pushed" || stage === "pr") text = thread.repo_created ? "Finishing up…" : "Opening the pull request…";
+  // A repository the fleet created gets a pull request into its main like any other job.
+  else if (stage === "pushed" || stage === "pr") text = "Opening the pull request…";
   else text = "Publishing the work…";
   return <div data-testid="publishing-status" role="status" aria-live="polite"
     className="flex items-center gap-2.5 rounded-xl border border-violet-300/15 bg-violet-300/7 px-4 py-2.5 text-sm text-violet-100">
@@ -929,12 +930,12 @@ function PublishingStatus({ thread }: { thread: Thread }) {
   </div>;
 }
 
-/** Where a repository the fleet created ended up: it may have been renamed after the last message. */
+/** Where a repository the fleet created ended up, once its pull request merged: it may have been renamed after the last message. */
 function CreatedRepo({ thread }: { thread: Thread }) {
   const name = <span className="font-mono text-xs">{thread.repo}</span>;
   return <div data-testid="created-repo" className="flex items-center gap-2.5 rounded-xl border border-emerald-300/15 bg-emerald-300/7 px-4 py-2.5 text-sm text-emerald-100">
     <CheckCircle2 size={16} aria-hidden="true" className="shrink-0 text-emerald-300" />
-    <span className="min-w-0 break-words">Pushed to main in {thread.repo_url
+    <span className="min-w-0 break-words">Merged into main in {thread.repo_url
       ? <a className="inline-flex items-center gap-1 text-emerald-200 underline decoration-emerald-300/40 underline-offset-2 hover:text-white" href={thread.repo_url} target="_blank" rel="noreferrer">{name}<ExternalLink size={12} aria-hidden="true" /></a>
       : name}</span>
   </div>;
