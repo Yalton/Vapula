@@ -89,7 +89,7 @@ systemctl --user list-timers agent-fleet-scan.timer agent-fleet-watchdog.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
 systemctl --user status vapula vapula-broker fleet-catalog   # fleet-broker until the switch below
 docker ps --filter name=fleet-worker-                # running workers
-cd ~/agent-fleet/controller && python3 -m broker.login claude   # or codex; needs ssh -t
+~/agent-fleet/current/bin/vapula-broker login claude   # or codex; needs ssh -t
 
 # a dry-run scan by hand
 cd ~/agent-fleet/controller
@@ -312,7 +312,7 @@ tier label does not revert the bead; it keeps the tier it has.
 
 The Claude tier uses Claude Code itself because the Claude subscription serves
 only Claude Code. Logins live in the broker store and are created there with
-`python3 -m broker.login claude|codex`; they are never copied from another home,
+`vapula-broker login claude|codex`; they are never copied from another home,
 so the broker is their only refresher.
 
 The broker is the Go `vapula-broker` (`go/cmd/vapula-broker`, unit
@@ -325,7 +325,10 @@ no running worker container holds one of the old broker's grants, and
 otherwise prints `vapula-broker: switch pending` and tries again on the next
 deploy. After the switch, the Go broker must read the claude and codex logins
 (its `status` op) or the switch is handed back to the Python broker. Logins are
-still created with `python3 -m broker.login`; both brokers read the same files.
+created with `vapula-broker login claude|codex`
+(`go/cmd/vapula-broker/login.go`), which runs the pinned vendor CLI in a
+throwaway worker-image container and keeps only the login file; both brokers
+read the same files, and neither needs a restart after a login.
 
 The broker does not call the vendors itself: it forwards worker requests to
 `FLEET_BROKER_UPSTREAM` (default `http://<docker0>:8787`), which must be a

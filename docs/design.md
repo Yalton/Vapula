@@ -751,7 +751,7 @@ All tiers use one image, `fleet-worker:latest`, built from
 `opencode-ai`, `@anthropic-ai/claude-code`).
 
 Workers never hold a credential. The broker (`controller/broker/`) owns
-the subscription logins, created with `python3 -m broker.login claude|codex`,
+the subscription logins, created with `vapula-broker login claude|codex`,
 and gives each frontier worker a grant that is revoked when the worker stops.
 Because the broker is the only holder, it is the only refresher, so OAuth
 refresh never races between copies of a login.
