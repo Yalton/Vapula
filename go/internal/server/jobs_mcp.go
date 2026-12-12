@@ -121,7 +121,14 @@ func (s *Server) registerMCPRoutes(mail coord.Service) {
 			Instructions: jobsMCPInstructions,
 			Tools:        jobsMCPTools,
 			Call: func(_ context.Context, name string, args map[string]any) (any, error) {
-				return s.callJobTool(r, name, args)
+				out, err := s.callJobTool(r, name, args)
+				var re *replayError
+				if errors.As(err, &re) {
+					// The tool's caller gets the route's own message, not the
+					// internal route it was replayed on.
+					return out, errors.New(re.msg)
+				}
+				return out, err
 			},
 		}.Handle(r.Context(), req)
 	}))
@@ -358,9 +365,20 @@ func (s *Server) replay(outer *http.Request, method, path string, body any, out 
 		if e.Error == "" {
 			e.Error = strings.TrimSpace(rec.Body.String())
 		}
-		return fmt.Errorf("%s %s: %d %s", method, path, rec.Code, e.Error)
+		return &replayError{method: method, path: path, status: rec.Code, msg: e.Error}
 	}
 	return json.Unmarshal(rec.Body.Bytes(), out)
+}
+
+// replayError is a refusal from a route a tool was replayed on.
+type replayError struct {
+	method, path string
+	status       int
+	msg          string
+}
+
+func (e *replayError) Error() string {
+	return fmt.Sprintf("%s %s: %d %s", e.method, e.path, e.status, e.msg)
 }
 
 // jobView trims a thread's UI record to what a dispatching agent needs.

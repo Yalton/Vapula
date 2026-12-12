@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -519,12 +518,13 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 		if c := requestClient(r); c.scoped() {
 			s.submitMu.Lock()
 			defer s.submitMu.Unlock()
-			if open, limit, err := s.openJobs(r, c); err != nil || open >= limit {
-				if err == nil {
-					w.Header().Set("Retry-After", "60")
-					err = fmt.Errorf("this token already has %d open jobs (max_open_jobs %d)", open, limit)
-				}
-				writeError(w, r, http.StatusTooManyRequests, err.Error(), "", nil)
+			open, limit, err := s.openJobs(r, c)
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "could not count this token's open jobs: "+err.Error(), "", nil)
+				return
+			}
+			if open >= limit {
+				writeOpenJobsRefusal(w, r, c.Name, open, limit)
 				return
 			}
 		}

@@ -22,7 +22,7 @@ Errors are JSON, `{"error": "...", "field": "...", "request_id": "..."}`, with t
 - **Transport.** Stateless Streamable HTTP, JSON only. Each POST carries one JSON-RPC 2.0 message and gets one `application/json` reply, or `202 Accepted` with no body for a notification such as `notifications/initialized`. There is no `Mcp-Session-Id` and no SSE stream, so `GET` and `DELETE` get 405. `initialize`, `ping`, `tools/list` and `tools/call` are answered. Supported protocol versions are `2025-11-25`, `2025-06-18` and `2025-03-26`; `initialize` echoes the client's version when it is one of these and otherwise answers with the newest.
 - **Auth.** As in [Authentication](#authentication).
 - **Origin.** A request carrying an `Origin` header whose host is not the request's own `Host` gets 403 (DNS rebinding). A request without the header passes; Claude Code and Waygate send none.
-- **Errors.** A refusal (validation, an unknown agent, a route's error) is a tool result with `isError: true` whose text is the reason, including the route's HTTP status. An unknown method is a JSON-RPC error.
+- **Errors.** A refusal (validation, an unknown agent, a route's error) is a tool result with `isError: true` whose text is the route's own message, without the route or its HTTP status. An unknown method is a JSON-RPC error.
 
 Each tool replays the caller's request, with the caller's own `Authorization` and `Cookie` headers, onto the web app's route in-process, so the route's checks and side effects apply unchanged.
 
@@ -33,9 +33,13 @@ Each tool replays the caller's request, with the caller's own `Authorization` an
 | `send_message` | POST /api/threads/{id}/messages | `job_id`, `text` | `{"ok": true, "result": "delivered" or "queued"}`: a running agent gets it at once, a finished job runs again with it. Refused (an error result) for a finished job whose PR merged or closed: submit a new job instead |
 | `stop_job` | POST /api/threads/{id}/stop | `job_id` | The job, now `stopped` |
 | `list_jobs` | GET /api/threads | optional `repo`, `state`, `limit` (default 20, at most 200) | `{"jobs": [...]}`, most recently updated first |
+| `list_beads` | GET /api/v1/beads | `repo`, optional `status`, `ready` | `{"beads": [...]}`: id, title, status, priority, issue_type, labels, parent; read-only |
+| `show_bead` | GET /api/v1/beads/{id} | `repo`, `id` | The bead with its description and dependencies; read-only |
 | `handoff_project` | POST /api/projects | `repo`, optional `epics` (ids; empty means every epic), `agent` (default `local`) | `{"project": {...}}`, or the repository's active project with `"existing": true` when it already has one. The repository is enrolled as an active project, and vapulad's intake loop queues its ready beads under those epics for the agent every 30 seconds (`docs/beads.md`, "Enroll a repo for fleet intake") |
 
 `done` is true once the job is neither `queued` nor `running`. A queued job also carries `queue`, which says why it has not started, using the same tests the scheduler applies: `blocker` is `slots` (its agent's `running` jobs fill its `slots`), `dependencies` (an earlier work item has not finished), `lock` (another job holds a lock it needs) empty (it starts on the scheduler's next pass), or `held`, `failed` or `needs_owner` when its work item stopped and will not start on its own; `reason` says the same in words, and `ahead` counts the jobs for the same agent queued before it. `GET /api/threads/{id}` returns the same `queue` field. A job with a pull request carries `pr_state`, read from the forge when asked: `open`, `merged`, `closed`, or `unknown` when the forge cannot be read; it is null without a PR. `state: done` says only that the job left a PR, so a caller deciding whether the work is finished should read `pr_state`. Jobs always run with the agent's own usage-gate setting (`inherit`). A bare repository name without `new_repo: true` is refused, so a typo cannot create a repository.
+
+A client token with `max_open_jobs` (default 10) may have that many jobs queued or running at once. A submission past it is refused and nothing is created: HTTP 429 with `Retry-After: 60` and `{"error": "Not submitted: <client> already has N jobs queued or running, its limit (max_open_jobs N). Submit it again once one of them finishes, in about 60 seconds.", "code": "too_many_open_jobs", "open_jobs": N, "max_open_jobs": N, "retry_after_seconds": 60}`; over MCP, `submit_job` returns that message as an error result. Vapula does not retry it; the caller submits again. The owner's token has no cap.
 
 The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`, `withdraw_questions`) are a separate MCP server at `POST /mail-mcp`, with the same transport and auth. Workstation sessions reach mail through the coordination bridge's REST calls instead (`controller/docs/coordination-api.md`).
 
@@ -43,7 +47,7 @@ The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `chec
 
 1. Give the client a bearer token: put the SHA-256 hex of a random token under `api_clients` in `~/.config/vapula/config.json` on the host and restart `vapula.service`.
 
-2. Add the server, for example `claude mcp add --transport http vapula http://192.168.50.154:8800/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`. Inside the session, `/mcp` should list `vapula` as connected with six tools.
+2. Add the server, for example `claude mcp add --transport http vapula http://192.168.50.154:8800/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`. Inside the session, `/mcp` should list `vapula` as connected with eight tools.
 
 3. Check the endpoint by hand:
 
