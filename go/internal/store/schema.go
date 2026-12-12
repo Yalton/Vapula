@@ -151,6 +151,7 @@ CREATE TABLE IF NOT EXISTS vap_coord_mail (
 	expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_inbox ON vap_coord_mail (recipient_key, seq);
+CREATE INDEX IF NOT EXISTS idx_vap_coord_mail_expiry ON vap_coord_mail (expires_at);
 
 -- A sender's clientRef names one message, so a retried send stores it once
 -- (vap-ygek.9). Kept a week.

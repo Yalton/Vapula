@@ -205,8 +205,9 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 	}
 }
 
-// runApprovalSweep tells asking sessions when the owner has finished their questions and
-// expires questions left unanswered for a day (vap-ygek.18).
+// runApprovalSweep tells asking sessions when the owner has finished their questions,
+// expires questions left unanswered for a day (vap-ygek.18), and deletes mail that
+// expired a month ago (vap-ygek.9).
 func runApprovalSweep(ctx context.Context, st *store.Store) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
@@ -217,6 +218,9 @@ func runApprovalSweep(ctx context.Context, st *store.Store) {
 		case <-ticker.C:
 			if _, err := st.SweepApprovals(ctx, time.Now()); err != nil {
 				fmt.Fprintf(os.Stderr, "approvals sweep: %v\n", err)
+			}
+			if _, err := st.PruneCoordMail(ctx, time.Now()); err != nil {
+				fmt.Fprintf(os.Stderr, "mail prune: %v\n", err)
 			}
 		}
 	}
