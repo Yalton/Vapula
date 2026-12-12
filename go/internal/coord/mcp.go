@@ -114,7 +114,7 @@ func (s Service) handleAskOwner(ctx context.Context, args map[string]any, str fu
 		Repo: str("repo"), SessionLabel: str("session_label"),
 		CreatedAt: s.now().Unix(), Items: items,
 	}
-	if err := s.Store.CreateApprovalBatch(ctx, batch); err != nil {
+	if _, err := s.Store.CreateApprovalBatch(ctx, batch); err != nil {
 		return nil, err
 	}
 	return map[string]any{"batch_id": batchID, "item_id": items[0].ID, "item_count": len(items)}, nil

@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"time"
 )
 
@@ -27,14 +26,11 @@ type ApprovalImage struct {
 	Alt string `json:"alt"`
 }
 
-// ErrApprovalImage is a picture upload or reference the asking agent must correct.
-var ErrApprovalImage = errors.New("approval image")
-
 // AddApprovalImage holds one already checked PNG until a batch from the same principal names
 // it, and returns its id. Pictures no batch named within ApprovalImageGrace are dropped first.
 func (s *Store) AddApprovalImage(ctx context.Context, principalID string, png []byte, alt string, now time.Time) (string, error) {
 	if len([]rune(alt)) > MaxApprovalImageAlt {
-		return "", fmt.Errorf("%w: alt text must be at most %d characters", ErrApprovalImage, MaxApprovalImageAlt)
+		return "", approvalRequestErr("alt text must be at most %d characters", MaxApprovalImageAlt)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -51,7 +47,7 @@ func (s *Store) AddApprovalImage(ctx context.Context, principalID string, png []
 		return "", err
 	}
 	if loose >= MaxLooseApprovalImages {
-		return "", fmt.Errorf("%w: too many uploaded images are not yet attached to a question", ErrApprovalImage)
+		return "", approvalRequestErr("too many uploaded images are not yet attached to a question")
 	}
 	b := make([]byte, 12)
 	_, _ = rand.Read(b)
@@ -73,7 +69,7 @@ func attachApprovalImages(ctx context.Context, tx *sql.Tx, principalID, itemID s
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return fmt.Errorf("%w: image %s is unknown or already used", ErrApprovalImage, id)
+			return approvalRequestErr("image %s is unknown or already used", id)
 		}
 	}
 	return nil

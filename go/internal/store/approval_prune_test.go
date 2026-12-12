@@ -21,7 +21,7 @@ func TestFinishedApprovalBatchesArePrunedAfterADay(t *testing.T) {
 	defer st.Close()
 	now := time.Now()
 	for _, id := range []string{"gone", "withdrawn-due", "open", "noticed"} {
-		if err := st.CreateApprovalBatch(ctx, ApprovalBatch{ID: id, SessionID: "s", PrincipalID: "p", CreatedAt: now.Add(-3 * time.Hour).Unix(),
+		if _, err := st.CreateApprovalBatch(ctx, ApprovalBatch{ID: id, SessionID: "s", PrincipalID: "p", CreatedAt: now.Add(-3 * time.Hour).Unix(),
 			Items: []ApprovalItem{{ID: id + "-q", Title: "Q"}}}); err != nil {
 			t.Fatal(err)
 		}

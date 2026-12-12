@@ -220,6 +220,7 @@ func (s *Store) pruneApprovals(ctx context.Context, now time.Time) ([]string, er
 			`DELETE FROM vap_approval_images WHERE item_id IN (SELECT id FROM vap_approval_items WHERE batch_id = ?)`,
 			`DELETE FROM vap_approval_items WHERE batch_id = ?`,
 			`DELETE FROM vap_approval_notices WHERE batch_id = ?`,
+			`DELETE FROM vap_approval_batch_refs WHERE batch_id = ?`,
 			`DELETE FROM vap_approval_batches WHERE id = ?`,
 		} {
 			if _, err := tx.ExecContext(ctx, q, id); err != nil {

@@ -148,6 +148,9 @@ concepts:
       - resource_locks
       - vap_alerts
       - vap_approval_batches
+      # vap_approval_batch_refs: which batch an agent's clientRef named, so a retried
+      # ask_owner queues its questions once (vap-dqju.15).
+      - vap_approval_batch_refs
       - vap_approval_items
       # vap_approval_images: the pictures an agent's questions to the owner carry, held until a
       # batch names them and shown in the Inbox (vap-dqju.9).

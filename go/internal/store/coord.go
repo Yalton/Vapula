@@ -49,15 +49,17 @@ type CoordMail struct {
 
 // ApprovalBatch is one batch of owner questions queued via ask_owner.
 type ApprovalBatch struct {
-	ID           string         `json:"id"`
-	SessionID    string         `json:"session_id"`
-	PrincipalID  string         `json:"principal_id"`
-	Repo         string         `json:"repo"`
-	SessionLabel string         `json:"session_label"`
-	CreatedAt    int64          `json:"created_at"`
-	WithdrawnAt  int64          `json:"withdrawn_at"`
-	ExpiredAt    int64          `json:"expired_at"`
-	Items        []ApprovalItem `json:"items"`
+	ID           string `json:"id"`
+	SessionID    string `json:"session_id"`
+	PrincipalID  string `json:"principal_id"`
+	Repo         string `json:"repo"`
+	SessionLabel string `json:"session_label"`
+	// ClientRef is the asking agent's name for the request, so a retry stores it once.
+	ClientRef   string         `json:"-"`
+	CreatedAt   int64          `json:"created_at"`
+	WithdrawnAt int64          `json:"withdrawn_at"`
+	ExpiredAt   int64          `json:"expired_at"`
+	Items       []ApprovalItem `json:"items"`
 }
 
 // ApprovalItem is one question inside an ApprovalBatch.
@@ -399,18 +401,36 @@ func (s *Store) AckCoordMail(ctx context.Context, msgID string) error {
 }
 
 // CreateApprovalBatch inserts an owner approval batch and all of its items atomically.
-func (s *Store) CreateApprovalBatch(ctx context.Context, b ApprovalBatch) error {
+//
+// A batch whose ClientRef the same principal already used is not stored again: existingID
+// names the first one. A batch over the limits fails with ErrApprovalRequest.
+func (s *Store) CreateApprovalBatch(ctx context.Context, b ApprovalBatch) (existingID string, err error) {
+	if err := checkApprovalBatch(b); err != nil {
+		return "", err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if existingID, err := approvalBatchForRef(ctx, tx, b.PrincipalID, b.ClientRef); err != nil || existingID != "" {
+		return existingID, err
+	}
+	if err := checkOpenApprovalBatches(ctx, tx, b.PrincipalID); err != nil {
+		return "", err
+	}
+	if b.ClientRef != "" {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vap_approval_batch_refs (principal_id, client_ref, batch_id) VALUES (?, ?, ?)`,
+			b.PrincipalID, b.ClientRef, b.ID); err != nil {
+			return "", err
+		}
+	}
 
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO vap_approval_batches (id, session_id, principal_id, repo, session_label, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, b.ID, b.SessionID, b.PrincipalID, b.Repo, b.SessionLabel, b.CreatedAt); err != nil {
-		return err
+		return "", err
 	}
 	for i, it := range b.Items {
 		bodyRaw, _ := json.Marshal(it.Body)
@@ -423,13 +443,13 @@ func (s *Store) CreateApprovalBatch(ctx context.Context, b ApprovalBatch) error 
 			INSERT INTO vap_approval_items (id, batch_id, position, title, body_json, options_json, hands)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 		`, it.ID, b.ID, i, it.Title, string(bodyRaw), string(optRaw), hands); err != nil {
-			return err
+			return "", err
 		}
 		if err := attachApprovalImages(ctx, tx, b.PrincipalID, it.ID, it.ImageIDs); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return tx.Commit()
+	return "", tx.Commit()
 }
 
 // ApprovalChange is one edit the owner makes to a question on the Inbox page. A nil field keeps
