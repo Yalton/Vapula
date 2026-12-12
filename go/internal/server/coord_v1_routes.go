@@ -229,6 +229,14 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 				"mailable":   true,
 			})
 		}
+		if r.URL.Query().Get("recent") == "1" {
+			offline, err := s.offlineAgents(r.Context(), time.Now())
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+				return
+			}
+			out = append(out, offline...)
+		}
 		writeJSON(w, http.StatusOK, out)
 	})
 
@@ -241,15 +249,18 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 			return
 		}
 		now := time.Now()
-		msgs1, err1 := s.store.ListInboxMail(r.Context(), sess.SessionID, 0, now)
-		msgs2, err2 := s.store.ListInboxMail(r.Context(), sess.AgentID, 0, now)
-		if err := errors.Join(err1, err2); err != nil {
-			writeError(w, r, http.StatusInternalServerError, "could not read the inbox: "+err.Error(), "", nil)
-			return
+		var all []store.CoordMail
+		for _, key := range mailKeys(sess) {
+			msgs, err := s.store.ListInboxMail(r.Context(), key, 0, now)
+			if err != nil {
+				writeError(w, r, http.StatusInternalServerError, "could not read the inbox: "+err.Error(), "", nil)
+				return
+			}
+			all = append(all, msgs...)
 		}
 		seen := map[string]bool{}
-		out := make([]map[string]any, 0, len(msgs1)+len(msgs2))
-		for _, m := range append(msgs1, msgs2...) {
+		out := make([]map[string]any, 0, len(all))
+		for _, m := range all {
 			if seen[m.ID] {
 				continue
 			}
@@ -282,9 +293,8 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 			body.State = "read"
 		}
 		id := r.PathValue("id")
-		// A session acks only mail its inbox shows: sent to its session or
-		// its agent id.
-		found, err := s.store.AckCoordMailFor(r.Context(), id, sess.SessionID, sess.AgentID)
+		// A session acks only mail its inbox shows.
+		found, err := s.store.AckCoordMailFor(r.Context(), id, mailKeys(sess)...)
 		if err != nil {
 			writeError(w, r, http.StatusInternalServerError, "could not mark the message read: "+err.Error(), "", nil)
 			return
@@ -318,11 +328,11 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 			return
 		}
-		to := body.To.SessionID
-		if to == "" {
-			to = body.To.AgentID
+		address := "s:" + body.To.SessionID
+		if body.To.SessionID == "" {
+			address = "a:" + body.To.AgentID
 		}
-		if to == "" {
+		if body.To.SessionID == "" && body.To.AgentID == "" {
 			writeError(w, r, http.StatusBadRequest, "recipient required", "", nil)
 			return
 		}
@@ -343,13 +353,18 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 		_, _ = rand.Read(b)
 		msgID := "cm-" + hex.EncodeToString(b)
 		now := time.Now()
+		to, held, life, err := s.mailRecipient(r.Context(), sess, body.To.SessionID, body.To.AgentID, now)
+		if err != nil {
+			mailRecipientError(w, r, err)
+			return
+		}
 		// A retry with the same clientRef gets the first send's id back
 		// instead of a second copy.
 		msgID, created, err := s.store.SendCoordMailOnce(r.Context(), store.CoordMail{
 			ID: msgID, SenderSession: sess.SessionID, SenderPrincipal: sess.AgentID,
 			RecipientKey: to, Repo: sess.Repository, Body: body.Body, Priority: prio,
-			State: "queued", CreatedAt: now.Unix(), ExpiresAt: now.Add(24 * time.Hour).Unix(),
-		}, body.ClientRef)
+			State: "queued", CreatedAt: now.Unix(), ExpiresAt: now.Add(life).Unix(),
+		}, address, body.ClientRef)
 		if errors.Is(err, store.ErrClientRefReused) {
 			writeError(w, r, http.StatusConflict, err.Error()+"; send it with a new clientRef", "", nil)
 			return
@@ -362,7 +377,7 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 		if !created {
 			status = http.StatusOK
 		}
-		writeJSON(w, status, map[string]any{"messageId": msgID, "created": created})
+		writeJSON(w, status, map[string]any{"messageId": msgID, "created": created, "held": held})
 	}
 }
 

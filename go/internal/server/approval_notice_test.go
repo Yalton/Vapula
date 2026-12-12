@@ -129,4 +129,21 @@ func TestOwnerAnswersAreAnnouncedToTheAskingSession(t *testing.T) {
 	if code, _ := call("GET", "/api/v1/coordination/approvals/"+late["id"].(string), token, ""); code != http.StatusNotFound {
 		t.Fatalf("expired batch a day after it expired: GET = %d, want 404", code)
 	}
+
+	// The asking session ends before the owner answers: the notice is held
+	// for its agent and its next session reads it (vap-ygek.29).
+	_, ended := call("POST", "/api/v1/coordination/approvals", token, `{"items":[{"title":"Overnight"}]}`)
+	_, sess := call("POST", "/api/v1/coordination/sessions", "desk-tok",
+		`{"runtime":"claude-code","repository":"acme/lab","instanceId":"claude-code:1:a"}`)
+	token = sess["sessionToken"].(string)
+	if code, _ := call("DELETE", "/api/v1/coordination/sessions/"+sess["sessionId"].(string), token, ""); code != http.StatusOK {
+		t.Fatalf("end session: %d", code)
+	}
+	answer(ended["items"].([]any)[0], `{"note":"done"}`)
+	sweep(time.Now().Add(2 * time.Minute))
+	_, next := call("POST", "/api/v1/coordination/sessions", "desk-tok",
+		`{"runtime":"claude-code","repository":"acme/lab","instanceId":"claude-code:2:b"}`)
+	if got := inbox(next["sessionToken"].(string)); len(got) != 1 || !strings.Contains(got[0]["body"].(string), ended["id"].(string)) {
+		t.Fatalf("next session's inbox = %v; want the held notice", got)
+	}
 }

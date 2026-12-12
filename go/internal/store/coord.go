@@ -124,6 +124,75 @@ func (s *Store) ListLiveCoordSessions(ctx context.Context, now time.Time) ([]Coo
 	return out, rows.Err()
 }
 
+// MailboxKey is the recipient key of an agent's mailbox in a repository, the
+// address mail_signing.mailbox_recipient signs held mail for (vap-ygek.29);
+// "" without both.
+func MailboxKey(agentID, repo string) string {
+	if agentID == "" || repo == "" {
+		return ""
+	}
+	return "p:" + agentID + ":" + repo
+}
+
+// sessionMailKey is where mail for session id goes now: the session while it
+// is live, else its agent's mailbox in its repository, so that agent's next
+// session there reads it.
+func (s *Store) sessionMailKey(ctx context.Context, id string, now time.Time) (string, error) {
+	cs, endedAt, ok, err := s.GetCoordSession(ctx, id)
+	if err != nil || !ok || (endedAt == 0 && cs.ExpiresAt > now.Unix()) {
+		return id, err
+	}
+	if k := MailboxKey(cs.PrincipalID, cs.Repo); k != "" {
+		return k, nil
+	}
+	return id, nil
+}
+
+// GetCoordSession reads one session row; false when there is none.
+func (s *Store) GetCoordSession(ctx context.Context, id string) (CoordSession, int64, bool, error) {
+	var cs CoordSession
+	var endedAt int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, principal_id, instance_id, generation, runtime,
+			model_provider, model_id, repo, status, bead_id, capabilities_json,
+			started_at, last_heartbeat_at, expires_at, ended_at
+		FROM vap_coord_sessions WHERE id = ?`, id).Scan(&cs.ID, &cs.PrincipalID, &cs.InstanceID, &cs.Generation,
+		&cs.Runtime, &cs.ModelProvider, &cs.ModelID, &cs.Repo, &cs.Status,
+		&cs.BeadID, &cs.CapabilitiesJSON, &cs.StartedAt, &cs.LastHeartbeatAt, &cs.ExpiresAt, &endedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CoordSession{}, 0, false, nil
+	}
+	return cs, endedAt, err == nil, err
+}
+
+// ListOfflineCoordSessions returns sessions that ended or lapsed after since,
+// newest first, at most limit.
+func (s *Store) ListOfflineCoordSessions(ctx context.Context, now, since time.Time, limit int) ([]CoordSession, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, principal_id, instance_id, generation, runtime,
+			model_provider, model_id, repo, status, bead_id, capabilities_json,
+			started_at, last_heartbeat_at, expires_at
+		FROM vap_coord_sessions
+		WHERE (ended_at > 0 OR expires_at <= ?) AND last_heartbeat_at > ?
+		ORDER BY last_heartbeat_at DESC LIMIT ?
+	`, now.Unix(), since.Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CoordSession
+	for rows.Next() {
+		var cs CoordSession
+		if err := rows.Scan(&cs.ID, &cs.PrincipalID, &cs.InstanceID, &cs.Generation,
+			&cs.Runtime, &cs.ModelProvider, &cs.ModelID, &cs.Repo, &cs.Status,
+			&cs.BeadID, &cs.CapabilitiesJSON, &cs.StartedAt, &cs.LastHeartbeatAt, &cs.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, cs)
+	}
+	return out, rows.Err()
+}
+
 // SendCoordMail persists one peer message for recipient.
 func (s *Store) SendCoordMail(ctx context.Context, m CoordMail) (int64, error) {
 	if m.Priority == "" {
@@ -176,9 +245,11 @@ const MailRefRetention = 7 * 24 * time.Hour
 
 // SendCoordMailOnce stores m unless m.SenderPrincipal already sent clientRef:
 // then it returns that message's id with created false, or
-// ErrClientRefReused when the recipient or body differ. An empty clientRef
-// always stores a new message.
-func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, clientRef string) (string, bool, error) {
+// ErrClientRefReused when the address or body differ. address is what the
+// sender named, so a retry keeps the mailbox its first send went to even if
+// the recipient went offline in between. An empty clientRef always stores a
+// new message.
+func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, address, clientRef string) (string, bool, error) {
 	if clientRef == "" {
 		_, err := s.SendCoordMail(ctx, m)
 		return m.ID, err == nil, err
@@ -199,7 +270,7 @@ func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, clientRef st
 		WHERE sender_principal = ? AND client_ref = ?`, m.SenderPrincipal, clientRef).Scan(&id, &recipient, &sha)
 	switch {
 	case err == nil:
-		if recipient != m.RecipientKey || sha != bodySHA {
+		if recipient != address || sha != bodySHA {
 			return "", false, ErrClientRefReused
 		}
 		return id, false, nil
@@ -221,7 +292,7 @@ func (s *Store) SendCoordMailOnce(ctx context.Context, m CoordMail, clientRef st
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO vap_coord_mail_refs
 		(sender_principal, client_ref, message_id, recipient_key, body_sha256, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		m.SenderPrincipal, clientRef, m.ID, m.RecipientKey, bodySHA, m.CreatedAt); err != nil {
+		m.SenderPrincipal, clientRef, m.ID, address, bodySHA, m.CreatedAt); err != nil {
 		return "", false, err
 	}
 	return m.ID, true, tx.Commit()
