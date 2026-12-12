@@ -32,6 +32,7 @@ func (s *Server) registerJobAPIRoutes(directSvc jobs.DirectService) {
 	s.mux.Handle("GET /api/v1/jobs", s.requireAuth(http.HandlerFunc(s.handleAPIJobs)))
 	s.mux.Handle("POST /api/v1/jobs", s.requireAuth(s.handleAPIJobCreate(directSvc)))
 	s.registerOrchestratorBudgetRoute()
+	s.registerLargeBudgetRoute()
 }
 
 // apiAgentTier is "local" for an agent on the local model, else "frontier".
@@ -269,6 +270,9 @@ type apiJobRequest struct {
 	Handoff       bool   `json:"handoff"`
 	BaseBranch    string `json:"base_branch"`
 	PastUsageGate string `json:"past_usage_gate"`
+	// Large marks a large job, counted against the day's large-job budget
+	// (large_budget.go); it must name a frontier agent.
+	Large bool `json:"large"`
 }
 
 // validBranchName is a conservative git branch name check; the forge then
@@ -367,6 +371,10 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 
 		// The client_ref lookup, the open-job count and the insert are one
 		// step, so a resent POST never makes a second job.
+		if body.Large { // before submitMu, the order an MCP large submit takes them in
+			s.largeMu.Lock()
+			defer s.largeMu.Unlock()
+		}
 		s.submitMu.Lock()
 		defer s.submitMu.Unlock()
 		replaces := ""
@@ -389,6 +397,12 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 			writeError(w, r, http.StatusForbidden, why, "", nil)
 			return
 		}
+		var large *largeBudget
+		if body.Large {
+			if large = s.admitLargeREST(w, r, contact); large == nil {
+				return
+			}
+		}
 		if c.scoped() {
 			open, limit, err := s.openJobs(r, c)
 			if err != nil {
@@ -409,7 +423,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return
 		}
-		writeJSON(w, http.StatusCreated, s.apiJob(th, ""))
+		s.writeCreatedJob(w, r, th, large)
 	})
 }
 
@@ -483,4 +497,36 @@ func printableRef(s string) bool {
 		}
 	}
 	return utf8.ValidString(s)
+}
+
+// admitLargeREST is today's large-job budget when contact may take one more
+// large job; otherwise it writes the refusal and returns nil.
+func (s *Server) admitLargeREST(w http.ResponseWriter, r *http.Request, contact string) *largeBudget {
+	b, why, err := s.admitLarge(r.Context(), contact)
+	switch {
+	case why != "":
+		writeError(w, r, http.StatusBadRequest, why, "large", nil)
+		return nil
+	case err != nil:
+		writeError(w, r, http.StatusInternalServerError, "could not read the large-job budget: "+err.Error(), "", nil)
+		return nil
+	case b.Remaining <= 0:
+		writeLargeBudgetRefusal(w, r, b)
+		return nil
+	}
+	return &b
+}
+
+// writeCreatedJob writes th as created (201), counting it against large
+// when it is a large job.
+func (s *Server) writeCreatedJob(w http.ResponseWriter, r *http.Request, th store.Thread, large *largeBudget) {
+	job := s.apiJob(th, "")
+	if large != nil {
+		if err := s.countLarge(r.Context(), th.ID, large); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		job["large_budget"] = large
+	}
+	writeJSON(w, http.StatusCreated, job)
 }
