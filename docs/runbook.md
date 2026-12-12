@@ -275,11 +275,22 @@ Sections: `vapulad` (forge, model, worker image; tokens and keys show only as
 `set` or `not set`), `limits` (the values the running vapulad loaded; an
 edit to `config.json` shows after the restart), `agents` (each agent's
 runtime, provider and model after routing, its slots and idle stop), and with
-a repository, what the pipeline reads there: verify command, `git_authority`,
-whether Vapula merges a green PR itself, smoke check, beads database. The
+a repository, what the pipeline reads there: verify command, integration
+branch, `git_authority`, whether Vapula merges a green PR itself, smoke check,
+beads database. The
 repository part uses the same code as the pipeline, so it cannot disagree
 with what a job does. GitHub repositories are not read; the view says so.
 `--json` prints the API's body.
+
+### Integration branch
+
+A repository whose `.fleet.json` on the default branch sets
+`"integration_branch": "integration"` has its jobs start from that branch and
+their pull requests target it. Vapula creates the branch from the default
+branch the first time a job needs it. A green PR into it is merged by Vapula
+unless `git_authority.merge` names another mode; moving work from it to the
+default branch is yours. Naming the default branch itself stops the job for
+the owner, since Vapula would then merge past you.
 
 ## Agent backends
 

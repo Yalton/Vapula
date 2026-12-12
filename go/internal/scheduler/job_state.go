@@ -37,25 +37,28 @@ const (
 )
 
 type jobState struct {
-	Layout      int                   `json:"layout"`
-	WorkerName  string                `json:"worker_name"`
-	RunTag      string                `json:"run_tag"`
-	Branch      string                `json:"branch"`
-	BaseBranch  string                `json:"base_branch"`
-	ForgeOwner  string                `json:"forge_owner"`
-	RepoName    string                `json:"repo_name"`
-	ThreadID    string                `json:"thread_id"`
-	Title       string                `json:"title"`
-	Prompt      string                `json:"prompt"`
-	Engine      harnesses.AgentEngine `json:"engine"`
-	Runtime     string                `json:"runtime"`
-	Provider    string                `json:"provider"`
-	Model       string                `json:"model"`
-	BrokerURL   string                `json:"broker_url,omitempty"`
-	BrokerToken string                `json:"broker_token,omitempty"`
-	Env         map[string]string     `json:"env"`
-	IdleTimeout time.Duration         `json:"idle_timeout"`
-	Stage       string                `json:"stage"`
+	Layout     int    `json:"layout"`
+	WorkerName string `json:"worker_name"`
+	RunTag     string `json:"run_tag"`
+	Branch     string `json:"branch"`
+	BaseBranch string `json:"base_branch"`
+	// IntegrationBranch is the branch .fleet.json on the default branch names
+	// as the integration branch when the job started there; "" otherwise.
+	IntegrationBranch string                `json:"integration_branch,omitempty"`
+	ForgeOwner        string                `json:"forge_owner"`
+	RepoName          string                `json:"repo_name"`
+	ThreadID          string                `json:"thread_id"`
+	Title             string                `json:"title"`
+	Prompt            string                `json:"prompt"`
+	Engine            harnesses.AgentEngine `json:"engine"`
+	Runtime           string                `json:"runtime"`
+	Provider          string                `json:"provider"`
+	Model             string                `json:"model"`
+	BrokerURL         string                `json:"broker_url,omitempty"`
+	BrokerToken       string                `json:"broker_token,omitempty"`
+	Env               map[string]string     `json:"env"`
+	IdleTimeout       time.Duration         `json:"idle_timeout"`
+	Stage             string                `json:"stage"`
 	// DepsSetUp records that the repository's declared dependencies were
 	// installed in the worker, so a restart during the install runs it again
 	// and one after it does not (worker_setup.go).

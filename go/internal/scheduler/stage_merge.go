@@ -11,16 +11,16 @@ import (
 	"vapula.dev/vapula/internal/store"
 )
 
-func loadGitAuthority(repoDir string) adapters.GitAuthority {
-	return readRepoPolicyFromDir(repoDir).GitAuthority
-}
-
 // canAutoMerge reports whether .fleet.json explicitly authorizes Vapula to
 // auto-merge green PRs (merge: "agent" or "auto"). Repos with merge: "pr" or
 // "owner" stop at pr_opened for human review.
 func canAutoMerge(auth adapters.GitAuthority) bool {
 	mode := strings.ToLower(strings.TrimSpace(auth.Merge))
 	return (mode == "agent" || mode == "auto") && auth.CanMergePR(auth.DefaultBranch, true)
+}
+
+func loadGitAuthority(repoDir string) adapters.GitAuthority {
+	return readRepoPolicyFromDir(repoDir).GitAuthority
 }
 
 func isMergeConflictErr(err error) bool {
@@ -46,8 +46,12 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	pr adapters.PullRequest,
 	reverify func(context.Context) error,
 	ciRepair func(context.Context, adapters.PullRequest, string) (ExecutionOutcome, bool),
+	// integrationBranch is the integration branch the job chose at its start,
+	// from the default branch's .fleet.json; "" when it has none. It is not
+	// read from the checkout, which the job's own commits may change.
+	integrationBranch string,
 ) ExecutionOutcome {
-	auth := loadGitAuthority(repoDir)
+	auth := mergeAuthority(loadGitAuthority(repoDir), integrationBranch, baseBranch)
 	if auth.Merge == "" && strings.EqualFold(strings.TrimSpace(owner), "vapula-bot") {
 		auth = adapters.GitAuthority{
 			Commit:        "agent",

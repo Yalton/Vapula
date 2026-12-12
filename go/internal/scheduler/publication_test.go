@@ -108,6 +108,7 @@ func TestPublishAndMergePRWaitsForCIAndMergesWhenAuthorized(t *testing.T) {
 		adapters.PullRequest{Number: 330, URL: "https://forge.example/pulls/330", HeadSHA: "abc123"},
 		nil,
 		nil,
+		"",
 	)
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" || out.PRNumber != 330 {
 		t.Fatalf("outcome = %+v, want done/merged PR #330", out)
@@ -130,6 +131,7 @@ func TestPublishAndMergePRSkipsAutoMergeForOwnerPolicy(t *testing.T) {
 		adapters.PullRequest{Number: 165, URL: "https://forge.example/pulls/165", HeadSHA: "def456"},
 		nil,
 		nil,
+		"",
 	)
 	if out.FinalState != store.WorkStateDone || out.Phase != "pr_opened" || len(forge.mergeReqs) != 0 {
 		t.Fatalf("expected pr_opened with 0 merges for merge=pr repo, got out=%+v merges=%d", out, len(forge.mergeReqs))
@@ -149,6 +151,7 @@ func TestPublishAndMergePRReturnsFailedOnCIFailure(t *testing.T) {
 		adapters.PullRequest{Number: 331, URL: "https://forge.example/pulls/331", HeadSHA: "bad123"},
 		nil,
 		nil,
+		"",
 	)
 	if out.FinalState != store.WorkStateFailed || out.Phase != "ci_failed" || len(forge.mergeReqs) != 0 {
 		t.Fatalf("expected failed/ci_failed with 0 merges, got out=%+v merges=%d", out, len(forge.mergeReqs))

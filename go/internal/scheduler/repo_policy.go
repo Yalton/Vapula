@@ -21,6 +21,11 @@ type RepoPolicy struct {
 	// "detected: tests/", "detected: go.mod" or "" when there is none.
 	VerifySource string
 	GitAuthority adapters.GitAuthority
+	// IntegrationBranch, when set, is the branch jobs start from and their
+	// PRs target instead of the default branch. Vapula merges green PRs into
+	// it unless git_authority.merge says otherwise; the owner moves work from
+	// it to the default branch.
+	IntegrationBranch string
 	// AutoMerge is true when Vapula merges a green PR itself.
 	AutoMerge bool
 	// SmokeCheck is the read-only probe run after a PR opens, if any;
@@ -37,13 +42,14 @@ type RepoPolicy struct {
 func ReadRepoPolicy(fleetJSON []byte, has func(name string) bool) RepoPolicy {
 	var p RepoPolicy
 	var fj struct {
-		VerifyCommand string                `json:"verify_command"`
-		GitAuthority  adapters.GitAuthority `json:"git_authority"`
+		VerifyCommand     string                `json:"verify_command"`
+		GitAuthority      adapters.GitAuthority `json:"git_authority"`
+		IntegrationBranch string                `json:"integration_branch"`
 	}
 	if fleetJSON != nil {
 		if err := json.Unmarshal(fleetJSON, &fj); err != nil {
 			p.Invalid = true
-			fj.VerifyCommand, fj.GitAuthority = "", adapters.GitAuthority{}
+			fj.VerifyCommand, fj.GitAuthority, fj.IntegrationBranch = "", adapters.GitAuthority{}, ""
 		} else if sc, err := verify.ParseSmokeCheck(fleetJSON); err != nil {
 			p.SmokeCheckError = err.Error()
 		} else {
@@ -59,7 +65,8 @@ func ReadRepoPolicy(fleetJSON []byte, has func(name string) bool) RepoPolicy {
 		p.VerifyCommand, p.VerifySource = []string{"go", "test", "./..."}, "detected: go.mod"
 	}
 	p.GitAuthority = fj.GitAuthority
-	p.AutoMerge = canAutoMerge(fj.GitAuthority)
+	p.IntegrationBranch = strings.TrimSpace(fj.IntegrationBranch)
+	p.AutoMerge = canAutoMerge(mergeAuthority(p.GitAuthority, p.IntegrationBranch, p.IntegrationBranch))
 	return p
 }
 
@@ -73,4 +80,16 @@ func readRepoPolicyFromDir(repoDir string) RepoPolicy {
 		_, err := os.Stat(filepath.Join(repoDir, name))
 		return err == nil
 	})
+}
+
+// mergeAuthority is the git authority a PR into baseBranch merges under. A PR
+// into the integration branch, in a repo whose git_authority names no merge
+// mode, is merged by Vapula: that is what the integration branch is for, and
+// it is never the default branch.
+func mergeAuthority(auth adapters.GitAuthority, integrationBranch, baseBranch string) adapters.GitAuthority {
+	if integrationBranch != "" && baseBranch == integrationBranch && strings.TrimSpace(auth.Merge) == "" {
+		auth.Merge = "agent"
+		auth.DefaultBranch = integrationBranch
+	}
+	return auth
 }
