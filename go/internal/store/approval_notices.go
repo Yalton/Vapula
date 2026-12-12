@@ -181,7 +181,8 @@ const approvalDoneAt = `CASE
 
 // pruneApprovals deletes the batches finished over ApprovalRetainAfter ago,
 // with their questions and notice rows. A batch whose notice is still due is
-// kept until the notice is sent. It returns the ids deleted.
+// kept until the notice is sent, unless it was withdrawn: no notice goes to
+// a withdrawn batch. It returns the ids deleted.
 func (s *Store) pruneApprovals(ctx context.Context, now time.Time) ([]string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -191,7 +192,7 @@ func (s *Store) pruneApprovals(ctx context.Context, now time.Time) ([]string, er
 	rows, err := tx.QueryContext(ctx, `
 		SELECT b.id FROM vap_approval_batches b
 		LEFT JOIN vap_approval_notices n ON n.batch_id = b.id
-		WHERE COALESCE(n.due_at, 0) = 0 AND (`+approvalDoneAt+`) <= ?
+		WHERE (COALESCE(n.due_at, 0) = 0 OR b.withdrawn_at > 0) AND (`+approvalDoneAt+`) <= ?
 	`, now.Add(-ApprovalRetainAfter).Unix())
 	if err != nil {
 		return nil, err
