@@ -85,6 +85,14 @@ CREATE TABLE IF NOT EXISTS vap_threads (
 CREATE INDEX IF NOT EXISTS idx_vap_threads_kind ON vap_threads (kind, updated_at);
 
 -- The branch a released chat's unpublished work was pushed to (vap-dqju.5).
+-- A job that created its own repository (vap-wbar.6): the UI marks its repo
+-- "new" and, once merged, links to the pushed repository.
+CREATE TABLE IF NOT EXISTS vap_thread_created_repos (
+	thread_id TEXT PRIMARY KEY,
+	repo TEXT NOT NULL,
+	created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS vap_thread_releases (
 	thread_id TEXT PRIMARY KEY,
 	branch TEXT NOT NULL,

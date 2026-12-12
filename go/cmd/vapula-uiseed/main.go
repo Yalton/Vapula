@@ -37,7 +37,7 @@ func main() {
 }
 
 func seed(ctx context.Context, st *store.Store) error {
-	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedAlerts} {
+	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedCreatedRepo, seedAlerts} {
 		if err := step(ctx, st); err != nil {
 			return err
 		}
@@ -152,6 +152,18 @@ func seedAPIJob(ctx context.Context, st *store.Store) error {
 	return st.CreateThread(ctx, store.Thread{ID: "d-seeded-api", Kind: "direct", Contact: "local", Repo: repo,
 		Title: "Seeded API job", Instruction: "Seeded API job", State: "stalled", Reason: "seeded api stall",
 		Client: "cibot", CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)})
+}
+
+// seedCreatedRepo: a merged job that created its own repository, which the
+// job page links by its final name.
+func seedCreatedRepo(ctx context.Context, st *store.Store) error {
+	const id = "d-seeded-created"
+	if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "local", Repo: "fleet/kindling-dating-app",
+		Title: "Seeded created repository", Instruction: "Seeded created repository", State: "merged",
+		CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)}); err != nil {
+		return err
+	}
+	return st.MarkRepoCreated(ctx, id, "fleet/kindling-dating-app")
 }
 
 // seedAlerts: controller alerts, one naming a ticket the UI links.

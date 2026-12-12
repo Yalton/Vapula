@@ -84,6 +84,9 @@ env.update({
     "VAPULA_BROKER_LISTEN": f"127.0.0.1:{free_port()}",
     "VAPULA_RUNNER_LISTEN": f"127.0.0.1:{free_port()}",
     "VAPULA_BROKER_UPSTREAM": "http://127.0.0.1:1",
+    # Nothing listens on port 1, so forge calls fail at once; job pages
+    # still build repository links from it.
+    "VAPULA_FORGE_URL": "http://127.0.0.1:1",
     # The install's local model server; .test never resolves, so nothing is reached.
     "VAPULA_MODEL_BASE_URL": "http://model-host.test:8080/v1",
     "VAPULA_MODEL_ID": FIXTURE["local_model"],
