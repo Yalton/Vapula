@@ -57,25 +57,38 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	if err != nil {
 		return "", err
 	}
-	status, err := runGit(ctx, repo, askpass, "status", "--porcelain")
+	// Everything not on the forge goes out as one commit, after the same
+	// cleanup and guards a published change gets (publishWork): a job
+	// stopped mid-run never reached them.
+	fork, err := forkPoint(ctx, repo, askpass)
 	if err != nil {
-		return "", fmt.Errorf("git status: %s", status)
+		return "", err
 	}
-	if status != "" {
-		if out, err := runGit(ctx, repo, askpass, "add", "-A"); err != nil {
-			return "", fmt.Errorf("git add: %s", out)
-		}
-		if out, err := runGit(ctx, repo, askpass, "commit", "-q", "-m", "Vapula: unpublished work of "+threadID); err != nil {
-			return "", fmt.Errorf("git commit: %s", out)
-		}
+	if out, err := runGit(ctx, repo, askpass, "reset", "-q", "--soft", fork); err != nil {
+		return "", fmt.Errorf("git reset: %s", out)
+	}
+	removeTryItEvidence(repo)
+	dropCoreDumps(ctx, repo, askpass)
+	dropNestedRepos(ctx, repo, askpass)
+	if out, err := runGit(ctx, repo, askpass, "add", "-A"); err != nil {
+		return "", fmt.Errorf("git add: %s", out)
+	}
+	if staged, err := runGit(ctx, repo, askpass, "diff", "--cached", "--name-only", "HEAD"); err != nil {
+		return "", fmt.Errorf("git diff: %s", staged)
+	} else if strings.TrimSpace(staged) == "" {
+		return "", ErrNothingToRelease
+	}
+	// The job's broker grant was revoked when it ended, so no secret of its
+	// own is left to look for; sign-in files and tokens still are.
+	if stop, ok := publicationGuard(ctx, repo, nil); !ok {
+		return "", fmt.Errorf("%w (%s)", ErrReleaseRefused, stop.ErrorDetail)
+	}
+	if out, err := runGit(ctx, repo, askpass, "commit", "-q", "-m", "Vapula: unpublished work of "+threadID); err != nil {
+		return "", fmt.Errorf("git commit: %s", out)
 	}
 	sha, err := runGit(ctx, repo, askpass, "rev-parse", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("git rev-parse: %s", sha)
-	}
-	// A HEAD some branch of the forge already holds is no new work.
-	if on, err := runGit(ctx, repo, askpass, "branch", "-r", "--contains", sha); err == nil && strings.TrimSpace(on) != "" {
-		return "", ErrNothingToRelease
 	}
 	branch := ReleaseBranchPrefix + sanitizeName(threadID) + "-" + sha[:8]
 	if out, err := runGit(ctx, repo, askpass, "push", "origin", sha+":refs/heads/"+branch); err != nil {
@@ -92,4 +105,22 @@ func (g GitPipelineExecutor) HeldCheckoutDir(item *store.WorkItem) string {
 		return ""
 	}
 	return filepath.Join(root, filepath.Base(g.namedJobDir(item)))
+}
+
+// forkPoint is the newest commit of HEAD's history that the forge already
+// has: HEAD itself when the job committed nothing of its own.
+func forkPoint(ctx context.Context, repo, askpass string) (string, error) {
+	local, err := runGit(ctx, repo, askpass, "rev-list", "--reverse", "HEAD", "--not", "--remotes")
+	if err != nil {
+		return "", fmt.Errorf("git rev-list: %s", local)
+	}
+	oldest := strings.Fields(local)
+	if len(oldest) == 0 {
+		return "HEAD", nil
+	}
+	parent, err := runGit(ctx, repo, askpass, "rev-parse", "--verify", "-q", oldest[0]+"^")
+	if err != nil {
+		return "", fmt.Errorf("the job's first commit has no parent the forge holds: %s", parent)
+	}
+	return strings.TrimSpace(parent), nil
 }
