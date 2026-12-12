@@ -26,7 +26,7 @@ model {
     go_core = component 'Go core packages' {
       summary 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, …'
       description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).'
-      technology '122 files, 515 symbols'
+      technology '124 files, 527 symbols'
     }
     go_cmd = component 'Go binary entrypoints' {
       description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
@@ -39,7 +39,7 @@ model {
   }
 
   Vapula.go_cmd -[uses]-> Vapula.go_core {
-    description 'imports (19)'
+    description 'imports (20)'
   }
 }
 
@@ -81,7 +81,7 @@ views {
 
   view Vapula_go_core of Vapula.go_core {
     title 'Go core packages — Component Focus'
-    description 'Focused view for go-core (122 files, 515 symbols)'
+    description 'Focused view for go-core (124 files, 527 symbols)'
     include Vapula.go_core
     autoLayout LeftRight
   }

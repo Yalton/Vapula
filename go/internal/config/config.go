@@ -29,13 +29,16 @@ type Config struct {
 	PublicURL       string
 	ForgeURL        string
 	ForgeTokenFile  string
-	GitHubToken     string
-	GitHubTokenFile string
-	ModelBaseURL    string
-	ModelID         string
-	ModelAPIKey     string
-	WorkerImage     string
-	RequireAuth     bool
+	// OwnerForgeTokenFile holds the owner's forge token, used only to give
+	// the bot write access on the owner's new repositories.
+	OwnerForgeTokenFile string
+	GitHubToken         string
+	GitHubTokenFile     string
+	ModelBaseURL        string
+	ModelID             string
+	ModelAPIKey         string
+	WorkerImage         string
+	RequireAuth         bool
 	// FromEnv names the environment variables that were set; the others
 	// took their default. The effective-configuration view reads it.
 	FromEnv map[string]bool
@@ -69,22 +72,23 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		DBPath:     get("VAPULA_DB_PATH", filepath.Join(stateDir, "vapula.db")),
 		// The FLEET_ names are the install configuration's (install.env,
 		// which vapula-broker.service reads).
-		BrokerListen:    get("VAPULA_BROKER_LISTEN", get("FLEET_BROKER_LISTEN", "127.0.0.1:8790")),
-		BrokerHome:      get("VAPULA_BROKER_HOME", filepath.Join(stateDir, "broker")),
-		BrokerLoginHome: get("VAPULA_BROKER_HOME", installedBrokerHome()),
-		BrokerUpstream:  get("VAPULA_BROKER_UPSTREAM", get("FLEET_BROKER_UPSTREAM", "http://127.0.0.1:8787")),
-		RunnerListen:    get("VAPULA_RUNNER_LISTEN", "127.0.0.1:8795"),
-		UIDir:           get("VAPULA_UI_DIR", filepath.Join("controller", "vapula-ui", "dist")),
-		PublicURL:       get("VAPULA_PUBLIC_URL", ""),
-		ForgeURL:        get("VAPULA_FORGE_URL", ""),
-		ForgeTokenFile:  get("VAPULA_FORGE_TOKEN_FILE", ""),
-		GitHubToken:     get("GITHUB_TOKEN", ""),
-		GitHubTokenFile: get("VAPULA_GITHUB_TOKEN_FILE", ""),
-		ModelBaseURL:    get("VAPULA_MODEL_BASE_URL", ""),
-		ModelID:         get("VAPULA_MODEL_ID", "deep"),
-		ModelAPIKey:     get("VAPULA_MODEL_API_KEY", ""),
-		WorkerImage:     get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
-		RequireAuth:     strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
+		BrokerListen:        get("VAPULA_BROKER_LISTEN", get("FLEET_BROKER_LISTEN", "127.0.0.1:8790")),
+		BrokerHome:          get("VAPULA_BROKER_HOME", filepath.Join(stateDir, "broker")),
+		BrokerLoginHome:     get("VAPULA_BROKER_HOME", installedBrokerHome()),
+		BrokerUpstream:      get("VAPULA_BROKER_UPSTREAM", get("FLEET_BROKER_UPSTREAM", "http://127.0.0.1:8787")),
+		RunnerListen:        get("VAPULA_RUNNER_LISTEN", "127.0.0.1:8795"),
+		UIDir:               get("VAPULA_UI_DIR", filepath.Join("controller", "vapula-ui", "dist")),
+		PublicURL:           get("VAPULA_PUBLIC_URL", ""),
+		ForgeURL:            get("VAPULA_FORGE_URL", ""),
+		ForgeTokenFile:      get("VAPULA_FORGE_TOKEN_FILE", ""),
+		OwnerForgeTokenFile: get("VAPULA_OWNER_FORGE_TOKEN_FILE", ownerForgeTokenFile()),
+		GitHubToken:         get("GITHUB_TOKEN", ""),
+		GitHubTokenFile:     get("VAPULA_GITHUB_TOKEN_FILE", ""),
+		ModelBaseURL:        get("VAPULA_MODEL_BASE_URL", ""),
+		ModelID:             get("VAPULA_MODEL_ID", "deep"),
+		ModelAPIKey:         get("VAPULA_MODEL_API_KEY", ""),
+		WorkerImage:         get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
+		RequireAuth:         strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
 	}
 
 	cfg.FromEnv = fromEnv
@@ -126,4 +130,13 @@ func installedBrokerHome() string {
 		return filepath.Join(os.TempDir(), "agent-fleet", "broker")
 	}
 	return filepath.Join(home, "agent-fleet", "broker")
+}
+
+// ownerForgeTokenFile is where the install keeps the owner's forge token.
+func ownerForgeTokenFile() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "agent-fleet", "owner-gitea-token")
 }

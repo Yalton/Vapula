@@ -40,11 +40,14 @@ type AgentSettings struct {
 
 // FleetLimits mirrors controller/vapula-ui/src/api.ts FleetLimits.
 type FleetLimits struct {
-	UsageThreshold float64             `json:"usage_threshold"`
-	LocalEndpoint  string              `json:"local_endpoint"`
-	OrgOwners      map[string]string   `json:"org_owners,omitempty"`
-	TrustedLabels  []string            `json:"trusted_labelers,omitempty"`
-	RepoTrust      map[string][]string `json:"repo_trusted_labelers,omitempty"`
+	UsageThreshold float64           `json:"usage_threshold"`
+	LocalEndpoint  string            `json:"local_endpoint"`
+	OrgOwners      map[string]string `json:"org_owners,omitempty"`
+	// BotGrantSkip are repositories the bot is never added to; unset means
+	// maintenance.DefaultBotGrantSkip.
+	BotGrantSkip  []string            `json:"bot_grant_skip,omitempty"`
+	TrustedLabels []string            `json:"trusted_labelers,omitempty"`
+	RepoTrust     map[string][]string `json:"repo_trusted_labelers,omitempty"`
 }
 
 // FleetSettings mirrors controller/vapula-ui/src/api.ts FleetSettings.
@@ -521,4 +524,14 @@ func (s *Server) AgentSlots() map[string]int {
 		}
 	}
 	return slots
+}
+
+// BotGrantSettings is settings fleet.org_owners (each organisation's owner
+// login) and fleet.bot_grant_skip, nil when unset.
+func (s *Server) BotGrantSettings() (map[string]string, []string) {
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return nil, nil
+	}
+	return cfg.Fleet.OrgOwners, cfg.Fleet.BotGrantSkip
 }
