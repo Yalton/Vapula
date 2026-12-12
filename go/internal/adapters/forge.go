@@ -102,6 +102,15 @@ type PushChecker interface {
 	CanPush(ctx context.Context, owner, repo string) (bool, error)
 }
 
+// PRCommenter is an optional capability on Forge implementations that adds
+// a comment to a pull request, used for the reviewer agent's verdict
+// (vap-fx5p). A plain comment, not a forge review: the reviewer posts with
+// the same bot account that opened the PR, and forges refuse an approval or
+// a change request on one's own PR.
+type PRCommenter interface {
+	CommentPR(ctx context.Context, owner, repo string, number int, body string) error
+}
+
 // RepoCreator is an optional capability on Forge implementations that can
 // provision brand-new repositories for greenfield projects and direct tasks.
 type RepoCreator interface {

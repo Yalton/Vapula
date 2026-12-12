@@ -319,6 +319,8 @@ export type FleetLimits = {
   usage_threshold: number; local_endpoint: string;
   /** "owner/repo" names the scan never grants the bot write on; edited in the file, kept by a UI save. */
   bot_grant_skip?: string[];
+  /** Reviewer agent per author agent ID ("*": every other author) for the PRs Vapula jobs open; unset: the author's own agent in a fresh session. Edited in the file, kept by a UI save. */
+  review_agents?: Record<string, string>;
   /** Organisation name to the login that counts as the owner of its repositories. */
   org_owners?: Record<string, string>;
   /** Owner-configured CLI-spawnable frontier providers (vap-3nb1). */

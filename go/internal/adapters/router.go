@@ -203,3 +203,16 @@ func (r *ForgeRouter) CanPush(ctx context.Context, owner, repo string) (bool, er
 	}
 	return pc.CanPush(ctx, realOwner, repo)
 }
+
+// CommentPR comments on a pull request on the forge that owns owner.
+func (r *ForgeRouter) CommentPR(ctx context.Context, owner, repo string, number int, body string) error {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return err
+	}
+	c, ok := f.(PRCommenter)
+	if !ok {
+		return fmt.Errorf("forge for %s cannot comment on pull requests", owner)
+	}
+	return c.CommentPR(ctx, realOwner, repo, number, body)
+}

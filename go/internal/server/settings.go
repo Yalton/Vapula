@@ -46,6 +46,11 @@ type FleetLimits struct {
 	// BotGrantSkip are repositories the bot is never added to; unset means
 	// maintenance.DefaultBotGrantSkip.
 	BotGrantSkip []string `json:"bot_grant_skip,omitempty"`
+	// ReviewAgents names, per author agent ID, the agent that reviews the
+	// PRs that agent's jobs open; "*" is the default for every other author.
+	// An author with no entry, or one naming an unknown or archived agent,
+	// is reviewed by its own agent in a fresh session (vap-fx5p).
+	ReviewAgents map[string]string `json:"review_agents,omitempty"`
 }
 
 // FleetSettings mirrors controller/vapula-ui/src/api.ts FleetSettings.
@@ -540,6 +545,30 @@ func (s *Server) FallbackAgent(agentID string) string {
 		}
 	}
 	return best
+}
+
+// ReviewAgent names the agent that reviews a PR opened by author's job:
+// fleet.review_agents[author], else fleet.review_agents["*"], when that
+// names an active agent; else author itself.
+func (s *Server) ReviewAgent(author string) string {
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return author
+	}
+	active := func(id string) bool {
+		for _, a := range cfg.Agents {
+			if (a.ID == id || a.Handle == id) && !a.Archived {
+				return true
+			}
+		}
+		return false
+	}
+	for _, key := range []string{author, "*"} {
+		if r := strings.TrimSpace(cfg.Fleet.ReviewAgents[key]); r != "" && active(r) {
+			return r
+		}
+	}
+	return author
 }
 
 func (s *Server) AgentSlots() map[string]int {

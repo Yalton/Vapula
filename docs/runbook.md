@@ -292,6 +292,7 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `ci_wait_timeout` | `15m` | how long to wait for a PR's CI |
 | `max_rebases` | `2` | rebases of a PR after a merge conflict |
 | `max_ci_repairs` | `3` | agent rounds that fix a PR whose CI failed: each gets the failing CI log lines, and its fix is pushed to the PR |
+| `max_review_repairs` | `2` | agent rounds that fix what the PR reviewer asked to change, before the PR goes to the owner |
 | `forge_retry_window` | `2m` | how long a starting job retries a forge that is down before it is requeued |
 | `publish_retry_window` | `15m` | the same, once the work is committed and only publishing remains |
 
@@ -990,6 +991,44 @@ and a closed pull request. Fix those by hand. A green, mergeable pull request
 from the bot still merges while its bead is stuck. An enrollment hold clears
 by itself once `.fleet.json` is fixed. The stall notice on the issue says
 which of these applies.
+
+#### Every PR is reviewed before it merges (vap-fx5p)
+
+Once CI is green on a job's pull request, a reviewer agent reviews it before
+vapulad merges it, or before it is handed to the owner where git authority
+leaves the merge to the owner. Direct jobs from the jobs MCP are reviewed the
+same way. A WIP PR (verify still failing) goes to the owner unreviewed.
+
+- **Who reviews.** `fleet.review_agents` in `settings.json` maps an author
+  agent ID to its reviewer, with `"*"` for every other author, for example
+  `{"local": "claude", "*": "codex"}`. With no entry, or one naming an
+  unknown or archived agent, the author's own agent reviews in a fresh
+  session. A reviewer on a paid provider gets its own broker grant for the
+  review only.
+- **How.** The reviewer runs in the job's worker on the PR's head commit,
+  in a fresh session (never the author's conversation), with the task and
+  the diff, which vapulad writes to `.fleet-review.diff` (the worker's own
+  git directory does not follow the commits vapulad pushes). It writes its
+  verdict to `.fleet-review.json` with a per-review nonce from
+  its prompt, so a file the author planted is refused. Afterwards the
+  checkout is reset to the reviewed commit, so nothing the reviewer changed
+  is published, and the file is never committed.
+- **The verdict** is posted on the PR as a comment (`Vapula review: approved`
+  or `changes requested`, with the findings) and in the thread as a
+  `pr_review` event. It is a comment, not a forge review: the bot account
+  opened the PR, and forges refuse an approval on one's own PR. The gate is
+  vapulad's saved verdict in `job.json`.
+- **Changes requested.** The findings go to the author agent as a repair
+  round, like a CI repair: its fix is pushed as `Address review on PR #N
+  (round K)`, CI runs again, and the new head is reviewed again. After
+  `max_review_repairs` rounds (2) the PR goes to the owner, open, as
+  `review_changes_requested`.
+- **No verdict is not approval.** A verdict that cannot be used (no file,
+  wrong nonce, not approve or request_changes) gets one more turn to fix it.
+  A reviewer that does not finish, or still leaves no valid verdict, sends
+  the PR to the owner as `review_failed`, unmerged.
+- A rebase onto the base after a merge conflict is not reviewed again; it
+  brings in only the base's commits.
 
 #### What a CI repair is told about the failure
 

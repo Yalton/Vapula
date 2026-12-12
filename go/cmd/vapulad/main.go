@@ -109,6 +109,7 @@ func main() {
 		CoordURL:      coordURL,
 		BrokerURL:     cfg.BrokerListen,
 		ResolveAgent:  srv.ResolveAgent,
+		ReviewAgent:   srv.ReviewAgent,
 		Driver:        driver,
 		SmokeExecutor: smokeExec,
 		Forge:         forge,
@@ -178,6 +179,7 @@ func executorWithLimits(g scheduler.GitPipelineExecutor, lim config.Limits) sche
 	g.CIPollInterval, g.CIWaitTimeout = lim.CIPollInterval, lim.CIWaitTimeout
 	g.MaxRebases = lim.MaxRebases
 	g.MaxCIRepairs = lim.MaxCIRepairs
+	g.MaxReviewRepairs = lim.MaxReviewRepairs
 	g.ForgeRetryWindow, g.PublishRetryWindow = lim.ForgeRetryWindow, lim.PublishRetryWindow
 	idle := lim.IdleTimeout
 	g.IdleTimeout = &idle

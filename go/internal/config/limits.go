@@ -38,6 +38,9 @@ type Limits struct {
 	MaxRebases int
 	// MaxCIRepairs is how many agent rounds a PR whose CI failed gets.
 	MaxCIRepairs int
+	// MaxReviewRepairs is how many agent rounds fix what the PR reviewer
+	// asked to change before the PR goes to the owner (vap-fx5p).
+	MaxReviewRepairs int
 	// ForgeRetryWindow is how long a job retries a forge that is down before
 	// it is requeued; PublishRetryWindow is the same once the work is
 	// committed and only publishing remains.
@@ -59,6 +62,7 @@ func DefaultLimits() Limits {
 		CIWaitTimeout:      15 * time.Minute,
 		MaxRebases:         2,
 		MaxCIRepairs:       3,
+		MaxReviewRepairs:   2,
 		ForgeRetryWindow:   2 * time.Minute,
 		PublishRetryWindow: 15 * time.Minute,
 	}
@@ -124,6 +128,7 @@ func LimitFields() []LimitField {
 		durationField("ci_wait_timeout", "how long to wait for a PR's CI", false, func(l *Limits) *time.Duration { return &l.CIWaitTimeout }),
 		countField("max_rebases", "rebases of a PR after a merge conflict", func(l *Limits) *int { return &l.MaxRebases }),
 		countField("max_ci_repairs", "agent rounds that fix a PR whose CI failed", func(l *Limits) *int { return &l.MaxCIRepairs }),
+		countField("max_review_repairs", "agent rounds that fix what the PR reviewer asked to change", func(l *Limits) *int { return &l.MaxReviewRepairs }),
 		durationField("forge_retry_window", "how long a job retries a forge that is down before it is requeued", false, func(l *Limits) *time.Duration { return &l.ForgeRetryWindow }),
 		durationField("publish_retry_window", "the same, once the work is committed and only publishing remains", false, func(l *Limits) *time.Duration { return &l.PublishRetryWindow }),
 	}

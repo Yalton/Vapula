@@ -103,6 +103,7 @@ func TestPublishAndMergePRWaitsForCIAndMergesWhenAuthorized(t *testing.T) {
 		adapters.PullRequest{Number: 330, URL: "https://forge.example/pulls/330", HeadSHA: "abc123"},
 		nil,
 		nil,
+		nil,
 		"",
 	)
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" || out.PRNumber != 330 {
@@ -126,6 +127,7 @@ func TestPublishAndMergePRSkipsAutoMergeForOwnerPolicy(t *testing.T) {
 		adapters.PullRequest{Number: 165, URL: "https://forge.example/pulls/165", HeadSHA: "def456"},
 		nil,
 		nil,
+		nil,
 		"",
 	)
 	if out.FinalState != store.WorkStateDone || out.Phase != "pr_opened" || len(forge.mergeReqs) != 0 {
@@ -144,6 +146,7 @@ func TestPublishAndMergePRReturnsFailedOnCIFailure(t *testing.T) {
 		&store.WorkItem{ExternalID: "b-3", Repo: "ancilla/hermes-ancilla"},
 		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-3", "main", loadGitAuthority(repoDir),
 		adapters.PullRequest{Number: 331, URL: "https://forge.example/pulls/331", HeadSHA: "bad123"},
+		nil,
 		nil,
 		nil,
 		"",

@@ -108,7 +108,7 @@ func (b DockerCLIBackend) RunCLI(ctx context.Context, spec RunSpec, onEvent func
 		run := agentRun{hostDir: spec.ControlDir, name: turnName(spec.RunName, turn)}
 		if !run.started() {
 			argv := BuildRuntimeCommand(spec.Runtime, spec.Model, prompt)
-			if (turn > 0 || spec.RunName != "") && (spec.Runtime == "claude-code" || spec.Runtime == "claude") {
+			if (turn > 0 || (spec.RunName != "" && !spec.FreshSession)) && (spec.Runtime == "claude-code" || spec.Runtime == "claude") {
 				argv = append(argv, "--continue")
 			}
 			if err := startAgent(ctx, bin, spec.WorkerName, run, env, envNames, false, argv); err != nil {
