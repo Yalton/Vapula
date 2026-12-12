@@ -181,43 +181,12 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "request", nil)
 			return
 		}
-		cp.mu.RLock()
-		var best *computeHostState
-		tooSmall := 0
-		for _, h := range cp.hosts {
-			if !h.Enabled || time.Since(time.Unix(h.LastSeenAt, 0)) > 5*time.Minute {
-				continue
-			}
-			if body.Host != "" && h.Name != body.Host {
-				continue
-			}
-			if !hostHasLabels(h.Labels, body.Requires) {
-				continue
-			}
-			if !size.fits(h) {
-				tooSmall++
-				continue
-			}
-			if best == nil || h.FreeCores > best.FreeCores {
-				best = h
-			}
-		}
-		secret := ""
-		if best != nil {
-			secret = cp.secrets[best.Name]
-		}
-		cp.mu.RUnlock()
-		if best == nil && tooSmall > 0 {
-			// Not a matter of waiting: every host that could run it allows less in one run.
-			writeNoHost(w, r, fmt.Sprintf("no pool host allows %s in one run", size), "no host can take the run")
-			return
-		}
+		best, secret, refusal, reason := cp.choose(body.Host, body.Requires, size)
 		if best == nil {
-			// Waiting can mend this: right after a vapulad restart no runner has
-			// registered yet. The reason is what tells `vapula run --wait` to ask
-			// again instead of exiting 69 at once (vap-4x5r).
-			w.Header().Set("Retry-After", "5")
-			writeNoHost(w, r, "no online compute pool hosts", "no host free")
+			if reason == "no host free" {
+				w.Header().Set("Retry-After", "5")
+			}
+			writeNoHost(w, r, refusal, reason)
 			return
 		}
 		b := make([]byte, 5)
@@ -399,4 +368,54 @@ func writeNoHost(w http.ResponseWriter, r *http.Request, msg, reason string) {
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 		"error": msg, "reason": reason, "request_id": adapters.RequestIDFromContext(r.Context()),
 	})
+}
+
+// choose picks the online host with the most free cores that has the labels,
+// matches the pin and allows a run of this size. With none, it says whether
+// waiting can help: "no host free" when a configured host that could take the
+// run is offline or has not registered yet (as right after a vapulad
+// restart), so `vapula run --wait` asks again (vap-4x5r); "no host can take
+// the run" when no configured host could, so a wrong --requires or --host
+// fails at once instead of waiting out --wait.
+func (cp *computePoolState) choose(pin string, requires []string, size runSize) (best *computeHostState, secret, refusal, reason string) {
+	cp.mu.RLock()
+	defer cp.mu.RUnlock()
+	tooSmall, later := 0, false
+	for name := range cp.secrets {
+		if pin != "" && name != pin {
+			continue
+		}
+		h := cp.hosts[name]
+		if h == nil {
+			later = true // not registered since vapulad started: its labels are not known yet
+			continue
+		}
+		if !h.Enabled || !hostHasLabels(h.Labels, requires) {
+			continue
+		}
+		if time.Since(time.Unix(h.LastSeenAt, 0)) > 5*time.Minute {
+			later = true
+			continue
+		}
+		if !size.fits(h) {
+			tooSmall++
+			continue
+		}
+		if best == nil || h.FreeCores > best.FreeCores {
+			best = h
+		}
+	}
+	switch {
+	case best != nil:
+		return best, cp.secrets[best.Name], "", ""
+	case later:
+		return nil, "", "no online compute pool host can take this run yet", "no host free"
+	case tooSmall > 0:
+		// Not a matter of waiting: every host that could run it allows less in one run.
+		return nil, "", fmt.Sprintf("no pool host allows %s in one run", size), "no host can take the run"
+	case pin != "":
+		return nil, "", fmt.Sprintf("no enabled pool host %q with labels %v", pin, requires), "no host can take the run"
+	default:
+		return nil, "", fmt.Sprintf("no enabled pool host has labels %v", requires), "no host can take the run"
+	}
 }
