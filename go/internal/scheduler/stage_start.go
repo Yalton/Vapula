@@ -78,8 +78,12 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
 	branch := BranchName(item.ExternalID)
-	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-b", branch); err != nil {
-		return envBlocked("git checkout failed: " + out)
+	continued, out, err := checkoutJobBranch(ctx, repoDir, askpass, branch, itemBench(item) != nil || item.PRNumber <= 0)
+	if err != nil {
+		return envBlocked("git checkout of " + branch + " failed: " + out)
+	}
+	if continued {
+		prompt += continuedBranchNote
 	}
 	if err := excludeTryItEvidence(repoDir); err != nil {
 		return envBlocked("could not set up the checkout: " + err.Error())
@@ -350,7 +354,7 @@ func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 	if title == "" {
 		title = "Vapula automated update"
 	}
-	return prompt, title, threadID
+	return store.FollowUpPrompt(prompt, m), title, threadID
 }
 
 // itemThreadID is the thread a work item's job reports to: the one its

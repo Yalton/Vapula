@@ -61,7 +61,7 @@ func jobsMCPTools() []map[string]any {
 		{
 			"name":        "send_message",
 			"title":       "Message a job",
-			"description": "Steer a job: a running agent gets the text at once; a finished or stalled job takes it as a follow-up and runs again. Refused for a finished job whose pull request merged or closed: submit a new job instead.",
+			"description": "Steer a job: a running agent gets the text at once; otherwise the job's next attempt carries it, and a finished or stalled job runs again, continuing its pull request's branch. Refused for a finished job whose pull request merged or closed: submit a new job instead.",
 			"inputSchema": obj(map[string]any{"job_id": jobIDSchema, "text": str("The message")}, "job_id", "text"),
 		},
 		{
