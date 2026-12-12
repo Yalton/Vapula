@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -98,13 +99,7 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 			db := extractDatabase(item.PayloadJSON)
 			if err := s.Beads.Claim(ctx, db, item.ExternalID, s.OwnerID); err != nil {
 				// Source claim failed (e.g. claimed elsewhere): immediately release store locks.
-				_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateHeld, "claim-conflict", "claim_conflict", err.Error(), nowFn())
-				// A held item is never retried on its own, so its job must not
-				// keep showing "queued" (vap-kr0t): hand it to the owner.
-				if threadID := itemThreadID(item); threadID != "" {
-					_ = s.Store.UpdateThreadResult(ctx, threadID, store.WorkStateNeedsOwner,
-						"Vapula could not claim bead "+item.ExternalID+", so the job did not start: "+err.Error(), item.PRNumber, item.PRURL)
-				}
+				s.settleClaimConflict(ctx, item, db, err, nowFn())
 				continue
 			}
 		}
@@ -332,4 +327,28 @@ func extractDatabase(payloadJSON string) string {
 	}
 	db, _ := m["database"].(string)
 	return db
+}
+
+// settleClaimConflict ends a job whose source bead could not be claimed
+// (vap-kr0t). A bead already closed elsewhere leaves nothing to do, so the
+// job stops on its own. Otherwise someone else holds the bead: the item is
+// held, which is never retried on its own, and the job goes to the owner, so
+// it does not show "queued" forever.
+func (s *Scheduler) settleClaimConflict(ctx context.Context, item *store.WorkItem, db string, claimErr error, now time.Time) {
+	threadID := itemThreadID(item)
+	if r, ok := s.Beads.(adapters.BeadReader); ok {
+		if b, err := r.Get(ctx, db, item.ExternalID); err == nil && strings.EqualFold(b.Status, "closed") {
+			_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, "bead-closed", "", "", now)
+			if threadID != "" {
+				_ = s.Store.UpdateThreadResult(ctx, threadID, "stopped",
+					"Bead "+item.ExternalID+" was closed outside Vapula before this job started, so there was nothing left to do.", item.PRNumber, item.PRURL)
+			}
+			return
+		}
+	}
+	_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateHeld, "claim-conflict", "claim_conflict", claimErr.Error(), now)
+	if threadID != "" {
+		_ = s.Store.UpdateThreadResult(ctx, threadID, store.WorkStateNeedsOwner,
+			"Vapula could not claim bead "+item.ExternalID+", so the job did not start: "+claimErr.Error(), item.PRNumber, item.PRURL)
+	}
 }

@@ -48,6 +48,11 @@ type BeadNoter interface {
 	Note(ctx context.Context, database, beadID, text string) error
 }
 
+// BeadReader is implemented by bead sources that can read one bead.
+type BeadReader interface {
+	Get(ctx context.Context, database, beadID string) (SourceBead, error)
+}
+
 // BeadLabeler is implemented by bead sources that can add a label to a bead.
 type BeadLabeler interface {
 	AddLabel(ctx context.Context, database, beadID, label string) error
@@ -179,4 +184,20 @@ func (c CLIBeadsClient) Note(ctx context.Context, database, beadID, text string)
 func (c CLIBeadsClient) AddLabel(ctx context.Context, database, beadID, label string) error {
 	_, err := c.run(ctx, database, "label", "add", beadID, label)
 	return err
+}
+
+// Get reads one bead, whatever its status.
+func (c CLIBeadsClient) Get(ctx context.Context, database, beadID string) (SourceBead, error) {
+	out, err := c.run(ctx, database, "show", beadID, "--json")
+	if err != nil {
+		return SourceBead{}, err
+	}
+	var beads []SourceBead
+	if err := json.Unmarshal(out, &beads); err != nil {
+		return SourceBead{}, err
+	}
+	if len(beads) == 0 {
+		return SourceBead{}, fmt.Errorf("bd show %s: no bead", beadID)
+	}
+	return beads[0], nil
 }
