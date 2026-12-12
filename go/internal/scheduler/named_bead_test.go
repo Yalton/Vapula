@@ -161,6 +161,9 @@ func TestFollowOwnerPRsSettlesTheBeadADirectJobNames(t *testing.T) {
 	if fb.status["r-c"] != "open" || len(fb.notes["r-c"]) != 1 || !strings.Contains(fb.notes["r-c"][0], "closed without merging") {
 		t.Fatalf("r-c status=%s notes=%v; want open with a note", fb.status["r-c"], fb.notes["r-c"])
 	}
+	if strings.Join(fb.released, ",") != "r-c" {
+		t.Fatalf("released = %v; want only r-c, the unmerged one (vap-7cnf)", fb.released)
+	}
 	left, _ := st.ListAwaitingOwnerMerge(ctx)
 	ids := []string{}
 	for _, it := range left {
