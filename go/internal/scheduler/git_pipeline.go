@@ -109,6 +109,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		js.Stage, js.Outcome = stageFinished, &saved
 		_ = js.save(dir)
 	}
+	g.finishAttempt(ctx, js, out)
 	hold := g.holdsCheckout(out, dir)
 	if hold {
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.heldCheckoutNote(dir))
@@ -149,12 +150,14 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	} else {
 		js.Stage = stageAgent
 	}
+	g.startAttempt(ctx, item, js, dir)
 	vs.onStage = func(stage string) {
 		if stage == stageVerify && js.Stage != stageVerify {
 			js.VerifyFrom = js.Stage
 		}
 		js.Stage, js.Verify = stage, vs.snapshot()
 		_ = js.save(dir)
+		g.attemptStage(ctx, js, vs, stage)
 	}
 	if js.Stage != "" && js.Stage != stageAgent && !(js.Stage == stageCIRepair && js.CIResult == nil) {
 		// vapulad's own git may have been killed mid-command; the agent is

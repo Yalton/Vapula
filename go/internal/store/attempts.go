@@ -1,0 +1,77 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// Attempt is one agent run of a job (vap-dqju.11).
+type Attempt struct {
+	ID         int64
+	ThreadID   string
+	WorkItemID string
+	Agent      string
+	Runtime    string
+	Provider   string
+	Model      string
+	// Stage is how far the run's publishing got, as the job page reads it:
+	// "" while the agent works, "launched" while the work is checked,
+	// "pushed" while the PR is opened or merged.
+	Stage         string
+	VerifyCommand string
+	// Status is "running" until the run ends, then the work item's final
+	// state (done, failed, needs_owner, queued, ...).
+	Status     string
+	Detail     string
+	StartedAt  string
+	FinishedAt string
+}
+
+// StartAttempt records a run that is starting and returns its id.
+func (s *Store) StartAttempt(ctx context.Context, a Attempt, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO vap_attempts (thread_id, work_item_id, agent, runtime, provider, model, started_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		a.ThreadID, a.WorkItemID, a.Agent, a.Runtime, a.Provider, a.Model, now.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// SetAttemptStage records how far a running attempt's publishing got.
+func (s *Store) SetAttemptStage(ctx context.Context, id int64, stage, verifyCommand string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE vap_attempts SET stage = ?, verify_command = ? WHERE id = ? AND finished_at = ''`,
+		stage, verifyCommand, id)
+	return err
+}
+
+// FinishAttempt records how an attempt ended; an attempt already finished
+// keeps its first ending.
+func (s *Store) FinishAttempt(ctx context.Context, id int64, status, detail string, now time.Time) error {
+	if len(detail) > 2000 {
+		detail = detail[:2000]
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE vap_attempts SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND finished_at = ''`,
+		status, detail, now.UTC().Format(time.RFC3339), id)
+	return err
+}
+
+// LatestAttempt is a thread's newest attempt, or nil before its first.
+func (s *Store) LatestAttempt(ctx context.Context, threadID string) (*Attempt, error) {
+	var a Attempt
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, thread_id, work_item_id, agent, runtime, provider, model, stage, verify_command, status, detail, started_at, finished_at
+		FROM vap_attempts WHERE thread_id = ? ORDER BY id DESC LIMIT 1`, threadID).Scan(
+		&a.ID, &a.ThreadID, &a.WorkItemID, &a.Agent, &a.Runtime, &a.Provider, &a.Model, &a.Stage, &a.VerifyCommand,
+		&a.Status, &a.Detail, &a.StartedAt, &a.FinishedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}

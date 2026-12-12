@@ -255,7 +255,8 @@ function WorkingIndicator({ activity, fallback }: { activity: Activity; fallback
   </div>;
 }
 
-const LIVE_STATES = ["starting", "planning", "running"];
+// "publishing": the work is being checked or published; the page keeps polling so it sees the end.
+const LIVE_STATES = ["starting", "planning", "running", "publishing"];
 /** States with a worker busy on the thread, team states included (ACTIVE_STATES in vapula/server.py). */
 const ACTIVE_STATES = [...LIVE_STATES, "leading", "final-review"];
 const USAGE_POLL_MS = 10000;

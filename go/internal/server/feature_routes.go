@@ -398,6 +398,18 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		uiState = "needs-you"
 	}
 	deletable := th.State != "running" && th.State != "queued"
+	// The latest agent run (vap-dqju.11): its model, and while its work is
+	// checked or published, how far that got; the job page shows that as
+	// "publishing".
+	model, stage, verifyCommand := "", "", ""
+	if s.store != nil {
+		if a, err := s.store.LatestAttempt(context.Background(), th.ID); err == nil && a != nil {
+			model = a.Model
+			if th.State == "running" && a.FinishedAt == "" && a.Stage != "" {
+				uiState, stage, verifyCommand = "publishing", a.Stage, a.VerifyCommand
+			}
+		}
+	}
 	out := map[string]any{
 		"id":              th.ID,
 		"kind":            th.Kind,
@@ -428,6 +440,9 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"ticket_bead":     th.TicketBead,
 		"version":         th.Version,
 		"activity":        s.threadActivity(th),
+		"model":           model,
+		"stage":           stage,
+		"verify_command":  verifyCommand,
 	}
 	if th.Kind == "team" {
 		teamObj, pieces := s.buildTeamUI(th)
