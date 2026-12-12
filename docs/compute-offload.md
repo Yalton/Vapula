@@ -1,14 +1,41 @@
 # Compute offload — run a command on an idle host
 
-Status: design, not implemented. Written 2026-11-13. Implementation is to
-be done under the owner's supervision, not handed to the fleet; any bead
-cut from this document must carry `fleet:held`.
+Status: built and in daily use (checked against the code 2026-12-12,
+vap-qc2p). This file began as the design, written 2026-11-13 for the
+Python controller, which was removed at the cutover (vap-gtqq). What runs
+today:
 
-This is an experimental feature. It is off by default behind a controller
-setting (`compute.enabled`, false unless set), and it is not part of the
-first public release (`vap-h0qo`): with the setting off, no compute route,
-MCP tool or table is exposed, and the release documentation does not
-mention it. Owner decision, 2026-11-13.
+- **Client:** `bin/vapula run`, as described under
+  [Client](#client-vapula-run) and [The repository file](#the-repository-file).
+  `bin/vapula run --help` is the reference for options and exit codes.
+- **Runner:** `runner/vapula_runner/`, as described under [Runner](#runner),
+  with warm build directories, pruning, the crash sweeper and the network
+  fence. `runner/README.md` has the wire protocol, ticket format and install.
+- **Router:** much smaller than the design below. It is the Go
+  `go/internal/server/compute_routes.go`, and
+  `controller/docs/job-api.md` ("Compute pool") documents its routes. It
+  keeps hosts and runs in memory, with no tables, and it never queues.
+  When no host is free it answers 503 with `Retry-After`, and the client
+  asks again until `--wait` runs out. It chooses among live hosts with the
+  labels the run asks for, the most cpus and memory a host takes for one
+  run, and the most free cores.
+
+Not built, though the sections below describe it:
+- the `compute_hosts` and `compute_runs` tables, and the router's queue;
+- exclusive labels;
+- the router's use of pressure, busy, idle-core and warm-slot data (the
+  runner reports them; the router ignores them);
+- per-client limits and the image allowlist on the router;
+- `GET /runs`;
+- the MCP tools;
+- verify routed through the pool.
+
+`vapula pool disable`, `enable` and `prune` exist in the client, but
+vapulad has no routes for them yet.
+
+`compute.enabled` is only echoed by `GET /api/v1/compute/pool`. The routes
+are always registered. A scoped client needs `may_run_compute` in its
+`api_clients` entry in `~/.config/vapula/config.json`.
 
 A companion load-gate spec describes the local gate that decides when a command should be offloaded.
 This document covers everything after that decision.
@@ -75,11 +102,13 @@ heartbeat, report). Clients must be able to reach the runner's data port.
 
 ## Client: `vapula run`
 
-Added to `bin/vapula`, which today has one subcommand and speaks to
-`/api/v1` using `$VAPULA_*` or `~/.config/vapula/client.env`. The step-1
-client reads `VAPULA_RUN_URL`, `VAPULA_RUN_SECRET`, `VAPULA_RUN_HOST`,
-`VAPULA_RUN_LABELS`, `VAPULA_RUN_CLIENT`, and `VAPULA_RUN_MAX_SNAPSHOT`
-(with the router replacing `URL`, `SECRET`, `HOST`, and `LABELS`).
+A subcommand of `bin/vapula`, beside `agents`, `config`, `bench` and
+`pool`. It speaks to vapulad's `/api/v1` at `VAPULA_URL` (from the environment, else
+`~/.config/vapula/client.env`) with the token in `VAPULA_TOKEN`, else
+`~/.config/vapula/token`. Of the step-1 `VAPULA_RUN_*` variables it
+still reads `VAPULA_RUN_MAX_SNAPSHOT`, plus `VAPULA_RUN_VERBOSE` and
+`VAPULA_RUN_WAIT_SPAN`. A leftover `VAPULA_RUN_SECRET` gets a warning that
+it is no longer used.
 
 ```
 vapula run [options] -- COMMAND [ARGS...]
@@ -296,7 +325,8 @@ the runner and use none of this budget.
 
 ## Router
 
-A new controller module beside `job_api.py`. It owns two tables added to
+Design; the built router is far smaller (see the status at the top and
+`controller/docs/job-api.md`). As designed: a new controller module beside `job_api.py`. It owns two tables added to
 `store_schema.py`:
 
 - `compute_hosts`: name, labels, cores (what the host gives the pool),
@@ -481,7 +511,9 @@ five minutes and when it registers anew.
 
 ### API
 
-Under `/api/v1/compute`, added to the route table in `job_api.py`:
+As designed. The built routes are in `controller/docs/job-api.md`: all of
+these except `GET /runs`, and `POST /runs` never queues. Under
+`/api/v1/compute`, added to the route table in `job_api.py`:
 
 | Verb and path | Caller | Purpose |
 |---|---|---|
@@ -497,7 +529,7 @@ Under `/api/v1/compute`, added to the route table in `job_api.py`:
 
 ### MCP tools
 
-Added to `TOOLS` in `controller/vapula/mcp.py`, each a thin wrapper over a
+Not built. As designed, added to `TOOLS` in `controller/vapula/mcp.py`, each a thin wrapper over a
 route above, following the existing `_route` pattern:
 
 - `compute_pool`: what is free right now.
