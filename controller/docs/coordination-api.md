@@ -109,31 +109,13 @@ Presence heartbeats and Beads lease heartbeats are separate. External harnesses
 must call the latter while editing. A claim does not enable live handoff:
 `/delegations/{id}/accept` remains unsupported until the strict sender drain is proven.
 
-## Managed help
+## Managed help (not offered)
 
-A principal granted `spawn:request` must also have an explicit contact allowlist. Provision it with
-`--scope register --scope discover --scope spawn:request --contact local` (repeat `--contact` for
-additional managed contacts). The principal's repository scope and the selected contact's direct
-mode also apply. A live session registered to a writable repository sends:
-
-```json
-{"contact":"local","kind":"question","task":"Where is the parser used?","clientRef":"parser-question-1"}
-```
-
-to `POST /api/v1/coordination/help`. `kind` is `question` (default) or `review`. The response
-contains `reservationId`, `created`, and the normal job projection. The same principal and
-`clientRef` are idempotent for identical content; different content returns
-`CLIENT_REF_CONFLICT`. Poll `GET /api/v1/coordination/help/{job-id}` for the job state and
-`answer`. This route is scoped to the submitting principal and repository. The helper gets a
-read-only task prompt; its answer returns in the job result without a branch push or pull request.
-The worker is launched with read-only tool permissions, and the requesting agent retains any
-Bead assignment.
-
-Admission checks the broker or local model's `/slots` response before creating a job. A busy or
-unhealthy provider, unauthorized repository, or exhausted worker limit returns a structured
-`code` with no queued job. The accepted request reserves capacity for two minutes while queued;
-if it cannot start in that time, the job fails and its reservation is released. Reservations also
-release when the worker finishes or fails.
+The Python coordinator let an agent ask Vapula to start a read-only helper agent
+(`POST /api/v1/coordination/help`, scope `spawn:request`). Nothing called it, and the
+owner dropped it on 2026-12-12 (vap-ygek.37), so vapulad has no such route and
+`vapula coord-principal` does not grant `spawn:request`. An agent that needs a helper
+starts its own subagent, or submits a job through the job API.
 
 ## Agent mailbox
 

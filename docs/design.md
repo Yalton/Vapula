@@ -1361,7 +1361,7 @@ the wall clock, so the check's time counts. Iteration 1's prompt carries it (the
 starts there and its output is the last check's) and the pull request table shows it as
 `0 (baseline)`, so a metric goal's improvement is visible. When the baseline already meets the
 goal, the job ends at once with no worker and no pull request: state `merged` (Vapula's only
-successful end state; managed help ends the same way without a pull request), `goal_outcome`
+successful end state), `goal_outcome`
 `already met`, and a thread message saying so. The job API and MCP report no branch for
 it, because nothing was ever pushed. The check only reads the base, so a restart that
 forgets a running baseline check simply runs it again; the row keeps its first creation time.
