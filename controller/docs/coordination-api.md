@@ -177,6 +177,9 @@ sessions there.
 bounded interval, or only when the heartbeat's `mail` summary changes, and `POST /api/v1/coordination/messages/{messageId}/ack`
 with `{"state":"surfaced"}` only after the harness has durably admitted the
 message. `read` is a separate acknowledgement after the agent consumes it.
+A session acks only a message its own inbox shows; any other id answers 404.
+A send whose body is blank answers 400, one over 16 KB answers 413, and one
+the coordinator could not store answers 500 instead of `created`.
 `GET /api/v1/coordination/inbox?after=0` replays events in order and returns
 `nextCursor`; duplicate event IDs must be handled idempotently. Expired
 message bodies are removed after 30 days by heartbeat or mailbox maintenance;
