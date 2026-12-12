@@ -54,7 +54,7 @@ func (s *Server) beadsDatabaseOf(w http.ResponseWriter, r *http.Request, repo st
 	}
 	db := resolveBeadsDir(repo)
 	if db == "" {
-		writeError(w, r, http.StatusNotFound, repo+" has no beads enrolled with Vapula", "repo", nil)
+		writeError(w, r, http.StatusNotFound, repo+" has no beads enrolled with Vapula: no stub under ~/agent-fleet/beads and no database for it on the shared beads server (run bd init in server mode, docs/beads.md)", "repo", nil)
 		return "", false
 	}
 	return db, true

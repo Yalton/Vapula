@@ -561,7 +561,7 @@ func resolveBeadsDir(repo string) string {
 			}
 		}
 	}
-	return ""
+	return beadsDirFromServer(root, name)
 }
 
 // attachBeadRuns gives each bead that has run its thread, so clicking the

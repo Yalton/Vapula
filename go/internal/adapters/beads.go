@@ -272,6 +272,71 @@ func (c CLIBeadsClient) Create(ctx context.Context, database string, b NewBead) 
 	return lines[len(lines)-1], nil
 }
 
+// ServerDatabases lists the databases on the Dolt server that the beads
+// workspace in dir points at (vap-nc24). System schemas are left out.
+func (c CLIBeadsClient) ServerDatabases(ctx context.Context, dir string) ([]string, error) {
+	out, err := c.run(ctx, dir, "sql", "--json", "SHOW DATABASES")
+	if err != nil {
+		return nil, err
+	}
+	// bd may print a warning line before the JSON.
+	if i := bytes.IndexByte(out, '['); i > 0 {
+		out = out[i:]
+	}
+	var rows []struct {
+		Database string `json:"Database"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil, fmt.Errorf("bd sql SHOW DATABASES: %w", err)
+	}
+	var dbs []string
+	for _, r := range rows {
+		switch strings.ToLower(r.Database) {
+		case "", "information_schema", "mysql", "performance_schema", "sys":
+			continue
+		}
+		dbs = append(dbs, r.Database)
+	}
+	return dbs, nil
+}
+
+// ProjectID reads the database's _project_id metadata row ("" when it has
+// none), which a stub copies into metadata.json so bd refuses any other
+// database through it (docs/beads.md).
+func (c CLIBeadsClient) ProjectID(ctx context.Context, dir string) (string, error) {
+	out, err := c.run(ctx, dir, "sql", "--json", "SELECT `value` FROM metadata WHERE `key` = '_project_id'")
+	if err != nil {
+		return "", err
+	}
+	if i := bytes.IndexByte(out, '['); i > 0 {
+		out = out[i:]
+	}
+	var rows []struct {
+		Value string `json:"value"`
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return "", fmt.Errorf("bd sql _project_id: %w", err)
+	}
+	if len(rows) == 0 {
+		return "", nil
+	}
+	return rows[0].Value, nil
+}
+
+// IssuePrefix reads the issue prefix of the beads workspace in dir; it fails
+// when the workspace's database cannot be reached or does not exist.
+func (c CLIBeadsClient) IssuePrefix(ctx context.Context, dir string) (string, error) {
+	out, err := c.run(ctx, dir, "config", "get", "issue_prefix")
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Fields(strings.TrimSpace(string(out)))
+	if len(fields) == 0 {
+		return "", fmt.Errorf("bd config get issue_prefix: empty")
+	}
+	return fields[len(fields)-1], nil
+}
+
 // Get reads one bead, whatever its status.
 func (c CLIBeadsClient) Get(ctx context.Context, database, beadID string) (SourceBead, error) {
 	out, err := c.run(ctx, database, "show", beadID, "--json")
