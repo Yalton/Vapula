@@ -55,8 +55,6 @@ type ciDriver struct {
 	runs  []harnesses.RunSpec
 }
 
-func (d *ciDriver) Runtime() string { return "opencode" }
-
 func (d *ciDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harnesses.EventSink) harnesses.RunResult {
 	d.runs = append(d.runs, spec)
 	for name, body := range d.files[spec.RunName] {

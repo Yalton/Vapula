@@ -19,8 +19,6 @@ type limitDriver struct {
 	write   bool
 }
 
-func (d limitDriver) Runtime() string { return "opencode" }
-
 func (d limitDriver) Run(_ context.Context, spec harnesses.RunSpec, _ harnesses.EventSink) harnesses.RunResult {
 	if d.write {
 		_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, "done.txt"), []byte("finished work\n"), 0o644)

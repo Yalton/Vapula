@@ -23,7 +23,7 @@ func (eofOnCancelCLI) RunCLI(ctx context.Context, _ RunSpec, _ func(Event)) (str
 }
 
 func TestIdleStopIsReportedAsTheLimitNotEOF(t *testing.T) {
-	res := (ClaudeDriver{Backend: eofOnCancelCLI{}}).Run(context.Background(), RunSpec{IdleTimeout: 30 * time.Millisecond}, nil)
+	res := (CLIDriver{Backend: eofOnCancelCLI{}}).Run(context.Background(), RunSpec{IdleTimeout: 30 * time.Millisecond}, nil)
 	if res.Outcome != OutcomeIdleTimeout || !strings.HasPrefix(res.ErrorDetail, "worker was stopped after 30ms with no activity") {
 		t.Fatalf("got outcome=%q detail=%q", res.Outcome, res.ErrorDetail)
 	}
@@ -31,7 +31,7 @@ func TestIdleStopIsReportedAsTheLimitNotEOF(t *testing.T) {
 
 func TestOOMErrorBecomesOOMOutcome(t *testing.T) {
 	err := fmt.Errorf("%w: killed", ErrWorkerOOM)
-	res := (ClaudeDriver{Backend: fakeCLI{err: err}}).Run(context.Background(), RunSpec{}, nil)
+	res := (CLIDriver{Backend: fakeCLI{err: err}}).Run(context.Background(), RunSpec{}, nil)
 	if res.Outcome != OutcomeOOM {
 		t.Fatalf("outcome = %q, want oom", res.Outcome)
 	}

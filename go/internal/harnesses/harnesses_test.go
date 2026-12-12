@@ -8,94 +8,49 @@ import (
 	"time"
 )
 
-type fakeOpenCodeBackend struct {
-	probeErr   error
-	probeDelay time.Duration
-	runDelay   time.Duration
-	emitEvery  time.Duration
-	cleanedUp  bool
-}
+// tickingCLI runs for runDelay, emitting an event every emitEvery (never
+// when zero).
+type tickingCLI struct{ runDelay, emitEvery time.Duration }
 
-func (f *fakeOpenCodeBackend) StartContainer(_ context.Context, _ RunSpec) (string, func(), error) {
-	return "http://127.0.0.1:4096", func() { f.cleanedUp = true }, nil
-}
-
-func (f *fakeOpenCodeBackend) ProbeReady(ctx context.Context, _ string) error {
-	if f.probeDelay > 0 {
+func (f tickingCLI) RunCLI(ctx context.Context, _ RunSpec, onEvent func(Event)) (string, error) {
+	var tick <-chan time.Time
+	if f.emitEvery > 0 {
+		t := time.NewTicker(f.emitEvery)
+		defer t.Stop()
+		tick = t.C
+	}
+	deadline := time.After(f.runDelay)
+	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(f.probeDelay):
+			return "", ctx.Err()
+		case <-deadline:
+			return "done", nil
+		case <-tick:
+			onEvent(Event{ID: "e", Kind: "tool", Tool: "bash", Timestamp: time.Now()})
 		}
-	}
-	return f.probeErr
-}
-
-func (f *fakeOpenCodeBackend) RunPrompt(ctx context.Context, _, _ string, onEvent func(Event)) (string, error) {
-	if f.emitEvery > 0 {
-		ticker := time.NewTicker(f.emitEvery)
-		defer ticker.Stop()
-		deadline := time.After(f.runDelay)
-		for {
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-deadline:
-				return "all done", nil
-			case <-ticker.C:
-				onEvent(Event{ID: "e", Kind: "tool", Tool: "bash", Timestamp: time.Now()})
-			}
-		}
-	}
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-time.After(f.runDelay):
-		return "done", nil
-	}
-}
-
-func TestStartupHangClassifiedEnvError(t *testing.T) {
-	fb := &fakeOpenCodeBackend{probeDelay: 200 * time.Millisecond}
-	drv := OpenCodeDriver{Backend: fb}
-	res := drv.Run(context.Background(), RunSpec{
-		WorkerName:     "vapula-worker-1",
-		StartupTimeout: 25 * time.Millisecond,
-	}, nil)
-	if res.Outcome != OutcomeStartupEnvError {
-		t.Fatalf("outcome = %q, want %q (detail=%q)", res.Outcome, OutcomeStartupEnvError, res.ErrorDetail)
-	}
-	if !strings.Contains(res.ErrorDetail, "startup/plugin load") || !fb.cleanedUp {
-		t.Fatalf("expected startup hang detail and cleanup, got detail=%q cleaned=%v", res.ErrorDetail, fb.cleanedUp)
 	}
 }
 
 func TestIdleTimeoutResetByActivityAndEnforcedWhenQuiet(t *testing.T) {
 	// Active worker emitting every 15ms survives 180ms run despite 120ms idle timeout.
-	active := &fakeOpenCodeBackend{runDelay: 180 * time.Millisecond, emitEvery: 15 * time.Millisecond}
-	res := (OpenCodeDriver{Backend: active}).Run(context.Background(), RunSpec{
-		IdleTimeout: 120 * time.Millisecond,
-	}, nil)
+	res := (CLIDriver{Backend: tickingCLI{runDelay: 180 * time.Millisecond, emitEvery: 15 * time.Millisecond}}).Run(
+		context.Background(), RunSpec{IdleTimeout: 120 * time.Millisecond}, nil)
 	if res.Outcome != OutcomeCompleted {
 		t.Fatalf("active worker outcome = %q, want completed (%s)", res.Outcome, res.ErrorDetail)
 	}
 
 	// Quiet worker stops at idle timeout.
-	quiet := &fakeOpenCodeBackend{runDelay: 250 * time.Millisecond}
-	res2 := (OpenCodeDriver{Backend: quiet}).Run(context.Background(), RunSpec{
-		IdleTimeout: 30 * time.Millisecond,
-	}, nil)
+	res2 := (CLIDriver{Backend: tickingCLI{runDelay: 250 * time.Millisecond}}).Run(
+		context.Background(), RunSpec{IdleTimeout: 30 * time.Millisecond}, nil)
 	if res2.Outcome != OutcomeIdleTimeout {
 		t.Fatalf("quiet worker outcome = %q, want idle_timeout", res2.Outcome)
 	}
 
 	// There is no wall-clock limit: a worker that keeps working for many idle
 	// windows runs to completion.
-	res3 := (OpenCodeDriver{Backend: &fakeOpenCodeBackend{runDelay: 250 * time.Millisecond, emitEvery: 10 * time.Millisecond}}).Run(
-		context.Background(),
-		RunSpec{IdleTimeout: 40 * time.Millisecond},
-		nil,
-	)
+	res3 := (CLIDriver{Backend: tickingCLI{runDelay: 250 * time.Millisecond, emitEvery: 10 * time.Millisecond}}).Run(
+		context.Background(), RunSpec{IdleTimeout: 40 * time.Millisecond}, nil)
 	if res3.Outcome != OutcomeCompleted {
 		t.Fatalf("long active worker outcome = %q, want completed (%s)", res3.Outcome, res3.ErrorDetail)
 	}
@@ -107,8 +62,8 @@ func (f fakeCLI) RunCLI(_ context.Context, _ RunSpec, _ func(Event)) (string, er
 	return "", f.err
 }
 
-func TestClaudeDriverPropagatesStartupEnvError(t *testing.T) {
-	res := (ClaudeDriver{Backend: fakeCLI{err: errors.Join(ErrStartupEnv, errors.New("missing binary"))}}).Run(
+func TestCLIDriverPropagatesStartupEnvError(t *testing.T) {
+	res := (CLIDriver{Backend: fakeCLI{err: errors.Join(ErrStartupEnv, errors.New("missing binary"))}}).Run(
 		context.Background(), RunSpec{}, nil,
 	)
 	if res.Outcome != OutcomeStartupEnvError {

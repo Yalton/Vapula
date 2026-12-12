@@ -67,13 +67,12 @@ type RunSpec struct {
 	WorkspaceDir string
 	// ControlDir is the job's control directory on the host, outside the
 	// workspace: the agent's request and output logs (see agent_files.go).
-	ControlDir     string
-	Prompt         string
-	BrokerURL      string
-	BrokerToken    string
-	StartupTimeout time.Duration
-	IdleTimeout    time.Duration
-	Env            map[string]string
+	ControlDir  string
+	Prompt      string
+	BrokerURL   string
+	BrokerToken string
+	IdleTimeout time.Duration
+	Env         map[string]string
 	// AfterTurn runs each time the agent ends a turn with nothing queued. It
 	// may run checks in the worker container, sending their output through
 	// emit (which keeps the idle timer alive), and returns a follow-up prompt
@@ -97,7 +96,6 @@ type RunResult struct {
 
 // Driver executes one coding-agent session inside an isolated container.
 type Driver interface {
-	Runtime() string
 	Run(ctx context.Context, spec RunSpec, sink EventSink) RunResult
 }
 

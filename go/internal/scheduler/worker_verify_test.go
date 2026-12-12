@@ -96,8 +96,6 @@ type turnDriver struct {
 	prompts []string
 }
 
-func (d *turnDriver) Runtime() string { return "opencode" }
-
 func (d *turnDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harnesses.EventSink) harnesses.RunResult {
 	prompt := spec.Prompt
 	for i := 0; ; i++ {

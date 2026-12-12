@@ -68,7 +68,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	driver := harnesses.ClaudeDriver{
+	driver := harnesses.CLIDriver{
 		Backend: harnesses.ACPBackend{
 			ModelBaseURL: cfg.ModelBaseURL,
 			ModelID:      cfg.ModelID,
