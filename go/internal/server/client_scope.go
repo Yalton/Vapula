@@ -60,6 +60,19 @@ func (c *VapulaAPIClient) allowsContact(id string) bool {
 	return false
 }
 
+// defaultMaxOpenJobs is a scoped client's cap when its entry sets none.
+const defaultMaxOpenJobs = 10
+
+// openJobs is how many of c's jobs are queued or running, and its cap.
+func (s *Server) openJobs(r *http.Request, c *VapulaAPIClient) (open, limit int, err error) {
+	limit = c.MaxOpenJobs
+	if limit <= 0 {
+		limit = defaultMaxOpenJobs
+	}
+	open, err = s.store.OpenThreadsOfClient(r.Context(), c.Name)
+	return open, limit, err
+}
+
 // submitRefusal is why c may not submit a job to contact in repo ("" when
 // it may). newRepo is a job that creates its repository.
 func (c *VapulaAPIClient) submitRefusal(contact, repo string, newRepo bool) string {

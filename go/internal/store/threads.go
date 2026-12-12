@@ -87,6 +87,15 @@ func (s *Store) CreateThread(ctx context.Context, th Thread) error {
 	return tx.Commit()
 }
 
+// OpenThreadsOfClient counts the threads client submitted that are still
+// queued or running.
+func (s *Store) OpenThreadsOfClient(ctx context.Context, client string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vap_thread_clients c JOIN vap_threads t ON t.id = c.thread_id
+		WHERE c.client = ? AND t.state IN ('queued', 'running')`, client).Scan(&n)
+	return n, err
+}
+
 // ThreadIDsOfClient returns the ids of the threads client submitted.
 func (s *Store) ThreadIDsOfClient(ctx context.Context, client string) (map[string]bool, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT thread_id FROM vap_thread_clients WHERE client = ?`, client)
