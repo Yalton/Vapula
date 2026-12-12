@@ -27,7 +27,7 @@ ENV DOTNET_ROOT=/usr/share/dotnet \
 # ripgrep on PATH stops OpenCode from downloading its own at runtime.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash build-essential ca-certificates curl git jq less libasound2-dev libicu76 \
+        bash build-essential ca-certificates curl ffmpeg git jq less libasound2-dev libicu76 \
         libudev-dev libwayland-dev libxkbcommon-dev openssh-client pkg-config \
         procps ripgrep unzip wget xz-utils \
     && rm -rf /var/lib/apt/lists/*

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -23,10 +24,13 @@ type pythonDeps struct {
 	Extras       map[string][]string // [project.optional-dependencies]
 	Groups       []string            // [dependency-groups] names
 	Requirements []string            // requirements files, relative to the repository
+	// UVWorkspace is a uv workspace with a lock file: its members depend on each other by
+	// name, which pip cannot resolve, so the lock is exported and installed (vap-oho0).
+	UVWorkspace bool
 }
 
 func (d pythonDeps) empty() bool {
-	return len(d.Base) == 0 && len(d.Extras) == 0 && len(d.Groups) == 0 && len(d.Requirements) == 0
+	return !d.UVWorkspace && len(d.Base) == 0 && len(d.Extras) == 0 && len(d.Groups) == 0 && len(d.Requirements) == 0
 }
 
 // readPythonDeps reads pyproject.toml and requirements*.txt files (at the top
@@ -40,6 +44,13 @@ func readPythonDeps(repoDir string) pythonDeps {
 			OptionalDependencies map[string][]string `toml:"optional-dependencies"`
 		} `toml:"project"`
 		DependencyGroups map[string]any `toml:"dependency-groups"`
+		Tool             struct {
+			UV struct {
+				Workspace struct {
+					Members []string `toml:"members"`
+				} `toml:"workspace"`
+			} `toml:"uv"`
+		} `toml:"tool"`
 	}
 	if _, err := toml.DecodeFile(filepath.Join(repoDir, "pyproject.toml"), &py); err == nil {
 		d.Base = py.Project.Dependencies
@@ -48,6 +59,11 @@ func readPythonDeps(repoDir string) pythonDeps {
 			d.Groups = append(d.Groups, name)
 		}
 		sort.Strings(d.Groups)
+		if len(py.Tool.UV.Workspace.Members) > 0 {
+			if _, err := os.Stat(filepath.Join(repoDir, "uv.lock")); err == nil {
+				d.UVWorkspace = true
+			}
+		}
 	}
 	for _, pat := range []string{"requirements*.txt", "requirements/*.txt"} {
 		matches, _ := filepath.Glob(filepath.Join(repoDir, pat))
@@ -89,7 +105,19 @@ func (d pythonDeps) script() string {
 		parts = append(parts, "-r "+shellQuote(r))
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "cd /workspace || exit 1\n%s %s && exit 0\n", pip, strings.Join(parts, " "))
+	b.WriteString("cd /workspace || exit 1\n")
+	if d.UVWorkspace {
+		// Every member of the workspace, editable, with all extras and groups, at the locked
+		// versions; then the user site holds it all, as for any other repository.
+		fmt.Fprintf(&b, "req=\"$HOME/.vapula-uv-requirements.txt\"\n"+
+			"uv export --frozen --all-packages --all-extras --all-groups --no-hashes --no-header --quiet -o \"$req\" && %s -r \"$req\" && exit 0\n"+
+			"echo 'vapula: installing the uv workspace from uv.lock failed; installing the declared dependencies with pip'\n", pip)
+		if len(parts) == 0 {
+			b.WriteString("exit 1\n")
+			return b.String()
+		}
+	}
+	fmt.Fprintf(&b, "%s %s && exit 0\n", pip, strings.Join(parts, " "))
 	if len(parts) == 1 {
 		b.WriteString("exit 1\n")
 		return b.String()

@@ -8,7 +8,7 @@ does not supply its own Dockerfile.
 |---|---|
 | `run-dotnet8` | .NET 8 SDK 8.0.428 on Debian 12 |
 | `run-godot47` | Godot 4.7-stable .NET ("mono") build for headless use, .NET 8 SDK 8.0.428, on Debian 12 |
-| `run-python` | Python 3.13 on Debian 13, with uv, pytest and pytest-xdist |
+| `run-python` | Python 3.13 on Debian 13, with uv, pytest, pytest-xdist and ffmpeg |
 | `run-go` | Go 1.26.12 on Debian 13, with gcc for `go test -race`; `GOTOOLCHAIN=local`, module and build caches in the worker home |
 
 All four are x86_64 only.
