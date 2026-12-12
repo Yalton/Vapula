@@ -242,7 +242,8 @@ recorded. Before that, vapulad copies the agent's output from its `ctl`
 directory to `<state dir>/worker-transcripts/<job>/`: the prompt (`*.in`), the
 last 2 MB of each stream (`*.out`) and the last 64 KB of stderr (`*.err`), with
 the worker's broker grant replaced by `[redacted]`. It keeps the newest 300,
-none older than 14 days. Look there when a job failed or a worker was killed.
+none older than 14 days, and at most 8 MB per job, newest files first. Look
+there when a job failed or a worker was killed.
 
 A job that ends waiting for the owner (`needs_owner`) also keeps its checkout
 in `<state dir>/held-checkouts/<job>/`, and its outcome names that path. This

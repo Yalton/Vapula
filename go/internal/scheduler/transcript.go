@@ -19,6 +19,7 @@ const (
 	transcriptMaxAge   = 14 * 24 * time.Hour
 	transcriptOutBytes = 2 << 20 // the last 2 MB of each output file
 	transcriptErrBytes = 64 << 10
+	transcriptJobBytes = 8 << 20 // all files of one job together
 )
 
 // transcriptsDir is where kept transcripts go: beside the jobs directory.
@@ -38,7 +39,9 @@ func (g GitPipelineExecutor) keepTranscript(dir, secret string) {
 		return
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "ctl", "*"))
+	newestFirst(files)
 	dest := filepath.Join(root, filepath.Base(dir))
+	left := int64(transcriptJobBytes)
 	for _, f := range files {
 		ext := filepath.Ext(f)
 		limit := int64(transcriptOutBytes)
@@ -49,10 +52,15 @@ func (g GitPipelineExecutor) keepTranscript(dir, secret string) {
 		default:
 			continue
 		}
+		if left <= 0 {
+			break
+		}
+		limit = min(limit, left)
 		b := readTail(f, limit)
 		if len(b) == 0 {
 			continue
 		}
+		left -= int64(len(b))
 		if secret != "" {
 			b = bytes.ReplaceAll(b, []byte(secret), []byte("[redacted]"))
 		}
@@ -62,6 +70,18 @@ func (g GitPipelineExecutor) keepTranscript(dir, secret string) {
 		_ = os.WriteFile(filepath.Join(dest, filepath.Base(f)), b, 0o600)
 	}
 	pruneDirs(root, transcriptKeep, transcriptMaxAge, time.Now())
+}
+
+// newestFirst sorts paths by modification time, newest first, so the
+// per-job cap keeps the latest runs' output.
+func newestFirst(paths []string) {
+	mod := map[string]time.Time{}
+	for _, p := range paths {
+		if st, err := os.Stat(p); err == nil {
+			mod[p] = st.ModTime()
+		}
+	}
+	sort.SliceStable(paths, func(i, j int) bool { return mod[paths[i]].After(mod[paths[j]]) })
 }
 
 // readTail is the last limit bytes of a regular file.

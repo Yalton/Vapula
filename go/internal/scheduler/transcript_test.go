@@ -84,3 +84,34 @@ func TestKeptTranscriptsArePrunedAndTheGrantRemoved(t *testing.T) {
 		t.Fatalf("%d transcripts kept, want %d", len(left), transcriptKeep)
 	}
 }
+
+// One job's kept transcript is capped as a whole, keeping the newest files
+// (vap-ygek.15.5).
+func TestAKeptTranscriptIsCappedPerJob(t *testing.T) {
+	state := t.TempDir()
+	g := GitPipelineExecutor{JobsDir: filepath.Join(state, "jobs")}
+	job := filepath.Join(g.JobsDir, "j-1")
+	_ = os.MkdirAll(filepath.Join(job, "ctl"), 0o755)
+	// Five runs of 2 MB tails each is 10 MB, past the 8 MB cap.
+	for i, name := range []string{"run1.out", "run2.out", "run3.out", "run4.out", "run5.out"} {
+		p := filepath.Join(job, "ctl", name)
+		_ = os.WriteFile(p, []byte(strings.Repeat("x", 3<<20)), 0o644)
+		at := time.Now().Add(time.Duration(i-5) * time.Minute)
+		_ = os.Chtimes(p, at, at)
+	}
+	g.keepTranscript(job, "")
+	var total int64
+	sizes := map[string]int64{}
+	kept, _ := filepath.Glob(filepath.Join(g.transcriptsDir(), "j-1", "*"))
+	for _, k := range kept {
+		st, _ := os.Stat(k)
+		total += st.Size()
+		sizes[filepath.Base(k)] = st.Size()
+	}
+	if total > transcriptJobBytes {
+		t.Fatalf("kept %d bytes, cap %d", total, transcriptJobBytes)
+	}
+	if sizes["run5.out"] != transcriptOutBytes || sizes["run2.out"] != transcriptOutBytes || sizes["run1.out"] != 0 {
+		t.Fatalf("kept %v; want the four newest whole and the oldest dropped", sizes)
+	}
+}
