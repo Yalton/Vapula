@@ -104,7 +104,7 @@ func TestPublishAndMergePRWaitsForCIAndMergesWhenAuthorized(t *testing.T) {
 	out := g.publishAndMergePR(
 		context.Background(),
 		&store.WorkItem{ExternalID: "b-1", Repo: "ancilla/hermes-ancilla"},
-		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-1", "main",
+		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-1", "main", loadGitAuthority(repoDir),
 		adapters.PullRequest{Number: 330, URL: "https://forge.example/pulls/330", HeadSHA: "abc123"},
 		nil,
 		nil,
@@ -127,7 +127,7 @@ func TestPublishAndMergePRSkipsAutoMergeForOwnerPolicy(t *testing.T) {
 	out := g.publishAndMergePR(
 		context.Background(),
 		&store.WorkItem{ExternalID: "b-2", Repo: "yalt/map"},
-		repoDir, "", "yalt", "map", "vapula/b-2", "main",
+		repoDir, "", "yalt", "map", "vapula/b-2", "main", loadGitAuthority(repoDir),
 		adapters.PullRequest{Number: 165, URL: "https://forge.example/pulls/165", HeadSHA: "def456"},
 		nil,
 		nil,
@@ -147,7 +147,7 @@ func TestPublishAndMergePRReturnsFailedOnCIFailure(t *testing.T) {
 	out := g.publishAndMergePR(
 		context.Background(),
 		&store.WorkItem{ExternalID: "b-3", Repo: "ancilla/hermes-ancilla"},
-		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-3", "main",
+		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-3", "main", loadGitAuthority(repoDir),
 		adapters.PullRequest{Number: 331, URL: "https://forge.example/pulls/331", HeadSHA: "bad123"},
 		nil,
 		nil,

@@ -35,7 +35,12 @@ func isMergeConflictErr(err error) bool {
 		strings.Contains(s, "already")
 }
 
-// publishAndMergePR waits for CI and auto-merges the PR while the scheduler
+// publishAndMergePR waits for CI and merges only when auth, the base
+// branch's git_authority read before the agent ran (verifySession.
+// baseAuthority), allows it: the job's own .fleet.json cannot grant its PR
+// auto-merge (vap-ygek.26).
+//
+// It waits for CI and auto-merges the PR while the scheduler
 // still holds resource_locks, preventing sibling beads from branching off an
 // unmerged base and conflicting (vap-cwb8). On conflict it rebases onto the
 // updated base, re-verifies, force-pushes, and retries merge.
@@ -43,6 +48,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	ctx context.Context,
 	item *store.WorkItem,
 	repoDir, askpass, owner, repoName, branch, baseBranch string,
+	auth adapters.GitAuthority,
 	pr adapters.PullRequest,
 	reverify func(context.Context) error,
 	ciRepair func(context.Context, adapters.PullRequest, string) (ExecutionOutcome, bool),
@@ -51,7 +57,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	// read from the checkout, which the job's own commits may change.
 	integrationBranch string,
 ) ExecutionOutcome {
-	auth := mergeAuthority(loadGitAuthority(repoDir), integrationBranch, baseBranch)
+	auth = mergeAuthority(auth, integrationBranch, baseBranch)
 	if auth.Merge == "" && strings.EqualFold(strings.TrimSpace(owner), "vapula-bot") {
 		auth = adapters.GitAuthority{
 			Commit:        "agent",
