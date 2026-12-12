@@ -17,6 +17,7 @@ import (
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/intake"
+	"vapula.dev/vapula/internal/maintenance"
 	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/server"
@@ -132,6 +133,8 @@ func main() {
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 
 	go runApprovalSweep(ctx, st)
+
+	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
 
 	go func() {
 		<-ctx.Done()
@@ -279,4 +282,64 @@ type fixedImageExecutor struct {
 func (f fixedImageExecutor) Execute(ctx context.Context, spec runner.ExecSpec, stdout, stderr io.Writer) runner.ExecResult {
 	spec.Config.Image = f.image
 	return (runner.DockerExecutor{}).Execute(ctx, spec, stdout, stderr)
+}
+
+// runBotAccess gives the bot write access on the owner's new repositories
+// on start and every 10 minutes, so a job on a repository made since the
+// last pass can push its branch (vap-ygek.24). It reads the owner token each
+// pass, so a replaced token needs no restart.
+func runBotAccess(ctx context.Context, cfg config.Config, botToken string, settings func() (map[string]string, []string)) {
+	if cfg.ForgeURL == "" || botToken == "" || cfg.OwnerForgeTokenFile == "" {
+		return
+	}
+	lastProblem := ""
+	report := func(problem string) {
+		if problem != lastProblem && problem != "" {
+			fmt.Fprintf(os.Stderr, "bot access: %s; grants skipped\n", problem)
+		}
+		lastProblem = problem
+	}
+	pass := func() {
+		raw, err := os.ReadFile(cfg.OwnerForgeTokenFile)
+		if err != nil || strings.TrimSpace(string(raw)) == "" {
+			report("no owner forge token at " + cfg.OwnerForgeTokenFile)
+			return
+		}
+		bot, err := adapters.NewForgejoClient(cfg.ForgeURL, botToken, 30*time.Second).CurrentLogin(ctx)
+		if err != nil {
+			report("bot login not read: " + err.Error())
+			return
+		}
+		orgOwners, skip := settings()
+		if skip == nil {
+			skip = maintenance.DefaultBotGrantSkip
+		}
+		grant := maintenance.BotAccess{
+			Owner: adapters.NewForgejoClient(cfg.ForgeURL, strings.TrimSpace(string(raw)), 30*time.Second),
+			Bot:   bot, Skip: skip,
+		}
+		rep, err := grant.Grant(ctx, orgOwners)
+		for _, repo := range rep.Granted {
+			fmt.Printf("bot access: gave %s write on %s\n", bot, repo)
+		}
+		for repo, why := range rep.Failed {
+			fmt.Fprintf(os.Stderr, "bot access: %s not granted: %s\n", repo, why)
+		}
+		if err != nil {
+			report(err.Error())
+			return
+		}
+		report("")
+	}
+	pass()
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pass()
+		}
+	}
 }

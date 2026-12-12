@@ -728,14 +728,16 @@ loads with the key ignored.
 
 ### Bot access on the owner's new repositories
 
-Each scan adds the bot as a write collaborator on the owner's new
-repositories, so a new repository is tracked without granting by hand. It runs
-in the `bot-access` phase, after the bot's login is read and before the scan
-lists tracked repositories, so a repository granted there is tracked by the
-same scan. Gitea personal repositories share only through per-repository
+vapulad adds the bot as a write collaborator on the owner's new
+repositories when it starts and every 10 minutes after
+(`go/internal/maintenance/bot_access.go`, vap-ygek.24), so a job on a new
+repository can push its branch without granting by hand. The owner's
+repositories are those the owner account owns and those of every
+organisation `fleet.org_owners` names the owner of. Gitea personal repositories share only through per-repository
 collaborators and the bot cannot add itself, so this step uses a separate
-**owner token** at `~/.config/agent-fleet/owner-gitea-token` on the host. It
-does nothing else.
+**owner token** at `~/.config/agent-fleet/owner-gitea-token` on the host
+(`VAPULA_OWNER_FORGE_TOKEN_FILE` overrides the path). vapulad reads it on each
+pass, so a replaced token needs no restart. It does nothing else.
 
 What it does:
 
@@ -750,11 +752,10 @@ What it does:
   `PUT /repos/{owner}/{repo}/collaborators/{bot}` with `{"permission": "write"}`.
   **It never changes an existing permission.** A repository where you gave the
   bot read access on purpose stays read-only, on the skip list or not.
-- Logs each grant as `bot access: granted vapula-bot write on example-owner/<repo>`.
-  A dry run logs `would grant` and writes nothing.
-- Has limits: at most 10 grants per scan, a 15 s timeout on each call, and a
-  45 s budget for the whole step, checked between calls. Anything left over
-  is picked up by the next scan.
+- Logs each grant in vapulad's journal as
+  `bot access: gave vapula-bot write on example-owner/<repo>`.
+- Has limits: at most 10 grants per pass and a 30 s timeout on each call.
+  Anything left over is picked up by the next pass.
 
 **Archived repositories are skipped** (vap-nu7j). An archived repository is
 read-only whatever access the bot has, so no worker could push to it. Every
@@ -769,17 +770,14 @@ claimed, and closed beads, are left as they are. If the repository is
 unarchived, the label is taken off by the next scan.
 
 A missing, empty or unreadable token, or one Gitea refuses (401/403, which
-includes a token without `write:repository`), alerts once in Vapula's alerts
-(`Bot access grants skipped: ...`) and the scan carries on. The last problem
-is kept in the state directory as `owner-grant-alert`. A changed problem
-alerts again, and a pass that works clears the marker. Other Gitea errors
-only go to the scan log and are retried next scan. This step never fails a
-scan.
+includes a token without `write:repository`), is logged once in vapulad's
+journal (`bot access: ...; grants skipped`) and logged again only when the
+problem changes. Other Gitea errors are logged per repository and retried on
+the next pass.
 
-The skip list is `fleet.bot_grant_skip` in
-`~/.config/agent-fleet/fleet-settings.json`, a list of `owner/repo` names
-matched without case. It is empty by default, so every eligible repository is
-granted. List the repositories the bot must never get write access to, such
+The skip list is `fleet.bot_grant_skip` in vapulad's `settings.json` (in
+its state directory), a list of `owner/repo` names matched without case. When
+it is unset, only `agents/Vapula` is skipped. List the repositories the bot must never get write access to, such
 as private notes or a repository you want only read access on, and keep it
 there before you create the owner token. The settings page does not edit it;
 edit the file, and a later save from the page keeps it:
