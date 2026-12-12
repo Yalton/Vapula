@@ -450,6 +450,29 @@ func (v *verifySession) finalCheck(ctx context.Context, idle time.Duration) {
 	})
 }
 
+// canRegenerateArch reports whether the job has a worker container to run
+// arc in, and the repository is enrolled with arc.
+func (v *verifySession) canRegenerateArch() bool {
+	if v.worker == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(v.repoDir, ".arch", "registry.yaml"))
+	return err == nil
+}
+
+// regenerateArch rewrites arc's generated architecture blocks in the
+// worker, from the rebased tree (vap-h959).
+func (v *verifySession) regenerateArch(ctx context.Context) error {
+	res, err := v.g.containers().Run(ctx, v.worker, []string{"sh", "-c", regenerateArchCommand}, nil)
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("`%s` failed (exit %d): %s", regenerateArchCommand, res.ExitCode, tailText(res.Output, 2000))
+	}
+	return nil
+}
+
 // reverify runs the verify command after a rebase onto the updated base.
 func (v *verifySession) reverify(ctx context.Context) error {
 	cmd := v.command()

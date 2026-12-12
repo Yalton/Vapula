@@ -50,7 +50,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	repoDir, askpass, owner, repoName, branch, baseBranch string,
 	auth adapters.GitAuthority,
 	pr adapters.PullRequest,
-	reverify func(context.Context) error,
+	checks rebaseChecks,
 	ciRepair func(context.Context, adapters.PullRequest, string) (ExecutionOutcome, bool),
 	// review reviews the PR at a head commit once CI is green (stage_review.go)
 	// and, when it returns true, has carried the job to its end; nil: none.
@@ -104,7 +104,8 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	hasCI, _ := g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
 	// Every PR is reviewed once its CI is green, whoever merges it
 	// (vap-fx5p). A rebase onto the base after a merge conflict is not
-	// reviewed again: it brings in only the base's commits.
+	// reviewed again: it brings in only the base's commits, and at most a
+	// commit in which arc regenerated its architecture blocks (vap-h959).
 	reviewed := review == nil
 	gate := func() (ExecutionOutcome, bool) {
 		if reviewed {
@@ -164,7 +165,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			}
 		}
 
-		newSHA, rerr := g.rebaseAndReverify(ctx, repoDir, askpass, branch, baseBranch, reverify)
+		newSHA, rerr := g.rebaseAndReverify(ctx, repoDir, askpass, branch, baseBranch, checks)
 		if rerr != nil {
 			return ExecutionOutcome{
 				FinalState:  store.WorkStateNeedsOwner,
@@ -263,22 +264,54 @@ func (g GitPipelineExecutor) waitForCI(
 	}
 }
 
+// rebaseChecks is what a rebase after a merge conflict runs in the job's
+// worker (verifySession): the verify command, and arc to rewrite its
+// generated architecture blocks. nil: neither.
+type rebaseChecks interface {
+	reverify(context.Context) error
+	canRegenerateArch() bool
+	regenerateArch(context.Context) error
+}
+
 func (g GitPipelineExecutor) rebaseAndReverify(
 	ctx context.Context,
 	repoDir, askpass, branch, baseBranch string,
-	reverify func(context.Context) error,
+	checks rebaseChecks,
 ) (string, error) {
 	if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
 		return gitOp(runGit(ctx, repoDir, askpass, "fetch", "origin", baseBranch))
 	}); err != nil {
 		return "", fmt.Errorf("git fetch origin %s: %v", baseBranch, err)
 	}
+	before, _ := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD")
 	if out, err := runGit(ctx, repoDir, askpass, "rebase", "origin/"+baseBranch); err != nil {
-		_, _ = runGit(ctx, repoDir, askpass, "rebase", "--abort")
-		return "", fmt.Errorf("git rebase onto origin/%s conflicted: %s", baseBranch, out)
+		// A conflict only in arc's generated blocks is resolved, and arc
+		// rewrites them from the rebased tree (vap-h959); only a job with a
+		// worker container can run arc.
+		if checks == nil || !checks.canRegenerateArch() {
+			_, _ = runGit(ctx, repoDir, askpass, "rebase", "--abort")
+			return "", fmt.Errorf("git rebase onto origin/%s conflicted: %s", baseBranch, out)
+		}
+		if rerr := resolveArcOnlyRebase(ctx, repoDir, askpass); rerr != nil {
+			_, _ = runGit(ctx, repoDir, askpass, "rebase", "--abort")
+			return "", fmt.Errorf("git rebase onto origin/%s conflicted: %s (%v)", baseBranch, out, rerr)
+		}
+		// On failure the checkout goes back to the unrebased branch, clean,
+		// as an aborted rebase leaves it.
+		undo := func(err error) (string, error) {
+			_, _ = runGit(ctx, repoDir, askpass, "reset", "-q", "--hard", before)
+			_, _ = runGit(ctx, repoDir, askpass, "clean", "-fdq", "--", "architecture")
+			return "", err
+		}
+		if err := checks.regenerateArch(ctx); err != nil {
+			return undo(fmt.Errorf("regenerate the architecture map after the rebase: %v", err))
+		}
+		if err := commitRegeneratedArch(ctx, repoDir, askpass, baseBranch); err != nil {
+			return undo(err)
+		}
 	}
-	if reverify != nil {
-		if err := reverify(ctx); err != nil {
+	if checks != nil {
+		if err := checks.reverify(ctx); err != nil {
 			return "", fmt.Errorf("post-rebase %v", err)
 		}
 	}
