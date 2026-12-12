@@ -51,7 +51,7 @@ func jobsMCPTools() []map[string]any {
 				"task":     str("What to do, in plain words"),
 				"contact":  str("Agent id to run it (default local); see GET /api/contacts"),
 				"large": map[string]any{"type": "boolean", "description": "A large job: counted against the day's large-job budget " +
-					"(see large_job_budget) and refused with large_budget_exhausted past it. Needs a frontier agent (frontier, Nova) as contact"},
+					"(see large_job_budget) and refused with large_budget_exhausted past it. Needs a frontier agent (frontier, Nova) as contact. A frontier job whose task names a size:l bead (a bead: <id> line) counts as large without it"},
 			}, "task"),
 		},
 		{
@@ -375,13 +375,15 @@ func (s *Server) replay(outer *http.Request, method, path string, body any, out 
 	s.mux.ServeHTTP(rec, req)
 	if rec.Code < 200 || rec.Code > 299 {
 		var e struct {
-			Error string `json:"error"`
+			Error     string `json:"error"`
+			Code      string `json:"code"`
+			NextDayAt string `json:"next_day_at"`
 		}
 		_ = json.Unmarshal(rec.Body.Bytes(), &e)
 		if e.Error == "" {
 			e.Error = strings.TrimSpace(rec.Body.String())
 		}
-		return &replayError{method: method, path: path, status: rec.Code, msg: e.Error}
+		return &replayError{method: method, path: path, status: rec.Code, msg: e.Error, code: e.Code, nextDayAt: e.NextDayAt}
 	}
 	return json.Unmarshal(rec.Body.Bytes(), out)
 }
@@ -391,6 +393,8 @@ type replayError struct {
 	method, path string
 	status       int
 	msg          string
+	// code and nextDayAt are a large-job refusal's (large_budget.go).
+	code, nextDayAt string
 }
 
 func (e *replayError) Error() string {
@@ -440,35 +444,21 @@ func (s *Server) mcpSubmitJob(outer *http.Request, args map[string]any) (any, er
 	if err := s.checkContact(outer, contact); err != nil {
 		return nil, err
 	}
+	// The route admits and counts a large job (large: true, or a size:l bead
+	// for a frontier agent), so every way in is held to one budget.
 	large, _ := args["large"].(bool)
-	var budget *largeBudget
-	if large {
-		s.largeMu.Lock()
-		defer s.largeMu.Unlock()
-		b, why, err := s.admitLarge(outer.Context(), contact)
-		switch {
-		case why != "":
-			return nil, errors.New(why)
-		case err != nil:
-			return nil, fmt.Errorf("could not read the large-job budget: %w", err)
-		case b.Remaining <= 0:
-			return nil, fmt.Errorf("large_budget_exhausted: the large-job budget for %s is used: %d of %d (daily cap %d, frontier usage %.1f%%); next_day_at %s",
-				b.Day, b.UsedToday, b.Budget, b.DailyCap, b.UsedPct, b.NextDayAt)
-		}
-		budget = &b
-	}
 	var th map[string]any
 	if err := s.replay(outer, http.MethodPost, "/api/contacts/"+url.PathEscape(contact)+"/threads",
-		map[string]any{"repo": repo, "instruction": task, "past_usage_gate": "inherit"}, &th); err != nil {
+		map[string]any{"repo": repo, "instruction": task, "past_usage_gate": "inherit", "large": large}, &th); err != nil {
+		var re *replayError
+		if errors.As(err, &re) && re.code == "large_budget_exhausted" {
+			return nil, fmt.Errorf("large_budget_exhausted: %s; next_day_at %s", re.msg, re.nextDayAt)
+		}
 		return nil, err
 	}
 	view := jobView(th)
-	if budget != nil {
-		id, _ := th["id"].(string)
-		if err := s.countLarge(outer.Context(), id, budget); err != nil {
-			return nil, err
-		}
-		view["large_budget"] = budget
+	if b, ok := th["large_budget"]; ok {
+		view["large_budget"] = b
 	}
 	return view, nil
 }

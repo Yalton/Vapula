@@ -369,9 +369,12 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 			}
 		}
 
+		// Asked before the locks too: it runs bd.
+		sizeL := s.namesLargeBead(r.Context(), repo, body.Instruction)
+
 		// The client_ref lookup, the open-job count and the insert are one
 		// step, so a resent POST never makes a second job.
-		if body.Large { // before submitMu, the order an MCP large submit takes them in
+		if body.Large || sizeL { // before submitMu, the order every large submit takes them in
 			s.largeMu.Lock()
 			defer s.largeMu.Unlock()
 		}
@@ -398,7 +401,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 			return
 		}
 		var large *largeBudget
-		if body.Large {
+		if s.isLargeJob(contact, body.Large, sizeL) {
 			if large = s.admitLargeREST(w, r, contact); large == nil {
 				return
 			}

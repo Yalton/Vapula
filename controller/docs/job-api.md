@@ -45,6 +45,8 @@ A client token with `max_open_jobs` (default 10) may have that many jobs queued 
 
 A direct job can do the work of a bead in its own repository: put a line `bead: <id>` on its own in the task (one bead; nothing else on the line). When the job's PR merges, whether Vapula merges it or the owner does, Vapula closes that bead in the repository's enrolled beads database, with a reason naming the PR and the job. A PR closed without merging leaves the bead open with a note. A bead that is already closed, or that is not in the job's own repository, is left alone.
 
+A job for a frontier agent whose `bead:` line names a bead labelled `size:l` is a large job: it counts against the day's large-job budget (`GET /api/v1/large-jobs/budget`) and is refused with 429 and code `large_budget_exhausted` past it, whether or not the request set `large: true` (vap-493h). `docs/runbook.md` describes the budget.
+
 A client token writes beads only when its `api_clients` entry has `"may_write_beads": true` (default false); without it `create_bead` and `add_label` are refused with `this token may not write beads` (HTTP 403) before anything runs. Reading beads needs no flag. Either way the token is held to the repositories its `repos` globs allow, and the repository must be enrolled with Vapula (otherwise 404).
 
 The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`, `withdraw_questions`) are a separate MCP server at `POST /mail-mcp`, with the same transport and auth. Workstation sessions reach mail through the coordination bridge's REST calls instead (`controller/docs/coordination-api.md`).

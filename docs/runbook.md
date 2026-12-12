@@ -618,6 +618,14 @@ the next day. `GET /api/v1/large-jobs/budget` and the MCP tool
 `large_job_budget` report the budget, so a dispatcher can ask before it
 sends. A resubmitted `client_ref` is not counted again.
 
+The flag is not the only test (vap-493h). A job for a frontier agent whose
+task names a bead (a `bead: <id>` line) is a large job when that bead carries
+the label `size:l`, whether or not the client set `large: true`. Vapula reads
+the label itself from the repository's enrolled beads, on every way in: the
+REST API, `submit_job`, and the web app's submit route. A `size:l` bead sent
+to another agent is not counted. A bead that bd cannot show, or a repository
+without enrolled beads, is not counted, and vapulad logs it.
+
 The numbers are set in `config.json`:
 
 ```json
