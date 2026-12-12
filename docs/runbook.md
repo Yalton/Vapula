@@ -38,7 +38,7 @@ start at boot without a login), plus Docker containers.
 Vapula (:8800)          agent-fleet-scan.timer
               \                    /
                fleet/launch.py  (one worker container per task)
-                 |-- local tier:  OpenCode --> local model server (fleet.local_endpoint)
+                 |-- local tier:  OpenCode --> local model server (VAPULA_MODEL_BASE_URL)
                  |-- codex tier:  OpenCode --> fleet-broker (:8790) --> model proxy --> ChatGPT subscription
                  `-- claude tier: Claude Code CLI, headless --> fleet-broker --> model proxy --> Claude subscription
 ```
@@ -306,7 +306,7 @@ tier label does not revert the bead; it keeps the tier it has.
 
 | Tier | Runtime | Model path | Cost |
 |---|---|---|---|
-| local | OpenCode, detached container | your local model server (`fleet.local_endpoint`) | free |
+| local | OpenCode, detached container | your local model server (`VAPULA_MODEL_BASE_URL`) | free |
 | codex | OpenCode, detached container | broker to the ChatGPT subscription | subscription |
 | claude | Claude Code CLI, headless (`claude -p`) | broker to the Claude subscription | subscription |
 
