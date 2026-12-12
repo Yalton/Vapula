@@ -60,6 +60,11 @@ type EpicLister interface {
 	ListChildren(ctx context.Context, database, parentID string) ([]SourceBead, error)
 }
 
+// BeadCreator is implemented by bead sources that can file a new bead.
+type BeadCreator interface {
+	Create(ctx context.Context, database string, b NewBead) (string, error)
+}
+
 // BeadLabeler is implemented by bead sources that can add a label to a bead.
 type BeadLabeler interface {
 	AddLabel(ctx context.Context, database, beadID, label string) error

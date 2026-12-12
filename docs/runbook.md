@@ -341,6 +341,25 @@ labelled `fleet:failed` for the owner. Without a ladder a failed bead never
 moves to a frontier agent (owner decision 2026-12-12). A bead pinned with
 `agent:<id>` stays with that agent.
 
+### Finished epics: `journey_walk`
+
+When every child of a fleet epic has closed, Vapula walks the epic before
+closing it. A walk is one agent session, on the repository's default agent, on
+the integration branch with all of the epic merged: it uses the program the
+way the epic's users would, following `try_command` if the repository sets
+one, and writes what it found to `.fleet-journeys.json`. It changes and
+publishes nothing. A clean walk closes the epic. Each bug it finds is filed
+as a `bug`, `fleet` bead under the epic and worked like any other bead; once
+they have all closed the epic is walked again, and that walk is told what the
+last one found. Every walk is noted on the epic.
+
+The epic is labelled `human` for you after three walks that found bugs,
+after two walks in a row that left no usable result (a missing or malformed
+result file, or a worker that failed), or when you stop a walk. Removing the
+label gives the epic one more walk; the same limits then apply to that walk. A repository whose `.fleet.json`
+on its default branch sets `"journey_walk": false` has its finished epics
+closed without a walk (owner decision 2026-12-12: on by default).
+
 ### Integration branch
 
 A repository whose `.fleet.json` on the default branch sets

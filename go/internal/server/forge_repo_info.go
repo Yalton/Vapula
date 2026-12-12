@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -22,6 +23,9 @@ type forgeRepoInfo struct {
 	roots     map[string]bool
 	// fleet is the repository's .fleet.json, nil when it has none.
 	fleet []byte
+	// unread marks a read that failed: fleet and database are unknown, not
+	// absent.
+	unread bool
 }
 
 // forgeRepoInfoCache re-reads a repository only when its updated_at changes,
@@ -43,6 +47,7 @@ func (c *forgeRepoInfoCache) get(client *http.Client, forgeURL, token, fullName,
 	info, err := fetchForgeRepoInfo(client, forgeURL, token, fullName, branch)
 	info.updatedAt = updatedAt
 	if err != nil {
+		info.unread = !errors.Is(err, errForgeNotFound)
 		return info // not cached: retried next poll
 	}
 	c.mu.Lock()
@@ -83,6 +88,10 @@ func fetchForgeRepoInfo(client *http.Client, forgeURL, token, fullName, branch s
 	return info, nil
 }
 
+// errForgeNotFound is a 404 from the forge: the repository or file is not
+// there, which is an answer, not a failed read.
+var errForgeNotFound = errors.New("not found")
+
 func forgeGetJSON(client *http.Client, token, u string, v any) error {
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
@@ -94,6 +103,9 @@ func forgeGetJSON(client *http.Client, token, u string, v any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("GET %s: %s: %w", u, resp.Status, errForgeNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("GET %s: %s", u, resp.Status)
 	}
@@ -157,6 +169,16 @@ func fleetLadder(raw []byte) []string {
 		}
 	}
 	return out
+}
+
+// fleetNoJourneyWalk reports whether a .fleet.json body sets
+// "journey_walk": false, which closes finished epics without walking them
+// (intake epic_walk.go). Absent, or any other value, leaves the walk on.
+func fleetNoJourneyWalk(raw []byte) bool {
+	var fj struct {
+		JourneyWalk *bool `json:"journey_walk"`
+	}
+	return raw != nil && json.Unmarshal(raw, &fj) == nil && fj.JourneyWalk != nil && !*fj.JourneyWalk
 }
 
 // fleetBeadsDatabase returns beads.database from a .fleet.json body.

@@ -19,8 +19,9 @@ const maxEpicReason = 900
 // A fleet epic is one a project names, or, in a marked repository, one labelled fleet,
 // agent:<id> or team:<name>. It needs at least one child, and every child and deeper
 // descendant must be closed: a closed child can still have open work filed under it. An epic
-// labelled human or fleet:held, which the owner set to stop the fleet, stays open. One
-// repository's failure is reported and does not stop the others.
+// labelled human or fleet:held, which the owner set to stop the fleet, stays open. Unless the
+// repository opts out, a finished epic is walked first and closes after a clean walk
+// (epic_walk.go). One repository's failure is reported and does not stop the others.
 func (w Watcher) CloseFinishedEpics(ctx context.Context, repos []EnrolledRepo) (int, map[string]error) {
 	lister, ok := w.Beads.(adapters.EpicLister)
 	if !ok {
@@ -32,7 +33,13 @@ func (w Watcher) CloseFinishedEpics(ctx context.Context, repos []EnrolledRepo) (
 	for _, db := range order {
 		named := map[string]bool{}
 		marked := false
+		// A shared database's epic is walked in the repository that owns
+		// the database, else the first one listed.
+		walkRepo := groups[db][0]
 		for _, er := range groups[db] {
+			if er.OwnsDatabase {
+				walkRepo = er
+			}
 			for _, ep := range er.Epics {
 				named[strings.ToLower(strings.TrimSpace(ep))] = true
 			}
@@ -63,6 +70,12 @@ func (w Watcher) CloseFinishedEpics(ctx context.Context, repos []EnrolledRepo) (
 				continue
 			}
 			if !done || len(children) == 0 {
+				continue
+			}
+			if gate, err := w.gateEpic(ctx, groups[db], walkRepo, db, epic, children); err != nil || gate != walkClose {
+				if err != nil && ctx.Err() == nil {
+					errs[db+" "+epic.ID] = err
+				}
 				continue
 			}
 			if err := w.Beads.Close(ctx, db, epic.ID, epicReason(children)); err != nil {

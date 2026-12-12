@@ -60,3 +60,32 @@ func TestDiscoverBeadsReposHonoursFleetJSONDatabase(t *testing.T) {
 		t.Fatalf("suite=%+v beelze=%+v", suite, beelze)
 	}
 }
+
+// Only an explicit "journey_walk": false turns the walk off (vap-ygek.5.5).
+func TestFleetNoJourneyWalk(t *testing.T) {
+	for raw, want := range map[string]bool{
+		``: false, `{}`: false, `{"journey_walk": true}`: false, `{"journey_walk": "no"}`: false,
+		`{"journey_walk": false}`: true, `not json`: false,
+	} {
+		var b []byte
+		if raw != "" {
+			b = []byte(raw)
+		}
+		if got := fleetNoJourneyWalk(b); got != want {
+			t.Errorf("fleetNoJourneyWalk(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+// A failed .fleet.json read is unread, so a default-on setting waits; a
+// repository the forge does not have is an answer (vap-ygek.5.5).
+func TestAFailedFleetReadIsUnread(t *testing.T) {
+	for status, want := range map[int]bool{http.StatusInternalServerError: true, http.StatusNotFound: false} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }))
+		cache := &forgeRepoInfoCache{repos: map[string]forgeRepoInfo{}}
+		if got := cache.get(srv.Client(), srv.URL, "t", "org/r", "", "u1").unread; got != want {
+			t.Errorf("status %d: unread = %v, want %v", status, got, want)
+		}
+		srv.Close()
+	}
+}

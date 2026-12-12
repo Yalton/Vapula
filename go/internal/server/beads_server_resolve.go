@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -206,12 +207,15 @@ func writeServerStub(root, template, name, db string) (string, error) {
 	return dest, nil
 }
 
-// declaredDBCacheTTL is how long a repository's declared beads database is reused.
+// declaredDBCacheTTL is how long a repository's declared settings are reused.
 const declaredDBCacheTTL = 5 * time.Minute
 
+// declaredDB is what intake reads from a repository's .fleet.json.
 type declaredDB struct {
-	db string
-	at time.Time
+	db     string
+	noWalk bool
+	unread bool // the read failed; not cached
+	at     time.Time
 }
 
 var declaredDBCache struct {
@@ -222,26 +226,35 @@ var declaredDBCache struct {
 // declaredBeadsDatabase is the database the repository's .fleet.json on its default branch
 // names as beads.database, or "" (no forge, no file, no such key, or a read that failed).
 func (s *Server) declaredBeadsDatabase(repo string) string {
+	return s.declaredFleet(repo).db
+}
+
+// declaredFleet reads the repository's .fleet.json on its default branch through a
+// short cache; the zero value when there is no forge, no file, or the read failed.
+func (s *Server) declaredFleet(repo string) declaredDB {
 	if s.cfg.ForgeURL == "" || s.forgeToken == "" {
-		return ""
+		return declaredDB{}
 	}
 	key := s.cfg.ForgeURL + " " + repo
 	declaredDBCache.Lock()
 	hit, ok := declaredDBCache.repos[key]
 	declaredDBCache.Unlock()
 	if ok && time.Since(hit.at) < declaredDBCacheTTL {
-		return hit.db
+		return hit
 	}
 	client := &http.Client{Timeout: 8 * time.Second}
 	info, err := fetchForgeRepoInfo(client, s.cfg.ForgeURL, s.forgeToken, repo, "")
 	if err != nil {
-		return "" // not cached: the next lookup tries again
+		// Not cached: the next lookup tries again. A repository the forge
+		// does not have (a GitHub one) has no settings to wait for.
+		return declaredDB{unread: !errors.Is(err, errForgeNotFound)}
 	}
+	hit = declaredDB{db: info.database, noWalk: fleetNoJourneyWalk(info.fleet), at: time.Now()}
 	declaredDBCache.Lock()
 	if declaredDBCache.repos == nil {
 		declaredDBCache.repos = map[string]declaredDB{}
 	}
-	declaredDBCache.repos[key] = declaredDB{db: info.database, at: time.Now()}
+	declaredDBCache.repos[key] = hit
 	declaredDBCache.Unlock()
-	return info.database
+	return hit
 }

@@ -333,11 +333,14 @@ func (s *Server) EnrolledProjectRepos() []intake.EnrolledRepo {
 		if len(pr.Epics) == 0 {
 			seen[strings.ToLower(pr.Repo)] = true
 		}
+		fleet := s.declaredFleet(pr.Repo)
 		out = append(out, intake.EnrolledRepo{
-			Repo:         pr.Repo,
-			Database:     db,
-			DefaultAgent: agent,
-			Epics:        pr.Epics,
+			Repo:          pr.Repo,
+			Database:      db,
+			DefaultAgent:  agent,
+			Epics:         pr.Epics,
+			NoJourneyWalk: fleet.noWalk,
+			FleetUnread:   fleet.unread,
 		})
 	}
 	for _, disc := range discoverBeadsRepos(s.cfg.ForgeURL, s.forgeToken, s.githubToken) {
@@ -430,13 +433,15 @@ func discoverBeadsRepos(forgeURL, forgeToken, githubToken string) []intake.Enrol
 				if ok {
 					matched[key] = true
 					out = append(out, intake.EnrolledRepo{
-						Repo:         r.FullName,
-						Database:     dir,
-						DefaultAgent: fleetTierAgent(info.fleet),
-						Ladder:       fleetLadder(info.fleet),
-						MarkedOnly:   true,
-						RootEntries:  info.roots,
-						OwnsDatabase: byNorm[key] == dir,
+						Repo:          r.FullName,
+						Database:      dir,
+						DefaultAgent:  fleetTierAgent(info.fleet),
+						Ladder:        fleetLadder(info.fleet),
+						NoJourneyWalk: fleetNoJourneyWalk(info.fleet),
+						FleetUnread:   info.unread,
+						MarkedOnly:    true,
+						RootEntries:   info.roots,
+						OwnsDatabase:  byNorm[key] == dir,
 					})
 				}
 			}

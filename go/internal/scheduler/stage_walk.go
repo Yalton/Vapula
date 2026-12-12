@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"encoding/json"
 
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/intake"
@@ -19,29 +18,17 @@ import (
 // work item's error_kind, which intake counts.
 
 // SourceKindWalk is the work item kind of a journey walk.
-const SourceKindWalk = "walk"
+const SourceKindWalk = intake.SourceKindWalk
 
 // PhaseWalked is the phase of a walk that ran to its end.
 const PhaseWalked = "walked"
-
-// WalkPayloadJSON builds a walk work item's payload.
-func WalkPayloadJSON(p intake.WalkPayload) (string, error) {
-	raw, err := json.Marshal(map[string]any{"title": "Journey walk: " + p.Epic.Title, "walk": p})
-	return string(raw), err
-}
 
 // itemWalk returns the walk of a "walk" work item, else nil.
 func itemWalk(item *store.WorkItem) *intake.WalkPayload {
 	if item == nil || item.SourceKind != SourceKindWalk {
 		return nil
 	}
-	var p struct {
-		Walk *intake.WalkPayload `json:"walk"`
-	}
-	if json.Unmarshal([]byte(item.PayloadJSON), &p) != nil {
-		return nil
-	}
-	return p.Walk
+	return intake.ItemWalkPayload(item.PayloadJSON)
 }
 
 // walkStage takes the place of the check stage for a walk: the walker's
