@@ -43,9 +43,11 @@ type FleetLimits struct {
 	UsageThreshold float64           `json:"usage_threshold"`
 	LocalEndpoint  string            `json:"local_endpoint"`
 	OrgOwners      map[string]string `json:"org_owners,omitempty"`
-	// BotGrantSkip are repositories the bot is never added to; unset means
-	// maintenance.DefaultBotGrantSkip.
-	BotGrantSkip []string `json:"bot_grant_skip,omitempty"`
+	// BotGrantSkip are repositories the bot is never added to; unset (nil)
+	// means maintenance.DefaultBotGrantSkip, and a set empty list skips
+	// none. A pointer, so an empty list survives a save: a bare slice with
+	// omitempty dropped [] and fell back to the defaults.
+	BotGrantSkip *[]string `json:"bot_grant_skip,omitempty"`
 	// ReviewAgents names, per author agent ID, the agent that reviews the
 	// PRs that agent's jobs open; "*" is the default for every other author.
 	// An author with no entry, or one naming an unknown or archived agent,
@@ -610,5 +612,8 @@ func (s *Server) BotGrantSettings() (map[string]string, []string) {
 	if err != nil {
 		return nil, nil
 	}
-	return cfg.Fleet.OrgOwners, cfg.Fleet.BotGrantSkip
+	if cfg.Fleet.BotGrantSkip == nil {
+		return cfg.Fleet.OrgOwners, nil
+	}
+	return cfg.Fleet.OrgOwners, append([]string{}, *cfg.Fleet.BotGrantSkip...)
 }
