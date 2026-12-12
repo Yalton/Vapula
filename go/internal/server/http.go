@@ -49,6 +49,8 @@ type Server struct {
 	usageStatus func() (map[string]harnesses.BrokerProviderStatus, error)
 	// usage caches usageStatus for frontier routing (frontier_usage.go).
 	usage usageCache
+	// projectStates drops stopped projects from intake (project_states.go).
+	projectStates *projectStatesCache
 	// now is the clock the orchestrator budget's day is read from.
 	now func() time.Time
 }
@@ -70,6 +72,7 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 		broker:    harnesses.DefaultBrokerAdminClient(""),
 		mux:       http.NewServeMux(),
 	}
+	s.projectStates = newProjectStatesCache(vcfg.ProjectStates)
 	for _, opt := range opts {
 		opt(s)
 	}
