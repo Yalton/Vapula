@@ -18,7 +18,7 @@ func walkJob(t *testing.T, files map[string]string) (ExecutionOutcome, *ciDriver
 	forge := &fakePublishForge{prs: map[int]adapters.PullRequest{}}
 	d := &ciDriver{files: map[string]map[string]string{"": files}}
 	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
-	payload, err := WalkPayloadJSON(intake.WalkPayload{Database: "r", Round: 2,
+	payload, err := intake.WalkItemPayload(intake.WalkPayload{Database: "r", Round: 2,
 		Epic:     intake.WalkBead{ID: "r-9", Title: "Quizzes", Description: "Take a quiz."},
 		Children: []intake.WalkBead{{ID: "r-9.1", Title: "Quiz page"}}, Previous: []string{"Quiz errors"}})
 	if err != nil {

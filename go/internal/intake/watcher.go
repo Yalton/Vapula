@@ -32,6 +32,13 @@ type EnrolledRepo struct {
 	// OwnsDatabase marks the repository a shared database is named after; it
 	// takes the beads that name no path or label pointing elsewhere.
 	OwnsDatabase bool
+	// NoJourneyWalk is .fleet.json "journey_walk": false: a finished epic
+	// closes without being walked first (epic_walk.go).
+	NoJourneyWalk bool
+	// FleetUnread marks a repository whose .fleet.json could not be read this
+	// poll, so a setting that defaults on (journey_walk) waits a poll rather
+	// than override an opt-out it could not see.
+	FleetUnread bool
 }
 
 // Watcher reads ready beads directly from enrolled repositories and enqueues

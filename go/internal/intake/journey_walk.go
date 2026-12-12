@@ -42,6 +42,10 @@ const (
 	walkEpicChars  = 6_000
 )
 
+// SourceKindWalk is the work item kind of a journey walk (scheduler
+// stage_walk.go runs it).
+const SourceKindWalk = "walk"
+
 // The outcomes of a walk.
 const (
 	WalkClean   = "clean"
@@ -326,4 +330,27 @@ func WalkNote(r WalkResult, round int, filed []string) string {
 // and the bug's place in it, so a retried settle files each bug once.
 func WalkBugMarker(epicID string, round, index int) string {
 	return fmt.Sprintf("fleet-walk:%s:%d:%d", epicID, round, index)
+}
+
+// WalkItemPayload is a walk work item's payload_json.
+func WalkItemPayload(p WalkPayload) (string, error) {
+	raw, err := json.Marshal(map[string]any{"title": "Journey walk: " + p.Epic.Title, "walk": p})
+	return string(raw), err
+}
+
+// ItemWalkPayload is the walk in a walk work item's payload_json, or nil.
+func ItemWalkPayload(payloadJSON string) *WalkPayload {
+	var p struct {
+		Walk *WalkPayload `json:"walk"`
+	}
+	if json.Unmarshal([]byte(payloadJSON), &p) != nil {
+		return nil
+	}
+	return p.Walk
+}
+
+// WalkBugDescription is the description of the bead filed for a walk's bug.
+func WalkBugDescription(b WalkBug, epicID string, round, index int) string {
+	return strings.TrimSpace(b.Body) + fmt.Sprintf("\n\nFound by the journey walk of %s, round %d.\n", epicID, round) +
+		WalkBugMarker(epicID, round, index)
 }

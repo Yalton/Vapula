@@ -319,6 +319,8 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
+	s.settleWalk(ctx, item, outcome)
+
 	// A requeued job is cleaned up before it is queued: once queued, the
 	// next attempt can start in the same job directory, and a cleanup
 	// running after it deleted that attempt's clone half way (vap-iexu).

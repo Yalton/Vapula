@@ -1,10 +1,14 @@
 package intake
 
 import (
+	"path/filepath"
+	"time"
+
 	"context"
 	"sort"
 	"strings"
 	"testing"
+	"vapula.dev/vapula/internal/store"
 
 	"vapula.dev/vapula/internal/adapters"
 )
@@ -84,5 +88,30 @@ func TestFinishedFleetEpicsAreClosed(t *testing.T) {
 	w.CloseFinishedEpics(context.Background(), []EnrolledRepo{{Repo: "org/b", Database: "/db", Epics: []string{"e-project"}}})
 	if len(src.closed) != 1 || src.closed["e-project"] == "" {
 		t.Fatalf("project-only repo closed %v", src.closed)
+	}
+}
+
+// The bug bead a journey walk files under the epic is taken by intake, in a
+// marked repository and in a project that names the epic (vap-ygek.5.5).
+func TestWalkBugBeadsAreTaken(t *testing.T) {
+	bug := adapters.SourceBead{ID: "e.2", Parent: "e", Title: "Quiz page errors", IssueType: "bug", Status: "open",
+		Labels: []string{"bug", "fleet"}, Description: WalkBugDescription(WalkBug{Body: "open /quiz"}, "e", 1, 1)}
+	for _, er := range []EnrolledRepo{
+		{Repo: "org/m", Database: "/db", MarkedOnly: true},
+		{Repo: "org/p", Database: "/db", DefaultAgent: "local", Epics: []string{"e"}},
+	} {
+		st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := Watcher{Beads: stubBeadsSource{ready: map[string][]adapters.SourceBead{"/db": {bug}}}, Store: st, Now: time.Now}
+		if rep := w.PollOnce(context.Background(), []EnrolledRepo{er}); rep.Enqueued != 1 || len(rep.RepoErrors) != 0 {
+			t.Fatalf("%s: enqueued %d (%v); want the walk's bug taken", er.Repo, rep.Enqueued, rep.RepoErrors)
+		}
+		items, _ := st.ListWorkItemsByEpic(context.Background(), "e")
+		if len(items) != 1 || items[0].ExternalID != "e.2" || items[0].SourceKind != "bead" {
+			t.Fatalf("%s: items %+v", er.Repo, items)
+		}
+		st.Close()
 	}
 }
