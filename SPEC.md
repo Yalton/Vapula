@@ -65,7 +65,6 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `POST /api/threads/{id}/handoff` — reassign a stopped, failed, or needs-owner thread to another agent and requeue it.
 - `POST /api/threads/{id}/messages` — steer a live ACP session mid-run or queue a follow-up turn.
 - `POST /api/threads/{id}/agent-messages` — steer a team job agent by address.
-- `POST /api/v1/compute/lease` — select a warm compute-pool host and issue a signed v2 run ticket.
 - `POST /api/v1/compute/hosts/register` — register a compute pool host runner with bearer token.
 - `POST /api/v1/compute/hosts/heartbeat` — report live runner load and active run counts.
 - `GET /api/v1/compute/pool` — list configured and online compute pool hosts.

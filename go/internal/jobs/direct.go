@@ -6,10 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"sync"
 	"time"
 
-	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -184,65 +182,6 @@ func RunGoalLoop(ctx context.Context, spec GoalSpec, step func(ctx context.Conte
 		}
 	}
 	return out, nil
-}
-
-// PoolHost describes one registered vapula-runner compute host.
-type PoolHost struct {
-	Name       string
-	RunnerURL  string
-	Secret     string
-	FreeSlots  int
-	WarmSlots  map[string]bool
-}
-
-// ComputeRouter selects the best idle pool host (preferring warm-slot affinity)
-// and issues signed v2 HMAC run tickets.
-type ComputeRouter struct {
-	mu    sync.RWMutex
-	hosts map[string]*PoolHost
-}
-
-func NewComputeRouter() *ComputeRouter {
-	return &ComputeRouter{hosts: make(map[string]*PoolHost)}
-}
-
-func (r *ComputeRouter) RegisterHost(h PoolHost) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cp := h
-	r.hosts[h.Name] = &cp
-}
-
-// Lease selects an idle host (preferring matching SlotKey) and returns a signed v2 ticket.
-func (r *ComputeRouter) Lease(client, repo, tree string, rawReq []byte, now time.Time) (runID, hostName, runnerURL, ticket string, err error) {
-	slot := ""
-	if repo != "" && tree != "" {
-		slot = runner.SlotKey(client, repo, tree)
-	}
-	r.mu.RLock()
-	var chosen *PoolHost
-	for _, h := range r.hosts {
-		if h.FreeSlots <= 0 {
-			continue
-		}
-		if slot != "" && h.WarmSlots[slot] {
-			chosen = h
-			break
-		}
-		if chosen == nil || h.FreeSlots > chosen.FreeSlots {
-			chosen = h
-		}
-	}
-	r.mu.RUnlock()
-	if chosen == nil {
-		return "", "", "", "", errors.New("no idle compute pool host available")
-	}
-	runID = "run-" + randID(6)
-	tok, err := runner.SignTicket(chosen.Secret, runID, client, now.Unix()+runner.DefaultLifetime, rawReq, repo)
-	if err != nil {
-		return "", "", "", "", err
-	}
-	return runID, chosen.Name, chosen.RunnerURL, tok, nil
 }
 
 func randID(n int) string {

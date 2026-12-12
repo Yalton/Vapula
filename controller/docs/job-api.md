@@ -147,7 +147,3 @@ Runner only. `{"active_runs", "load_1m", "free_cores"}`; a `free_cores` of 0 or 
 ### POST /api/v1/compute/runs/{id}/result
 
 Runner only. `{"state": "finished", "exit_code": 0}`. Records the state and exit code on the run, if vapulad holds it, and answers `{"ok": true}`.
-
-### POST /api/v1/compute/lease
-
-Served by `go/internal/server/feature_routes.go` for the Go CLI (`go/internal/cli/run.go`), on a second router that production never registers hosts with, so it always answers 503 (vap-ilgw). `bin/vapula` does not use it.
