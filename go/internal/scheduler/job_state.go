@@ -100,10 +100,13 @@ type verifySnapshot struct {
 	// Flaky names tests that failed and passed when rerun alone (flaky.go).
 	Flaky []string `json:"flaky,omitempty"`
 	// TriedIt is the worker's try-it record for the PR body (tryit.go).
-	TriedIt     string `json:"tried_it,omitempty"`
-	BaseChecked bool   `json:"base_checked"`
-	BasePasses  bool   `json:"base_passes"`
-	BaseOutput  string `json:"base_output"`
+	TriedIt string `json:"tried_it,omitempty"`
+	// NestedRepos are repositories the worker made inside the checkout,
+	// left out of the PR (nested_repos.go).
+	NestedRepos []string `json:"nested_repos,omitempty"`
+	BaseChecked bool     `json:"base_checked"`
+	BasePasses  bool     `json:"base_passes"`
+	BaseOutput  string   `json:"base_output"`
 	// PR is the job's pull request once it is open, so a restart picks it
 	// up instead of opening a second one.
 	PR *adapters.PullRequest `json:"pr,omitempty"`

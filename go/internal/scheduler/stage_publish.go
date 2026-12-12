@@ -53,10 +53,17 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	}
 	removeTryItEvidence(repoDir)
 	cores := dropCoreDumps(ctx, repoDir, askpass)
+	if nested := dropNestedRepos(ctx, repoDir, askpass); len(nested) > 0 {
+		vs.nestedRepos = nested
+		vs.setStage(vs.stage)
+	}
 	if st, _ := runGit(ctx, repoDir, askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
 		detail := "the worker's changes cancel out against the base branch"
 		if len(cores) > 0 {
 			detail = "the worker's only change was a core dump (" + strings.Join(cores, ", ") + "), which is never published"
+		}
+		if len(vs.nestedRepos) > 0 {
+			detail = "the worker's only change was " + nestedReposNote(vs.nestedRepos)
 		}
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: detail}
 	}
@@ -123,6 +130,9 @@ func prBody(vs *verifySession) string {
 	if vs != nil {
 		if section := tryItPRSection(vs.triedIt); section != "" {
 			body += "\n\n" + section
+		}
+		if len(vs.nestedRepos) > 0 {
+			body += "\n\n**Not published:** " + nestedReposNote(vs.nestedRepos) + "."
 		}
 	}
 	if vs == nil || (vs.state != verifyFailing && vs.state != verifyIncomplete) {
