@@ -62,6 +62,25 @@ RUN curl -fsSL -o /tmp/go.tgz https://go.dev/dl/go1.26.9.linux-amd64.tar.gz \
         | sha256sum -c - \
     && tar -C /usr/local -xzf /tmp/go.tgz \
     && rm /tmp/go.tgz
+# The Docker CLI and its Compose plugin, without a daemon or a socket: a
+# verify command such as `docker compose config -q` checks a compose file
+# offline, and yalt/orchestrator's did that and failed with "docker: not
+# found". A worker has no Docker socket, so it cannot run containers.
+# docker.com publishes no checksum for the static archive; the pin is the
+# hash of the archive as downloaded. Bump each version and hash together.
+RUN curl -fsSL -o /tmp/docker.tgz https://download.docker.com/linux/static/stable/x86_64/docker-29.10.2.tgz \
+    && echo "6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9  /tmp/docker.tgz" \
+        | sha256sum -c - \
+    && tar -C /tmp -xzf /tmp/docker.tgz docker/docker \
+    && install -m 0755 /tmp/docker/docker /usr/local/bin/docker \
+    && rm -rf /tmp/docker.tgz /tmp/docker \
+    && install -d /usr/local/lib/docker/cli-plugins \
+    && curl -fsSL -o /usr/local/lib/docker/cli-plugins/docker-compose \
+        https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-x86_64 \
+    && echo "cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359  /usr/local/lib/docker/cli-plugins/docker-compose" \
+        | sha256sum -c - \
+    && chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose \
+    && docker compose version
 # OpenCode 2.x from the upstream release (anomalyco/opencode), checked by
 # SHA-256. `opencode acp` in 1.18.29 and 1.19.6 (the newest on npm) spins a
 # CPU and grows its heap from the moment it starts, with no input at all, and

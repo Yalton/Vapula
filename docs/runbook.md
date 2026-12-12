@@ -46,8 +46,10 @@ Vapula (:8800)          agent-fleet-scan.timer
 The worker image is plain `python:3.13-slim-trixie` with Node 22 copied in,
 plus `opencode-ai` and `@anthropic-ai/claude-code` at pinned versions. Every
 worker runs as the controller's uid with no capabilities, `HOME=/tmp` and only
-its own checkout mounted, on the default bridge with internet access. The
-job's tests run in that same container (see
+its own checkout mounted, on the default bridge with internet access. It also
+carries the Docker CLI and the Compose plugin, so a verify command can run
+`docker compose config`, but no Docker socket, so a worker cannot start
+containers. The job's tests run in that same container (see
 [How a job's tests run](#how-a-jobs-tests-run)).
 
 `controller/deploy.sh` deploys the Go binaries and rebuilds the worker image
