@@ -32,6 +32,7 @@ type coordV1Session struct {
 type coordV1State struct {
 	mu           sync.RWMutex
 	principals   map[string]CoordPrincipalSpec // token_sha256 -> spec
+	principalIDs map[string]CoordPrincipalSpec // principal id -> spec
 	sessionsByID map[string]*coordV1Session
 	byToken      map[string]*coordV1Session
 }
@@ -43,12 +44,14 @@ const maxMailBody = 16 << 10
 func newCoordV1State(cfg CoordPrincipalsCfg) *coordV1State {
 	st := &coordV1State{
 		principals:   make(map[string]CoordPrincipalSpec, len(cfg.Principals)),
+		principalIDs: make(map[string]CoordPrincipalSpec, len(cfg.Principals)),
 		sessionsByID: make(map[string]*coordV1Session),
 		byToken:      make(map[string]*coordV1Session),
 	}
 	for _, p := range cfg.Principals {
 		if h := strings.ToLower(strings.TrimSpace(p.TokenSHA256)); h != "" {
 			st.principals[h] = p
+			st.principalIDs[p.ID] = p
 		}
 	}
 	return st
@@ -111,8 +114,16 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 			BeadID     string `json:"beadId"`
 			InstanceID string `json:"instanceId"`
 		}
+		if !p.allows(scopeRegister) {
+			writeScopeError(w, r, scopeRegister)
+			return
+		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+			return
+		}
+		if !p.mayUseRepo(strings.TrimSpace(body.Repository)) {
+			writeRepoError(w, r, body.Repository)
 			return
 		}
 		tokBytes := make([]byte, 24)
@@ -164,6 +175,10 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 			BeadID     string `json:"beadId"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if p, ok := cv.principalOf(sess); body.Repository != "" && (!ok || !p.mayUseRepo(strings.TrimSpace(body.Repository))) {
+			writeRepoError(w, r, body.Repository)
+			return
+		}
 		now := time.Now()
 		exp := now.Add(2 * time.Minute)
 		cv.mu.Lock()
@@ -208,11 +223,16 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 
 func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	s.mux.HandleFunc("GET /api/v1/coordination/agents", func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := cv.authSession(r); !ok {
-			if _, ok2 := cv.authPrincipal(r); !ok2 {
-				writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
-				return
-			}
+		var p CoordPrincipalSpec
+		if sess, ok := cv.authSession(r); ok {
+			p, _ = cv.principalOf(sess)
+		} else if p, ok = cv.authPrincipal(r); !ok {
+			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
+			return
+		}
+		if !p.allows(scopeDiscover) {
+			writeScopeError(w, r, scopeDiscover)
+			return
 		}
 		rows, err := s.store.ListLiveCoordSessions(r.Context(), time.Now())
 		if err != nil {
@@ -246,9 +266,8 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	s.mux.HandleFunc("POST /api/v1/coordination/messages", s.coordV1Send(cv))
 
 	s.mux.HandleFunc("GET /api/v1/coordination/inbox", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
+		sess, ok := cv.sessionWith(w, r, scopeMessage)
 		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
 		// ?after=<seq> is the cursor a previous read returned as nextCursor:
@@ -304,9 +323,8 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	})
 
 	s.mux.HandleFunc("POST /api/v1/coordination/messages/{id}/ack", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
+		sess, ok := cv.sessionWith(w, r, scopeMessage)
 		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
 		var body struct {
@@ -334,9 +352,8 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 // coordV1Send stores one message from the calling session.
 func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
+		sess, ok := cv.sessionWith(w, r, scopeMessage)
 		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
 		var body struct {
@@ -388,6 +405,10 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 			mailRecipientError(w, r, err)
 			return
 		}
+		if !s.mayMailSession(r, cv, sess, body.To.SessionID) {
+			writeError(w, r, http.StatusForbidden, "this agent's credential does not allow mail to that session: mail across repositories needs message:any-repo on both sides", "to", nil)
+			return
+		}
 		// A retry with the same clientRef gets the first send's id back
 		// instead of a second copy.
 		msgID, created, err := s.store.SendCoordMailOnce(r.Context(), store.CoordMail{
@@ -422,9 +443,8 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 	})
 
 	s.mux.HandleFunc("GET /api/v1/coordination/approvals", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
+		sess, ok := cv.sessionWith(w, r, scopeMessage)
 		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
 		batches, _ := s.store.ListApprovalBatches(r.Context())
@@ -439,9 +459,8 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 
 	// One batch of the asking agent's, withdrawn or not: check_answers with a batch id.
 	s.mux.HandleFunc("GET /api/v1/coordination/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
+		sess, ok := cv.sessionWith(w, r, scopeMessage)
 		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
 		b, found, err := s.store.GetApprovalBatch(r.Context(), r.PathValue("id"))
@@ -459,9 +478,8 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 	// withdraw_questions: the batch leaves the owner's Inbox. A session that reconnected
 	// under a new id can still withdraw what its agent asked in this repository (vap-quw8).
 	s.mux.HandleFunc("POST /api/v1/coordination/approvals/{id}/withdraw", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
+		sess, ok := cv.sessionWith(w, r, scopeMessage)
 		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
 		b, found, err := s.store.GetApprovalBatch(r.Context(), r.PathValue("id"))
@@ -481,9 +499,8 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 	})
 
 	s.mux.HandleFunc("POST /api/v1/coordination/approvals/items/{id}/acted", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
+		sess, ok := cv.sessionWith(w, r, scopeMessage)
 		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
 		var body struct {
@@ -565,9 +582,8 @@ func coordSessionID(principalID, instanceID string) string {
 
 // createApprovalBatch queues an agent's questions for the owner: POST /api/v1/coordination/approvals.
 func (s *Server) createApprovalBatch(cv *coordV1State, w http.ResponseWriter, r *http.Request) {
-	sess, ok := cv.authSession(r)
+	sess, ok := cv.sessionWith(w, r, scopeMessage)
 	if !ok {
-		writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 		return
 	}
 	var body struct {

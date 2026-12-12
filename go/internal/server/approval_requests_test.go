@@ -27,7 +27,7 @@ func TestARetriedAskQueuesItsQuestionsOnce(t *testing.T) {
 	ownerSum := sha256.Sum256([]byte("owner-tok"))
 	srv := New(config.Config{StateDir: t.TempDir()}, st, WithPassword("s3cr3t"), func(s *Server) {
 		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
-			{ID: "desk", TokenSHA256: hex.EncodeToString(principalSum[:])}}}}
+			{ID: "desk", TokenSHA256: hex.EncodeToString(principalSum[:]), Scopes: ownerCoordScopes}}}}
 		s.auth.AddBearerHash(hex.EncodeToString(ownerSum[:]), "owner")
 	})
 	call := func(method, path, token, body string) (int, map[string]any) {

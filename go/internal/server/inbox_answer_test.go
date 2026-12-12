@@ -91,7 +91,7 @@ func TestInboxAnswerKeepsWhatThePageLeftOut(t *testing.T) {
 	ownerSum := sha256.Sum256([]byte("owner-tok"))
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
 		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
-			{ID: "desk", TokenSHA256: hex.EncodeToString(principalSum[:])}}}}
+			{ID: "desk", TokenSHA256: hex.EncodeToString(principalSum[:]), Scopes: ownerCoordScopes}}}}
 		s.auth.AddBearerHash(hex.EncodeToString(ownerSum[:]), "owner")
 	})
 	call := func(method, path, token, body string) (int, map[string]any) {
@@ -171,7 +171,7 @@ func TestAskOwnerReportsAFailedSave(t *testing.T) {
 	principalSum := sha256.Sum256([]byte("desk-tok"))
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
 		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
-			{ID: "desk", TokenSHA256: hex.EncodeToString(principalSum[:])}}}}
+			{ID: "desk", TokenSHA256: hex.EncodeToString(principalSum[:]), Scopes: ownerCoordScopes}}}}
 	})
 	do := func(path, token, body string) (int, map[string]any) {
 		req := httptest.NewRequest("POST", path, strings.NewReader(body))
