@@ -651,14 +651,14 @@ func (s *Store) SetWorkItemPR(ctx context.Context, id string, number int, url st
 	return err
 }
 
-// ListAwaitingOwnerMerge returns bead work items that finished with a pull
-// request left for the owner to merge.
+// ListAwaitingOwnerMerge returns bead and direct work items that finished
+// with a pull request left for the owner to merge.
 func (s *Store) ListAwaitingOwnerMerge(ctx context.Context) ([]WorkItem, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, source_kind, repo, external_id, state, phase, payload_json, pr_number, pr_url,
 			error_kind, error_detail
 		FROM work_items
-		WHERE state = ? AND phase = ? AND source_kind = 'bead'
+		WHERE state = ? AND phase = ? AND source_kind IN ('bead', 'direct')
 		ORDER BY updated_at ASC, id ASC
 	`, WorkStateDone, PhasePROpened)
 	if err != nil {

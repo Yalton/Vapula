@@ -35,6 +35,10 @@ func (s *Scheduler) FollowOwnerPRs(ctx context.Context) (settled int, err error)
 	}
 	for i := range items {
 		item := &items[i]
+		direct := item.SourceKind == "direct"
+		if direct && (namedBead(item) == "" || s.BeadsDirFor == nil) {
+			continue // a direct job with no bead to settle
+		}
 		number, url := item.PRNumber, item.PRURL
 		if number == 0 {
 			// Items finished before the work item carried its PR: the thread has it.
@@ -56,6 +60,13 @@ func (s *Scheduler) FollowOwnerPRs(ctx context.Context) (settled int, err error)
 		pr, perr := s.PRs.GetPR(ctx, target.ForgeOwner(), target.Name, number)
 		if perr != nil {
 			fmt.Printf("vapulad: owner PR check failed item=%s pr=%d err=%v\n", item.ID, number, perr)
+			continue
+		}
+		if direct {
+			if !s.settleDirectPR(ctx, item, pr, number, url, nowFn()) {
+				continue
+			}
+			settled++
 			continue
 		}
 		db := extractDatabase(item.PayloadJSON)
@@ -132,4 +143,25 @@ func shortSHA(sha string) string {
 		return sha[:12]
 	}
 	return sha
+}
+
+// settleDirectPR settles the bead a direct job names once its PR is merged
+// or closed, and reports whether the PR was settled. An open PR is left for
+// the next pass.
+func (s *Scheduler) settleDirectPR(ctx context.Context, item *store.WorkItem, pr adapters.PullRequest, number int, url string, now time.Time) bool {
+	switch {
+	case pr.Merged:
+		if !s.settleNamedBead(ctx, item, true, number, url) {
+			return false
+		}
+		_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now)
+	case strings.EqualFold(pr.State, "closed"):
+		if !s.settleNamedBead(ctx, item, false, number, url) {
+			return false
+		}
+		_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now)
+	default:
+		return false
+	}
+	return true
 }

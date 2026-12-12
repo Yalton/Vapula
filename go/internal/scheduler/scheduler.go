@@ -48,6 +48,9 @@ type Scheduler struct {
 	Now               func() time.Time
 	// PRs reads pull requests left for the owner to merge (FollowOwnerPRs).
 	PRs adapters.PRReader
+	// BeadsDirFor is the beads database enrolled for a repository ("" for
+	// none), where the bead a direct job names is closed (named_bead.go).
+	BeadsDirFor func(repo string) string
 	// MaxInfraRequeues bounds how many times an item is requeued because the
 	// model server or the forge stayed down; past it, the owner is told.
 	// It, LeaseTTL and MaxLaunchFailures use config.DefaultLimits() when zero.
@@ -276,6 +279,9 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 
 	if outcome.PRNumber > 0 {
 		_ = s.Store.SetWorkItemPR(ctx, item.ID, outcome.PRNumber, outcome.PRURL, nowFn())
+	}
+	if outcome.FinalState == store.WorkStateDone && outcome.Phase == "merged" {
+		s.settleNamedBead(ctx, item, true, outcome.PRNumber, outcome.PRURL)
 	}
 	if item.SourceKind == "bead" && s.Beads != nil {
 		db := extractDatabase(item.PayloadJSON)
