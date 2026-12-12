@@ -24,6 +24,10 @@ const (
 	// OutcomeModelUnavailable means the model server kept failing turns past
 	// the retry window; the job goes back to the queue, uncharged.
 	OutcomeModelUnavailable RunOutcome = "model_unavailable"
+	// OutcomeModelDegenerate means the model's output degenerated (it kept
+	// repeating itself with no tool call, in a fresh session too); the job
+	// fails with the reason and does not run on that model again (vap-39xd).
+	OutcomeModelDegenerate RunOutcome = "model_degenerate"
 	// OutcomeUsageLimit means the provider refused the agent for its usage
 	// or rate limit; the job moves to another provider's agent.
 	OutcomeUsageLimit RunOutcome = "usage_limit"
@@ -177,6 +181,8 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeStartupEnvError, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrWorkerOOM):
 		return RunResult{Outcome: OutcomeOOM, ErrorDetail: err.Error()}
+	case errors.Is(err, ErrModelDegenerate):
+		return RunResult{Outcome: OutcomeModelDegenerate, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrModelUnavailable):
 		return RunResult{Outcome: OutcomeModelUnavailable, ErrorDetail: err.Error()}
 	case brokerRefusal(err.Error()) == OutcomeBrokerPolicy:

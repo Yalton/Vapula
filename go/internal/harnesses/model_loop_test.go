@@ -191,12 +191,19 @@ func TestRepeatingModelIsCancelledAndRestartedInAFreshSession(t *testing.T) {
 	}
 }
 
-// A fresh session that loops too hands the job back at once, without
-// waiting out the model retry window.
+// A fresh session that loops too ends the run at once as degenerate output,
+// without waiting out the model retry window (vap-39xd): the job fails with
+// the reason instead of being requeued on the same model.
 func TestModelThatLoopsInTheFreshSessionTooIsHandedBack(t *testing.T) {
 	f, _, err := runLoopingSession(t, []fakeTurn{{chunks: []string{"/////"}, loops: true}}, time.Hour)
-	if !errors.Is(err, ErrModelUnavailable) {
-		t.Fatalf("err = %v, want ErrModelUnavailable so the job is requeued, not failed", err)
+	if !errors.Is(err, ErrModelDegenerate) || errors.Is(err, ErrModelUnavailable) {
+		t.Fatalf("err = %v, want ErrModelDegenerate so the job fails rather than being requeued", err)
+	}
+	if !strings.Contains(err.Error(), `"/////"`) {
+		t.Fatalf("err = %v, want the repeated text in the reason", err)
+	}
+	if got := failedRunResult(err).Outcome; got != OutcomeModelDegenerate {
+		t.Fatalf("outcome = %s, want %s", got, OutcomeModelDegenerate)
 	}
 	if f.news != 2 || len(f.prompts) != 2 {
 		t.Fatalf("session/new %d, prompts %d; want one restart, then the hand-back", f.news, len(f.prompts))
@@ -302,7 +309,7 @@ func TestReattachAfterARestartDoesNotRestartAgain(t *testing.T) {
 		{"id": 4.0, "method": "session/new"}, {"id": 5.0, "method": "session/prompt"},
 	}
 	_, err := s.RunPromptLoop(context.Background(), "/workspace", "do the task", nil)
-	if !errors.Is(err, ErrModelUnavailable) || strings.Contains(wrote.String(), "session/new") {
+	if !errors.Is(err, ErrModelDegenerate) || strings.Contains(wrote.String(), "session/new") {
 		t.Fatalf("err = %v, wrote %q; want the hand-back and no third session", err, wrote.String())
 	}
 }

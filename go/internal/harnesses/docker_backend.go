@@ -182,15 +182,25 @@ func (b DockerCLIBackend) followTurn(ctx context.Context, bin, name string, run 
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	seq := 0
-	for sc.Scan() {
+	// The same degenerate-output rule as the ACP session (vap-39xd): text
+	// that stops bringing anything new between tool calls ends the turn.
+	var novelty noveltyGuard
+	degenerate := false
+	for !degenerate && sc.Scan() {
 		line := sc.Text()
 		lastLine = line
 		tail = append(tail, line)
 		if len(tail) > 20 {
 			tail = tail[1:]
 		}
-		if onEvent != nil {
-			for _, ev := range parseStreamJSONLine(line, &seq) {
+		for _, ev := range parseStreamJSONLine(line, &seq) {
+			switch ev.Kind {
+			case "acp_tool_call":
+				novelty.toolCall()
+			case "log":
+				degenerate = novelty.text(ev.Text) || degenerate
+			}
+			if onEvent != nil {
 				ev.ID = prefixEventID(run.name, ev.ID)
 				onEvent(ev)
 			}
@@ -198,6 +208,10 @@ func (b DockerCLIBackend) followTurn(ctx context.Context, bin, name string, run 
 	}
 	if ctx.Err() != nil {
 		return lastLine, ctx.Err()
+	}
+	if degenerate {
+		stopAgent(bin, name, run)
+		return lastLine, fmt.Errorf("%w: %s", ErrModelDegenerate, novelty.reason())
 	}
 	code, known := waitForExit(run, 10*time.Second)
 	if streamErr := sc.Err(); streamErr != nil || !known || code != 0 {
