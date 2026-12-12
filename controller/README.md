@@ -416,35 +416,9 @@ result, and a branch and PR link in the thread. Inspect the PR diff for just
 `smoke.txt`, and wait for the scratch repository's CI status and the merge
 into `integration`.
 
-For scanner intake, the repository needs a label named exactly `agent`
-(create it under Issues → Labels if it is missing; the scanner creates its
-`tier:*` and health labels itself, but not this one for ordinary intake). Create a separate scratch issue and have a
-**trusted labeler** apply `agent`; the scanner ignores the label from anyone
-else. The bot always qualifies; for a personal repository, its owner does too.
-An organization repository has no default human labeler, so first add the
-person's Gitea login on the Settings page (Other configuration tab), which
-saves it in the host's `~/.config/agent-fleet/fleet-settings.json`:
-
-```json
-"fleet": {"trusted_labelers": ["alice"],
-          "repo_trusted_labelers": {"example-org/scratch": ["bob"]}}
-```
-
-`trusted_labelers` applies to every tracked repository and
-`repo_trusted_labelers` to the one named; neither can remove the defaults, and
-a repository's own `.fleet.json` cannot add labelers. The next scan timer
-pass should claim the issue, launch a worker, and report its result in the
-scan journal and issue/PR. The timer starts a scan every 3 minutes, but only a full sweep, at most
-15 minutes apart, picks up a new issue. To test at once on the host, run
-`touch ~/.local/state/agent-fleet/full-sweep-requested`, then
-`systemctl --user start agent-fleet-scan.service`. Check
-`journalctl --user -u agent-fleet-scan.service -n 100 --no-pager` and the
-issue timeline. Do not use a production issue for this smoke.
-
-Add an issue label such as `base:opmodel` before applying `agent` to pick an
-existing branch for the worker and pull request. Automatic merge uses that
-branch's current `.fleet.json`. To change the target on a queued ticket,
-have a trusted labeler reapply `agent` after changing the base label.
+Forge issues labelled `agent` are not picked up: that label is retired, and
+work comes only from beads. To test intake, file a bead in the scratch
+repository's enrolled Beads database instead.
 
 ### Where to change settings after bootstrap
 

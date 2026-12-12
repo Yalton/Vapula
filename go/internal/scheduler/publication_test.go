@@ -54,9 +54,7 @@ func (f *fakePublishForge) GetRepo(context.Context, string, string) (adapters.Re
 func (f *fakePublishForge) HasCIWorkflows(context.Context, string, string, string) (bool, error) {
 	return f.hasCI, nil
 }
-func (f *fakePublishForge) FastForwardBranch(context.Context, string, string, string, string) (bool, error) {
-	return false, nil
-}
+
 func (f *fakePublishForge) OpenOrUpdatePR(_ context.Context, _, _, _, _, title, body string) (adapters.PullRequest, error) {
 	f.prTitles = append(f.prTitles, title)
 	f.prBodies = append(f.prBodies, body)
@@ -83,9 +81,6 @@ func (f *fakePublishForge) MergePR(_ context.Context, _, _ string, req adapters.
 		return f.mergeErrors[idx]
 	}
 	return nil
-}
-func (f *fakePublishForge) ListAgentIssues(context.Context, string, string, string) ([]adapters.ForgeIssue, error) {
-	return nil, nil
 }
 
 func TestPublishAndMergePRWaitsForCIAndMergesWhenAuthorized(t *testing.T) {

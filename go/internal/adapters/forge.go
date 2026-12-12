@@ -60,16 +60,6 @@ const (
 	CINone    CIState = "none"
 )
 
-// ForgeIssue represents an issue labelled for agent pickup.
-type ForgeIssue struct {
-	Number int
-	Title  string
-	Body   string
-	Labels []string
-	Author string
-	URL    string
-}
-
 // MergeRequest configures an API pull request merge.
 type MergeRequest struct {
 	PRNumber      int
@@ -85,11 +75,9 @@ type MergeRequest struct {
 type Forge interface {
 	GetRepo(ctx context.Context, owner, repo string) (RepoMeta, error)
 	HasCIWorkflows(ctx context.Context, owner, repo, ref string) (bool, error)
-	FastForwardBranch(ctx context.Context, owner, repo, branch, targetSHA string) (bool, error)
 	OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, title, body string) (PullRequest, error)
 	GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error)
 	MergePR(ctx context.Context, owner, repo string, req MergeRequest) error
-	ListAgentIssues(ctx context.Context, owner, repo, label string) ([]ForgeIssue, error)
 }
 
 // PRReader is an optional capability on Forge implementations that reads one

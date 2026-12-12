@@ -642,111 +642,17 @@ each worker's outcome, verify the candidate in a networkless verifier and open
 the pull request. Each scan also reaps orphan workers and stale verifier
 containers.
 
-**Gitea's label filter is not a guarantee.** `GET /issues?labels=agent` returns
-**every** open issue when the repository does not define that label, so adding
-the bot to a repository without the label would put all of its issues in
-scope. `open_issues()` verifies the repository defines the label and that each
-issue carries it; the server-side filter is treated as an optimisation only.
+**The forge `agent` issue label is retired** (owner decision, 2026-12-12).
+Vapula does not turn labelled forge issues into work, and never will again:
+work comes only from beads in a repository's enrolled Beads database. Labelling
+an issue `agent` does nothing. To have an issue worked, file it as a bead. The
+trusted-labeler settings (`fleet.trusted_labelers`,
+`fleet.repo_trusted_labelers`) are no longer read.
 
-**To track another repository, add `vapula-bot` as a write collaborator on
-it.** There is no list to edit. Access and ownership are the same fact, so they
-cannot drift apart. Removing the collaborator stops the tracking.
-
-Issues are only picked up when labelled `agent`, so a repository being tracked
-does not mean every issue in it gets worked.
-
-The owner's own new repositories get that collaborator automatically each
-scan; see [Bot access on the owner's new repositories](#bot-access-on-the-owners-new-repositories).
-
-**Issue text is untrusted input to the worker**, which has a shell, so the
-label only counts when a trusted user added it. The scanner reads the issue
-timeline and takes the user who most recently added `agent`. Trusted users are
-the repository owner when it is a user, the login `fleet.org_owners` names for
-an organisation repository (an organisation it does not list has no default
-human labeler), `vapula-bot` (which labels its own discoveries), anyone
-in `fleet.trusted_labelers` in `~/.config/agent-fleet/fleet-settings.json`, and
-for one repository, anyone listed under that repository in
-`fleet.repo_trusted_labelers` in the same file (the `owner/repo` key matches
-without case). Neither list can remove the defaults. Edit them under Scanner
-trust rules on the settings page's Other configuration tab, or in the file:
-
-```json
-"fleet": {"usage_threshold": 70,
-          "local_endpoint": "http://model-host.example.net:8080/v1",
-          "trusted_labelers": ["review-bot"],
-          "repo_trusted_labelers": {"acme/tools": ["dev-login"]},
-          "org_owners": {"example-org": "example-owner"}}
-```
-
-`fleet.org_owners` maps an organisation to the one login that counts as the
-owner of all its repositories (the organisation name matches without case).
-The scanner cannot read an organisation's members, so it does not guess. That
-login's `agent` label is trusted there, its `maintenance-choice:` labels are
-acted on as owner decisions, and a fork that a decision needs is created in the
-organisation with the owner's fork token, so that login must be able to create
-repositories in the organisation.
-
-A bad entry (not a list of Gitea logins, a key that is not `owner/repo`, the
-same repository twice) makes the file invalid: Vapula refuses the save and
-the scanner falls back to the last good copy, as for any other settings error.
-
-A repository's own `.fleet.json` can no longer add labelers, because anyone
-who can push to the repository could add themselves. A `.fleet.json` that
-still sets `trusted_labelers` is ignored, and each scan logs once
-`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in ... fleet-settings.json instead`.
-Move those logins into `fleet.repo_trusted_labelers` and delete the key from
-the repository.
-
-An issue labelled by anyone else is skipped, never queued or claimed, and gets
-one comment from the bot naming the labeler and the fix (the comment starts
-with a hidden `<!-- fleet-untrusted-labeler:<event id> -->` marker, which is
-what stops it repeating), and never more than one such comment per issue a
-day. To accept it, a trusted user removes and re-applies `agent`, or the owner
-adds the labeler to `fleet.trusted_labelers` or to the repository's entry in
-`fleet.repo_trusted_labelers`. The scan log shows
-`agent label applied by <user>, not a trusted labeler; skipped`. A timeline the
-scanner cannot read in full logs `label timeline unreadable` and the issue waits
-for a later scan; an issue list it cannot read in full logs
-`issue list unreadable` and that repository's beads are left untouched.
-
-**An issue edited after its label is not worked.** The worker runs the issue
-text as it was when the scanner first saw the trusted label. That text is the
-bead's own title and description. If the issue's title or body has changed
-since then, dispatch does not launch it. The bead gets `hold:issue-edited`,
-metadata `issue_edit_hold` says why, and the issue gets one comment starting
-`<!-- fleet-issue-edited:<digest> -->`. The scan log shows `the issue was edited
-after the trusted agent label; not launched, held for a trusted re-label`. To
-have it worked as it now reads, a trusted user removes and re-applies `agent`.
-The next scan logs `re-snapshotted after <user> re-applied the agent label; hold
-released`. A label applied before the hold does not count.
-
-**Nothing may change between the trusted label and the scan.** Gitea moves an
-issue's `updated_at` on any edit, comment or label change, and a body edit
-leaves no other trace. So the scanner takes text only when `updated_at` is
-within 2 seconds of the trusted label event. This applies to a new pickup, a
-re-snapshot, and a bead from before snapshots existed. Otherwise:
-
-- a new issue is skipped with a comment starting
-  `<!-- fleet-changed-after-label:<event id> -->`, and the log shows
-  `changed after its agent label`;
-- a held bead stays held, and the log shows `still held; the issue changed
-  after <user> re-applied the agent label`.
-
-Either way, re-apply `agent` and leave the issue alone until the next scan.
-The fleet's own comments come before the re-label they ask for, so they never
-block it.
-
-**Known risk: grandfathered beads.** The check gates new pickups only. An issue
-that already had a bead before the check existed, whoever labelled it, keeps
-running and is never re-checked; there is no sweep. If one turns up, close its
-bead by hand or remove its `agent` label.
-
-The shared beads server intake is not covered: a repository enrolled for bead
-intake runs whatever ready beads its database holds, so write access to that
-database is the trust boundary there. The fleet only attaches to databases
+A repository enrolled for bead intake runs whatever ready beads its database
+holds, so write access to that database is the trust boundary. The fleet only attaches to databases
 `beads-enroll` made: a `.fleet.json` naming one the server lacks is skipped and
-alerted each scan, never created (see [beads.md](beads.md)). Design and limits:
-[design.md](design.md#who-may-start-work-trusted-labelers).
+alerted each scan, never created (see [beads.md](beads.md)).
 
 The claim is the bead's, taken with `bd ready --claim` in the scanner's queue,
 so a second scan while workers run skips everything already in progress. A
