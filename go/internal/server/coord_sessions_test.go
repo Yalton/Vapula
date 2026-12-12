@@ -28,8 +28,8 @@ func TestSessionKeepsItsIDAcrossARestart(t *testing.T) {
 	newServer := func() *Server {
 		return New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
 			s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
-				{ID: "desk", TokenSHA256: hex.EncodeToString(deskSum[:])},
-				{ID: "other", TokenSHA256: hex.EncodeToString(otherSum[:])}}}}
+				{ID: "desk", TokenSHA256: hex.EncodeToString(deskSum[:]), Scopes: ownerCoordScopes},
+				{ID: "other", TokenSHA256: hex.EncodeToString(otherSum[:]), Scopes: ownerCoordScopes}}}}
 		})
 	}
 	srv := newServer()

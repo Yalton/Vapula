@@ -25,7 +25,7 @@ func TestSignedMailKeepsItsEnvelope(t *testing.T) {
 	sum := sha256.Sum256([]byte("desk-tok"))
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
 		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
-			{ID: "desk", TokenSHA256: hex.EncodeToString(sum[:])}}}}
+			{ID: "desk", TokenSHA256: hex.EncodeToString(sum[:]), Scopes: ownerCoordScopes}}}}
 	})
 	call := func(method, path, token, body string) (int, []byte) {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))

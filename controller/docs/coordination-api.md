@@ -2,6 +2,8 @@
 
 Coordination is disabled by default. The owner provisions a separate coordination principal in `~/.config/vapula/config.json` with `python3 -m vapula.coordtoken laptop --repo 'example-owner/*' --enable`. The default scopes are `register` and `discover`; to replace them, list every desired scope, for example `--scope register --scope discover`. The command prints the credential once, stores only its SHA-256 hash and requires a Vapula restart. Running it again rotates that principal's credential; `--revoke` removes it. Existing job API clients and team worker tokens get no coordination rights.
 
+vapulad holds every principal to its scopes and repositories (vap-ygek.38). `register` is needed to open a session; `discover` to list agents; `message` to read, send or ack mail and to ask the owner questions. A repository a session registers in or moves to by heartbeat must match one of the principal's `repos` globs, except that a principal holding `message:any-repo` (the owner's own presence principals) may name any repository. Mail within one repository needs `message` on both sides; mail across repositories, or between sessions without a repository, also needs `message:any-repo` on both. A refused request answers 403 and names the missing scope. The roster from `GET /api/v1/coordination/agents` is not yet filtered by repository.
+
 The coordinator runs on Vapula's existing main port. A client bearer token with `register` scope calls `POST /api/v1/coordination/sessions` with JSON:
 
 ```json

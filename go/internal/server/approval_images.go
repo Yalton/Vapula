@@ -55,9 +55,8 @@ func animatedPNG(data []byte) bool {
 // the owner in the Inbox (vap-dqju.9).
 func (s *Server) registerApprovalImageRoutes(cv *coordV1State) {
 	s.mux.HandleFunc("POST /api/v1/coordination/approvals/images", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.authSession(r)
+		sess, ok := cv.sessionWith(w, r, scopeMessage)
 		if !ok {
-			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
 		data, err := io.ReadAll(io.LimitReader(r.Body, maxApprovalImageBytes+1))
