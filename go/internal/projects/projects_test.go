@@ -33,3 +33,26 @@ func TestBuildRepoViewProjectsReadyAndHeldBeads(t *testing.T) {
 		t.Fatalf("unexpected bead states: %+v", rv.View.Beads)
 	}
 }
+
+// vap-ca3i: a finished child of an open epic stays in the graph as done and
+// counts toward the epic; a finished epic and its children leave it.
+func TestBuildRepoViewCountsFinishedChildrenOfOpenEpics(t *testing.T) {
+	svc := Service{Beads: stubBeads{items: []adapters.SourceBead{
+		{ID: "e-1", Title: "Epic", Status: "open", IssueType: "epic"},
+		{ID: "e-1.1", Title: "Open child", Status: "open"},
+		{ID: "e-1.2", Title: "Done child", Status: "closed", Labels: []string{"fleet:held"}},
+		{ID: "e-2", Title: "Finished epic", Status: "closed", IssueType: "epic"},
+		{ID: "e-2.1", Title: "Its child", Status: "closed"},
+		{ID: "s-1", Title: "Finished standalone", Status: "closed"},
+	}}}
+	rv := svc.BuildRepoView(context.Background(), "org/app", "app_db")
+	if rv.View == nil || len(rv.View.Beads) != 2 {
+		t.Fatalf("beads = %+v", rv.View)
+	}
+	if len(rv.View.Epics) != 1 || rv.View.Epics[0].Counts["total"] != 2 || rv.View.Epics[0].Counts["done"] != 1 {
+		t.Fatalf("epics = %+v", rv.View.Epics)
+	}
+	if rv.View.Beads[1].State != "done" || rv.View.Totals["open"] != 1 || rv.View.Totals["closed"] != 1 || rv.View.Complete {
+		t.Fatalf("view = %+v", rv.View)
+	}
+}

@@ -96,8 +96,16 @@ func (s Service) BuildRepoView(ctx context.Context, repo, database string) RepoV
 		return RepoView{Repo: repo, Database: &dbLabel, State: "unavailable"}
 	}
 	epics, outBeads, agents := buildGraphModel(beads)
+	open, closed := 0, 0
+	for _, b := range outBeads {
+		if b.Status == "closed" {
+			closed++
+		} else {
+			open++
+		}
+	}
 	runState := "empty"
-	if len(outBeads) > 0 {
+	if open > 0 {
 		runState = "queued"
 	}
 	return RepoView{
@@ -113,8 +121,8 @@ func (s Service) BuildRepoView(ctx context.Context, repo, database string) RepoV
 			Assumptions:   []ProjectBead{},
 			Finished:      []ProjectEpic{},
 			FinishedBeads: []ProjectBead{},
-			Totals:        map[string]int{"open": len(outBeads), "closed": 0, "deferred": 0},
-			Complete:      len(outBeads) == 0,
+			Totals:        map[string]int{"open": open, "closed": closed, "deferred": 0},
+			Complete:      open == 0,
 		},
 	}
 }
@@ -133,8 +141,15 @@ func buildGraphModel(beads []adapters.SourceBead) ([]ProjectEpic, []ProjectBead,
 	outBeads := make([]ProjectBead, 0, len(beads))
 
 	for _, b := range beads {
-		isEpic := strings.EqualFold(b.IssueType, "epic") || hasChildren[b.ID]
 		parentID := resolveParent(b)
+		if b.Status == "closed" {
+			// A finished bead counts only under an epic that is still open;
+			// finished epics and standalone beads leave the graph.
+			if p, ok := byID[parentID]; !ok || p.Status == "closed" {
+				continue
+			}
+		}
+		isEpic := strings.EqualFold(b.IssueType, "epic") || hasChildren[b.ID]
 		if isEpic && parentID == "" {
 			ensureEpic(epicMap, b.ID, b.Title, b.Priority, beadAgent(b.Labels))
 			continue
@@ -253,6 +268,9 @@ func toProjectBead(b adapters.SourceBead, epicID, parentID string, agent *string
 }
 
 func beadUIState(b adapters.SourceBead) string {
+	if b.Status == "closed" {
+		return "done" // a finished bead may keep a fleet:held label it had while open
+	}
 	for _, l := range b.Labels {
 		if l == "fleet:held" {
 			return "held"
@@ -266,9 +284,6 @@ func beadUIState(b adapters.SourceBead) string {
 	}
 	if b.Status == "in_progress" {
 		return "in-progress"
-	}
-	if b.Status == "closed" {
-		return "done"
 	}
 	return "ready"
 }
