@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -277,6 +278,79 @@ func TestModelRequeueCapIgnoresOtherAttempts(t *testing.T) {
 
 // vap-dqju.1: a tick does not start a job whose agent waits for its
 // provider's usage; it starts once the hold is gone.
+// The owner's answer of 2026-12-12: a job whose agent is over its usage
+// gate moves to the next agent that is not, rather than wait; with no such
+// agent it waits.
+func TestTickMovesAJobOverTheUsageGateToTheNextAgent(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	for _, id := range []string{"d-m", "d-w"} {
+		if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "claude", Repo: "org/r", State: "queued"}); err != nil {
+			t.Fatalf("thread: %v", err)
+		}
+	}
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:d-m", SourceKind: "direct", ExternalID: "d-m", Repo: "org/r", AgentID: "claude", Priority: 1,
+		PayloadJSON: `{"thread_id":"d-m"}`}, time.Now()); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	var ran []string
+	var mu sync.Mutex
+	exec := &stubWorkExecutor{fn: func(w *store.WorkItem) ExecutionOutcome {
+		mu.Lock()
+		ran = append(ran, w.AgentID)
+		mu.Unlock()
+		return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged"}
+	}}
+	holds := store.UsageHolds{"claude": {Reason: "claude is at 82% of its seven-day window (gate 70%)"}}
+	next := map[string]string{"claude": "codex", "codex": "gem"}
+	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, LeaseTTL: time.Minute,
+		UsageHolds: func() store.UsageHolds { return holds }, NextAgent: func(a string) string { return next[a] }}
+	if n, err := sched.Tick(ctx, 4); err != nil || n != 1 {
+		t.Fatalf("tick = (%d, %v), want the moved job started", n, err)
+	}
+	sched.Wait()
+	if len(ran) != 1 || ran[0] != "codex" {
+		t.Fatalf("ran on %v, want codex", ran)
+	}
+	th, _ := st.GetThread(ctx, "d-m")
+	if th == nil || th.Contact != "codex" {
+		t.Fatalf("thread contact = %+v, want codex", th)
+	}
+	evs, _ := st.ListEventsAfter(ctx, "d-m", 0)
+	found := false
+	for _, e := range evs {
+		found = found || strings.Contains(e.BodyJSON, "the job moves to codex")
+	}
+	if !found {
+		t.Fatalf("no move notice in the thread: %+v", evs)
+	}
+
+	// Codex is over too: the job skips to gem; with gem over as well it waits.
+	holds = store.UsageHolds{"claude": {Reason: "claude over"}, "codex": {Reason: "codex over"}, "gem": {Reason: "gem over"}}
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:d-w", SourceKind: "direct", ExternalID: "d-w", Repo: "org/r", AgentID: "claude", Priority: 1,
+		PayloadJSON: `{"thread_id":"d-w"}`}, time.Now()); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if n, err := sched.Tick(ctx, 4); err != nil || n != 0 {
+		t.Fatalf("tick with every agent over = (%d, %v), want 0", n, err)
+	}
+	if th, _ := st.GetThread(ctx, "d-w"); th == nil || th.Contact != "claude" {
+		t.Fatalf("a job with nowhere to go moved: %+v", th)
+	}
+	delete(holds, "gem")
+	if n, err := sched.Tick(ctx, 4); err != nil || n != 1 {
+		t.Fatalf("tick with gem free = (%d, %v), want 1", n, err)
+	}
+	sched.Wait()
+	if ran[len(ran)-1] != "gem" {
+		t.Fatalf("ran on %v, want gem last", ran)
+	}
+}
+
 func TestTickDoesNotStartAJobThatWaitsForUsage(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))

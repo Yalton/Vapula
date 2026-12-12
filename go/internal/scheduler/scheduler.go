@@ -104,6 +104,7 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 	if s.UsageHolds != nil {
 		holds = s.UsageHolds()
 	}
+	s.moveUsageHeld(ctx, holds, nowFn())
 
 	launched := 0
 	for i := 0; i < maxBatch; i++ {

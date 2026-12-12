@@ -94,3 +94,39 @@ func (s *Scheduler) moveOffDegenerateModel(ctx context.Context, item *store.Work
 	outcome.ErrorDetail = reason + "; no other agent may take the job, so it is not run again on this model"
 	s.threadNotice(ctx, threadID, item, now, PhaseModelDegenerate, outcome.ErrorDetail)
 }
+
+// moveUsageHeld moves each queued job whose agent is over its provider's
+// usage gate to the next agent in the fallback order that is not held for
+// that job too, and says so in the job's thread (the owner's answer of
+// 2026-12-12: move rather than wait). A job with no such agent stays queued
+// and waits for the usage to reset, its queue reason saying why.
+func (s *Scheduler) moveUsageHeld(ctx context.Context, holds store.UsageHolds, now time.Time) {
+	if len(holds) == 0 || s.NextAgent == nil {
+		return
+	}
+	held, err := s.Store.UsageHeldWorkItems(ctx, holds)
+	if err != nil {
+		return
+	}
+	for _, h := range held {
+		item := h.Item
+		next := s.NextAgent(item.AgentID)
+		// The fallback order is short (fallbackProviders); the bound guards
+		// a settings loop.
+		for i := 0; next != "" && holds.ReasonFor(next, h.Gate) != "" && i < 8; i++ {
+			next = s.NextAgent(next)
+		}
+		if next == "" || next == item.AgentID || holds.ReasonFor(next, h.Gate) != "" {
+			continue
+		}
+		if err := s.Store.SetWorkItemAgent(ctx, item.ID, next, now); err != nil {
+			continue
+		}
+		threadID := itemThreadID(&item)
+		if threadID != "" {
+			_ = s.Store.ReassignThread(ctx, threadID, next, "queued", "")
+		}
+		s.threadNotice(ctx, threadID, &item, now, "usage_gate",
+			fmt.Sprintf("%s; the job moves to %s.", holds[item.AgentID].Reason, next))
+	}
+}
