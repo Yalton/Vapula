@@ -18,6 +18,7 @@ func (s *Server) registerFeatureRoutes() {
 	teamEng := teams.Engine{Store: s.store, Now: time.Now}
 
 	s.registerThreadRoutes(directSvc)
+	s.registerJobAPIRoutes(directSvc)
 	s.registerMaintenanceRoutes()
 	s.registerProjectRoutes()
 	s.registerRepoResolveRoute()
@@ -282,11 +283,15 @@ func (s *Server) handleThreadRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !requeued {
-		payload, _ := json.Marshal(map[string]any{
+		body := map[string]any{
 			"thread_id":   id,
 			"contact":     th.Contact,
 			"instruction": th.Instruction,
-		})
+		}
+		if th.BaseBranch != "" { // the base the job API client chose
+			body["base_branch"] = th.BaseBranch
+		}
+		payload, _ := json.Marshal(body)
 		_ = s.store.EnqueueWorkItem(r.Context(), store.WorkItem{
 			ID:          "retry:" + id + ":" + now.UTC().Format("20060102T150405.000000000"),
 			SourceKind:  "direct",
@@ -334,11 +339,15 @@ func (s *Server) handleThreadHandoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !reassigned {
-		payload, _ := json.Marshal(map[string]any{
+		body := map[string]any{
 			"thread_id":   id,
 			"contact":     target,
 			"instruction": th.Instruction,
-		})
+		}
+		if th.BaseBranch != "" { // the base the job API client chose
+			body["base_branch"] = th.BaseBranch
+		}
+		payload, _ := json.Marshal(body)
 		_ = s.store.EnqueueWorkItem(r.Context(), store.WorkItem{
 			ID:          "handoff:" + id + ":" + now.UTC().Format("20060102T150405.000000000"),
 			SourceKind:  "direct",

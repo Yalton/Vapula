@@ -29,6 +29,16 @@ type Thread struct {
 	// ReleasedBranch is the branch the chat's work was released to (vap-dqju.5),
 	// from vap_thread_releases; only GetThread reads it.
 	ReleasedBranch string `json:"released_branch,omitempty"`
+	// ClientRef, BaseBranch and Handoff are what a job API submission named
+	// (vap-ygek.10), from vap_thread_api: the client's own id for the job,
+	// the branch it chose to start from, and whether the instruction carries
+	// an orchestrator work order. Only GetThread and ListAPIJobs read them.
+	ClientRef  string `json:"client_ref,omitempty"`
+	BaseBranch string `json:"base_branch,omitempty"`
+	Handoff    bool   `json:"handoff,omitempty"`
+	// ReplacesThread, on CreateThread, is an earlier job of the same client
+	// whose ClientRef this one takes over (a re-issued handoff).
+	ReplacesThread string `json:"-"`
 	CreatedAt      string `json:"created_at"`
 	UpdatedAt      string `json:"updated_at"`
 	Version        int    `json:"version"`
@@ -87,6 +97,9 @@ func (s *Store) CreateThread(ctx context.Context, th Thread) error {
 			return err
 		}
 	}
+	if err := insertThreadAPITx(ctx, tx, th); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -139,11 +152,13 @@ func (s *Store) GetThread(ctx context.Context, id string) (*Thread, error) {
 			pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
 			created_at, updated_at, version,
 			COALESCE((SELECT client FROM vap_thread_clients WHERE thread_id = vap_threads.id), ''),
-			COALESCE((SELECT branch FROM vap_thread_releases WHERE thread_id = vap_threads.id), '')
-		FROM vap_threads WHERE id = ?
+			COALESCE((SELECT branch FROM vap_thread_releases WHERE thread_id = vap_threads.id), ''),
+			COALESCE(a.client_ref, ''), COALESCE(a.base_branch, ''), COALESCE(a.handoff, 0)
+		FROM vap_threads LEFT JOIN vap_thread_api a ON a.thread_id = vap_threads.id WHERE id = ?
 	`, id).Scan(&th.ID, &th.Kind, &th.Contact, &th.Repo, &th.Title, &th.Instruction,
 		&th.State, &th.Reason, &th.PRNumber, &th.PRURL, &th.PastGate,
-		&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version, &th.Client, &th.ReleasedBranch)
+		&th.StandingTeamID, &th.TicketBead, &th.CreatedAt, &th.UpdatedAt, &th.Version, &th.Client, &th.ReleasedBranch,
+		&th.ClientRef, &th.BaseBranch, &th.Handoff)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -237,6 +252,7 @@ func (s *Store) DeleteThread(ctx context.Context, id string) error {
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_events WHERE thread_id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_clients WHERE thread_id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_releases WHERE thread_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_api WHERE thread_id = ?`, id)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_threads WHERE id = ?`, id)
 	return err
 }

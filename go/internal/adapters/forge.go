@@ -87,6 +87,13 @@ type PRReader interface {
 	GetPR(ctx context.Context, owner, repo string, number int) (PullRequest, error)
 }
 
+// BranchChecker is an optional capability on Forge implementations that
+// tells whether a branch exists, so a job API submission naming an unknown
+// base_branch is refused before it is queued (vap-ygek.10).
+type BranchChecker interface {
+	BranchExists(ctx context.Context, owner, repo, branch string) (bool, error)
+}
+
 // RepoCreator is an optional capability on Forge implementations that can
 // provision brand-new repositories for greenfield projects and direct tasks.
 type RepoCreator interface {
