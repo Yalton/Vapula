@@ -23,7 +23,7 @@ start at boot without a login), plus Docker containers.
 | Worker listener | Vapula's team MCP endpoint for workers, `172.17.0.1:8801/team-mcp`, reachable only from the `fleet-workers` bridge |
 | Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 3 minutes: a light pass, or a full sweep every 15 minutes) |
 | Watchdog | `agent-fleet-watchdog.timer` (every 5 minutes); files incidents in `FLEET_OPS_REPO` |
-| Broker | `fleet-broker` user unit, `172.17.0.1:8790`; sole holder of the frontier logins |
+| Broker | `vapula-broker` user unit (Go; replaces the Python `fleet-broker`, see below), `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; one container `fleet-worker-*` per job, which also runs the job's tests |
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
 | Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at `172.17.0.1:8792` |
@@ -87,7 +87,7 @@ restart. `--force`, `--first-install`, or a stopped service always redeploys.
 # fleet
 systemctl --user list-timers agent-fleet-scan.timer agent-fleet-watchdog.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
-systemctl --user status vapula fleet-broker fleet-catalog
+systemctl --user status vapula vapula-broker fleet-catalog   # fleet-broker until the switch below
 docker ps --filter name=fleet-worker-                # running workers
 cd ~/agent-fleet/controller && python3 -m broker.login claude   # or codex; needs ssh -t
 
@@ -313,6 +313,18 @@ The Claude tier uses Claude Code itself because the Claude subscription serves
 only Claude Code. Logins live in the broker store and are created there with
 `python3 -m broker.login claude|codex`; they are never copied from another home,
 so the broker is their only refresher.
+
+The broker is the Go `vapula-broker` (`go/cmd/vapula-broker`, unit
+`controller/systemd/vapula-broker.service`). `deploy.sh` runs it whenever its
+code or unit changed (`scripts/broker-switch.sh`). It saves its grants in
+`~/agent-fleet/broker/grants.json` (token digests, never tokens), so a restart
+keeps running jobs' grants. The first deploy that brings it replaces the Python
+`fleet-broker.service`, whose grants live only in memory: it switches only when
+no running worker container holds one of the old broker's grants, and
+otherwise prints `vapula-broker: switch pending` and tries again on the next
+deploy. After the switch, the Go broker must read the claude and codex logins
+(its `status` op) or the switch is handed back to the Python broker. Logins are
+still created with `python3 -m broker.login`; both brokers read the same files.
 
 The broker does not call the vendors itself: it forwards worker requests to
 `FLEET_BROKER_UPSTREAM` (default `http://<docker0>:8787`), which must be a

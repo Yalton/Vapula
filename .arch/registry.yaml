@@ -174,6 +174,8 @@ concepts:
       - VAPULA_BROKER_LISTEN
       - VAPULA_BROKER_HOME
       - VAPULA_BROKER_UPSTREAM
+      - FLEET_BROKER_LISTEN  # install.env name vapula-broker falls back to (vap-4tf6.4)
+      - FLEET_BROKER_UPSTREAM  # install.env name vapula-broker falls back to (vap-4tf6.4)
       - VAPULA_RUNNER_LISTEN
       - VAPULA_UI_DIR
       - VAPULA_PUBLIC_URL

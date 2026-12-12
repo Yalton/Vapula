@@ -49,7 +49,8 @@ if [ -z "$HOST" ]; then
 fi
 
 if [ "$finish_broker" = yes ]; then
-  ssh "$HOST" "systemctl --user restart fleet-broker.service && systemctl --user is-active fleet-broker.service"
+  # The Go broker saves its grants, so it restarts without quiescing.
+  ssh "$HOST" "if systemctl --user is-active --quiet vapula-broker.service; then systemctl --user restart vapula-broker.service && systemctl --user is-active vapula-broker.service; else systemctl --user restart fleet-broker.service && systemctl --user is-active fleet-broker.service; fi"
   exit 0
 fi
 
@@ -139,6 +140,32 @@ if [ "$force" != yes ] && [ "$first_install" != yes ] && [ "$vapulad_hash" = "$r
 fi
 if [ "$restart_vapulad" = yes ]; then
   "$ROOT/scripts/deploy-go.sh" --host "$HOST"
+fi
+
+# 1c. Run the Go credential broker (vapula-broker.service) when its code or
+# unit changed, or it is not running yet (vap-4tf6.4). It saves its grants,
+# so a restart keeps running jobs' grants. The first switch from the Python
+# fleet-broker.service waits until no running worker holds an old grant
+# (scripts/broker-switch.sh); until then each deploy tries again.
+broker_hash="$(git -C "$ROOT" rev-parse HEAD:go/internal/broker HEAD:go/cmd/vapula-broker HEAD:go/internal/config \
+  HEAD:go/go.mod HEAD:controller/systemd/vapula-broker.service HEAD:controller/scripts/broker-switch.sh | sha256sum | cut -c1-12)"
+remote_broker_hash="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/vapula-broker.sha256 2>/dev/null || true")"
+if [ "$force" = yes ] || [ "$first_install" = yes ] || [ "$broker_hash" != "$remote_broker_hash" ] \
+  || ! ssh "$HOST" "systemctl --user is-active --quiet vapula-broker.service"; then
+  scp -q "$SRC/systemd/vapula-broker.service" "$HOST:/tmp/vapula-broker.service"
+  ssh "$HOST" "mkdir -p \$HOME/.config/systemd/user \
+    && install -m 0644 /tmp/vapula-broker.service \$HOME/.config/systemd/user/vapula-broker.service \
+    && rm -f /tmp/vapula-broker.service"
+  broker_rc=0
+  scp -q "$SRC/scripts/broker-switch.sh" "$HOST:/tmp/vapula-broker-switch.sh"
+  ssh "$HOST" "bash /tmp/vapula-broker-switch.sh; rc=\$?; rm -f /tmp/vapula-broker-switch.sh; exit \$rc" || broker_rc=$?
+  case "$broker_rc" in
+    0) ssh "$HOST" "mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${broker_hash}' > \$HOME/.config/agent-fleet/vapula-broker.sha256" ;;
+    3) echo "vapula-broker: switch pending; the Python broker keeps serving" ;;
+    *) echo "vapula-broker: failed (exit ${broker_rc}); see journalctl --user -u vapula-broker on ${HOST}" >&2; exit 1 ;;
+  esac
+else
+  echo "vapula-broker: unchanged (${broker_hash}), not restarted"
 fi
 
 # 2. Build and deploy Vapula UI when its source tree hash changed (or --force).
