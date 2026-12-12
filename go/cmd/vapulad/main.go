@@ -135,6 +135,7 @@ func main() {
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 
 	go runApprovalSweep(ctx, st)
+	go runDiskWatch(ctx, st, cfg.StateDir)
 
 	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
 

@@ -1,0 +1,108 @@
+package store
+
+import (
+	"context"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Owner alerts: short controller problems the Settings page lists, such as a workspace disk
+// filling up (vap-gu45). A repeat of a listed alert raises its count and last-seen time
+// instead of stacking copies, as the Python controller did.
+const (
+	maxAlerts    = 20
+	maxAlertText = 240
+)
+
+// Alert is one listed alert. Time is when it was last seen and First when it first was.
+type Alert struct {
+	Text   string `json:"text"`
+	Time   string `json:"time"`
+	First  string `json:"first"`
+	Count  int    `json:"count"`
+	Repo   string `json:"-"`
+	Thread string `json:"-"`
+}
+
+var (
+	alertURL        = regexp.MustCompile(`(?i)https?://\S+`)
+	alertCredential = regexp.MustCompile(`(?i)\b(?:key|token|secret|authorization|password)\s*[:=]\s*\S+`)
+)
+
+// cleanAlertText keeps an alert to one short line with no endpoint or credential in it.
+func cleanAlertText(message string) string {
+	text := strings.Join(strings.Fields(message), " ")
+	text = alertURL.ReplaceAllString(text, "[redacted endpoint]")
+	text = alertCredential.ReplaceAllString(text, "[redacted credential]")
+	if r := []rune(text); len(r) > maxAlertText {
+		text = string(r[:maxAlertText])
+	}
+	return text
+}
+
+// RecordAlert lists an alert for the owner, or counts a repeat of one already listed. Only
+// the newest maxAlerts are kept.
+func (s *Store) RecordAlert(ctx context.Context, message string, now time.Time) error {
+	text := cleanAlertText(message)
+	if text == "" {
+		return nil
+	}
+	at := now.UTC().Format(time.RFC3339)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `UPDATE vap_alerts SET last_at = ?, count = count + 1 WHERE text = ? AND dismissed = 0`, at, text)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vap_alerts (text, first_at, last_at) VALUES (?, ?, ?)`, text, at, at); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vap_alerts WHERE id NOT IN
+		(SELECT id FROM vap_alerts ORDER BY last_at DESC, id DESC LIMIT ?)`, maxAlerts); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListAlerts lists the alerts not dismissed, newest first.
+func (s *Store) ListAlerts(ctx context.Context) ([]Alert, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT text, last_at, first_at, count, repo, thread_id FROM vap_alerts
+		WHERE dismissed = 0 ORDER BY last_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Alert{}
+	for rows.Next() {
+		var a Alert
+		if err := rows.Scan(&a.Text, &a.Time, &a.First, &a.Count, &a.Repo, &a.Thread); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// DismissAlert removes the alert with this text seen first or last at this time, and
+// reports whether there was one. The first-seen time does not move when the alert repeats.
+func (s *Store) DismissAlert(ctx context.Context, text, at string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM vap_alerts WHERE text = ? AND (first_at = ? OR last_at = ?)`, text, at, at)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// DismissAllAlerts removes every alert.
+func (s *Store) DismissAllAlerts(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_alerts`)
+	return err
+}
+

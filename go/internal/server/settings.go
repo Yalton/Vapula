@@ -313,11 +313,61 @@ func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleGetAlerts(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, []any{})
+// handleGetAlerts lists the controller's alerts for the Settings page, newest first (vap-gu45).
+func (s *Server) handleGetAlerts(w http.ResponseWriter, r *http.Request) {
+	alerts, err := s.store.ListAlerts(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+		return
+	}
+	orNil := func(v string) any {
+		if v == "" {
+			return nil
+		}
+		return v
+	}
+	out := make([]map[string]any, 0, len(alerts))
+	for _, a := range alerts {
+		out = append(out, map[string]any{
+			"text": a.Text, "time": a.Time, "first": a.First, "count": a.Count,
+			"repo": orNil(a.Repo), "issue": nil, "thread": orNil(a.Thread), "contact": nil,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) handleDismissAlerts(w http.ResponseWriter, _ *http.Request) {
+// handleDismissAlerts drops one alert, named by its text and its first or last time, or all.
+func (s *Server) handleDismissAlerts(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		All  bool    `json:"all"`
+		Text *string `json:"text"`
+		Time *string `json:"time"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
+		return
+	}
+	if body.All {
+		if err := s.store.DismissAllAlerts(r.Context()); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if body.Text == nil || body.Time == nil {
+		writeError(w, r, http.StatusBadRequest, "text and time must be strings", "", nil)
+		return
+	}
+	found, err := s.store.DismissAlert(r.Context(), *body.Text, *body.Time)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+		return
+	}
+	if !found {
+		writeError(w, r, http.StatusNotFound, "no such alert", "", nil)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
