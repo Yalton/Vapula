@@ -105,7 +105,12 @@ func readLogin(path string) (map[string]any, error) {
 // writeLoginAtomically replaces path with data, mode 0600, synced: a rotated
 // refresh token lost in a crash logs the fleet out.
 func writeLoginAtomically(path string, data map[string]any) error {
-	raw, err := json.MarshalIndent(data, "", "  ")
+	return writeJSONAtomically(path, data)
+}
+
+// writeJSONAtomically replaces path with v as JSON, mode 0600, synced.
+func writeJSONAtomically(path string, v any) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}

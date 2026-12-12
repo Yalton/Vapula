@@ -18,7 +18,8 @@ type AdminRequest struct {
 }
 
 // HandleAdmin executes one control operation and returns the JSON reply map.
-func HandleAdmin(ctx context.Context, req AdminRequest, grants *GrantTable, creds *CredentialStore) map[string]any {
+// upstream is the proxy's upstream, which claude's model list comes through.
+func HandleAdmin(ctx context.Context, req AdminRequest, grants *GrantTable, creds *CredentialStore, upstream string) map[string]any {
 	switch req.Op {
 	case "register":
 		if creds.State(req.Provider) == "needs-login" {
@@ -35,6 +36,12 @@ func HandleAdmin(ctx context.Context, req AdminRequest, grants *GrantTable, cred
 		return map[string]any{"ok": true, "grants": grants.Live()}
 	case "status":
 		return map[string]any{"ok": true, "providers": creds.Status()}
+	case "models":
+		models, err := ListModels(creds, req.Provider, upstream)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}
+		}
+		return map[string]any{"ok": true, "models": models}
 	case "forget-usage":
 		creds.ForgetUsage(req.Provider)
 		return map[string]any{"ok": true}
@@ -44,7 +51,7 @@ func HandleAdmin(ctx context.Context, req AdminRequest, grants *GrantTable, cred
 }
 
 // ServeAdmin listens on a mode-0600 Unix stream socket until ctx is cancelled.
-func ServeAdmin(ctx context.Context, sockPath string, grants *GrantTable, creds *CredentialStore) (net.Listener, error) {
+func ServeAdmin(ctx context.Context, sockPath string, grants *GrantTable, creds *CredentialStore, upstream string) (net.Listener, error) {
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -64,13 +71,13 @@ func ServeAdmin(ctx context.Context, sockPath string, grants *GrantTable, creds 
 			if err != nil {
 				return
 			}
-			go serveAdminConn(ctx, conn, grants, creds)
+			go serveAdminConn(ctx, conn, grants, creds, upstream)
 		}
 	}()
 	return ln, nil
 }
 
-func serveAdminConn(ctx context.Context, conn net.Conn, grants *GrantTable, creds *CredentialStore) {
+func serveAdminConn(ctx context.Context, conn net.Conn, grants *GrantTable, creds *CredentialStore, upstream string) {
 	defer conn.Close()
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 8192), 256*1024)
@@ -81,6 +88,6 @@ func serveAdminConn(ctx context.Context, conn net.Conn, grants *GrantTable, cred
 			_ = enc.Encode(map[string]any{"ok": false, "error": "invalid JSON"})
 			continue
 		}
-		_ = enc.Encode(HandleAdmin(ctx, req, grants, creds))
+		_ = enc.Encode(HandleAdmin(ctx, req, grants, creds, upstream))
 	}
 }

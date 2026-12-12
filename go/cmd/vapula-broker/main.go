@@ -29,10 +29,14 @@ func main() {
 	defer stop()
 
 	grants := broker.NewGrantTable(filepath.Join(cfg.BrokerHome, "usage"), time.Now)
+	// Running jobs keep their grants across a broker restart.
+	if err := grants.Persist(filepath.Join(cfg.BrokerHome, "grants.json")); err != nil {
+		fmt.Fprintf(os.Stderr, "vapula-broker: saved grants not loaded: %v\n", err)
+	}
 	creds := broker.NewCredentialStore(filepath.Join(cfg.BrokerHome, "credentials"), 2*time.Minute)
 
 	sockPath := filepath.Join(cfg.BrokerHome, "admin.sock")
-	if _, err := broker.ServeAdmin(ctx, sockPath, grants, creds); err != nil {
+	if _, err := broker.ServeAdmin(ctx, sockPath, grants, creds, cfg.BrokerUpstream); err != nil {
 		fmt.Fprintf(os.Stderr, "vapula-broker admin socket error: %v\n", err)
 		os.Exit(1)
 	}
