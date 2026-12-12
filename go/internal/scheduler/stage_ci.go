@@ -128,6 +128,7 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	}
 	removeTryItEvidence(run.repoDir) // the PR already carries the first record
 	dropCoreDumps(ctx, run.repoDir, run.askpass)
+	dropNestedRepos(ctx, run.repoDir, run.askpass)
 	if st, _ := runGit(ctx, run.repoDir, run.askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
 		pr.FinalState, pr.Phase, pr.ErrorKind = store.WorkStateFailed, "ci_failed", "ci_failed"
 		pr.ErrorDetail = fmt.Sprintf("CI failed on PR #%d and repair round %d changed nothing", pr.PRNumber, js.CIRounds)
