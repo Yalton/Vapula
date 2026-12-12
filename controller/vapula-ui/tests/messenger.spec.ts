@@ -237,31 +237,33 @@ test("the owner's delivered messages render in the thread without a queued mark"
   await expect(page.getByText("seeded-delivered-message")).toHaveCount(1);
 });
 
-test("seeded ticket thread is read-only", async ({ page }) => {
+test("a finished ticket thread takes no message", async ({ page }) => {
+  // A bead ticket takes messages only while its agent runs (handleThreadMessage steers it); once
+  // done there is nothing to send to.
   await signIn(page);
-  await page.getByRole("button", { name: /#7 Seeded ticket/ }).click();
-  await expect(page.getByText(/discuss on the Gitea issue/)).toBeVisible();
+  await page.getByRole("button", { name: /lab-7: Seeded ticket/ }).click();
+  await expect(page.getByTestId("state")).toHaveText("done");
   await expect(page.getByLabel("Message", { exact: true })).toHaveCount(0);
 });
 
 test("a ticket thread whose bead waits on the owner shows the question and takes an answer", async ({ page }) => {
   // vap-kwlc: the backend sets owner_question only for a bead labelled human on the beads server.
   let answered = "";
-  await page.route("**/api/threads/t-seeded", async (route) => {
+  await page.route("**/api/threads/bead-lab-7", async (route) => {
     const response = await route.fetch();
     const body = await response.json();
     await route.fulfill({ response, json: { ...body, owner_question: answered ? null
       : { bead: "w-1.1", question: "1. Postgres or SQLite?" } } });
   });
   // The live stream resends the thread as the seeded backend sees it (no bead waiting); keep it quiet.
-  await page.route("**/api/threads/t-seeded/stream**", (route) =>
+  await page.route("**/api/threads/bead-lab-7/stream**", (route) =>
     route.fulfill({ status: 200, contentType: "text/event-stream", body: "" }));
-  await page.route("**/api/threads/t-seeded/messages", async (route) => {
+  await page.route("**/api/threads/bead-lab-7/messages", async (route) => {
     answered = JSON.parse(route.request().postData() || "{}").text;
     await route.fulfill({ status: 202, json: { ok: true, result: "answered" } });
   });
   await signIn(page);
-  await page.getByRole("button", { name: /#7 Seeded ticket/ }).click();
+  await page.getByRole("button", { name: /lab-7: Seeded ticket/ }).click();
   const box = page.getByTestId("owner-answer");
   await expect(box.getByText("w-1.1 is waiting on you")).toBeVisible();
   await expect(box.getByText("1. Postgres or SQLite?")).toBeVisible();
@@ -269,24 +271,24 @@ test("a ticket thread whose bead waits on the owner shows the question and takes
   await box.getByLabel("Answer", { exact: true }).fill("SQLite.");
   await box.getByRole("button", { name: "Send answer" }).click();
   await expect.poll(() => answered).toBe("SQLite.");
-  // Answered: the bead no longer waits, so the thread is read-only again.
-  await expect(page.getByText(/discuss on the Gitea issue/)).toBeVisible();
+  // Answered: the bead no longer waits, so the question goes away.
+  await expect(page.getByTestId("owner-answer")).toHaveCount(0);
 });
 
 test("a finished ticket thread can be deleted, a running one cannot", async ({ page }) => {
   await signIn(page);
-  await page.getByRole("button", { name: /#8 Live usage ticket/ }).click();
+  await page.getByRole("button", { name: /lab-8: Live usage ticket/ }).click();
   await expect(page.getByTestId("state")).toBeVisible();
   await expect(page.getByRole("button", { name: /^Delete/ })).toHaveCount(0);
-  await page.getByRole("button", { name: /#11 Deletable finished ticket/ }).click();
+  await page.getByRole("button", { name: /lab-11: Deletable finished ticket/ }).click();
   let message = "";
   page.once("dialog", (dialog) => { message = dialog.message(); dialog.accept(); });
   await page.getByRole("button", { name: "Delete ticket thread" }).click();
-  await expect(page.getByRole("button", { name: /#11 Deletable finished ticket/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /lab-11: Deletable finished ticket/ })).toHaveCount(0);
   expect(message).toContain("Gitea issue");
   await page.reload();
-  await expect(page.getByRole("button", { name: /#7 Seeded ticket/ })).toBeVisible();
-  await expect(page.getByRole("button", { name: /#11 Deletable finished ticket/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /lab-7: Seeded ticket/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /lab-11: Deletable finished ticket/ })).toHaveCount(0);
 });
 
 test("seeded bead plan shows planner, active checklist, historical series dividers, and list progress", async ({ page }) => {
@@ -344,7 +346,7 @@ test("an empty repository field starts a new-repository thread", async ({ page }
   await expect(page.getByText("new repository").first()).toBeVisible();
 });
 
-test("controller alerts show in the agent rail, link their ticket, and can be dismissed", async ({ page }) => {
+test("controller alerts show in the agent rail and can be dismissed", async ({ page }) => {
   await signIn(page);
   await expect(page.getByTestId("alert-count")).toHaveText("2");
   await page.getByRole("button", { name: /Controller alerts/ }).click();
@@ -352,10 +354,7 @@ test("controller alerts show in the agent rail, link their ticket, and can be di
   await expect(panel.getByTestId("alert")).toHaveCount(2);
   await expect(panel.getByTestId("alert").first()).toContainText("seeded-alert");
   await page.screenshot({ path: "test-results/alerts-panel.png" });
-  await panel.getByRole("button", { name: "Open acme/agent-integration-lab#7" }).click();
-  await expect(panel).toHaveCount(0);
-  await expect(page.getByText("Ticket thread · discuss on the Gitea issue")).toBeVisible();
-  await page.getByRole("button", { name: /Controller alerts/ }).click();
+  // Go alerts carry only their text; linking one to its job is vap-wmv6.
   await panel.getByTestId("alert").filter({ hasText: "seeded-alert" }).getByRole("button", { name: "Dismiss alert" }).click();
   await expect(panel.getByTestId("alert")).toHaveCount(1);
   await expect(page.getByTestId("alert-count")).toHaveText("1");
@@ -374,7 +373,7 @@ test("a running thread shows the worker's live broker usage and keeps it current
   await expect(page.getByTestId("live-usage")).toHaveCount(0);
 
   // The seeded running ticket's worker holds a grant at the test backend's stand-in broker.
-  await page.getByRole("button", { name: /#8 Live usage ticket/ }).click();
+  await page.getByRole("button", { name: /lab-8: Live usage ticket/ }).click();
   const usage = page.getByTestId("live-usage");
   await expect(usage).toContainText(/K \/ 500K tokens/);
   await expect(usage).toContainText(/in [\d,]+ · out 3,400 · 9 requests · 1 open/);

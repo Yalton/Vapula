@@ -30,7 +30,7 @@ model {
     }
     go_cmd = component 'Go binary entrypoints' {
       description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
-      technology '16 files, 0 symbols'
+      technology '17 files, 0 symbols'
     }
     deploy = component 'Deployment and operations' {
       description 'Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts.'
@@ -39,7 +39,7 @@ model {
   }
 
   Vapula.go_cmd -[uses]-> Vapula.go_core {
-    description 'imports (24)'
+    description 'imports (25)'
   }
 }
 
@@ -88,7 +88,7 @@ views {
 
   view Vapula_go_cmd of Vapula.go_cmd {
     title 'Go binary entrypoints — Component Focus'
-    description 'Focused view for go-cmd (16 files, 0 symbols)'
+    description 'Focused view for go-cmd (17 files, 0 symbols)'
     include Vapula.go_cmd
     autoLayout LeftRight
   }

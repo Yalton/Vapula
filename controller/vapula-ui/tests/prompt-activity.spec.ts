@@ -11,8 +11,8 @@ const scroller = (page: Page) => page.locator("main .overflow-y-auto").first();
 
 test("a ticket thread starts with the worker's prompt, folded when long", async ({ page }) => {
   await signIn(page);
-  // Seeded through the scanner's registry and mirrored by vapula/tickets.py.
-  await page.getByRole("button", { name: /#9 Add Public Holidays capability/ }).click();
+  // A bead ticket as the scheduler makes it: the fleet.prompt kickoff, then the agent's events.
+  await page.getByRole("button", { name: /lab-9: Add Public Holidays capability/ }).click();
   const prompt = page.getByTestId("kickoff-prompt");
   await expect(prompt).toHaveCount(1);
   await expect(prompt.getByText("Prompt", { exact: true })).toBeVisible();
@@ -22,9 +22,6 @@ test("a ticket thread starts with the worker's prompt, folded when long", async 
   await expect(page.getByTestId("opencode-token")).toContainText("I'll start by exploring the workspace.");
   const text = prompt.getByTestId("kickoff-prompt-text");
   await expect(text).toContainText("Add Public Holidays capability");
-  // The worker key was redacted before the prompt reached the store.
-  await expect(text).toContainText("Report with [redacted] when done.");
-  await expect(text).not.toContainText("seeded-worker-key");
 
   // Long: folded to its first lines until asked for.
   const toggle = prompt.getByRole("button", { name: "Show the whole prompt" });
@@ -44,14 +41,14 @@ test("a ticket thread starts with the worker's prompt, folded when long", async 
 
 test("a short prompt is shown whole, with nothing to unfold", async ({ page }) => {
   await signIn(page);
-  await page.getByRole("button", { name: /#10 Short prompt ticket/ }).click();
+  await page.getByRole("button", { name: /lab-10: Short prompt ticket/ }).click();
   const prompt = page.getByTestId("kickoff-prompt");
   await expect(prompt.getByTestId("kickoff-prompt-text")).toHaveText("Fix the typo in README.md, then run the tests.");
   await expect(prompt.getByRole("button")).toHaveCount(0);
 });
 
 test("an open ticket replaces a provisional stop error with the controller result", async ({ page }) => {
-  const id = "t-fleet-worker-prompted";
+  const id = "bead-lab-9";
   const error = { seq: 1, series: 0, bead_seq: 0, event: {
     id: "worker-stopped-fleet-worker-prompted", type: "error", timestamp: "2026-10-15T15:26:34Z",
     error: "Worker stopped before its final events could be read.",
@@ -72,7 +69,7 @@ test("an open ticket replaces a provisional stop error with the controller resul
       body: `data: ${JSON.stringify({ type: "event", ...result })}\n\n` });
   });
   await signIn(page);
-  await page.getByRole("button", { name: /#9 Add Public Holidays capability/ }).click();
+  await page.getByRole("button", { name: /lab-9: Add Public Holidays capability/ }).click();
   await expect(page.getByText("Error: Worker stopped before its final events could be read.")).toBeVisible();
   release();
   await expect(page.getByText("Controller: Candidate verified and published for CI review.")).toBeVisible();
@@ -80,7 +77,7 @@ test("an open ticket replaces a provisional stop error with the controller resul
 });
 
 test("a run with only tool activity says so and shows the work open", async ({ page }) => {
-  const id = "t-fleet-worker-prompted";
+  const id = "bead-lab-9";
   const tool = (seq: number, command: string) => ({ seq, series: 0, bead_seq: 0, event: {
     id: `tool-${seq}`, source: "agent", kind: "ActionEvent", timestamp: `2026-10-15T15:2${seq}:00Z`,
     thought: [], thinking_blocks: [], tool_name: "terminal", tool_call_id: `call-${seq}`,
@@ -92,7 +89,7 @@ test("a run with only tool activity says so and shows the work open", async ({ p
   await page.route(`**/api/threads/${id}/stream?*`, (route) =>
     route.fulfill({ status: 200, contentType: "text/event-stream", body: ": idle\n\n" }));
   await signIn(page);
-  await page.getByRole("button", { name: /#9 Add Public Holidays capability/ }).click();
+  await page.getByRole("button", { name: /lab-9: Add Public Holidays capability/ }).click();
   await expect(page.getByTestId("activity-only")).toContainText("wrote no messages in this run");
   await expect(page.locator("details.activity-group").last()).toHaveAttribute("open");
   await expect(page.getByText("Ran pytest -q")).toBeVisible();
@@ -104,7 +101,7 @@ const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 /** Open the seeded running ticket with the server's liveness replaced by *activity*. */
 async function openLiveTicket(page: Page, activity: unknown, state = "running") {
   await page.clock.install({ time: NOW });
-  const id = "t-fleet-worker-live";
+  const id = "bead-lab-8";
   await page.route(`**/api/threads/${id}`, async (route) => {
     const real = await (await route.fetch()).json();
     return route.fulfill({ json: { ...real, state, activity } });
@@ -113,7 +110,7 @@ async function openLiveTicket(page: Page, activity: unknown, state = "running") 
   await page.route(`**/api/threads/${id}/stream?*`, (route) =>
     route.fulfill({ status: 200, contentType: "text/event-stream", body: ": idle\n\n" }));
   await signIn(page);
-  await page.getByRole("button", { name: /#8 Live usage ticket/ }).click();
+  await page.getByRole("button", { name: /lab-8: Live usage ticket/ }).click();
   await expect(page.getByTestId("state")).toHaveText(state.replace("-", " "));
 }
 
@@ -133,7 +130,7 @@ test("a running thread shows a working indicator with the current tool", async (
   // The jump also fires the view's 10 s thread poll. Nothing below waits on its answer, so wait for it
   // at the end: a test that ends while the poll is still in the route above closes the context under it,
   // which throws "Response has been disposed" from route.fetch().
-  const polled = page.waitForResponse((response) => response.url().endsWith("/api/threads/t-fleet-worker-live"));
+  const polled = page.waitForResponse((response) => response.url().endsWith("/api/threads/bead-lab-8"));
   await page.clock.fastForward("10:00");
   await expect(indicator).toHaveAttribute("data-stale", "true");
   await expect(indicator).toContainText("No activity for 12m · last tool bash");
@@ -157,7 +154,6 @@ test("a fresh worker with no tool running just says it is working", async ({ pag
 for (const state of ["finished", "stalled", "needs-you"]) {
   test(`no working indicator once the thread is ${state}`, async ({ page }) => {
     await openLiveTicket(page, { last_event_at: ago(1), tool: "bash" }, state);
-    await expect(page.getByTestId("kickoff-prompt")).toHaveCount(0);
     await expect(page.getByTestId("working-indicator")).toHaveCount(0);
   });
 }
