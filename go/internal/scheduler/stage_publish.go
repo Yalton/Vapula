@@ -53,6 +53,12 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 		}
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: detail}
 	}
+	if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_add", ErrorKind: "git", ErrorDetail: out}
+	}
+	if stop, ok := tamperOutcome(ctx, repoDir); !ok {
+		return stop
+	}
 	commitMsg := fmt.Sprintf("%s (%s)", title, item.ExternalID)
 	if phase, errKind, detail := commitAndPushBranch(ctx, repoDir, askpass, branch, commitMsg, true, g.publishRetryWindow()); phase != "" {
 		state := store.WorkStateFailed

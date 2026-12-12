@@ -135,6 +135,15 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 		}
 		return pr
 	}
+	if out, err := runGit(ctx, run.repoDir, run.askpass, "add", "-A"); err != nil {
+		return g.ciRepairGitFailure(pr, "git add", out)
+	}
+	// Faking a test into passing is most tempting when CI is red.
+	if stop, ok := tamperOutcome(ctx, run.repoDir); !ok {
+		pr.FinalState, pr.Phase, pr.ErrorKind = stop.FinalState, stop.Phase, stop.ErrorKind
+		pr.ErrorDetail = fmt.Sprintf("CI repair round %d on PR #%d was not pushed: %s", js.CIRounds, pr.PRNumber, stop.ErrorDetail)
+		return pr
+	}
 	msg := fmt.Sprintf("Fix CI on PR #%d (round %d)", pr.PRNumber, js.CIRounds)
 	if phase, errKind, detail := commitAndPushBranch(ctx, run.repoDir, run.askpass, js.Branch, msg, true, g.publishRetryWindow()); phase != "" {
 		return g.ciRepairGitFailure(pr, phase+" "+errKind, detail)

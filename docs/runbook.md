@@ -929,6 +929,22 @@ dependencies stay.
   the owner as `verify_failed_pr_open`. A later run that passes rewrites the
   title without `WIP:`.
 
+Before the squashed commit is made, and before a CI repair round's commit is
+pushed, Vapula checks the change itself:
+
+- **Standard-library fakes in tests.** Lines the change adds to Python test
+  files (`test_*.py`, `*_test.py`, anything under `tests/`, `conftest.py`,
+  `sitecustomize.py`) are read for fakes of the standard library under test:
+  `hashlib.sha256 = ...`, `patch('json.loads')`, `monkeypatch.setattr(math,
+  ...)`, writes to `sys.modules`. Patching the project's own code, and the I/O
+  boundary modules (`os`, `subprocess`, `time`, `socket` and the like), is
+  allowed. A flagged change is not published; the item goes to the owner as
+  `tamper_check` / `tamper`, naming each file and line. The rules are in
+  `go/internal/scheduler/tamper_check.py`, run with the host's `python3`
+  (3.10 or newer). If that cannot run, the change is not published either
+  (`tamper_check` / `env_error`). A change with no Python test lines never
+  runs it.
+
 ### Resuming a stuck bead
 
 A stuck bead stays `in_progress` with its candidate kept. Removing
