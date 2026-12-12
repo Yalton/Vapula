@@ -62,6 +62,9 @@ type jobState struct {
 	Env         map[string]string     `json:"env"`
 	IdleTimeout time.Duration         `json:"idle_timeout"`
 	Stage       string                `json:"stage"`
+	// AttemptID is this run's row in vap_attempts (attempts.go), kept so a
+	// restart goes on recording the same run.
+	AttemptID int64 `json:"attempt_id,omitempty"`
 	// DepsSetUp records that the repository's declared dependencies were
 	// installed in the worker, so a restart during the install runs it again
 	// and one after it does not (worker_setup.go).

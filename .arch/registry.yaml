@@ -179,6 +179,7 @@ concepts:
       - vap_orchestrator_baselines  # each frontier provider's 7-day usage at the start of the orchestrator's day, for GET /api/v1/orchestrator/budget (vap-ygek.12)
       - vap_thread_api  # a job API submission's client_ref, base_branch and handoff flag, so a resent POST /api/v1/jobs returns its job (vap-ygek.10)
       - vap_thread_releases  # the branch a released chat's unpublished work was pushed to (vap-dqju.5)
+      - vap_attempts  # one row per agent run of a job: its agent, model, stage and outcome, for the job page (vap-dqju.11)
       - vap_thread_dismissals  # the state and reason an owner dismissed a thread from the Inbox at; a new state or reason brings it back (vap-dqju.4)
       # vap_web_sessions: owner browser logins (cookie SHA-256 only), so a vapulad
       # restart does not sign the owner out and drop an Inbox answer (vap-9qjw).

@@ -91,6 +91,27 @@ CREATE TABLE IF NOT EXISTS vap_thread_releases (
 	released_at TEXT NOT NULL
 );
 
+-- One agent run of a job: the agent, runtime, provider and model it launched
+-- with, how far it got and how it ended. The job page shows the latest run's
+-- model, and while it is checked or published its stage and verify command
+-- (vap-dqju.11).
+CREATE TABLE IF NOT EXISTS vap_attempts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	thread_id TEXT NOT NULL,
+	work_item_id TEXT NOT NULL,
+	agent TEXT NOT NULL,
+	runtime TEXT NOT NULL,
+	provider TEXT NOT NULL,
+	model TEXT NOT NULL,
+	stage TEXT NOT NULL DEFAULT '',
+	verify_command TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'running',
+	detail TEXT NOT NULL DEFAULT '',
+	started_at TEXT NOT NULL,
+	finished_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS vap_attempts_by_thread ON vap_attempts (thread_id, id);
+
 -- A thread the owner dismissed from the Inbox, and the state and reason it
 -- had then: it stays out of the Inbox until either changes (vap-dqju.4).
 CREATE TABLE IF NOT EXISTS vap_thread_dismissals (
