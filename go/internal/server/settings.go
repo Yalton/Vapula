@@ -412,6 +412,40 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 
 // AgentSlots returns the live per-agent concurrency caps from settings.json,
 // falling back to 1 for local/unknown agents and 4 for frontier runtimes.
+// fallbackProviders is the order jobs move in when a provider is out of
+// usage: Claude, then Codex, then Antigravity (the owner, vap-eg1v).
+var fallbackProviders = []string{"claude", "codex", "antigravity"}
+
+// FallbackAgent names the agent a job moves to when agentID's provider is out
+// of usage: the first active agent on a later provider in fallbackProviders,
+// or "" when there is none. Agents on other providers (local, auto) have no
+// fallback.
+func (s *Server) FallbackAgent(agentID string) string {
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return ""
+	}
+	rank := func(provider string) int {
+		for i, p := range fallbackProviders {
+			if strings.EqualFold(p, strings.TrimSpace(provider)) {
+				return i
+			}
+		}
+		return -1
+	}
+	cur := rank(s.ResolveAgent(agentID).Provider)
+	if cur < 0 {
+		return ""
+	}
+	best, bestRank := "", len(fallbackProviders)
+	for _, a := range cfg.Agents {
+		if r := rank(a.Engine.Provider); !a.Archived && r > cur && r < bestRank {
+			best, bestRank = a.ID, r
+		}
+	}
+	return best
+}
+
 func (s *Server) AgentSlots() map[string]int {
 	slots := map[string]int{
 		"local":       1,
