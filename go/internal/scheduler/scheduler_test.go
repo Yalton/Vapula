@@ -274,3 +274,32 @@ func TestModelRequeueCapIgnoresOtherAttempts(t *testing.T) {
 		t.Fatalf("item = %+v, want still queued after its first model_unavailable", items)
 	}
 }
+
+// vap-dqju.1: a tick does not start a job whose agent waits for its
+// provider's usage; it starts once the hold is gone.
+func TestTickDoesNotStartAJobThatWaitsForUsage(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:d-u", SourceKind: "direct", ExternalID: "d-u", Repo: "org/r", AgentID: "claude", Priority: 1,
+		PayloadJSON: `{"thread_id":"d-u"}`}, time.Now()); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	exec := &stubWorkExecutor{fn: func(_ *store.WorkItem) ExecutionOutcome {
+		return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged"}
+	}}
+	holds := store.UsageHolds{"claude": {Reason: "claude is over"}}
+	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, LeaseTTL: time.Minute,
+		UsageHolds: func() store.UsageHolds { return holds }}
+	if n, err := sched.Tick(ctx, 4); err != nil || n != 0 {
+		t.Fatalf("tick while over the gate = (%d, %v), want 0", n, err)
+	}
+	holds = nil
+	if n, err := sched.Tick(ctx, 4); err != nil || n != 1 {
+		t.Fatalf("tick after the reset = (%d, %v), want 1", n, err)
+	}
+	sched.Wait()
+}

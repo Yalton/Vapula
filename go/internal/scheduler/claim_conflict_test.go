@@ -68,7 +68,7 @@ func TestClaimConflictEndsTheJob(t *testing.T) {
 				t.Fatalf("thread = %q %q, want %q containing %q", th.State, th.Reason, tc.threadState, tc.inReason)
 			}
 			// A held item still explains itself in job_status; a done one is gone.
-			w, err := st.QueueWaitForThread(ctx, "bead-mac-0s2", "agents/macerator", "mac-0s2", nil, time.Now())
+			w, err := st.QueueWaitForThread(ctx, "bead-mac-0s2", "agents/macerator", "mac-0s2", nil, nil, time.Now())
 			if err != nil {
 				t.Fatal(err)
 			}

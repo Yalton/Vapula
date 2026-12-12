@@ -17,7 +17,7 @@ type QueueWait struct {
 	Running int    `json:"running"` // the agent's jobs running now
 	Slots   int    `json:"slots"`   // the agent's slot limit; 0 means no limit
 	Ahead   int    `json:"ahead"`   // queued items for the same agent that go first
-	// Blocker is "slots", "dependencies", "lock", "" (starts on the next
+	// Blocker is "slots", "dependencies", "lock", "usage", "" (starts on the next
 	// tick), or the work item's own state when the thread says queued but its
 	// item is no longer queued (it will not start on its own).
 	Blocker string `json:"blocker"`
@@ -27,7 +27,7 @@ type QueueWait struct {
 // QueueWaitForThread explains the queued work item of a thread, matched the
 // same way as StopQueuedWorkItemForThread. It returns nil when the thread has
 // no queued item.
-func (s *Store) QueueWaitForThread(ctx context.Context, threadID, repo, externalID string, agentSlots map[string]int, now time.Time) (*QueueWait, error) {
+func (s *Store) QueueWaitForThread(ctx context.Context, threadID, repo, externalID string, agentSlots map[string]int, holds UsageHolds, now time.Time) (*QueueWait, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -58,6 +58,10 @@ func (s *Store) QueueWaitForThread(ctx context.Context, threadID, repo, external
 		return nil, err
 	}
 	lockHolders, err := lockHoldersTx(ctx, tx, now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	gates, err := threadGatesTx(ctx, tx, holds)
 	if err != nil {
 		return nil, err
 	}
@@ -92,6 +96,7 @@ func (s *Store) QueueWaitForThread(ctx context.Context, threadID, repo, external
 			break
 		}
 	}
+	usage := holds.reason(&item, gates)
 	switch {
 	case w.Slots > 0 && w.Running >= w.Slots:
 		w.Blocker = "slots"
@@ -102,6 +107,9 @@ func (s *Store) QueueWaitForThread(ctx context.Context, threadID, repo, external
 	case held != "":
 		w.Blocker = "lock"
 		w.Reason = "waiting for a lock another job holds: " + held
+	case usage != "":
+		w.Blocker = "usage"
+		w.Reason = usage
 	default:
 		w.Reason = "nothing blocks it; it starts on the scheduler's next pass" + ahead
 	}

@@ -22,7 +22,7 @@ func TestQueueWaitForThread(t *testing.T) {
 	}
 	wait := func(thread string) *QueueWait {
 		t.Helper()
-		w, err := st.QueueWaitForThread(ctx, thread, "o/r", thread, map[string]int{"local": 1, "*": 2}, t0.Add(time.Hour))
+		w, err := st.QueueWaitForThread(ctx, thread, "o/r", thread, map[string]int{"local": 1, "*": 2}, nil, t0.Add(time.Hour))
 		if err != nil {
 			t.Fatal(err)
 		}

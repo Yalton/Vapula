@@ -244,6 +244,21 @@ func (s *Store) ClaimNextWorkItem(
 	leaseTTL time.Duration,
 	now time.Time,
 ) (*WorkItem, bool, error) {
+	return s.ClaimNextWorkItemHolding(ctx, owner, agentSlots, nil, leaseTTL, now)
+}
+
+// ClaimNextWorkItemHolding is ClaimNextWorkItem that also passes over the
+// queued items holds keeps waiting for their provider's usage (vap-dqju.1).
+// A passed-over item stays queued, untouched, and is claimed on a later
+// tick once its agent no longer holds.
+func (s *Store) ClaimNextWorkItemHolding(
+	ctx context.Context,
+	owner string,
+	agentSlots map[string]int,
+	holds UsageHolds,
+	leaseTTL time.Duration,
+	now time.Time,
+) (*WorkItem, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, false, err
@@ -272,6 +287,10 @@ func (s *Store) ClaimNextWorkItem(
 	if err != nil {
 		return nil, false, err
 	}
+	gates, err := threadGatesTx(ctx, tx, holds)
+	if err != nil {
+		return nil, false, err
+	}
 
 	var chosen *WorkItem
 	for i := range candidates {
@@ -287,6 +306,9 @@ func (s *Store) ClaimNextWorkItem(
 			continue
 		}
 		if anyLocked(c.LockKeys, heldLocks) {
+			continue
+		}
+		if holds.reason(c, gates) != "" {
 			continue
 		}
 		chosen = c

@@ -41,12 +41,15 @@ type ExecutionOutcome struct {
 // Scheduler dispatches queued WorkItems asynchronously under unified per-agent
 // slot limits and per-file resource locks without ever blocking on verification.
 type Scheduler struct {
-	OwnerID           string
-	Store             *store.Store
-	Beads             adapters.BeadsSource
-	Executor          WorkExecutor
-	AgentSlots        map[string]int
-	ResolveSlots      func() map[string]int
+	OwnerID      string
+	Store        *store.Store
+	Beads        adapters.BeadsSource
+	Executor     WorkExecutor
+	AgentSlots   map[string]int
+	ResolveSlots func() map[string]int
+	// UsageHolds are the agents whose jobs wait for their provider's usage
+	// (Server.UsageHolds, vap-dqju.1), read once per tick; nil holds none.
+	UsageHolds        func() store.UsageHolds
 	LeaseTTL          time.Duration
 	MaxLaunchFailures int
 	Now               func() time.Time
@@ -97,9 +100,14 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 		slots = s.ResolveSlots()
 	}
 
+	var holds store.UsageHolds
+	if s.UsageHolds != nil {
+		holds = s.UsageHolds()
+	}
+
 	launched := 0
 	for i := 0; i < maxBatch; i++ {
-		item, ok, err := s.Store.ClaimNextWorkItem(ctx, s.OwnerID, slots, leaseTTL, nowFn())
+		item, ok, err := s.Store.ClaimNextWorkItemHolding(ctx, s.OwnerID, slots, holds, leaseTTL, nowFn())
 		if err != nil {
 			return launched, err
 		}

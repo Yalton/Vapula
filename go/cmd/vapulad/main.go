@@ -130,6 +130,7 @@ func main() {
 		Executor:     executorWithLimits(pipeline, lim),
 		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
 		ResolveSlots: srv.AgentSlots,
+		UsageHolds:   srv.UsageHolds,
 		NextAgent:    srv.FallbackAgent,
 		LeaseTTL:     lim.LeaseTTL,
 	}

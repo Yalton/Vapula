@@ -92,7 +92,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		out := s.threadToUI(*th)
 		if th.State == "queued" {
 			// Why it has not started, so a dispatcher can tell waiting from broken.
-			if qw, err := s.store.QueueWaitForThread(r.Context(), th.ID, th.Repo, threadExternalID(*th), s.AgentSlots(), time.Now()); err == nil && qw != nil {
+			if qw, err := s.store.QueueWaitForThread(r.Context(), th.ID, th.Repo, threadExternalID(*th), s.AgentSlots(), s.UsageHolds(), time.Now()); err == nil && qw != nil {
 				out["queue"] = qw
 			}
 		}
