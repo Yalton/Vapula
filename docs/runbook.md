@@ -292,6 +292,12 @@ unless `git_authority.merge` names another mode; moving work from it to the
 default branch is yours. Naming the default branch itself stops the job for
 the owner, since Vapula would then merge past you.
 
+Whether Vapula merges a job's PR is decided by the `git_authority` in
+`.fleet.json` on the job's base branch, read before the agent runs and saved
+with the job. A job whose own change edits `git_authority` cannot grant its
+PR a merge. A job saved before this rule existed reads it from the base
+branch's last fetched commit.
+
 ## Agent backends
 
 A bead carries `tier:local` or `tier:frontier`. Frontier resolves at launch to

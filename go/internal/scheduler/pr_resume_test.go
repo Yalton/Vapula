@@ -75,7 +75,7 @@ func TestMergeWithALostReplyCountsWhenThePRIsMerged(t *testing.T) {
 	}
 	g := GitPipelineExecutor{Forge: forge, CIPollInterval: time.Millisecond, CIWaitTimeout: time.Second}
 	out := g.publishAndMergePR(context.Background(), &store.WorkItem{ExternalID: "b-1", Repo: "o/r"},
-		repoDir, "", "o", "r", "vapula/b-1", "main", adapters.PullRequest{Number: 7, URL: "u", HeadSHA: "abc"}, nil, nil, "")
+		repoDir, "", "o", "r", "vapula/b-1", "main", loadGitAuthority(repoDir), adapters.PullRequest{Number: 7, URL: "u", HeadSHA: "abc"}, nil, nil, "")
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" || len(forge.mergeReqs) != 1 {
 		t.Fatalf("outcome = %+v after %d merge calls; want merged after one", out, len(forge.mergeReqs))
 	}

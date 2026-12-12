@@ -30,7 +30,7 @@ func TestCIWaitRidesOutForgeHiccups(t *testing.T) {
 	}
 	g := GitPipelineExecutor{Forge: forge, CIPollInterval: 5 * time.Millisecond, CIWaitTimeout: time.Second}
 	out := g.publishAndMergePR(context.Background(), &store.WorkItem{ExternalID: "b-1", Repo: "o/r"},
-		repoDir, "", "o", "r", "vapula/b-1", "main",
+		repoDir, "", "o", "r", "vapula/b-1", "main", loadGitAuthority(repoDir),
 		adapters.PullRequest{Number: 3, URL: "u", HeadSHA: "abc"}, nil, nil, "")
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" {
 		t.Fatalf("outcome = %+v; want merged after the forge came back", out)
@@ -44,7 +44,7 @@ func TestCIWaitStopsOnARejectedPoll(t *testing.T) {
 	forge := &fakePublishForge{hasCI: true, ciErrors: []error{&adapters.StatusError{Code: http.StatusNotFound}}}
 	g := GitPipelineExecutor{Forge: forge, CIPollInterval: 5 * time.Millisecond, CIWaitTimeout: time.Second}
 	out := g.publishAndMergePR(context.Background(), &store.WorkItem{ExternalID: "b-1", Repo: "o/r"},
-		repoDir, "", "o", "r", "vapula/b-1", "main",
+		repoDir, "", "o", "r", "vapula/b-1", "main", loadGitAuthority(repoDir),
 		adapters.PullRequest{Number: 3, URL: "u", HeadSHA: "abc"}, nil, nil, "")
 	if out.Phase != "ci_wait_failed" {
 		t.Fatalf("outcome = %+v; want ci_wait_failed", out)
@@ -181,7 +181,7 @@ func TestMergeStageRetriesWhileTheForgeIsDown(t *testing.T) {
 	merge := func(forge *fakePublishForge) ExecutionOutcome {
 		g := GitPipelineExecutor{Forge: forge, CIPollInterval: time.Millisecond, CIWaitTimeout: time.Second, PublishRetryWindow: time.Minute}
 		return g.publishAndMergePR(context.Background(), &store.WorkItem{ExternalID: "b-1", Repo: "o/r"},
-			repoDir, "", "o", "r", "vapula/b-1", "main", adapters.PullRequest{Number: 3, URL: "u", HeadSHA: "abc"}, nil, nil, "")
+			repoDir, "", "o", "r", "vapula/b-1", "main", loadGitAuthority(repoDir), adapters.PullRequest{Number: 3, URL: "u", HeadSHA: "abc"}, nil, nil, "")
 	}
 	forge := &fakePublishForge{mergeErrors: []error{forge502(), forge502()}}
 	if out := merge(forge); out.Phase != "merged" || len(forge.mergeReqs) != 3 {

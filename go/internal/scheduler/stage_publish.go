@@ -92,7 +92,7 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 	if smokeErr := g.runPostPRSmoke(ctx, repoDir, threadID); smokeErr != "" {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "smoke_failed", ErrorKind: "smoke_check", ErrorDetail: smokeErr, PRNumber: pr.Number, PRURL: pr.URL}
 	}
-	return g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, pr, vs.reverify, vs.ciRepair, vs.integrationBranch)
+	return g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, vs.baseAuthority, pr, vs.reverify, vs.ciRepair, vs.integrationBranch)
 }
 
 // prBody is the PR description. A failing PR says why it is marked WIP.

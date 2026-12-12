@@ -75,7 +75,10 @@ type verifySession struct {
 	// over what the worker's tree says, so the agent cannot weaken it; a repo
 	// without one has its command detected from the tree at each check.
 	baseCommand []string
-	maxRepairs  int
+	// baseAuthority is the base branch's git_authority, read with
+	// baseCommand before the agent changed the tree; the merge obeys it.
+	baseAuthority adapters.GitAuthority
+	maxRepairs    int
 
 	repairs int
 	// ciRepair starts a CI repair round for the PR (stage_ci.go); nil
@@ -106,7 +109,7 @@ func (v *verifySession) setStage(stage string) {
 
 func (v *verifySession) snapshot() verifySnapshot {
 	return verifySnapshot{
-		BaseCommand: v.baseCommand, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit,
+		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit,
 		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, PR: v.pr,
 	}
 }
@@ -115,13 +118,20 @@ func (v *verifySession) restore(s verifySnapshot) {
 	v.baseCommand, v.repairs, v.state, v.lastOutput, v.lastExit = s.BaseCommand, s.Repairs, s.State, s.LastOutput, s.LastExit
 	v.baseChecked, v.basePasses, v.baseOutput = s.BaseChecked, s.BasePasses, s.BaseOutput
 	v.pr = s.PR
+	if s.BaseAuthority != nil {
+		v.baseAuthority = *s.BaseAuthority
+	} else {
+		// Saved before the authority was (vap-ygek.26): the job's tree may
+		// be edited, so read the base branch's commit instead.
+		v.baseAuthority = baseBranchAuthority(v.repoDir, v.baseBranch)
+	}
 }
 
 func (g GitPipelineExecutor) newVerifySession(worker, repoDir, askpass, branch, baseBranch string, maxRepairs int) *verifySession {
 	cmd, _ := detectVerifyCommand(repoDir)
 	return &verifySession{
 		g: g, worker: worker, repoDir: repoDir, askpass: askpass, branch: branch,
-		baseBranch: baseBranch, baseCommand: cmd, maxRepairs: maxRepairs,
+		baseBranch: baseBranch, baseCommand: cmd, baseAuthority: loadGitAuthority(repoDir), maxRepairs: maxRepairs,
 	}
 }
 
@@ -346,4 +356,18 @@ func (v *verifySession) recoverInterruptedRun(ctx context.Context, returnTo stri
 		returnTo = stageAgent
 	}
 	v.setStage(returnTo)
+}
+
+// baseBranchAuthority is the git_authority in .fleet.json at the job's base
+// branch as last fetched (origin/<base>), not in its working tree; none when
+// it cannot be read.
+func baseBranchAuthority(repoDir, baseBranch string) adapters.GitAuthority {
+	if baseBranch == "" {
+		return adapters.GitAuthority{}
+	}
+	raw, err := runGit(context.Background(), repoDir, "", "show", "refs/remotes/origin/"+baseBranch+":.fleet.json")
+	if err != nil {
+		return adapters.GitAuthority{}
+	}
+	return ReadRepoPolicy([]byte(raw), func(string) bool { return false }).GitAuthority
 }
