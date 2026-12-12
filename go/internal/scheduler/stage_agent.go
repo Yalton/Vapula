@@ -199,6 +199,10 @@ func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
 	case harnesses.OutcomeOOM:
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_oom", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	case harnesses.OutcomeUsageLimit:
+		// The provider is out of usage, not the job: the scheduler moves it
+		// to the next provider's agent.
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseUsageLimit, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
 	case harnesses.OutcomeModelUnavailable:
 		// Infrastructure, not the job: requeue it to run again later.
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}

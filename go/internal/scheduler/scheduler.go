@@ -53,6 +53,10 @@ type Scheduler struct {
 	// It, LeaseTTL and MaxLaunchFailures use config.DefaultLimits() when zero.
 	MaxInfraRequeues int
 
+	// NextAgent names the agent a job goes to when its agent's provider is
+	// out of usage, or "" when there is none (Server.FallbackAgent).
+	NextAgent func(agentID string) string
+
 	// Stops lets the operator stop a running job by its thread (POST
 	// /api/threads/{id}/stop).
 	Stops *JobStops
@@ -253,6 +257,10 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 			outcome.Phase = "model_unavailable_exhausted"
 			outcome.ErrorDetail = fmt.Sprintf("model server kept failing across %d attempts: %s", n, outcome.ErrorDetail)
 		}
+	}
+
+	if outcome.Phase == PhaseUsageLimit {
+		s.fallBack(ctx, item, &outcome, nowFn())
 	}
 
 	if outcome.PRNumber > 0 {

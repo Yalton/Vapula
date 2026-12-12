@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -23,6 +24,9 @@ const (
 	// OutcomeModelUnavailable means the model server kept failing turns past
 	// the retry window; the job goes back to the queue, uncharged.
 	OutcomeModelUnavailable RunOutcome = "model_unavailable"
+	// OutcomeUsageLimit means the provider refused the agent for its usage
+	// or rate limit; the job moves to another provider's agent.
+	OutcomeUsageLimit RunOutcome = "usage_limit"
 )
 
 // ErrStartupEnv marks a container/plugin/auth boot failure (never charged to the model).
@@ -163,7 +167,33 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeOOM, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrModelUnavailable):
 		return RunResult{Outcome: OutcomeModelUnavailable, ErrorDetail: err.Error()}
+	case IsUsageLimit(err.Error()):
+		return RunResult{Outcome: OutcomeUsageLimit, ErrorDetail: err.Error()}
 	default:
 		return RunResult{Outcome: OutcomeFailed, ErrorDetail: err.Error()}
 	}
+}
+
+// usageLimitMarkers are what each agent CLI prints when its provider refuses
+// it for a usage or rate limit: Claude Code's result line carries the HTTP
+// status, Codex and Antigravity print the provider's message.
+var usageLimitMarkers = []string{
+	`"api_error_status":429`,
+	"usage limit reached",
+	"hit your usage limit",
+	"rate_limit_error",
+	"resource_exhausted",
+	"quota exceeded",
+}
+
+// IsUsageLimit reports whether an agent's failure is its provider's usage
+// or rate limit rather than a fault in the job.
+func IsUsageLimit(detail string) bool {
+	d := strings.ToLower(detail)
+	for _, m := range usageLimitMarkers {
+		if strings.Contains(d, m) {
+			return true
+		}
+	}
+	return false
 }

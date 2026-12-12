@@ -157,6 +157,14 @@ func (s *Store) ReassignWorkItemForThread(ctx context.Context, threadID, repo, e
 	return n > 0, nil
 }
 
+// SetWorkItemAgent moves a work item to agentID, keeping its state, and
+// resets its attempts: the next agent starts afresh.
+func (s *Store) SetWorkItemAgent(ctx context.Context, id, agentID string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE work_items SET agent_id = ?, attempts = 0, updated_at = ? WHERE id = ?`,
+		agentID, now.Unix(), id)
+	return err
+}
+
 // ReconcileInterruptedWorkItems requeues any claimed/running work items left
 // behind by ownerID from a prior daemon lifecycle and releases their locks.
 func (s *Store) ReconcileInterruptedWorkItems(ctx context.Context, ownerID string, now time.Time, keep ...string) (int64, error) {

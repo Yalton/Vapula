@@ -113,6 +113,7 @@ func main() {
 		}, lim),
 		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
 		ResolveSlots: srv.AgentSlots,
+		NextAgent:    srv.FallbackAgent,
 		LeaseTTL:     lim.LeaseTTL,
 	}
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
