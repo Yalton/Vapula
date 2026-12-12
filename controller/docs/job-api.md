@@ -114,7 +114,7 @@ Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ti
 | --- | --- |
 | 400 | Invalid JSON, or a `cpus` or `memory` that does not parse (`field` is `request`) |
 | 503 | Some host matched the labels but every one allows less in one run: `{"error": "no pool host allows N cpus in one run", "reason": "no host can take the run"}`. `vapula run` exits 75 |
-| 503 | No live host matches at all: `no online compute pool hosts`, with no `reason`. `vapula run` reads that as Vapula failing and exits 69 at once, whatever `--wait` says |
+| 503 | No live host matches at all, as right after a restart before the runners register again: `{"error": "no online compute pool hosts", "reason": "no host free"}` with `Retry-After: 5`. `vapula run` asks again until its `--wait` runs out, then exits 75 |
 
 ### Warm slots in host choice
 

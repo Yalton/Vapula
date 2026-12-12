@@ -44,6 +44,18 @@ func TestComputeRunGoesOnlyToARunnerThatTakesItsSize(t *testing.T) {
 		_ = json.Unmarshal(w.Body.Bytes(), &answer)
 		return w.Code, answer
 	}
+	// No runner has registered yet, as right after a vapulad restart: waiting
+	// can mend that, so the answer says "no host free" and when to ask again,
+	// and `vapula run --wait` keeps waiting instead of exiting 69 (vap-4x5r).
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/compute/runs", bytes.NewBufferString(`{"request":{},"requires":["go"]}`))
+	req.Header.Set("Authorization", "Bearer client-tok")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	var none map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &none)
+	if rec.Code != http.StatusServiceUnavailable || none["reason"] != "no host free" || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("no runner registered: got %d %v Retry-After=%q, want 503 no host free", rec.Code, none, rec.Header().Get("Retry-After"))
+	}
 	register := func(name, body string) {
 		if code, answer := call("/api/v1/compute/hosts/register", name+"-tok", body); code != http.StatusOK {
 			t.Fatalf("register %s: %d %v", name, code, answer)
