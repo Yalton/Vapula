@@ -229,7 +229,7 @@ func (g GitPipelineExecutor) agentStage(ctx context.Context, run *jobRun) Execut
 		}
 		return next
 	}
-	g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, 0, js.Prompt)
+	g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, 0, js.Prompt+js.TryIt)
 	hRes := g.Driver.Run(ctx, runSpec, func(ev harnesses.Event) {
 		g.recordWorkerEvent(ctx, js.ThreadID, js.RunTag, ev)
 	})

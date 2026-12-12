@@ -918,6 +918,16 @@ installed. The output streams to the thread as `verify` tool events. A restart
 during the install runs it again (`deps_set_up` in job.json). A failed
 install does not stop the job: the agent can still install what it needs.
 
+The first prompt also tells the agent to try what it built: start the
+program, use the changed path the way a user would (Playwright for web pages,
+eyesol8 or `godot --headless` for games and GUIs, real input for commands),
+and record the steps in `.fleet-evidence/tried-it.md`, or one line
+`Not user-reachable: <why>`. The `.fleet.json` key `try_command` tells it how
+the program starts; without it the agent works that out from README.md or
+AGENTS.md. The record is shown on the pull request under **Tried it**, as
+inert indented text, and `.fleet-evidence/` is never committed. Bench jobs
+get no try-it step.
+
 When the agent ends a turn with changes on disk, Vapula commits them as a
 work-in-progress commit and runs the verify command (`verify_command` in
 `.fleet.json`, else `pytest` for a `tests/` folder or `go test ./...` for a

@@ -45,6 +45,13 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	if out, err := runGit(ctx, repoDir, askpass, "reset", "-q", "--soft", "origin/"+baseBranch); err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_commit", ErrorKind: "git", ErrorDetail: out}
 	}
+	// The try-it record goes on the PR, saved first so a restart keeps it;
+	// the evidence directory is never committed.
+	if record := readTryItRecord(repoDir); record != "" {
+		vs.triedIt = record
+		vs.setStage(vs.stage)
+	}
+	removeTryItEvidence(repoDir)
 	cores := dropCoreDumps(ctx, repoDir, askpass)
 	if st, _ := runGit(ctx, repoDir, askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
 		detail := "the worker's changes cancel out against the base branch"
@@ -112,6 +119,11 @@ func prBody(vs *verifySession) string {
 	if vs != nil && vs.state == verifyPassed && len(vs.flaky) > 0 {
 		body += fmt.Sprintf("\n\nThe verify command failed once, and the failed tests passed when rerun on their own, so the failure was taken as flaky: `%s`.",
 			strings.Join(vs.flaky, "`, `"))
+	}
+	if vs != nil {
+		if section := tryItPRSection(vs.triedIt); section != "" {
+			body += "\n\n" + section
+		}
 	}
 	if vs == nil || (vs.state != verifyFailing && vs.state != verifyIncomplete) {
 		return body

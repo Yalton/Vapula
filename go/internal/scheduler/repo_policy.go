@@ -26,6 +26,9 @@ type RepoPolicy struct {
 	// it unless git_authority.merge says otherwise; the owner moves work from
 	// it to the default branch.
 	IntegrationBranch string
+	// TryCommand is how the repository starts its program, for the worker's
+	// try-it step (tryit.go); "" lets the worker find out.
+	TryCommand string
 	// AutoMerge is true when Vapula merges a green PR itself.
 	AutoMerge bool
 	// SmokeCheck is the read-only probe run after a PR opens, if any;
@@ -45,11 +48,12 @@ func ReadRepoPolicy(fleetJSON []byte, has func(name string) bool) RepoPolicy {
 		VerifyCommand     string                `json:"verify_command"`
 		GitAuthority      adapters.GitAuthority `json:"git_authority"`
 		IntegrationBranch string                `json:"integration_branch"`
+		TryCommand        string                `json:"try_command"`
 	}
 	if fleetJSON != nil {
 		if err := json.Unmarshal(fleetJSON, &fj); err != nil {
 			p.Invalid = true
-			fj.VerifyCommand, fj.GitAuthority, fj.IntegrationBranch = "", adapters.GitAuthority{}, ""
+			fj.VerifyCommand, fj.GitAuthority, fj.IntegrationBranch, fj.TryCommand = "", adapters.GitAuthority{}, "", ""
 		} else if sc, err := verify.ParseSmokeCheck(fleetJSON); err != nil {
 			p.SmokeCheckError = err.Error()
 		} else {
@@ -66,6 +70,7 @@ func ReadRepoPolicy(fleetJSON []byte, has func(name string) bool) RepoPolicy {
 	}
 	p.GitAuthority = fj.GitAuthority
 	p.IntegrationBranch = strings.TrimSpace(fj.IntegrationBranch)
+	p.TryCommand = strings.TrimSpace(fj.TryCommand)
 	p.AutoMerge = canAutoMerge(mergeAuthority(p.GitAuthority, p.IntegrationBranch, p.IntegrationBranch))
 	return p
 }

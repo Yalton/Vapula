@@ -238,6 +238,9 @@ func repoPolicyValues(branch string, info forgeRepoInfo) []ConfigValue {
 	if p.IntegrationBranch != "" {
 		out = append(out, ConfigValue{Key: "integration_branch", Value: p.IntegrationBranch, Source: sourceFleet, Note: "jobs start from it and their PRs target it"})
 	}
+	if p.TryCommand != "" {
+		out = append(out, ConfigValue{Key: "try_command", Value: p.TryCommand, Source: sourceFleet, Note: "how the worker starts the program to try its change"})
+	}
 	ga := p.GitAuthority
 	for _, kv := range [][2]string{{"commit", ga.Commit}, {"push_branch", ga.PushBranch}, {"push_main", ga.PushMain}, {"merge", ga.Merge}, {"default_branch", ga.DefaultBranch}} {
 		if kv[1] != "" {
