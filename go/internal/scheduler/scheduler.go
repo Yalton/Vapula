@@ -106,6 +106,11 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 		if !ok {
 			break
 		}
+		// A job claimed to run again whose PR merged or closed since it was
+		// queued, before FollowOwnerPRs saw it, ends instead (vap-l19j).
+		if item.PRNumber > 0 && s.settleWaitingPR(ctx, item, store.WorkStateClaimed, nowFn()) {
+			continue
+		}
 		if item.SourceKind == "bead" && s.Beads != nil {
 			db := extractDatabase(item.PayloadJSON)
 			if err := s.Beads.Claim(ctx, db, item.ExternalID, s.OwnerID); err != nil {

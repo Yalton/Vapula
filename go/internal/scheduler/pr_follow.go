@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -35,6 +36,12 @@ func (s *Scheduler) FollowOwnerPRs(ctx context.Context) (settled int, err error)
 	}
 	for i := range items {
 		item := &items[i]
+		if item.State != store.WorkStateDone {
+			if s.settleWaitingPR(ctx, item, item.State, nowFn()) {
+				settled++
+			}
+			continue
+		}
 		direct := item.SourceKind == "direct"
 		if direct && (namedBead(item) == "" || s.BeadsDirFor == nil) {
 			continue // a direct job with no bead to settle
@@ -69,32 +76,42 @@ func (s *Scheduler) FollowOwnerPRs(ctx context.Context) (settled int, err error)
 			settled++
 			continue
 		}
-		db := extractDatabase(item.PayloadJSON)
-		switch {
-		case pr.Merged:
-			if cerr := s.Beads.Close(ctx, db, item.ExternalID, fmt.Sprintf("Merged in PR #%d (%s)", number, url)); cerr != nil {
-				fmt.Printf("vapulad bead close failed bead=%s db=%s err=%v\n", item.ExternalID, db, cerr)
-				continue
-			}
-			_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", nowFn())
-		case strings.EqualFold(pr.State, "closed"):
-			if lab, ok := s.Beads.(adapters.BeadLabeler); ok {
-				_ = lab.AddLabel(ctx, db, item.ExternalID, "needs-owner")
-			}
-			if noter, ok := s.Beads.(adapters.BeadNoter); ok {
-				_ = noter.Note(ctx, db, item.ExternalID, fmt.Sprintf("PR #%d (%s) was closed without merging; handed back for the owner (label needs-owner).", number, url))
-			}
-			if rerr := s.Beads.Release(ctx, db, item.ExternalID); rerr != nil {
-				continue
-			}
-			_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", nowFn())
-		default:
-			s.reportRedOwnerPR(ctx, item, db, target, pr, nowFn())
+		if !prSpent(pr) {
+			s.reportRedOwnerPR(ctx, item, extractDatabase(item.PayloadJSON), target, pr, nowFn())
 			continue
 		}
-		settled++
+		if s.settleBeadPR(ctx, item, pr, number, url, nowFn()) {
+			settled++
+		}
 	}
 	return settled, nil
+}
+
+// settleBeadPR closes the bead of a bead job whose PR merged, or hands it
+// back marked needs-owner when the PR was closed unmerged, and records the
+// item's final phase. It reports false when the bead could not be updated:
+// the next pass tries again.
+func (s *Scheduler) settleBeadPR(ctx context.Context, item *store.WorkItem, pr adapters.PullRequest, number int, url string, now time.Time) bool {
+	db := extractDatabase(item.PayloadJSON)
+	if pr.Merged {
+		if cerr := s.Beads.Close(ctx, db, item.ExternalID, fmt.Sprintf("Merged in PR #%d (%s)", number, url)); cerr != nil {
+			fmt.Printf("vapulad bead close failed bead=%s db=%s err=%v\n", item.ExternalID, db, cerr)
+			return false
+		}
+		_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now)
+		return true
+	}
+	if lab, ok := s.Beads.(adapters.BeadLabeler); ok {
+		_ = lab.AddLabel(ctx, db, item.ExternalID, "needs-owner")
+	}
+	if noter, ok := s.Beads.(adapters.BeadNoter); ok {
+		_ = noter.Note(ctx, db, item.ExternalID, fmt.Sprintf("PR #%d (%s) was closed without merging; handed back for the owner (label needs-owner).", number, url))
+	}
+	if rerr := s.Beads.Release(ctx, db, item.ExternalID); rerr != nil {
+		return false
+	}
+	_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now)
+	return true
 }
 
 // errKindOwnerPRRed marks an item whose PR, waiting for the owner, has red
@@ -164,4 +181,67 @@ func (s *Scheduler) settleDirectPR(ctx context.Context, item *store.WorkItem, pr
 		return false
 	}
 	return true
+}
+
+// prSpent reports whether pr was merged or closed: a job whose PR is spent
+// has nothing left to run on.
+func prSpent(pr adapters.PullRequest) bool {
+	return pr.Merged || strings.EqualFold(pr.State, "closed")
+}
+
+// settleWaitingPR settles an item waiting to run again (a follow-up message
+// requeued it, or it was handed back) whose PR was merged or closed in the
+// meantime (vap-l19j). Running it would redo the job on a spent branch, so
+// it ends instead: the item becomes done with its PR, the thread says the
+// job was not run again, and the PR is then settled like any other (its bead
+// closed or handed back). An open PR, or one that cannot be read, leaves the
+// item waiting. from is the item's state now. It reports whether the item
+// was ended.
+func (s *Scheduler) settleWaitingPR(ctx context.Context, item *store.WorkItem, from string, now time.Time) bool {
+	if s.PRs == nil || item.PRNumber <= 0 {
+		return false
+	}
+	target, err := adapters.ParseRepoTarget(item.Repo, "", "", "")
+	if err != nil {
+		return false
+	}
+	pr, err := s.PRs.GetPR(ctx, target.ForgeOwner(), target.Name, item.PRNumber)
+	if err != nil || !prSpent(pr) {
+		return false
+	}
+	if ok, err := s.Store.FinishWaitingWorkItem(ctx, item.ID, from, now); err != nil || !ok {
+		return false
+	}
+	url := item.PRURL
+	if url == "" {
+		url = pr.URL
+	}
+	how := "closed without merging"
+	if pr.Merged {
+		how = "merged"
+	}
+	text := fmt.Sprintf("PR #%d was %s before this job ran again, so it was not run again.", item.PRNumber, how)
+	if msgs, _ := itemPayload(item)[store.FollowUpsKey].([]any); len(msgs) > 0 {
+		text += " The follow-up message was not acted on: submit a new job for it."
+	}
+	threadID := itemThreadID(item)
+	s.threadNotice(ctx, threadID, item, now, "pr_settled", text)
+	if threadID != "" {
+		_ = s.Store.UpdateThreadResult(ctx, threadID, "pr", "", item.PRNumber, url)
+	}
+	fmt.Printf("vapulad: %s waited to run again but PR #%d is %s; ended\n", item.ID, item.PRNumber, how)
+	item.State, item.Phase, item.PRURL = store.WorkStateDone, store.PhasePROpened, url
+	// Ended; a bead that cannot be updated now is settled by the next pass.
+	if item.SourceKind == "direct" {
+		_ = s.settleDirectPR(ctx, item, pr, item.PRNumber, url, now)
+	} else if s.Beads != nil {
+		_ = s.settleBeadPR(ctx, item, pr, item.PRNumber, url, now)
+	}
+	return true
+}
+
+func itemPayload(item *store.WorkItem) map[string]any {
+	var m map[string]any
+	_ = json.Unmarshal([]byte(item.PayloadJSON), &m)
+	return m
 }

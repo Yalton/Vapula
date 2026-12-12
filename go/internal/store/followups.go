@@ -54,7 +54,7 @@ func (s *Store) AddFollowUpForThread(ctx context.Context, threadID, repo, extern
 	if err != nil {
 		return "", false, err
 	}
-	if state == WorkStateDone && phase == "merged" {
+	if state == WorkStateDone && (phase == "merged" || phase == "pr_merged" || phase == "pr_closed") {
 		return state, false, nil // its branch is spent: a message would redo the job
 	}
 	var m map[string]any
