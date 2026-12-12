@@ -1043,6 +1043,11 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   wrong nonce, not approve or request_changes) gets one more turn to fix it.
   A reviewer that does not finish, or still leaves no valid verdict, sends
   the PR to the owner as `review_failed`, unmerged.
+- **Out of usage.** A reviewer that its provider stops with a usage limit
+  reviews again on the next provider the reviewer agent names (Nova: Claude,
+  then Codex), with a grant of its own there, and on its local fallback
+  model when none is left. A usage limit on local, or a fourth one, sends the
+  PR to the owner as `review_failed`.
 - A rebase onto the base after a merge conflict is not reviewed again; it
   brings in only the base's commits.
 
