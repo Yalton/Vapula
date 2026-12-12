@@ -438,6 +438,7 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"deletable":       deletable,
 		"repo_url":        repoURL,
 		"ticket_bead":     th.TicketBead,
+		"api_client":      apiClientOrNil(th.Client),
 		"version":         th.Version,
 		"activity":        s.threadActivity(th),
 		"model":           model,
@@ -621,4 +622,13 @@ func (s *Server) liveUsage(ctx context.Context, th store.Thread) *harnesses.Live
 		return nil
 	}
 	return u
+}
+
+// apiClientOrNil is the thread's submitting API client for the UI's
+// "via <client>" mark, or null for the owner's and the fleet's threads.
+func apiClientOrNil(client string) any {
+	if client == "" {
+		return nil
+	}
+	return client
 }

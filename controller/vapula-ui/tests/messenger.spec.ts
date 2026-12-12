@@ -75,6 +75,8 @@ test("new task dialog supports keyboard focus, escape, and submission", async ({
   await expect(page.locator("dialog")).toHaveCount(0);
   await expect(trigger).toBeFocused();
   await page.keyboard.press("Enter");
+  // An empty repository asks the server to create one, and the test backend has no forge.
+  await page.getByLabel("Repository").fill("acme/agent-integration-lab");
   await page.getByLabel("Instruction").fill("Keyboard task");
   await page.getByRole("button", { name: "Start task" }).focus();
   await page.keyboard.press("Enter");

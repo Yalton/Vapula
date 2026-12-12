@@ -287,3 +287,36 @@ func TestJobAPIListsAgents(t *testing.T) {
 		t.Errorf("owner with archived = %d agents", n)
 	}
 }
+
+// The owner's thread list names the API client that submitted a job, so the
+// web UI can mark it "via <client>"; the owner's own jobs carry null.
+func TestThreadListNamesTheSubmittingClient(t *testing.T) {
+	_, url, st := jobAPIFixture(t)
+	ctx := context.Background()
+	for _, th := range []store.Thread{
+		{ID: "d-api", Kind: "direct", Contact: "local", Repo: "ancilla/x", Client: "orch", State: "stalled", Instruction: "api"},
+		{ID: "d-own", Kind: "direct", Contact: "local", Repo: "ancilla/x", State: "stalled", Instruction: "own"},
+	} {
+		if err := st.CreateThread(ctx, th); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req, _ := http.NewRequest("GET", url+"/api/contacts/local/threads", nil)
+	req.Header.Set("Authorization", "Bearer tok-owner")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var threads []map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&threads); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, th := range threads {
+		got[th["id"].(string)] = th["api_client"]
+	}
+	if got["d-api"] != "orch" || got["d-own"] != nil {
+		t.Fatalf("api_client = %v", got)
+	}
+}
