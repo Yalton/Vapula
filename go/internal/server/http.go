@@ -189,6 +189,7 @@ func (s *Server) registerRoutes() {
 	s.registerCoordRoutes()
 	s.registerCoordV1Routes()
 	s.registerFeatureRoutes()
+	s.registerThreadControlRoutes()
 	s.registerComputePoolRoutes()
 	s.registerBenchRoutes()
 	s.registerBeadRoutes()

@@ -91,6 +91,15 @@ CREATE TABLE IF NOT EXISTS vap_thread_releases (
 	released_at TEXT NOT NULL
 );
 
+-- A thread the owner dismissed from the Inbox, and the state and reason it
+-- had then: it stays out of the Inbox until either changes (vap-dqju.4).
+CREATE TABLE IF NOT EXISTS vap_thread_dismissals (
+	thread_id TEXT PRIMARY KEY,
+	state TEXT NOT NULL,
+	reason TEXT NOT NULL,
+	dismissed_at TEXT NOT NULL
+);
+
 -- The API client that submitted each thread; a scoped client sees only its
 -- own (vap-g83q). Threads the owner or the fleet started have no row.
 CREATE TABLE IF NOT EXISTS vap_thread_clients (

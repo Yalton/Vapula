@@ -77,6 +77,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `DELETE /api/threads/{id}` — delete a finished thread and its stored events.
 - `POST /api/threads/{id}/stop` — cancel an active ACP session and mark the thread stopped.
 - `POST /api/threads/{id}/release` — push the unpublished work a stopped direct job left on the host to `vapula/released/<id>-<sha8>` and end the chat (`released_branch` on the thread). The work goes out as one commit after the same cleanup and guards a published change gets: try-it evidence, core dumps, new generated files and nested repositories are left out, and a change holding a credential or tampering with its tests is refused. 409 when there is nothing to release or a guard refuses it, 503 when the push fails. A released chat takes no message, retry or hand-off.
+- `PUT /api/threads/{id}/usage-gate` — set a direct job's `past_usage_gate` (`inherit`, `on` or `off`); the scheduler's usage gate reads it at its next claim. `on` lets the job start past `fleet.usage_threshold` (it still waits at 100%) and is the owner's: a scoped API client gets 403. 404 for a thread that is not a direct job.
+- `POST /api/threads/{id}/dismiss` — take a job out of `GET /api/inbox` while its state and reason stay as they are; a new stall or question brings it back. The owner's only (403 for a scoped API client).
 - `POST /api/threads/{id}/retry` — requeue a failed or needs-owner thread under normal per-agent slot limits.
 - `POST /api/threads/{id}/handoff` — reassign a stopped, failed, or needs-owner thread to another agent and requeue it.
 - `POST /api/threads/{id}/messages` — steer a live ACP session mid-run or queue a follow-up turn.
