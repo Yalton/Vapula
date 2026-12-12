@@ -356,3 +356,48 @@ func TestSoftWarningIsGivenOnce(t *testing.T) {
 		t.Fatal("warned twice")
 	}
 }
+
+// A vendor reply that is quiet for longer than the worker timeout still
+// reaches the worker whole and is charged; the timeout bounds only a stalled
+// worker, never the vendor.
+func TestQuietVendorReplyOutlastsTheClientTimeout(t *testing.T) {
+	old := clientTimeout
+	clientTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { clientTimeout = old })
+	r := newProxyRig(t, func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(400 * time.Millisecond) // thinking before the headers
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n")
+		w.(http.Flusher).Flush()
+		time.Sleep(400 * time.Millisecond) // quiet mid-stream
+		_, _ = io.WriteString(w, "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+	}, "real-access")
+	tok := r.register(0)
+	st, body := r.post(tok, "/v1/messages", `{"model":"claude-opus-5-5","max_tokens":10,"stream":true}`, nil)
+	if st != 200 || !strings.Contains(body, "message_stop") {
+		t.Fatalf("quiet reply cut: %d %q", st, body)
+	}
+	if u := r.usage(); u.InputTokens != 3 || u.OutputTokens != 4 {
+		t.Fatalf("usage %+v", u)
+	}
+}
+
+// A vendor redirect is passed back, never followed: the real login goes
+// only to the configured upstream.
+func TestUpstreamRedirectIsNotFollowed(t *testing.T) {
+	var leaked string
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+		leaked = req.Header.Get("Authorization")
+	}))
+	defer elsewhere.Close()
+	r := newProxyRig(t, func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, elsewhere.URL+"/v1/messages", http.StatusTemporaryRedirect)
+	}, "real-access")
+	tok := r.register(0)
+	if st, _ := r.post(tok, "/v1/messages", `{"model":"claude-opus-5-5","max_tokens":10}`, nil); st != http.StatusTemporaryRedirect {
+		t.Fatalf("status %d", st)
+	}
+	if leaked != "" {
+		t.Fatalf("the login followed a redirect to another host")
+	}
+}

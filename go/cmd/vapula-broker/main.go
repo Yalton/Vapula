@@ -51,9 +51,14 @@ func main() {
 		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
 	}
+	// On SIGTERM, open requests get shutdownGrace to finish before the broker
+	// exits; their grants are saved, so a worker's next request after the
+	// restart is still admitted.
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}()
@@ -63,7 +68,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapula-broker serve error: %v\n", err)
 		os.Exit(1)
 	}
+	<-stopped
 }
+
+// shutdownGrace stays under systemd's default 90 s stop timeout.
+const shutdownGrace = 60 * time.Second
 
 func ensureBrokerDirs(home string) error {
 	for _, sub := range []string{"", "credentials", "credentials/claude", "credentials/codex", "credentials/waygate", "usage"} {

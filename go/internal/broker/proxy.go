@@ -46,10 +46,12 @@ const (
 	// the meter's worst case.
 	drainLimit   = 64 << 20
 	drainTimeout = 5 * time.Minute
-	// clientTimeout gives up on a worker that stalls this long while its
-	// request is read or its response written.
-	clientTimeout = 60 * time.Second
 )
+
+// clientTimeout gives up on a worker that stalls this long while its request
+// is read or a piece of its response written. It never bounds the wait for
+// the vendor: a reply may be quiet for minutes. A variable for tests.
+var clientTimeout = 60 * time.Second
 
 // Request headers are an allow-list: only what a legitimate API client
 // needs crosses the broker. Authorization, x-api-key, cookies, forwarding
@@ -99,7 +101,10 @@ func NewProxyHandler(grants *GrantTable, creds *CredentialStore, upstreamURL str
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
-	p := &proxy{grants: grants, creds: creds, upstream: target, client: &http.Client{Transport: tr},
+	// A redirect is never followed: the request carries the real login, which
+	// must reach only the configured upstream.
+	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	p := &proxy{grants: grants, creds: creds, upstream: target, client: client,
 		log: func(line map[string]any) {
 			raw, _ := json.Marshal(line)
 			fmt.Fprintln(os.Stdout, string(raw))
@@ -222,6 +227,8 @@ func (p *proxy) admit(w http.ResponseWriter, r *http.Request, req *admitted) boo
 	if err != nil || int64(len(body)) != r.ContentLength {
 		return false // the worker stalled or hung up mid-body: no one to answer
 	}
+	// The body is in; the vendor may now take as long as it needs.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	var parsed map[string]any
 	if len(body) == 0 {
 		parsed = map[string]any{}
