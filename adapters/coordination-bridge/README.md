@@ -290,7 +290,7 @@ coordinator counts a session as the owner's when its principal has the
 `register`, `discover`, `message` and `message:any-repo`:
 
 ```sh
-python3 -m vapula.coordtoken claude-code --scope register --scope discover \
+vapula coord-principal claude-code --scope register --scope discover \
   --scope message --scope message:any-repo
 ```
 
