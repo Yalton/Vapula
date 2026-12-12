@@ -49,6 +49,7 @@ ready)
   crash) receipt; exit 1 ;;
   esac ;;
 show)
+  [ "$2" = "lab-gone" ] && { echo '[]'; exit 0; }
   echo "[{\"id\":\"$2\",\"title\":\"One\",\"status\":\"in_progress\",\"assignee\":\"$(cat "$st/held" 2>/dev/null)\"}]" ;;
 heartbeat)
   [ "$(cat "$st/held" 2>/dev/null)" = "$actor" ] || exit 1 ;;
@@ -59,6 +60,8 @@ type coordBeadsFixture struct {
 	t     *testing.T
 	srv   *Server
 	state string
+	// dbPath is the store's file, for a test that must age a row.
+	dbPath string
 }
 
 func newCoordBeadsFixture(t *testing.T) *coordBeadsFixture {
@@ -99,7 +102,8 @@ func newCoordBeadsFixture(t *testing.T) *coordBeadsFixture {
 	}
 	t.Setenv("FAKE_BD_STATE", state)
 
-	st, err := store.Open(t.TempDir() + "/vapula.db")
+	dbPath := t.TempDir() + "/vapula.db"
+	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +112,7 @@ func newCoordBeadsFixture(t *testing.T) *coordBeadsFixture {
 		sum := sha256.Sum256([]byte(id + "-tok"))
 		return CoordPrincipalSpec{ID: id, TokenSHA256: hex.EncodeToString(sum[:]), Scopes: scopes, Repos: []string{"agents/*"}, BeadsActor: actor}
 	}
+	narrow := func(p CoordPrincipalSpec, repos ...string) CoordPrincipalSpec { p.Repos = repos; return p }
 	srv := New(config.Config{StateDir: t.TempDir(), ForgeURL: forge.URL}, st, func(s *Server) {
 		s.forgeToken = "tok"
 		s.forge = adapters.NewForgejoClient(forge.URL, "tok", 5*time.Second)
@@ -119,9 +124,16 @@ func newCoordBeadsFixture(t *testing.T) *coordBeadsFixture {
 			spec("nobeads", "nb-bd", scopeRegister),
 			spec("twin1", "same-bd", scopeRegister, scopeBeadsClaim),
 			spec("twin2", "same-bd", scopeRegister, scopeBeadsClaim),
+			spec("dan", "dan-bd", scopeRegister, scopeDelegOffer),
+			spec("rita", "rita-bd", scopeRegister, scopeDelegTake),
+			spec("rex", "rex-bd", scopeRegister),
+			spec("sam", "sam-bd", scopeRegister, scopeDelegOffer, scopeDelegTake),
+			spec("dup1", "dup-bd", scopeRegister, scopeDelegOffer),
+			spec("dup2", "dup-bd", scopeRegister, scopeDelegOffer),
+			narrow(spec("nora", "nora-bd", scopeRegister, scopeDelegTake), "agents/elsewhere", "agents/plain"),
 		}}}
 	})
-	f := &coordBeadsFixture{t: t, srv: srv, state: state}
+	f := &coordBeadsFixture{t: t, srv: srv, state: state, dbPath: dbPath}
 	f.mode("claim")
 	return f
 }

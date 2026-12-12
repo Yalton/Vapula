@@ -230,6 +230,30 @@ CREATE TABLE IF NOT EXISTS vap_coord_claims (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_vap_coord_claims_pending ON vap_coord_claims (principal_id) WHERE state = 'pending';
 
+-- Delegation offers (vap-ygek.8.2): a bead's holder offers it to another live
+-- session. One live offer per origin bead; a proposed offer expires after 15
+-- minutes. state: proposed, declined, expired (accept and publish come later).
+CREATE TABLE IF NOT EXISTS vap_coord_delegations (
+	id TEXT PRIMARY KEY,
+	repo TEXT NOT NULL,
+	bead_id TEXT NOT NULL,
+	sender_principal TEXT NOT NULL,
+	sender_session TEXT NOT NULL,
+	sender_actor TEXT NOT NULL,
+	receiver_principal TEXT NOT NULL,
+	receiver_session TEXT NOT NULL,
+	receiver_actor TEXT NOT NULL,
+	client_ref TEXT NOT NULL,
+	fingerprint TEXT NOT NULL,
+	reason TEXT NOT NULL,
+	state TEXT NOT NULL DEFAULT 'proposed',
+	created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	UNIQUE (sender_principal, client_ref)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vap_coord_delegations_active ON vap_coord_delegations (repo, bead_id) WHERE state IN ('proposed', 'accepted', 'preparing', 'committed');
+
 CREATE TABLE IF NOT EXISTS vap_bench_results (
 	run_id TEXT NOT NULL,
 	task_id TEXT NOT NULL,

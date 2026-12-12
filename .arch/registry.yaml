@@ -166,6 +166,8 @@ concepts:
       - vap_coord_mail_refs
       # vap_coord_claims: the durable ledger of shared-Beads claims a coordination principal asked for by clientRef, so a lost reply is never claimed twice (vap-ygek.8.1)
       - vap_coord_claims
+      # vap_coord_delegations: offers to hand a held shared bead to another live coordination session, one live offer per bead (vap-ygek.8.2)
+      - vap_coord_delegations
       # vap_coord_mail_meta: a signed message's envelope, returned to the recipient whose
       # hook verifies standing orders from the map desk (vap-ygek.9).
       - vap_coord_mail_meta
