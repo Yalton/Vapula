@@ -23,7 +23,9 @@ type reviewDriver struct {
 	// later, by RunName, is the verdict written on the follow-up turn.
 	later   map[string]string
 	outcome harnesses.RunOutcome
-	follow  []string // follow-up prompts AfterTurn returned
+	// outcomes, when set, are the outcomes of the review runs in turn.
+	outcomes []harnesses.RunOutcome
+	follow   []string // follow-up prompts AfterTurn returned
 	// die ends the job's goroutine at the next reviewer run, as vapulad
 	// being killed while the reviewer runs would.
 	die bool
@@ -59,7 +61,11 @@ func (d *reviewDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink har
 				spec.AfterTurn(ctx, func(harnesses.Event) {})
 			}
 		}
-		return harnesses.RunResult{Outcome: cmpOr2(d.outcome, harnesses.OutcomeCompleted), ErrorDetail: "it stopped"}
+		outcome := d.outcome
+		if len(d.outcomes) > 0 {
+			outcome, d.outcomes = d.outcomes[0], d.outcomes[1:]
+		}
+		return harnesses.RunResult{Outcome: cmpOr2(outcome, harnesses.OutcomeCompleted), ErrorDetail: "it stopped"}
 	}
 	return d.ciDriver.Run(ctx, spec, sink)
 }
@@ -358,5 +364,74 @@ func TestARestartedReviewKeepsItsProvider(t *testing.T) {
 	}
 	if len(grants.registered) != 1 {
 		t.Fatalf("grants registered %v; want the first one kept", grants.registered)
+	}
+}
+
+// novaFixture reviews with a frontier agent that names a model on claude and
+// on codex, like Nova; outcomes are its review runs' outcomes in turn.
+func novaFixture(t *testing.T, outcomes ...harnesses.RunOutcome) (*restartFixture, *reviewDriver, *fakeGrants) {
+	t.Helper()
+	d := &reviewDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}},
+		verdicts: map[string]string{"review1": approve}, outcomes: outcomes}
+	f, _ := newReviewFixture(t, "agent", d)
+	grants := &fakeGrants{}
+	f.g.ReviewBroker = grants
+	f.g.ReviewAgent = func(string) string { return "nova" }
+	f.g.DefaultModel = "deep"
+	f.g.ResolveAgent = func(id string) harnesses.AgentEngine {
+		if id == "nova" {
+			return harnesses.AgentEngine{AgentID: "nova", Name: "Nova", Runtime: "auto", Provider: "frontier",
+				Models: map[string]string{"claude": "opus", "codex": "gpt-x"}, FallbackModel: "deep"}
+		}
+		return harnesses.AgentEngine{}
+	}
+	return f, d, grants
+}
+
+func (d *reviewDriver) reviewModels() string {
+	var m []string
+	for _, r := range d.runs {
+		if strings.HasPrefix(r.RunName, "review") {
+			m = append(m, r.Model)
+		}
+	}
+	return strings.Join(m, ",")
+}
+
+// vap-plz7: a reviewer whose provider stops it with a usage limit reviews
+// again on the next provider, with a grant of its own there.
+func TestAReviewerOutOfUsageMovesToTheNextProvider(t *testing.T) {
+	f, d, grants := novaFixture(t, harnesses.OutcomeUsageLimit, harnesses.OutcomeCompleted)
+	f.restart(t)
+	if got := f.state(t); got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s; want merged after the second provider approved", got.State, got.Phase, got.ErrorDetail)
+	}
+	if got := d.reviewModels(); got != "opus,gpt-x" {
+		t.Fatalf("review runs on %s; want claude then codex", got)
+	}
+	if len(grants.registered) != 2 || !strings.HasSuffix(grants.registered[0], "=claude") || !strings.HasSuffix(grants.registered[1], "=codex") || len(grants.revoked) != 2 {
+		t.Fatalf("grants registered %v revoked %v", grants.registered, grants.revoked)
+	}
+}
+
+// With every frontier provider out of usage the review runs on local; a
+// usage limit there is not retried, and the PR goes to the owner.
+func TestAReviewerOutOfUsageEverywhereFallsBackToLocal(t *testing.T) {
+	f, d, _ := novaFixture(t, harnesses.OutcomeUsageLimit, harnesses.OutcomeUsageLimit, harnesses.OutcomeCompleted)
+	f.restart(t)
+	if got := f.state(t); got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s", got.State, got.Phase, got.ErrorDetail)
+	}
+	if got := d.reviewModels(); got != "opus,gpt-x,deep" {
+		t.Fatalf("review runs on %s; want claude, codex, then local", got)
+	}
+
+	f, d, _ = novaFixture(t, harnesses.OutcomeUsageLimit, harnesses.OutcomeUsageLimit, harnesses.OutcomeUsageLimit, harnesses.OutcomeCompleted)
+	f.restart(t)
+	if got := f.state(t); got.State != store.WorkStateNeedsOwner || got.Phase != PhaseReviewFailed || !strings.Contains(got.ErrorDetail, "usage_limit") {
+		t.Fatalf("item = %s/%s %s; want the owner after local refused too", got.State, got.Phase, got.ErrorDetail)
+	}
+	if got := d.reviewModels(); got != "opus,gpt-x,deep" {
+		t.Fatalf("review runs on %s", got)
 	}
 }

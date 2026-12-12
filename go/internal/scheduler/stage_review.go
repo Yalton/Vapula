@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,8 +26,10 @@ import (
 // request-changes the findings go to the author agent as a repair round
 // (ciRepairStage, RepairKind repairReview), whose push is checked by CI and
 // reviewed again; after MaxReviewRepairs rounds the PR goes to the owner. A
-// reviewer that fails, or leaves no valid verdict, never counts as approval:
-// the PR goes to the owner.
+// reviewer stopped by its provider's usage limit reviews again on another
+// provider, and on local when none is left (maxReviewSwitches times). A
+// reviewer that fails otherwise, or leaves no valid verdict, never counts as
+// approval: the PR goes to the owner.
 //
 // The gate is Vapula's own saved verdict (jobState.Review), not the forge's
 // review state: the reviewer posts with the bot account that opened the PR,
@@ -44,6 +47,10 @@ const reviewResultBytes = 64 << 10
 // worker's own git directory is a copy that does not follow the commits
 // vapulad makes and pushes (vap-ygek.30). Removed with the verdict file.
 const reviewDiffFile = ".fleet-review.diff"
+
+// maxReviewSwitches is how many times one review moves to another provider
+// after a usage limit; past that, or once on local, the PR goes to the owner.
+const maxReviewSwitches = 3
 
 // Phases of a job the review stopped.
 const (
@@ -75,6 +82,9 @@ type reviewState struct {
 	Runtime  string `json:"runtime,omitempty"`
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
+	// Refused are the providers that stopped this review with a usage
+	// limit; the reviewer is chosen again without them (vap-plz7).
+	Refused []string `json:"refused,omitempty"`
 	// Result is how the reviewer run ended, Verdict what it decided; Posted
 	// records that the verdict is on the PR.
 	Result  *harnesses.RunResult `json:"result,omitempty"`
@@ -234,7 +244,7 @@ func (g GitPipelineExecutor) reviewGate(ctx context.Context, run *jobRun, headSH
 	if rs.SHA != headSHA {
 		rs.Reviews++
 		rs.SHA, rs.Nonce, rs.Reviewer = headSHA, newRunID(), g.ReviewAgent(run.item.AgentID)
-		rs.Runtime, rs.Provider, rs.Model = "", "", ""
+		rs.Runtime, rs.Provider, rs.Model, rs.Refused = "", "", "", nil
 		rs.Result, rs.Verdict, rs.Posted = nil, nil, false
 	}
 	run.vs.setStage(stageReview) // saves the review before the reviewer starts
@@ -259,7 +269,7 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 		return toOwner(PhaseReviewFailed, "the job's saved review is missing")
 	}
 	if rs.Verdict == nil {
-		if rs.Result == nil {
+		for rs.Result == nil {
 			_ = os.Remove(filepath.Join(run.repoDir, reviewResultFile))
 			diff, err := runGit(ctx, run.repoDir, run.askpass, "diff", "origin/"+js.BaseBranch+"..."+rs.SHA)
 			if err == nil {
@@ -294,6 +304,16 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 				return stoppedOutcome(pr) // the grant stays for the reattached reviewer
 			}
 			revoke()
+			if hRes.Outcome == harnesses.OutcomeUsageLimit && rs.Provider != "local" && len(rs.Refused) < maxReviewSwitches {
+				// Its provider is out of usage: review again on another one,
+				// or on local when none is left (vap-plz7).
+				g.recordPromptEvent(ctx, js.ThreadID, tag, 1, fmt.Sprintf("The reviewer's provider %s hit its usage limit (%s); the review moves to another provider.",
+					cmpOr(rs.Provider, "(the job's)"), tailText(hRes.ErrorDetail, 300)))
+				rs.Refused = append(rs.Refused, rs.Provider)
+				rs.Runtime, rs.Provider, rs.Model = "", "", ""
+				vs.setStage(stageReview)
+				continue
+			}
 			rs.Result = &hRes
 			vs.setStage(stageReview) // saves the result: a restart judges it
 		}
@@ -347,18 +367,32 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 	js := run.js
 	spec := js.runSpec(run.dir)
 	spec.Env = maps.Clone(js.Env)
-	if rs.Reviewer == "" || rs.Reviewer == run.item.AgentID {
+	if rs.Reviewer == "" || (rs.Reviewer == run.item.AgentID && len(rs.Refused) == 0) {
+		rs.Provider = js.Provider
 		return spec, func() {}, nil
 	}
 	eng := harnesses.AgentEngine{AgentID: rs.Reviewer, Name: rs.Reviewer}
+	if rs.Reviewer == run.item.AgentID && (js.Engine.Runtime != "" || js.Engine.Provider != "") {
+		eng = js.Engine
+	}
 	if g.ResolveAgent != nil {
 		if resolved := g.ResolveAgent(rs.Reviewer); resolved.Runtime != "" || resolved.Provider != "" {
 			eng = resolved
 		}
 	}
+	if len(rs.Refused) > 0 && len(eng.Models) > 0 {
+		eng.Models = maps.Clone(eng.Models)
+		for _, p := range rs.Refused {
+			delete(eng.Models, p)
+		}
+	}
 	broker := g.reviewBroker()
 	if rs.Runtime == "" {
 		rt, prov, model := harnesses.ResolveRuntime(eng, g.DefaultModel, broker.Available())
+		if slices.Contains(rs.Refused, prov) {
+			// An agent pinned to the provider that refused: its local fallback.
+			rt, prov, model = harnesses.ResolveRuntime(harnesses.AgentEngine{Runtime: "auto", FallbackModel: eng.FallbackModel}, g.DefaultModel, false)
+		}
 		if prov == "local" && g.DefaultModel != "" {
 			model = g.DefaultModel
 		}
