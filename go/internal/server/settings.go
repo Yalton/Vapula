@@ -486,24 +486,39 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleOperatorCredentials says which secrets are set, never their values.
-// They are changed on the host with the vapula command, not here: the web UI
-// is plain HTTP on the LAN (owner, vap-dqju.7).
+// POST changes them (credential_routes.go).
 func (s *Server) handleOperatorCredentials(w http.ResponseWriter, _ *http.Request) {
-	clients := make([]string, 0, len(s.vapulaCfg.APIClients))
-	for _, c := range s.vapulaCfg.APIClients {
-		clients = append(clients, c.Name)
+	// config.json as it is now, so a change made in Settings or with the
+	// vapula command shows before vapulad restarts.
+	cfg := s.vapulaCfg
+	if onDisk, ok := LoadVapulaConfig(""); ok {
+		cfg = onDisk
 	}
-	principals := make([]string, 0, len(s.vapulaCfg.Coordination.Principals))
-	for _, p := range s.vapulaCfg.Coordination.Principals {
+	clients := make([]map[string]any, 0, len(cfg.APIClients))
+	for _, c := range cfg.APIClients {
+		clients = append(clients, map[string]any{"name": c.Name, "owner": c.Owner, "from_policy_file": c.FromPolicyFile})
+	}
+	principals := make([]string, 0, len(cfg.Coordination.Principals))
+	for _, p := range cfg.Coordination.Principals {
 		principals = append(principals, p.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"password":                s.vapulaCfg.PasswordScrypt != "",
+		"password":                cfg.PasswordScrypt != "",
 		"forge":                   map[string]any{"configured": tokenFileSet(s.cfg.ForgeTokenFile), "file": s.cfg.ForgeTokenFile},
 		"owner_forge":             map[string]any{"configured": tokenFileSet(s.cfg.OwnerForgeTokenFile), "file": s.cfg.OwnerForgeTokenFile},
 		"api_clients":             clients,
 		"coordination_principals": principals,
+		"forge_checkable":         s.cfg.ForgeURL != "",
+		"pending_restart":         !sameAccess(cfg, s.vapulaCfg),
 	})
+}
+
+// sameAccess reports whether two configs grant the same password, tokens
+// and scopes, i.e. whether vapulad already runs with a.
+func sameAccess(a, b VapulaConfig) bool {
+	ja, _ := json.Marshal([]any{a.PasswordScrypt, a.APIClients, a.Coordination})
+	jb, _ := json.Marshal([]any{b.PasswordScrypt, b.APIClients, b.Coordination})
+	return string(ja) == string(jb)
 }
 
 // tokenFileSet reports whether path names a file with a token in it.

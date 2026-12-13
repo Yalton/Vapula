@@ -341,9 +341,17 @@ export type OperatorConfigReply = { read_only: boolean; source: string; version:
 /** One value vapulad runs with and where it came from (GET /api/v1/config/effective). */
 export type ConfigValue = { key: string; value: string; source: string; note?: string };
 export type EffectiveConfig = { service: ConfigValue[]; limits: ConfigValue[]; agents: ConfigValue[] };
-/** Which secrets are set (GET /api/operator-credentials); they are changed with the vapula command on the host. */
+/** Which secrets are set (GET /api/operator-credentials), never their values. */
 export type CredentialStatus = { password: boolean; forge: { configured: boolean; file: string };
-  owner_forge: { configured: boolean; file: string }; api_clients: string[]; coordination_principals: string[] };
+  owner_forge: { configured: boolean; file: string }; forge_checkable: boolean;
+  api_clients: { name: string; owner: boolean; from_policy_file: boolean }[]; coordination_principals: string[];
+  pending_restart: boolean };
+/** One secret change from Settings; every change carries the current password. */
+export type CredentialChange = { kind: "password" | "forge" | "owner_forge" | "api-client" | "coordination";
+  current_password: string; new_password?: string; token?: string; name?: string; owner?: boolean;
+  repos?: string[]; contacts?: string[]; beads_actor?: string; revoke?: boolean };
+/** A new token is here once; it is never stored or shown again. */
+export type CredentialChangeReply = { pending_restart: boolean; token?: string; login?: string };
 /** What the server enforces on a team job (LIMITS in vapula/server.py), sent beside the settings. */
 export type TeamLimits = { repos: number; builders: number; max_parallel: number; instruction_length: number };
 /** Used until GET /api/settings answers, or when it carries no limits (a server from before they were sent). */
@@ -470,6 +478,8 @@ export const api = {
   operatorConfig: () => call<OperatorConfigReply>("/api/operator-config"),
   effectiveConfig: () => call<EffectiveConfig>("/api/v1/config/effective"),
   credentialStatus: () => call<CredentialStatus>("/api/operator-credentials"),
+  credentialChange: (change: CredentialChange) =>
+    call<CredentialChangeReply>("/api/operator-credentials", { method: "POST", body: JSON.stringify(change) }),
   // warnings: models the credential broker would refuse; the save went through regardless.
   saveSettings: (settings: FleetSettings) =>
     call<{ settings: FleetSettings; version: number; warnings?: { field: string; message: string }[] }>("/api/settings",
