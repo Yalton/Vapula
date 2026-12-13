@@ -11,6 +11,7 @@ import { ImagePreview } from "#/components/features/images/image-preview";
 import { ChangeTeam, stateLabel } from "./TeamJobs";
 import { tierOf } from "./TeamForm";
 import { type Actor, AGENT_MESSAGE, addressLabel, contactFor, eventActor, latestSnapshots, messageTouches, nestChildren, pieceOpen, toolSummary } from "./timeline";
+import { TeamChips, TicketRuns } from "./ThreadDetails";
 import { clockTime, duration, fullTime, shortDuration, when } from "./time";
 
 
@@ -758,6 +759,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
             <span className="text-slate-200">{bead.title}{bead.note && <span className="ml-2 text-xs text-slate-400">{bead.note}</span>}</span>
           </li>})}</ol>
         </details>}
+        {thread.runs && thread.runs.length > 1 && <TicketRuns runs={thread.runs} name={(id) => agentIdentity(contactOf(id)).name} />}
         {thread.goal && <GoalProgress thread={thread} goal={thread.goal} />}
         {/* A run that wrote no text (a read-only reviewer mostly runs tools) is not an empty chat:
             say so and open its last activity, so the work shows without a click (vap-86bm). */}
@@ -844,31 +846,6 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       </>}
     </main>
   );
-}
-
-/** Who is on a team job, how many pieces run at once, its repositories and the pieces' pull requests. */
-function TeamChips({ thread, team, name }: { thread: Thread; team: NonNullable<Thread["team"]>; name: (id: string) => string }) {
-  const chip = "rounded-md bg-white/8 px-1.5 py-0.5";
-  const prs = (thread.pieces ?? []).filter((p) => p.pr_url);
-  const attempts = thread.team_attempts ?? [];
-  const leadRun = attempts.find((a) => a.role === "lead");
-  const finalRun = attempts.find((a) => a.role === "final-review");
-  const sharedModel = attempts.find((a) => a.role === "piece-review" &&
-    attempts.some((b) => b.role === "builder" && b.piece_id === a.piece_id && b.model === a.model))?.model;
-  const finalSharedModel = finalRun && attempts.some((a) => a.role === "builder" && a.model === finalRun.model)
-    ? finalRun.model : null;
-  return <div data-testid="team-chips" className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
-    <span className={chip}>Lead {name(team.lead)}{leadRun && ` · ${leadRun.provider}/${leadRun.model}`}</span>
-    <span className={chip} title={team.builders.map(name).join(", ")}>Builders {team.builders.length}</span>
-    <span className={chip} title="Piece reviewer / final reviewer">Reviewers {name(team.piece_reviewer)}/{name(team.final_reviewer)}</span>
-    {finalRun && <span className={chip}>Final review · {finalRun.provider}/{finalRun.model}</span>}
-    {sharedModel && <span className="rounded-md bg-amber-400/15 px-1.5 py-0.5 text-amber-200">Piece review used builder model {sharedModel}</span>}
-    {finalSharedModel && <span className="rounded-md bg-amber-400/15 px-1.5 py-0.5 text-amber-200">Final review used builder model {finalSharedModel}</span>}
-    <span className={chip}>{team.max_parallel} at a time</span>
-    {(thread.repos ?? []).map((repo) => <span key={repo} className={`${chip} font-mono text-slate-400`}>{repo}</span>)}
-    {prs.map((p) => <a key={p.id} href={p.pr_url} target="_blank" rel="noreferrer"
-      className="inline-flex items-center gap-1 text-violet-200 hover:text-white">{p.title} · PR #{p.pr_number}<ExternalLink size={11} aria-hidden="true" /></a>)}
-  </div>;
 }
 
 /** A goal job's stop condition, caps, outcome and one row per iteration. */

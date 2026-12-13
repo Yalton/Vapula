@@ -55,5 +55,37 @@ func seedTickets(ctx context.Context, st *store.Store) error {
 			return err
 		}
 	}
-	return nil
+	return seedStagedTicket(ctx, st)
+}
+
+// seedStagedTicket: a bead run three times, which stays one ticket thread
+// whose runs the job page lists (vap-ukce, ticket-stages.spec). Its first
+// run on Forge failed its checks and ran again on Forge, which gave up;
+// the step up to Clio finished it.
+func seedStagedTicket(ctx context.Context, st *store.Store) error {
+	id := store.BeadThreadID("lab-21")
+	started := at.Add(-12 * time.Hour)
+	if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "ticket", Contact: "claude", Repo: repo,
+		Title: "lab-21: Staged ticket", Instruction: "Staged ticket", State: "done",
+		CreatedAt: started.Format(time.RFC3339), UpdatedAt: started.Add(3 * time.Hour).Format(time.RFC3339)}); err != nil {
+		return err
+	}
+	runs := []struct{ agent, provider, model, status, detail string }{
+		{"local", "local", "test-local-model", "queued", "verify failed: 2 tests fail"},
+		{"local", "local", "test-local-model", "failed", "verify failed again"},
+		{"claude", "claude", "opus", "done", ""},
+	}
+	for i, r := range runs {
+		begin := started.Add(time.Duration(i) * time.Hour)
+		aid, err := st.StartAttempt(ctx, store.Attempt{ThreadID: id, WorkItemID: "bead:" + repo + ":lab-21",
+			Agent: r.agent, Runtime: "opencode", Provider: r.provider, Model: r.model}, begin)
+		if err != nil {
+			return err
+		}
+		if err := st.FinishAttempt(ctx, aid, r.status, r.detail, begin.Add(40*time.Minute)); err != nil {
+			return err
+		}
+	}
+	return addEvents(ctx, st, id, map[string]any{"id": "prompt-lab-21-a1", "type": "fleet.prompt", "text": "Staged ticket",
+		"timestamp": started.Format(time.RFC3339)})
 }

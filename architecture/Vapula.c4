@@ -5,7 +5,7 @@ model {
     description 'Vapula is a self-hosted system that assigns software work to coding agents and keeps repositories maintained. A Go controller (`vapulad`) serves a React web UI, an HTTP/SSE/MCP job API, a multi-agent team orchestrator, and an autonomous repository beads intake and scheduler loop. A credential broker fronts model providers, a compute-pool runner executes heavy builds and tests for `vapula run`, and adapters connect external agent harnesses to Vapula\'s coordination hub.'
     ui = component 'Web UI' {
       description 'React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts.'
-      technology '247 files, 750 symbols'
+      technology '248 files, 753 symbols'
     }
     runner = component 'Compute runner' {
       description 'Daemon on a pool host that runs `vapula run` tickets in hardened containers and speaks the data-port protocol.'
@@ -26,7 +26,7 @@ model {
     go_core = component 'Go core packages' {
       summary 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, …'
       description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).'
-      technology '190 files, 727 symbols'
+      technology '191 files, 728 symbols'
     }
     go_cmd = component 'Go binary entrypoints' {
       description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
@@ -53,7 +53,7 @@ views {
 
   view Vapula_ui of Vapula.ui {
     title 'Web UI — Component Focus'
-    description 'Focused view for ui (247 files, 750 symbols)'
+    description 'Focused view for ui (248 files, 753 symbols)'
     include Vapula.ui
     autoLayout LeftRight
   }
@@ -81,7 +81,7 @@ views {
 
   view Vapula_go_core of Vapula.go_core {
     title 'Go core packages — Component Focus'
-    description 'Focused view for go-core (190 files, 727 symbols)'
+    description 'Focused view for go-core (191 files, 728 symbols)'
     include Vapula.go_core
     autoLayout LeftRight
   }
