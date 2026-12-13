@@ -37,7 +37,7 @@ func main() {
 }
 
 func seed(ctx context.Context, st *store.Store) error {
-	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedCreatedRepo, seedTickets, seedAlerts} {
+	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedCreatedRepo, seedTickets, seedSubagent, seedAlerts} {
 		if err := step(ctx, st); err != nil {
 			return err
 		}
