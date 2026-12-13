@@ -227,6 +227,19 @@ CREATE TABLE IF NOT EXISTS vap_alerts (
 	dismissed INTEGER NOT NULL DEFAULT 0
 );
 
+-- Pages and feed posts Vapula sent the owner (vap-yk2y.3): one row per signal, kept a
+-- week, so a repeat within the dedup window is not sent again, the pager stays under its
+-- hourly limit, and a vapulad restart does not send an outcome twice. delivered is 0 for a
+-- page the hourly limit held back; the next page sent counts those.
+CREATE TABLE IF NOT EXISTS vap_notices (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	channel TEXT NOT NULL,
+	key TEXT NOT NULL,
+	at INTEGER NOT NULL,
+	delivered INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_vap_notices_key ON vap_notices (channel, key, at);
+
 CREATE TABLE IF NOT EXISTS vap_coord_sessions (
 	id TEXT PRIMARY KEY,
 	principal_id TEXT NOT NULL,

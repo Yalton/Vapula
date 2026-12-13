@@ -147,7 +147,7 @@ concepts:
     env: [BEADS_INIT_TIMEOUT, BEADS_CREDENTIALS_FILE, BEADS_DOLT_PASSWORD]  # bin/beads_server_stub.py, shared by beads-enroll, beads-doctor and beads-migrate
   - id: go-core
     name: Go core packages
-    summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).
+    summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).
     reason: Side-by-side Go core libraries developed cleanly without coupling to legacy Python concepts until cutover (epic vap-f9m4).
     paths: ["go/internal/**", "go/go.*"]
     storage:
@@ -196,6 +196,9 @@ concepts:
       # vap_web_sessions: owner browser logins (cookie SHA-256 only), so a vapulad
       # restart does not sign the owner out and drop an Inbox answer (vap-9qjw).
       - vap_web_sessions
+      # vap_notices: each page and feed post vapulad sent, kept a week, for dedup, the hourly
+      # page limit and no double send after a restart (vap-yk2y.3, docs/signals.md).
+      - vap_notices
       - work_items
     env:
       - FLEET_OPENCODE_CONTEXT

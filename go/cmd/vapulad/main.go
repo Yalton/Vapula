@@ -18,6 +18,7 @@ import (
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/maintenance"
+	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/server"
@@ -94,19 +95,13 @@ func main() {
 
 	_ = st.ReconcileInterruptedThreads(ctx)
 
-	_, listenPort, _ := net.SplitHostPort(cfg.ListenAddr)
-	if listenPort == "" {
-		listenPort = "8800"
-	}
-	coordURL := "http://host.docker.internal:" + listenPort
-
 	pipeline := scheduler.GitPipelineExecutor{
 		ForgeURL:        cfg.ForgeURL,
 		ForgeToken:      forgeToken,
 		GitHubToken:     ghToken,
 		WorkerImage:     cfg.WorkerImage,
 		DefaultModel:    cfg.ModelID,
-		CoordURL:        coordURL,
+		CoordURL:        workerCoordURL(cfg.ListenAddr),
 		BrokerURL:       cfg.BrokerListen,
 		ResolveAgent:    srv.ResolveAgent,
 		ReviewAgent:     srv.ReviewAgent,
@@ -137,6 +132,7 @@ func main() {
 		HeldReviewAgent: srv.HeldReviewAgent,
 		ProviderRefused: srv.ProviderRefused,
 		LeaseTTL:        lim.LeaseTTL,
+		Signals:         startSignals(ctx, srv.SignalsConfig(), st),
 	}
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	if prs, ok := forge.(adapters.PRReader); ok {
@@ -153,7 +149,7 @@ func main() {
 
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 
-	startMaintenance(ctx, cfg, st, srv, forgeToken)
+	startMaintenance(ctx, cfg, st, srv, forgeToken, sched.Signals)
 
 	go func() {
 		<-ctx.Done()
@@ -173,6 +169,31 @@ func main() {
 	if n := sched.ActiveCount(); n > 0 {
 		fmt.Printf("vapulad: stopping; %d job(s) keep running and are reattached on start\n", n)
 	}
+}
+
+// workerCoordURL is where a worker container reaches this vapulad: the host's
+// gateway at vapulad's listen port.
+func workerCoordURL(listenAddr string) string {
+	_, port, _ := net.SplitHostPort(listenAddr)
+	if port == "" {
+		port = "8800"
+	}
+	return "http://host.docker.internal:" + port
+}
+
+// startSignals builds the pages and feed posts config.json "signals" sets up
+// (docs/signals.md). A broken set-up is logged and leaves them off, so
+// vapulad still runs jobs. test_on_start sends the daily test signal.
+func startSignals(ctx context.Context, cfg notify.Config, st *store.Store) *notify.Signals {
+	signals, err := notify.New(cfg, st)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vapulad: signals off: %v\n", err)
+		return nil
+	}
+	if signals != nil && cfg.TestOnStart {
+		go signals.Test(ctx)
+	}
+	return signals
 }
 
 // executorWithLimits sets the pipeline limits from config.json on g.
@@ -232,9 +253,9 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // expired a month ago (vap-ygek.9).
 // startMaintenance starts the background upkeep loops: approval sweeps, the
 // disk watch, the bot's repository access and the canary.
-func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string) {
+func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
 	go runApprovalSweep(ctx, st)
-	go runDiskWatch(ctx, st, cfg.StateDir)
+	go runDiskWatch(ctx, st, cfg.StateDir, signals)
 	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
 	go runCanary(ctx, maintenance.Canary{Cfg: srv.CanaryConfig(), Beads: adapters.CLIBeadsClient{}, Items: st, Now: time.Now})
 }
