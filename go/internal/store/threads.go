@@ -279,14 +279,21 @@ func (s *Store) ReconcileInterruptedThreads(ctx context.Context) error {
 
 // LatestThreadEvent returns the most recent stored event for threadID (or nil if none).
 func (s *Store) LatestThreadEvent(ctx context.Context, threadID string) (*ThreadEvent, error) {
+	return s.LatestThreadEventExcept(ctx, threadID, "")
+}
+
+// LatestThreadEventExcept is LatestThreadEvent leaving out the events whose
+// id starts with skipPrefix ("" leaves out none): Vapula's own periodic
+// check-ins are not the agent's activity.
+func (s *Store) LatestThreadEventExcept(ctx context.Context, threadID, skipPrefix string) (*ThreadEvent, error) {
 	var ev ThreadEvent
 	err := s.db.QueryRowContext(ctx, `
 		SELECT seq, thread_id, event_id, series, bead_seq, piece_id, role, body_json, created_at
 		FROM vap_events
-		WHERE thread_id = ?
+		WHERE thread_id = ? AND (? = '' OR substr(event_id, 1, length(?)) <> ?)
 		ORDER BY seq DESC
 		LIMIT 1
-	`, threadID).Scan(&ev.Seq, &ev.ThreadID, &ev.EventID, &ev.Series, &ev.BeadSeq, &ev.PieceID, &ev.Role, &ev.BodyJSON, &ev.CreatedAt)
+	`, threadID, skipPrefix, skipPrefix, skipPrefix).Scan(&ev.Seq, &ev.ThreadID, &ev.EventID, &ev.Series, &ev.BeadSeq, &ev.PieceID, &ev.Role, &ev.BodyJSON, &ev.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
