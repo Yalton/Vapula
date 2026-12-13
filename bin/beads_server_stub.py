@@ -86,7 +86,23 @@ def run(args, *, cwd, timeout, env=None):
 
 
 def _children():
-    """Each live process's children, from `ps` (Linux and macOS alike)."""
+    """Each live process's children: from /proc on Linux (a slim container
+    may have no ps), else from `ps` (macOS)."""
+    proc = Path("/proc")
+    if (proc / "self" / "stat").exists():
+        children = {}
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text()
+            except OSError:
+                continue
+            # pid (comm) state ppid ...: comm may hold spaces and parentheses.
+            fields = stat[stat.rfind(")") + 2:].split()
+            if len(fields) > 1 and fields[1].isdigit():
+                children.setdefault(int(fields[1]), []).append(int(entry.name))
+        return children
     try:
         listing = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True,
                                  text=True, timeout=30).stdout
