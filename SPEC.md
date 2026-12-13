@@ -66,7 +66,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `GET /api/inbox` — list threads waiting on owner and open/answered approval batches.
 - `POST /api/approvals/items/{id}/answer` — record an owner answer or dismissal on an approval item.
 - `GET /api/approvals/images/{id}` — the PNG of a picture a question carries, for the owner's Inbox (`Cache-Control: private, no-store`); 404 for a picture no question names.
-- `POST /mcp` — jobs MCP server `vapula-jobs` (`submit_job`, `job_status`, `send_message`, `stop_job`, `list_jobs`, `handoff_project`); see `controller/docs/job-api.md`.
+- `POST /mcp` — jobs MCP server `vapula-jobs` (`submit_job`, `job_status`, `send_message`, `stop_job`, `list_jobs`, `handoff_project`); a running job's `job_status` and `list_jobs` entries carry `last_activity_at`, `last_activity` and `checkin` as `GET /api/v1/jobs` does; see `controller/docs/job-api.md`.
 - `POST /mail-mcp` — vapula-mail MCP server (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`).
 - Both MCP endpoints are stateless Streamable HTTP: `initialize`, `ping`, `tools/list`, `tools/call`; notifications get 202; `GET`/`DELETE` get 405.
 

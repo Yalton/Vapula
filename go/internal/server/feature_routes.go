@@ -9,6 +9,7 @@ import (
 
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/jobs"
+	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/store"
 	"vapula.dev/vapula/internal/teams"
 )
@@ -458,7 +459,7 @@ func (s *Server) threadActivity(th store.Thread) map[string]any {
 	if s.store == nil {
 		return map[string]any{"last_event_at": nil, "tool": nil}
 	}
-	ev, err := s.store.LatestThreadEvent(context.Background(), th.ID)
+	ev, err := s.store.LatestThreadEventExcept(context.Background(), th.ID, scheduler.CheckinEventPrefix)
 	if err != nil || ev == nil {
 		return map[string]any{"last_event_at": nil, "tool": nil}
 	}

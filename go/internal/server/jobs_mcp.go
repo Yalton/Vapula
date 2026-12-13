@@ -224,7 +224,7 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 		if err := s.replay(outer, http.MethodGet, "/api/threads/"+id, nil, &th); err != nil {
 			return nil, err
 		}
-		return jobView(th), nil
+		return s.withActivity(outer.Context(), jobView(th)), nil
 	case "send_message":
 		id, err := jobID()
 		if err != nil {
@@ -284,7 +284,7 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 			}
 			v := jobView(th)
 			if (repo == "" || strings.EqualFold(fmt.Sprint(v["repo"]), repo)) && (state == "" || v["state"] == state) {
-				jobs = append(jobs, v)
+				jobs = append(jobs, s.withActivity(outer.Context(), v))
 			}
 		}
 		return map[string]any{"jobs": jobs}, nil
