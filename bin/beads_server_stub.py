@@ -42,6 +42,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -62,7 +63,10 @@ def run(args, *, cwd, timeout, env=None):
 
     Killing only bd left a child of `bd init` running after the first
     GpuScheduler enroll timed out: it held .beads.gate.lock and went on to
-    create the database without its issue_prefix row (vap-prjq). Output goes
+    create the database without its issue_prefix row (vap-prjq). Killing the
+    group was not enough either: a descendant in a session of its own
+    finished `bd init` later and rewrote the restored .beads (vap-fnvb), so
+    every descendant is killed and waited for (kill_tree). Output goes
     through files, so a surviving child holding a pipe cannot block the wait.
     """
     with tempfile.TemporaryFile(mode="w+t") as out, tempfile.TemporaryFile(mode="w+t") as err:
@@ -71,11 +75,7 @@ def run(args, *, cwd, timeout, env=None):
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            proc.wait()
+            kill_tree(proc)
             raise subprocess.TimeoutExpired(args, timeout) from None
         out.seek(0)
         err.seek(0)
@@ -83,6 +83,73 @@ def run(args, *, cwd, timeout, env=None):
     if proc.returncode:
         raise subprocess.CalledProcessError(proc.returncode, args, stdout, stderr)
     return subprocess.CompletedProcess(args, 0, stdout, stderr)
+
+
+def _children():
+    """Each live process's children, from `ps` (Linux and macOS alike)."""
+    try:
+        listing = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True,
+                                 text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    children = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    return children
+
+
+def _signal(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def kill_tree(proc, *, settle=10.0):
+    """Kill proc, its process group and every descendant, wherever its
+    session, and wait until they are gone (or *settle* seconds pass).
+
+    The tree is frozen with SIGSTOP while it is walked, so nothing forks a
+    new child in between; then each process gets SIGKILL."""
+    found = {proc.pid}
+    for _ in range(5):
+        for pid in found:
+            _signal(pid, signal.SIGSTOP)
+        children = _children()
+        grown = set(found)
+        todo = list(found)
+        while todo:
+            for child in children.get(todo.pop(), []):
+                if child not in grown:
+                    grown.add(child)
+                    todo.append(child)
+        if grown == found:
+            break
+        found = grown
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    for pid in found:
+        _signal(pid, signal.SIGKILL)
+    proc.wait()
+    deadline = time.monotonic() + settle
+    alive = found - {proc.pid}
+    while alive and time.monotonic() < deadline:
+        live = set()
+        for pid in alive:
+            try:
+                os.kill(pid, 0)
+                live.add(pid)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                live.add(pid)
+        alive = live
+        if alive:
+            time.sleep(0.05)
 
 
 def init_timeout(timeout):
