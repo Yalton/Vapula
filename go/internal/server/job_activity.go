@@ -3,6 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+
+	"vapula.dev/vapula/internal/scheduler"
+	"vapula.dev/vapula/internal/store"
 )
 
 // lastActivity is when a running job's agent last did something and what
@@ -19,48 +22,25 @@ func (s *Server) lastActivity(ctx context.Context, threadID string) (any, any) {
 	if err != nil || ev == nil {
 		return nil, nil
 	}
-	return ev.CreatedAt, activityLabel(ev.BodyJSON)
+	return ev.CreatedAt, scheduler.ActivityLabel(ev.BodyJSON)
 }
 
-// activityLabel names a stored worker event in a few plain words.
-func activityLabel(body string) string {
-	var ev struct {
-		Type string `json:"type"`
-		Kind string `json:"kind"`
-		Tool string `json:"tool"`
+// latestCheckin is the job's newest check-in line (vap-bzdl), or nil.
+func (s *Server) latestCheckin(ctx context.Context, threadID string) any {
+	if s.store == nil {
+		return nil
 	}
-	_ = json.Unmarshal([]byte(body), &ev)
-	if ev.Type != "tool_call" {
-		if ev.Kind == "MessageEvent" {
-			return "wrote a message"
-		}
-		return "worked"
+	evs, err := s.store.OwnerMessageEvents(ctx, threadID, scheduler.CheckinEventPrefix)
+	if err != nil || len(evs) == 0 {
+		return nil
 	}
-	switch ev.Kind {
-	case "execute":
-		return "ran a command"
-	case "edit":
-		return "edited a file"
-	case "read":
-		return "read a file"
-	case "search":
-		return "searched the code"
-	case "fetch":
-		return "fetched a web page"
+	return checkinView(evs[len(evs)-1])
+}
+
+func checkinView(ev store.ThreadEvent) any {
+	var body struct {
+		Text string `json:"text"`
 	}
-	switch ev.Tool {
-	case "verify":
-		return "ran the checks"
-	case "shell", "bash":
-		return "ran a command"
-	case "edit", "write", "patch":
-		return "edited a file"
-	case "read":
-		return "read a file"
-	case "grep", "glob", "list":
-		return "searched the code"
-	case "webfetch":
-		return "fetched a web page"
-	}
-	return "used a tool"
+	_ = json.Unmarshal([]byte(ev.BodyJSON), &body)
+	return map[string]any{"at": ev.CreatedAt, "text": body.Text}
 }

@@ -62,6 +62,9 @@ type GitPipelineExecutor struct {
 	// IdleTimeout stops a worker with no activity for this long when its
 	// agent sets no idle_minutes; nil means the default, 0 never stops.
 	IdleTimeout *time.Duration
+	// CheckinInterval is how often a running agent's job gets a check-in
+	// line (checkin.go); nil means the default, 0 never.
+	CheckinInterval *time.Duration
 	// JobsDir holds one directory per job (see job_state.go); a job keeps
 	// it across vapulad restarts.
 	JobsDir string

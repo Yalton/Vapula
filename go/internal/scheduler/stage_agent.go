@@ -34,9 +34,10 @@ func (g GitPipelineExecutor) recordPromptEvent(ctx context.Context, threadID, ru
 	}
 }
 
-func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, runTag string, ev harnesses.Event) {
+// recordWorkerEvent stores ev on the job and returns what it stored, or nil.
+func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, runTag string, ev harnesses.Event) map[string]any {
 	if g.Store == nil || threadID == "" || ev.Kind == "acp_thought" {
-		return
+		return nil
 	}
 	var payload map[string]any
 	// Harness event ids are unique within a job and stable when its log is
@@ -45,7 +46,7 @@ func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, ru
 	switch ev.Kind {
 	case "acp_tool_call":
 		if err := json.Unmarshal([]byte(ev.Text), &payload); err != nil {
-			return
+			return nil
 		}
 	case "verify_output":
 		payload = map[string]any{
@@ -54,7 +55,7 @@ func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, ru
 		}
 	case "acp_message":
 		if strings.TrimSpace(ev.Text) == "" {
-			return
+			return nil
 		}
 		payload = map[string]any{
 			"id":   evID,
@@ -67,12 +68,12 @@ func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, ru
 		}
 	default:
 		if strings.TrimSpace(ev.Text) == "" {
-			return
+			return nil
 		}
 		var ok bool
 		payload, ok = TranslateOpenCodeLine(ev.Text, evID, ev.Timestamp)
 		if !ok {
-			return
+			return nil
 		}
 	}
 	body, _ := json.Marshal(payload)
@@ -85,6 +86,7 @@ func (g GitPipelineExecutor) recordWorkerEvent(ctx context.Context, threadID, ru
 	if g.OnPublish != nil && seq > 0 {
 		g.OnPublish(threadID, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": payload})
 	}
+	return payload
 }
 
 // TranslateOpenCodeLine converts one line of `opencode run --format json` NDJSON
@@ -238,9 +240,7 @@ func (g GitPipelineExecutor) agentStage(ctx context.Context, run *jobRun) Execut
 		}
 	}
 	g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, 0, js.Prompt+js.TryIt)
-	hRes := g.Driver.Run(ctx, runSpec, func(ev harnesses.Event) {
-		g.recordWorkerEvent(ctx, js.ThreadID, js.RunTag, ev)
-	})
+	hRes := g.runAgent(ctx, js.ThreadID, js.RunTag, runSpec)
 	js.AgentResult = &hRes
 	vs.setStage(stageAgentDone)
 	return g.checkStage(ctx, run)
