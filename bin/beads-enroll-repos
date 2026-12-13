@@ -73,8 +73,10 @@ class Skip(Exception):
 
 
 def run(cmd, cwd, timeout=600):
-    return subprocess.run([str(c) for c in cmd], cwd=cwd, check=True, capture_output=True, text=True,
-                          timeout=timeout).stdout
+    """The command's output. A timeout kills its whole process tree (the
+    server stub's run), so no bd it started goes on writing to the clone
+    after the clone is restored (vap-fnvb)."""
+    return migrate_tool._server_stub_module().run([str(c) for c in cmd], cwd=cwd, timeout=timeout).stdout
 
 
 def read(call, *args, **kwargs):
