@@ -28,10 +28,10 @@ func brokerRefusedRun(t *testing.T, outcome harnesses.RunOutcome, ticks int) sto
 	}
 	detail := `agent CLI failed (log: {"api_error_status":401,"api_error_type":"fleet_broker","result":"API Error: 401 unknown token"})`
 	exec := &stubWorkExecutor{fn: func(_ *store.WorkItem) ExecutionOutcome {
-		return workerFailureOutcome(harnesses.RunResult{Outcome: outcome, ErrorDetail: detail})
+		return workerFailureOutcome(harnesses.RunResult{Outcome: outcome, ErrorDetail: detail}, "")
 	}}
 	sched := &Scheduler{OwnerID: "v", Store: st, Executor: exec, AgentSlots: map[string]int{"*": 1}, LeaseTTL: time.Minute,
-		MaxInfraRequeues: 3, NextAgent: func(string) string { return "codex" }}
+		MaxInfraRequeues: 3, NextAgent: func(string, bool) string { return "codex" }}
 	for i := 0; i < ticks; i++ {
 		if _, err := sched.Tick(ctx, 1); err != nil {
 			t.Fatal(err)

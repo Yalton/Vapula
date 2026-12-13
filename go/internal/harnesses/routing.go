@@ -15,6 +15,26 @@ type AgentEngine struct {
 	Models        map[string]string
 	FallbackModel string
 	IdleMinutes   *int
+	// Order is the provider order an "auto"/"frontier" engine tries its
+	// Models in (settings fleet.fallback_order); nil means
+	// DefaultProviderOrder. "local" in it, or the end of it, is the local
+	// fallback model.
+	Order []string `json:",omitempty"`
+}
+
+// DefaultProviderOrder is the owner's order of 2026-12-13 (vap-vvgh):
+// Claude, then Gemini (Antigravity), then Codex, then the local model.
+var DefaultProviderOrder = []string{"claude", "antigravity", "codex", "local"}
+
+// frontierRuntimes is the container runtime each frontier provider runs in,
+// and whether it needs the credential broker.
+var frontierRuntimes = map[string]struct {
+	runtime string
+	broker  bool
+}{
+	"claude":      {"claude-code", true},
+	"codex":       {"opencode", true},
+	"antigravity": {"antigravity", false},
 }
 
 // ResolveIdleTimeout returns how long a worker may go without any activity
@@ -38,15 +58,23 @@ func ResolveRuntime(eng AgentEngine, defaultLocalModel string, hasBroker bool) (
 	mdl := strings.TrimSpace(eng.Model)
 
 	if rt == "" || rt == "auto" || prov == "frontier" {
-		if hasBroker {
-			if m := strings.TrimSpace(eng.Models["claude"]); m != "" {
-				return "claude-code", "claude", m
-			}
-			if m := strings.TrimSpace(eng.Models["codex"]); m != "" {
-				return "opencode", "codex", m
-			}
+		order := eng.Order
+		if len(order) == 0 {
+			order = DefaultProviderOrder
 		}
-		// Fallback to local model when frontier broker is unavailable.
+		for _, p := range order {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if p == "local" {
+				break
+			}
+			fr, known := frontierRuntimes[p]
+			m := strings.TrimSpace(eng.Models[p])
+			if !known || m == "" || (fr.broker && !hasBroker) {
+				continue
+			}
+			return fr.runtime, p, m
+		}
+		// The local model when no frontier provider is left.
 		fb := strings.TrimSpace(eng.FallbackModel)
 		if fb == "" {
 			fb = defaultLocalModel

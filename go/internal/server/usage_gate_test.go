@@ -29,8 +29,9 @@ func withUsage(srv *Server, statuses map[string]harnesses.BrokerProviderStatus, 
 
 // vap-dqju.1: only an agent pinned to a provider whose measured usage is at
 // or over fleet.usage_threshold holds its jobs. Nova moves between providers
-// and to local instead (the owner's decision), local agents never wait, and
-// an unreadable broker or a provider without usage holds nothing.
+// and to local instead (the owner's decision); with every provider out it
+// holds only the jobs not safe for local (vap-vvgh). Local agents never
+// wait, and an unreadable broker or a provider without usage holds nothing.
 func TestUsageHoldsOnlyAPinnedAgentOverTheGate(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(usageGateSettings), 0o600); err != nil {
@@ -43,8 +44,8 @@ func TestUsageHoldsOnlyAPinnedAgentOverTheGate(t *testing.T) {
 	}
 	withUsage(srv, over, nil)
 	holds := srv.UsageHolds()
-	if len(holds) != 2 {
-		t.Fatalf("holds = %+v; want claude and codex only (not Nova, not local)", holds)
+	if len(holds) != 3 || !holds["frontier"].UnsafeOnly {
+		t.Fatalf("holds = %+v; want claude, codex and Nova's unsafe jobs only (not local)", holds)
 	}
 	c := holds["claude"]
 	if !strings.Contains(c.Reason, "claude is at 75% of its seven-day window (gate 70%)") || !strings.Contains(c.Reason, "resets") || c.AtLimit || c.PastGate {

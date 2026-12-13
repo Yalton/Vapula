@@ -63,3 +63,29 @@ func TestResolveIdleTimeout(t *testing.T) {
 		t.Fatalf("idle_minutes 45 = %v, want 45m", idle)
 	}
 }
+
+// An auto engine tries its models in the provider order: Claude, then
+// Antigravity, then Codex by default, else the order it carries; then local
+// (vap-vvgh).
+func TestResolveRuntimeFollowsTheProviderOrder(t *testing.T) {
+	all := map[string]string{"claude": "opus", "antigravity": "Gemini 3", "codex": "gpt-x"}
+	for name, tc := range map[string]struct {
+		models        map[string]string
+		order         []string
+		broker        bool
+		runtime, prov string
+	}{
+		"claude first":              {all, nil, true, "claude-code", "claude"},
+		"then antigravity":          {map[string]string{"antigravity": "Gemini 3", "codex": "gpt-x"}, nil, true, "antigravity", "antigravity"},
+		"then codex":                {map[string]string{"codex": "gpt-x"}, nil, true, "opencode", "codex"},
+		"no broker: antigravity":    {all, nil, false, "antigravity", "antigravity"},
+		"order from settings":       {all, []string{"codex", "claude"}, true, "opencode", "codex"},
+		"local ends the order":      {all, []string{"local", "claude"}, true, "opencode", "local"},
+		"none left: local fallback": {map[string]string{}, nil, true, "opencode", "local"},
+	} {
+		rt, prov, _ := ResolveRuntime(AgentEngine{Runtime: "auto", Provider: "frontier", Models: tc.models, Order: tc.order}, "deep", tc.broker)
+		if rt != tc.runtime || prov != tc.prov {
+			t.Errorf("%s: %s/%s, want %s/%s", name, rt, prov, tc.runtime, tc.prov)
+		}
+	}
+}

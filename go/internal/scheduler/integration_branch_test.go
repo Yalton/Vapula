@@ -54,9 +54,9 @@ func TestJobsInARepoWithAnIntegrationBranchStartFromItAndMergeIntoIt(t *testing.
 	root, bare := seedRepo(t, `{"verify_command": "true", "integration_branch": "integration"}`)
 	forge := &baseForge{fakePublishForge: &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}}
 	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
 
-	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r",
 		PayloadJSON: `{"title":"Add work.txt","description":"Add it."}`,
 	})
@@ -80,8 +80,8 @@ func TestAnIntegrationBranchKeepsAnExplicitMergeMode(t *testing.T) {
 	root, _ := seedRepo(t, `{"verify_command": "true", "integration_branch": "integration", "git_authority": {"merge": "owner", "push_main": "owner"}}`)
 	forge := &baseForge{fakePublishForge: &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}}
 	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
-	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r",
 		PayloadJSON: `{"title":"Add work.txt","description":"Add it."}`,
 	})
@@ -95,8 +95,8 @@ func TestAnIntegrationBranchKeepsAnExplicitMergeMode(t *testing.T) {
 func TestAnIntegrationBranchThatIsTheDefaultBranchGoesToTheOwner(t *testing.T) {
 	root, _ := seedRepo(t, `{"verify_command": "true", "integration_branch": "main"}`)
 	forge := &baseForge{fakePublishForge: &fakePublishForge{}}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: &ciDriver{}, Containers: newHostContainers(), JobsDir: t.TempDir()}
-	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: &ciDriver{}, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r",
 		PayloadJSON: `{"title":"Add work.txt","description":"Add it."}`,
 	})
@@ -118,8 +118,8 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 func runIntegrationJob(t *testing.T, root string, forge *baseForge) ExecutionOutcome {
 	t.Helper()
 	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
-	return g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
+	return g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r",
 		PayloadJSON: `{"title":"Add work.txt","description":"Add it."}`,
 	})
@@ -181,8 +181,8 @@ func TestAJobCannotNameItsOwnIntegrationBranch(t *testing.T) {
 	root, _ := seedRepo(t, `{"verify_command": "true"}`)
 	forge := &baseForge{fakePublishForge: &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}}
 	d := &ciDriver{files: map[string]map[string]string{"": {".fleet.json": `{"verify_command": "true", "integration_branch": "main"}`}}}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
-	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r",
 		PayloadJSON: `{"title":"Edit .fleet.json","description":"Edit it."}`,
 	})
@@ -205,9 +205,9 @@ func TestADirectJobStartsFromTheBaseBranchItsSubmitterChose(t *testing.T) {
 	}
 	forge := &baseForge{fakePublishForge: &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}}
 	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
 
-	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
 		PayloadJSON: `{"thread_id":"d-1","instruction":"Add work.txt","base_branch":"release"}`,
 	})
@@ -229,9 +229,9 @@ func TestABaseBranchThatIsTheDefaultBranchStillUsesTheIntegrationBranch(t *testi
 	root, _ := seedRepo(t, `{"verify_command": "true", "integration_branch": "integration"}`)
 	forge := &baseForge{fakePublishForge: &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}}
 	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
 
-	g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "direct:d-2", SourceKind: "direct", ExternalID: "d-2", Repo: "org/r",
 		PayloadJSON: `{"thread_id":"d-2","instruction":"Add work.txt","base_branch":"main"}`,
 	})

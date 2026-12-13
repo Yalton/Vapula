@@ -29,6 +29,9 @@ type ExecutionOutcome struct {
 	ErrorDetail string
 	PRNumber    int
 	PRURL       string
+	// Provider is the provider a usage-limit outcome's agent ran on, ""
+	// for any other outcome.
+	Provider string `json:",omitempty"`
 	// Walk is a journey walk's judged result (stage_walk.go), nil for
 	// every other job.
 	Walk *intake.WalkResult `json:",omitempty"`
@@ -65,7 +68,17 @@ type Scheduler struct {
 
 	// NextAgent names the agent a job goes to when its agent's provider is
 	// out of usage, or "" when there is none (Server.FallbackAgent).
-	NextAgent func(agentID string) string
+	// localOK says the job is safe for the local model (store.SafeForLocal),
+	// so the order may end there.
+	NextAgent func(agentID string, localOK bool) string
+	// HeldReviewAgent names an agent that can run on a frontier provider
+	// now, to review PRs the local model wrote (ReviewHeldPRs); "" when
+	// none can. nil: held PRs wait for the owner.
+	HeldReviewAgent func() string
+	// ProviderRefused is told the provider of each job its provider refused
+	// for a usage limit, so it counts as out for a while (Server.
+	// ProviderRefused); nil records nothing.
+	ProviderRefused func(provider string)
 
 	// Stops lets the operator stop a running job by its thread (POST
 	// /api/threads/{id}/stop).
@@ -296,6 +309,12 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
+	if outcome.Phase == PhaseNoFrontier {
+		s.waitForFrontier(ctx, item, &outcome, nowFn())
+	}
+	if outcome.ErrorKind == string(harnesses.OutcomeUsageLimit) && outcome.Provider != "" && s.ProviderRefused != nil {
+		s.ProviderRefused(outcome.Provider)
+	}
 	if outcome.Phase == PhaseUsageLimit {
 		s.fallBack(ctx, item, &outcome, nowFn())
 	}

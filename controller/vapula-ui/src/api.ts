@@ -322,6 +322,12 @@ export type FleetLimits = {
   bot_grant_skip?: string[];
   /** Reviewer agent per author agent ID ("*": every other author) for the PRs Vapula jobs open; unset: the author's own agent in a fresh session. Edited in the file, kept by a UI save. */
   review_agents?: Record<string, string>;
+  /** Provider order a job moves through when its provider is out of usage; unset: claude, antigravity, codex, local (vap-vvgh). Edited in the file, kept by a UI save. */
+  fallback_order?: string[];
+  /** Label on a PR the local model wrote while it waits for a frontier or owner review; unset: fleet:needs-review, "-": none. */
+  held_review_label?: string;
+  /** Agent that reviews held local PRs once its provider has usage; unset: the first frontier agent of fallback_order with usage. */
+  held_review_agent?: string;
   /** Organisation name to the login that counts as the owner of its repositories. */
   org_owners?: Record<string, string>;
   /** Owner-configured CLI-spawnable frontier providers (vap-3nb1). */

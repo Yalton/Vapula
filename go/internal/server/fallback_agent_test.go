@@ -8,23 +8,42 @@ import (
 	"vapula.dev/vapula/internal/store"
 )
 
-// Jobs move Claude, then Codex, then Antigravity when a provider is out of
-// usage; local and auto agents have no fallback (vap-eg1v).
+// Jobs move Claude, then Antigravity, then Codex, then local when a provider
+// is out of usage (the owner, 2026-12-13, vap-vvgh); local only for a job
+// safe for it. Local and auto agents have no fallback.
 func TestFallbackAgentFollowsTheProviderOrder(t *testing.T) {
 	srv, _, _ := newTestServer(t)
-	settings := `{"version":1,"agents":[
-		{"id":"local","engine":{"runtime":"opencode","provider":"local"}},
-		{"id":"claude","engine":{"runtime":"claude-code","provider":"claude"}},
-		{"id":"old-codex","engine":{"runtime":"opencode","provider":"codex"},"archived":true},
-		{"id":"codex","engine":{"runtime":"opencode","provider":"codex"}},
-		{"id":"gem","engine":{"runtime":"antigravity","provider":"antigravity"}},
-		{"id":"frontier","engine":{"runtime":"auto","provider":"frontier"}}],"fleet":{}}`
-	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
-		t.Fatal(err)
+	write := func(fleet string) {
+		settings := `{"version":1,"agents":[
+			{"id":"local","engine":{"runtime":"opencode","provider":"local"}},
+			{"id":"claude","engine":{"runtime":"claude-code","provider":"claude"}},
+			{"id":"old-codex","engine":{"runtime":"opencode","provider":"codex"},"archived":true},
+			{"id":"codex","engine":{"runtime":"opencode","provider":"codex"}},
+			{"id":"gem","engine":{"runtime":"antigravity","provider":"antigravity"}},
+			{"id":"frontier","engine":{"runtime":"auto","provider":"frontier"}},
+			{"id":"nova","engine":{"runtime":"auto","models":{"claude":"opus","antigravity":"gem"}}}],"fleet":` + fleet + `}`
+		if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for from, want := range map[string]string{"claude": "codex", "codex": "gem", "gem": "", "local": "", "frontier": ""} {
-		if got := srv.FallbackAgent(from); got != want {
+	write(`{}`)
+	for from, want := range map[string]string{"claude": "gem", "gem": "codex", "codex": "local", "local": "", "frontier": "", "nova": "nova"} {
+		if got := srv.FallbackAgent(from, true); got != want {
 			t.Errorf("FallbackAgent(%s) = %q, want %q", from, got, want)
+		}
+	}
+	// A job not safe for the local model stops at the last frontier step.
+	if got := srv.FallbackAgent("codex", false); got != "" {
+		t.Errorf("FallbackAgent(codex) for an unsafe job = %q, want none", got)
+	}
+	if got := srv.FallbackAgent("claude", false); got != "gem" {
+		t.Errorf("FallbackAgent(claude) for an unsafe job = %q, want gem", got)
+	}
+	// The order comes from settings.
+	write(`{"fallback_order":["codex","claude"]}`)
+	for from, want := range map[string]string{"codex": "claude", "claude": "", "gem": ""} {
+		if got := srv.FallbackAgent(from, true); got != want {
+			t.Errorf("fallback_order codex,claude: FallbackAgent(%s) = %q, want %q", from, got, want)
 		}
 	}
 }

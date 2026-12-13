@@ -13,12 +13,12 @@ import (
 
 func degenerateOutcome() ExecutionOutcome {
 	return workerFailureOutcome(harnesses.RunResult{Outcome: harnesses.OutcomeModelDegenerate,
-		ErrorDetail: `opencode on model deep: the model's output degenerated: in a fresh session too, the model repeated "/////" 500 times in a row`})
+		ErrorDetail: `opencode on model deep: the model's output degenerated: in a fresh session too, the model repeated "/////" 500 times in a row`}, "")
 }
 
 // degenerateDirectRun runs one direct job on agent whose model degenerates,
 // then ticks again, and returns the item, its thread and how many runs began.
-func degenerateDirectRun(t *testing.T, agent string, next func(string) string) (*store.Store, store.WorkItem, *store.Thread, int) {
+func degenerateDirectRun(t *testing.T, agent string, next func(string, bool) string) (*store.Store, store.WorkItem, *store.Thread, int) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
@@ -58,7 +58,7 @@ func degenerateDirectRun(t *testing.T, agent string, next func(string) string) (
 // never run on that model again: a local agent has no fallback, and moving
 // it to a paid one is the owner's call (vap-39xd).
 func TestADegenerateLocalJobFailsWithTheReasonAndIsNotRequeued(t *testing.T) {
-	st, item, _, _ := degenerateDirectRun(t, "local", func(string) string { return "" })
+	st, item, _, _ := degenerateDirectRun(t, "local", func(string, bool) string { return "" })
 	if item.State != store.WorkStateFailed || item.Phase != PhaseModelDegenerate || item.AgentID != "local" {
 		t.Fatalf("item = %s / %s on %s; want failed / %s on local", item.State, item.Phase, item.AgentID, PhaseModelDegenerate)
 	}
@@ -79,7 +79,7 @@ func TestADegenerateLocalJobFailsWithTheReasonAndIsNotRequeued(t *testing.T) {
 // A job on a provider with a fallback moves to the next provider's agent
 // once, instead of running again on the model that degenerated.
 func TestADegenerateJobMovesToTheNextAgent(t *testing.T) {
-	_, item, th, _ := degenerateDirectRun(t, "claude", func(a string) string {
+	_, item, th, _ := degenerateDirectRun(t, "claude", func(a string, _ bool) string {
 		if a == "claude" {
 			return "codex"
 		}

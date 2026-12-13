@@ -86,8 +86,8 @@ func flakyJob(t *testing.T, alwaysFail bool) (ExecutionOutcome, *fakePublishForg
 		"x_test.go": "package flaky\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestTiming(t *testing.T) {\n\t" + cond + "\n\tif first {\n\t\tt.Fatal(\"timed out\")\n\t}\n}\n",
 		"work.txt":  "x\n",
 	}}}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
-	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	g := GitPipelineExecutor{ForgeURL: root, Forge: forge, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r",
 		PayloadJSON: `{"title":"Add timing","description":"Add it."}`,
 	})

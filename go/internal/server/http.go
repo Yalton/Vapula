@@ -58,6 +58,9 @@ type Server struct {
 	usageStatus func() (map[string]harnesses.BrokerProviderStatus, error)
 	// usage caches usageStatus for frontier routing (frontier_usage.go).
 	usage usageCache
+	// refusals are the providers that refused a job for its usage limit
+	// lately (provider_refusals.go).
+	refusals providerRefusals
 	// projectStates drops stopped projects from intake (project_states.go).
 	projectStates *projectStatesCache
 	// now is the clock the orchestrator budget's day is read from.

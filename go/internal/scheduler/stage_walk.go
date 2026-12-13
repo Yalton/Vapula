@@ -40,7 +40,7 @@ func (g GitPipelineExecutor) walkStage(ctx context.Context, run *jobRun) Executi
 	}
 	// An idle stop may still have left a result.
 	if hRes.Outcome != harnesses.OutcomeCompleted && hRes.Outcome != harnesses.OutcomeIdleTimeout {
-		return workerFailureOutcome(hRes)
+		return workerFailureOutcome(hRes, run.js.Provider)
 	}
 	res := intake.JudgeWalk(readWorkerFile(run.repoDir, intake.WalkResultFile, intake.WalkResultBytes))
 	if res.Outcome == intake.WalkInvalid && hRes.Outcome == harnesses.OutcomeIdleTimeout {

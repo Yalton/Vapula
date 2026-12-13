@@ -101,21 +101,22 @@ func main() {
 	coordURL := "http://host.docker.internal:" + listenPort
 
 	pipeline := scheduler.GitPipelineExecutor{
-		ForgeURL:      cfg.ForgeURL,
-		ForgeToken:    forgeToken,
-		GitHubToken:   ghToken,
-		WorkerImage:   cfg.WorkerImage,
-		DefaultModel:  cfg.ModelID,
-		CoordURL:      coordURL,
-		BrokerURL:     cfg.BrokerListen,
-		ResolveAgent:  srv.ResolveAgent,
-		ReviewAgent:   srv.ReviewAgent,
-		Driver:        driver,
-		SmokeExecutor: smokeExec,
-		Forge:         forge,
-		Store:         st,
-		OnPublish:     srv.PublishEvent,
-		JobsDir:       filepath.Join(cfg.StateDir, "jobs"),
+		ForgeURL:        cfg.ForgeURL,
+		ForgeToken:      forgeToken,
+		GitHubToken:     ghToken,
+		WorkerImage:     cfg.WorkerImage,
+		DefaultModel:    cfg.ModelID,
+		CoordURL:        coordURL,
+		BrokerURL:       cfg.BrokerListen,
+		ResolveAgent:    srv.ResolveAgent,
+		ReviewAgent:     srv.ReviewAgent,
+		HeldReviewLabel: srv.HeldReviewLabel,
+		Driver:          driver,
+		SmokeExecutor:   smokeExec,
+		Forge:           forge,
+		Store:           st,
+		OnPublish:       srv.PublishEvent,
+		JobsDir:         filepath.Join(cfg.StateDir, "jobs"),
 	}
 	// The release route pushes a stopped job's held checkout (vap-dqju.5).
 	srv.SetThreadReleaser(pipeline)
@@ -127,13 +128,15 @@ func main() {
 		Beads:   adapters.CLIBeadsClient{},
 		// The bead a direct job's task names is claimed when the job runs and
 		// closed when its PR merges.
-		BeadsDirFor:  srv.BeadsDirFor,
-		Executor:     executorWithLimits(pipeline, lim),
-		AgentSlots:   map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
-		ResolveSlots: srv.AgentSlots,
-		UsageHolds:   srv.UsageHolds,
-		NextAgent:    srv.FallbackAgent,
-		LeaseTTL:     lim.LeaseTTL,
+		BeadsDirFor:     srv.BeadsDirFor,
+		Executor:        executorWithLimits(pipeline, lim),
+		AgentSlots:      map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
+		ResolveSlots:    srv.AgentSlots,
+		UsageHolds:      srv.UsageHolds,
+		NextAgent:       srv.FallbackAgent,
+		HeldReviewAgent: srv.HeldReviewAgent,
+		ProviderRefused: srv.ProviderRefused,
+		LeaseTTL:        lim.LeaseTTL,
 	}
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	if prs, ok := forge.(adapters.PRReader); ok {
@@ -281,6 +284,9 @@ func followOwnerPRs(ctx context.Context, sched *scheduler.Scheduler) {
 	}
 	if n, err := sched.SettleFleetPulls(ctx); n > 0 || err != nil {
 		fmt.Printf("vapulad: track record: pull requests settled=%d err=%v\n", n, err)
+	}
+	if n, err := sched.ReviewHeldPRs(ctx); n > 0 || err != nil {
+		fmt.Printf("vapulad: held local PRs queued for a frontier review=%d err=%v\n", n, err)
 	}
 }
 

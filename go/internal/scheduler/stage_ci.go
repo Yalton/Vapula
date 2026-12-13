@@ -111,7 +111,7 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	hRes := *js.CIResult
 	if hRes.Outcome != harnesses.OutcomeCompleted && hRes.Outcome != harnesses.OutcomeIdleTimeout {
 		// The PR stays open: a requeue would start the task again beside it.
-		out := workerFailureOutcome(hRes)
+		out := workerFailureOutcome(hRes, js.Provider)
 		out.FinalState, out.Phase = store.WorkStateNeedsOwner, phase+"_repair_failed"
 		out.ErrorDetail = fmt.Sprintf("%s did not finish (%s): %s", label, hRes.Outcome, hRes.ErrorDetail)
 		out.PRNumber, out.PRURL = pr.PRNumber, pr.PRURL

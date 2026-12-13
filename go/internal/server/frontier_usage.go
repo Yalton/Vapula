@@ -34,7 +34,8 @@ type usageCache struct {
 }
 
 // providerStatuses is the broker's usage per provider, read at most once per
-// usageCacheTTL.
+// usageCacheTTL, with each provider that refused a job lately marked out
+// (providerRefusals.apply).
 func (s *Server) providerStatuses() (map[string]harnesses.BrokerProviderStatus, error) {
 	read := s.usageStatus
 	if read == nil {
@@ -43,12 +44,11 @@ func (s *Server) providerStatuses() (map[string]harnesses.BrokerProviderStatus, 
 	c := &s.usage
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.at.IsZero() && time.Since(c.at) < usageCacheTTL {
-		return c.data, c.err
+	if c.at.IsZero() || time.Since(c.at) >= usageCacheTTL {
+		c.data, c.err = read()
+		c.at = time.Now()
 	}
-	c.data, c.err = read()
-	c.at = time.Now()
-	return c.data, c.err
+	return s.refusals.apply(c.data, c.err, s.refusalClock())
 }
 
 // overUsage reports whether provider cannot take work: the broker reports

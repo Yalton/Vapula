@@ -218,6 +218,13 @@ func (g *GitHubClient) CanPush(ctx context.Context, owner, repo string) (bool, e
 }
 
 // CommentPR adds a comment to pull request number (an issue comment).
+// LabelPR adds label to the PR; GitHub creates a label it does not know.
+func (g *GitHubClient) LabelPR(ctx context.Context, owner, repo string, number int, label string) error {
+	_, err := g.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/labels", owner, repo, number),
+		map[string][]string{"labels": {label}}, nil)
+	return err
+}
+
 func (g *GitHubClient) CommentPR(ctx context.Context, owner, repo string, number int, body string) error {
 	_, err := g.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, number), map[string]string{"body": body}, nil)
 	return err

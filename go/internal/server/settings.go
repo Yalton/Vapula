@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +58,18 @@ type FleetLimits struct {
 	// An author with no entry, or one naming an unknown or archived agent,
 	// is reviewed by its own agent in a fresh session (vap-fx5p).
 	ReviewAgents map[string]string `json:"review_agents,omitempty"`
+	// FallbackOrder is the order of providers a job moves through when its
+	// provider is out of usage; unset means defaultFallbackOrder (the
+	// owner's decision of 2026-12-13, vap-vvgh).
+	FallbackOrder []string `json:"fallback_order,omitempty"`
+	// HeldReviewLabel is the label a PR the local model wrote gets while it
+	// waits for a frontier or owner review; unset means
+	// scheduler.DefaultHeldReviewLabel, "-" none.
+	HeldReviewLabel string `json:"held_review_label,omitempty"`
+	// HeldReviewAgent is the agent that reviews held local PRs once its
+	// provider has usage; unset means the first active frontier agent in
+	// FallbackOrder whose provider has usage.
+	HeldReviewAgent string `json:"held_review_agent,omitempty"`
 }
 
 // FleetSettings mirrors controller/vapula-ui/src/api.ts FleetSettings.
@@ -571,6 +584,7 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 				Model:         a.Engine.Model,
 				Models:        a.Engine.Models,
 				FallbackModel: a.Engine.FallbackModel,
+				Order:         fallbackOrder(cfg),
 				IdleMinutes:   a.IdleMinutes,
 			}, cfg.Fleet.UsageThreshold)
 		}
@@ -580,36 +594,58 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 
 // AgentSlots returns the live per-agent concurrency caps from settings.json,
 // falling back to 1 for local/unknown agents and 4 for frontier runtimes.
-// fallbackProviders is the order jobs move in when a provider is out of
-// usage: Claude, then Codex, then Antigravity (the owner, vap-eg1v).
-var fallbackProviders = []string{"claude", "codex", "antigravity"}
-
 // FallbackAgent names the agent a job moves to when agentID's provider is out
-// of usage: the first active agent on a later provider in fallbackProviders,
-// or "" when there is none. Agents on other providers (local, auto) have no
-// fallback.
-func (s *Server) FallbackAgent(agentID string) string {
+// of usage: the first active agent on a later provider of fleet.fallback_order
+// (default Claude, then Antigravity, then Codex, then local: the owner,
+// 2026-12-13), or "" when there is none. The local model is a step only for
+// a job safe for it (localOK); its PR is then held for review. An agent that
+// picks its provider (auto, frontier) is its own fallback; another agent on
+// a provider the order does not name has none.
+func (s *Server) FallbackAgent(agentID string, localOK bool) string {
 	cfg, err := s.settings.Load()
 	if err != nil {
 		return ""
 	}
+	order := fallbackOrder(cfg)
 	rank := func(provider string) int {
-		for i, p := range fallbackProviders {
-			if strings.EqualFold(p, strings.TrimSpace(provider)) {
-				return i
-			}
+		p := strings.ToLower(strings.TrimSpace(provider))
+		if p == "" {
+			p = "local"
 		}
-		return -1
+		return slices.Index(order, p)
 	}
-	cur := rank(s.ResolveAgent(agentID).Provider)
+	// engineRank is where an agent's engine sits in the order; an agent that
+	// picks its provider (auto runtime or frontier provider) sits nowhere.
+	engineRank := func(runtime, provider string) int {
+		if rt := strings.TrimSpace(runtime); rt == "" || rt == "auto" || strings.TrimSpace(provider) == "frontier" {
+			return -1
+		}
+		return rank(provider)
+	}
+	// An agent that picks its provider runs the job again itself: the
+	// provider that refused it is out for a while (provider_refusals.go), so
+	// it picks the next one, or its local fallback for a job safe for it,
+	// and an unsafe job waits (frontierOutHold).
+	for _, a := range cfg.Agents {
+		if (a.ID == agentID || a.Handle == agentID) && !a.Archived && picksProvider(a.Engine) {
+			return a.ID
+		}
+	}
+	eng := s.ResolveAgent(agentID)
+	cur := engineRank(eng.Runtime, eng.Provider)
 	if cur < 0 {
 		return ""
 	}
-	best, bestRank := "", len(fallbackProviders)
+	best, bestRank := "", len(order)
 	for _, a := range cfg.Agents {
-		if r := rank(a.Engine.Provider); !a.Archived && r > cur && r < bestRank {
-			best, bestRank = a.ID, r
+		r := engineRank(a.Engine.Runtime, a.Engine.Provider)
+		if a.Archived || r <= cur || r >= bestRank {
+			continue
 		}
+		if order[r] == "local" && !localOK {
+			continue
+		}
+		best, bestRank = a.ID, r
 	}
 	return best
 }

@@ -112,8 +112,12 @@ type verifySession struct {
 	review func(ctx context.Context, headSHA string) (ExecutionOutcome, bool)
 	// integrationBranch is the job's integration branch (jobState), if any.
 	integrationBranch string
-	state             verifyState
-	lastOutput        string
+	// holdForReview says why the PR must not be merged by Vapula although
+	// git authority allows it ("" when it may be): a PR the local model
+	// wrote waits for a frontier review (local_hold.go). nil: never held.
+	holdForReview func() string
+	state         verifyState
+	lastOutput    string
 	// flaky names the tests that failed and then passed when rerun alone.
 	flaky []string
 	// triedIt is the worker's try-it record (tryit.go), for the PR body.

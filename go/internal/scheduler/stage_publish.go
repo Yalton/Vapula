@@ -127,7 +127,7 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 		// verify_command, so the PR is left for the owner (vap-yk2y.4).
 		auth.Merge = "owner"
 	}
-	out := g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, auth, pr, vs, vs.ciRepair, vs.review, vs.integrationBranch)
+	out := g.publishAndMergePR(ctx, item, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, auth, pr, vs, vs.ciRepair, vs.review, vs.holdForReview, vs.integrationBranch)
 	if untested && out.FinalState == store.WorkStateDone && out.Phase == store.PhasePROpened && out.ErrorDetail == "" {
 		out.ErrorDetail = noVerifyCommandNote
 	}

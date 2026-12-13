@@ -216,3 +216,16 @@ func (r *ForgeRouter) CommentPR(ctx context.Context, owner, repo string, number 
 	}
 	return c.CommentPR(ctx, realOwner, repo, number, body)
 }
+
+// LabelPR labels a pull request on the forge that owns owner.
+func (r *ForgeRouter) LabelPR(ctx context.Context, owner, repo string, number int, label string) error {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return err
+	}
+	l, ok := f.(PRLabeler)
+	if !ok {
+		return fmt.Errorf("forge for %s cannot label pull requests", owner)
+	}
+	return l.LabelPR(ctx, realOwner, repo, number, label)
+}

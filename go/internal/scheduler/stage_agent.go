@@ -195,7 +195,9 @@ func TranslateOpenCodeLine(line, fallbackID string, ts time.Time) (map[string]an
 // workerFailureOutcome maps a harness run that did not complete to the item's
 // outcome. An OOM kill is an infrastructure fault, not a model failure, so it
 // goes to the owner with the out-of-memory reason instead of failing the bead.
-func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
+// provider is the one the agent ran on; a usage-limit outcome carries it so
+// the scheduler can mark that provider out (ProviderRefused).
+func workerFailureOutcome(hRes harnesses.RunResult, provider string) ExecutionOutcome {
 	switch hRes.Outcome {
 	case harnesses.OutcomeStartupEnvError:
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
@@ -204,7 +206,7 @@ func workerFailureOutcome(hRes harnesses.RunResult) ExecutionOutcome {
 	case harnesses.OutcomeUsageLimit:
 		// The provider is out of usage, not the job: the scheduler moves it
 		// to the next provider's agent.
-		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseUsageLimit, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseUsageLimit, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail, Provider: provider}
 	case harnesses.OutcomeBrokerRefused:
 		// Vapula's own broker, not the job: run again with a fresh grant.
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseBrokerRefused, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}

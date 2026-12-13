@@ -1,0 +1,168 @@
+package server
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/scheduler"
+)
+
+// The agent that reviews held local PRs is the first frontier agent of the
+// fallback order whose provider has usage; none while every frontier
+// provider is out or the broker cannot be read (vap-vvgh).
+func TestTheHeldPRReviewerIsAFrontierAgentWithUsage(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	settings := `{"version":1,"agents":[
+		{"id":"qwen","engine":{"runtime":"opencode","provider":"local","model":"deep"}},
+		{"id":"codex","engine":{"runtime":"opencode","provider":"codex","model":"gpt-x"}},
+		{"id":"claude","engine":{"runtime":"claude-code","provider":"claude","model":"opus"}},
+		{"id":"old","archived":true,"engine":{"runtime":"claude-code","provider":"claude","model":"opus"}}],
+		"fleet":{"usage_threshold":80}}`
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		claude, codex float64
+		err           error
+		want          string
+	}{
+		"claude has usage":         {10, 10, nil, "claude"},
+		"claude is out":            {95, 10, nil, "codex"},
+		"every frontier is out":    {95, 99, nil, ""},
+		"the broker is unreadable": {0, 0, errors.New("down"), ""},
+	} {
+		srv.usage = usageCache{}
+		srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+			if tc.err != nil {
+				return nil, tc.err
+			}
+			return map[string]harnesses.BrokerProviderStatus{
+				"claude": {State: "ok", Window: map[string]any{"five_hour": tc.claude}},
+				"codex":  {State: "ok", Window: map[string]any{"five_hour": tc.codex}},
+			}, nil
+		}
+		if got := srv.HeldReviewAgent(); got != tc.want {
+			t.Errorf("%s: reviewer = %q, want %q", name, got, tc.want)
+		}
+	}
+	if got := srv.HeldReviewLabel(); got != scheduler.DefaultHeldReviewLabel {
+		t.Errorf("label = %q", got)
+	}
+}
+
+// fleet.held_review_agent names the reviewer, and the order comes from
+// fleet.fallback_order.
+func TestTheHeldPRReviewerFollowsSettings(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+		return map[string]harnesses.BrokerProviderStatus{
+			"claude": {State: "ok", Window: map[string]any{"five_hour": 1.0}},
+			"codex":  {State: "ok", Window: map[string]any{"five_hour": 1.0}},
+		}, nil
+	}
+	write := func(fleet string) {
+		settings := `{"version":1,"agents":[
+			{"id":"codex","engine":{"runtime":"opencode","provider":"codex","model":"gpt-x"}},
+			{"id":"claude","engine":{"runtime":"claude-code","provider":"claude","model":"opus"}}],
+			"fleet":` + fleet + `}`
+		if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"usage_threshold":80,"fallback_order":["codex","claude"],"held_review_label":"-"}`)
+	if got := srv.HeldReviewAgent(); got != "codex" {
+		t.Errorf("reviewer = %q, want codex first by fallback_order", got)
+	}
+	if got := srv.HeldReviewLabel(); got != "" {
+		t.Errorf("label = %q, want none", got)
+	}
+	write(`{"usage_threshold":80,"held_review_agent":"codex"}`)
+	if got := srv.HeldReviewAgent(); got != "codex" {
+		t.Errorf("reviewer = %q, want the named codex", got)
+	}
+}
+
+// A frontier agent whose every provider is out of usage holds only the jobs
+// not safe for the local model (vap-vvgh); with a provider left it holds
+// none.
+func TestAFrontierAgentWithEveryProviderOutHoldsUnsafeJobs(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	settings := `{"version":1,"agents":[
+		{"id":"nova","name":"Nova","engine":{"runtime":"auto","provider":"frontier","models":{"claude":"opus","codex":"gpt-x"}}}],
+		"fleet":{"usage_threshold":80}}`
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		codex float64
+		held  bool
+	}{"codex has usage": {10, false}, "every provider is out": {95, true}} {
+		srv.usage = usageCache{}
+		srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+			return map[string]harnesses.BrokerProviderStatus{
+				"claude": {State: "ok", Window: map[string]any{"five_hour": 99.0}},
+				"codex":  {State: "ok", Window: map[string]any{"five_hour": tc.codex}},
+			}, nil
+		}
+		hold, ok := srv.UsageHolds()["nova"]
+		if ok != tc.held || (ok && !hold.UnsafeOnly) {
+			t.Errorf("%s: hold = %+v (%v), want held=%v and unsafe-only", name, hold, ok, tc.held)
+		}
+	}
+}
+
+// The broker does not meter Antigravity, so a provider that refused a job
+// for its usage limit counts as out for a while: Nova leaves it out of its
+// models, the frontier-out hold sees it, and no held PR goes to it; the
+// refusal holds while the broker is unreadable too (vap-vvgh).
+func TestAProviderThatRefusedAJobIsOutForAWhile(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	settings := `{"version":1,"agents":[
+		{"id":"nova","engine":{"runtime":"auto","models":{"claude":"opus","antigravity":"gem"}}}],
+		"fleet":{"usage_threshold":80}}`
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claude := 95.0
+	var brokerErr error
+	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+		if brokerErr != nil {
+			return nil, brokerErr
+		}
+		return map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok", Window: map[string]any{"five_hour": claude}}}, nil
+	}
+	now := time.Now()
+	srv.now = func() time.Time { return now }
+	if got := srv.HeldReviewAgent(); got != "nova" {
+		t.Fatalf("before the refusal: reviewer = %q, want nova on Antigravity", got)
+	}
+	if holds := srv.UsageHolds(); len(holds) != 0 {
+		t.Fatalf("before the refusal: holds = %+v, want none", holds)
+	}
+	srv.ProviderRefused("antigravity")
+	srv.usage = usageCache{}
+	if _, ok := srv.ResolveAgent("nova").Models["antigravity"]; ok {
+		t.Error("Nova still has Antigravity after it refused a job")
+	}
+	if got := srv.HeldReviewAgent(); got != "" {
+		t.Errorf("after the refusal: reviewer = %q, want none", got)
+	}
+	if hold, ok := srv.UsageHolds()["nova"]; !ok || !hold.UnsafeOnly {
+		t.Errorf("after the refusal: Nova's hold = %+v, %v; want the unsafe-only frontier-out hold", hold, ok)
+	}
+	brokerErr = errors.New("down")
+	srv.usage = usageCache{}
+	if _, ok := srv.ResolveAgent("nova").Models["antigravity"]; ok {
+		t.Error("with the broker down, Nova got Antigravity back")
+	}
+	brokerErr, claude = nil, 10
+	now = now.Add(providerRefusalCooldown)
+	srv.usage = usageCache{}
+	if _, ok := srv.ResolveAgent("nova").Models["antigravity"]; !ok {
+		t.Error("after the cooldown, Nova still leaves Antigravity out")
+	}
+}
