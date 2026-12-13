@@ -169,3 +169,18 @@ def test_a_clone_already_on_the_server_is_only_checked(tmp_path, monkeypatch):
     ran = fake_tools(er, monkeypatch, repo, (set(), set()), (set(), set()))
     assert er.enroll(repo, "", dry_run=False) == "already on the server (database lg); Vapula 200"
     assert ran == []
+
+
+def test_an_empty_server_database_is_enrolled_into_and_a_full_one_refused(tmp_path, monkeypatch):
+    """A cut-off enroll leaves an empty server database behind (vap-fnvb):
+    the next run enrolls into it; a database with beads in it is refused."""
+    er = load()
+    repo = clone(tmp_path)
+    same = ({"lg-1"}, set())
+    fake_tools(er, monkeypatch, repo, same, same)
+    monkeypatch.setattr(er, "server_has", lambda database, prefix: "empty")
+    said = er.enroll(repo, "", dry_run=True)
+    assert "existing empty database" in said
+    monkeypatch.setattr(er, "server_has", lambda database, prefix: True)
+    with pytest.raises(er.Skip, match="already has a database"):
+        er.enroll(repo, "", dry_run=True)

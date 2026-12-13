@@ -16,7 +16,8 @@ For each clone it:
     its working directory (another session may be writing its beads);
   - picks the database Vapula finds the repository by: the embedded name when
     it matches the forge repository's name, else that name, and refuses one
-    the server already has;
+    the server already has with any issue or memory in it (an empty one, left
+    by an enroll that was cut off, is enrolled into);
   - lists its issue ids and memory keys, runs beads-enroll and then
     beads-migrate --all from the kept embedded copy, and lists them again: the
     server must hold every one;
@@ -175,10 +176,16 @@ def contents(workspace):
 
 
 def server_has(database, prefix):
+    """Whether the server has *database*: False when it does not, "empty"
+    when it holds no issue and no memory (what a cut-off enroll leaves, safe
+    to enroll into), else True."""
     with tempfile.TemporaryDirectory() as tmp:
         stub = migrate_tool._server_stub_module()
         root = migrate_tool.server_stub(database, Path(tmp) / "probe", prefix=prefix)
-        return read(stub.has_database, BD, root, database, timeout=60)
+        if not read(stub.has_database, BD, root, database, timeout=60):
+            return False
+        issues, memories = contents(root)
+        return "empty" if not issues and not memories else True
 
 
 def vapula_status(repo):
@@ -263,10 +270,13 @@ def enroll(clone, given, dry_run):
     if not prefix:
         raise Skip("no issue_prefix in its config")
     database = choose_database(meta.get("dolt_database") or prefix.replace("-", "_"), repo, given)
-    if server_has(database, prefix):
+    has = server_has(database, prefix)
+    if has is True:
         raise Skip(f"the server already has a database {database}; name another in FILE")
     before = contents(clone)
     plan = f"prefix {prefix}, database {database}, {len(before[0])} issues, {len(before[1])} memories"
+    if has == "empty":
+        plan += " (into the server's existing empty database)"
     if dry_run:
         return f"would enroll: {plan}"
     ignore = clone / ".gitignore"
