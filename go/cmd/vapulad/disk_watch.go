@@ -15,6 +15,10 @@ import (
 // is alerted: before job checkouts and images fill it and every job fails (vap-gu45).
 const diskAlertPercent = 80
 
+// diskPagePercent is how full it may get before the owner is also paged:
+// pages are for severe problems only (vap-wyfl).
+const diskPagePercent = 92
+
 // diskUsage is the used share of the filesystem holding dir, as df counts it, and the bytes
 // left to unprivileged writers.
 func diskUsage(dir string) (usedPercent float64, free uint64, err error) {
@@ -44,7 +48,8 @@ func diskAlert(dir string, usedPercent float64, free uint64, threshold int) stri
 }
 
 // runDiskWatch checks the state directory's disk every five minutes and on start.
-// The alert also pages the owner, at most once in the pager's dedup window.
+// Past diskPagePercent the alert also pages the owner, at most once in the
+// pager's dedup window.
 func runDiskWatch(ctx context.Context, st *store.Store, dir string, signals *notify.Signals) {
 	check := func() {
 		pct, free, err := diskUsage(dir)
@@ -57,7 +62,9 @@ func runDiskWatch(ctx context.Context, st *store.Store, dir string, signals *not
 			if err := st.RecordAlert(ctx, msg, time.Now()); err != nil {
 				fmt.Fprintf(os.Stderr, "disk watch: could not record the alert: %v\n", err)
 			}
-			signals.Alert(ctx, msg)
+			if pct >= diskPagePercent {
+				signals.Alert(ctx, "disk:"+dir, msg)
+			}
 		}
 	}
 	check()

@@ -5,7 +5,7 @@ vapulad can tell the owner what the fleet did without anyone having to remember 
 - **Pages** go to the owner's phone, for severe problems only:
   - a job that ends needing the owner (`needs_owner`), except phases listed as quiet (by default `stopped`, the operator's own stop);
   - a priority-0 or priority-1 bead whose job failed;
-  - an owner alert vapulad raises outside a job, such as its disk filling up.
+  - an owner alert vapulad raises outside a job: today, its state disk over 92% full (the alert itself appears at 80%; only 92% pages).
 - **Posts** go to the outcome feed, one per outcome worth reporting:
   - a pull request opened;
   - a pull request merged;
@@ -20,7 +20,7 @@ Both are off until configured. A signal that fails to send is logged (`notify: p
 
 Every page and post is recorded in the database (`vap_notices`, kept a week) before it is sent. A restart, or a job that ends the same way twice, therefore never sends it again.
 
-- **Dedup.** The same page is not sent again within `dedup_hours` (default 12). For a job, "the same page" means the same work item and phase. A cause outside the work hits every job at once: the forge, the model server, the credential broker or provider usage kept failing (any `*_exhausted` phase). That cause pages once per window, however many jobs it stops.
+- **Dedup.** The same page is not sent again within `dedup_hours` (default 12). An owner alert is "the same" while its condition is, however its numbers change. For a job, "the same page" means the same work item and phase. A cause outside the work hits every job at once: the forge, the model server, the credential broker or provider usage kept failing (any `*_exhausted` phase). That cause pages once per window, however many jobs it stops.
 - **Hourly limit.** At most `max_per_hour` pages (default 6) go out in any hour. Pages over the limit are held back and counted, and the next page sent says how many were held back. Everything is still in the Vapula Inbox.
 - **Posts** are sent once per outcome. A pull request is posted once when it is opened and once when it is merged. Posts have no hourly limit.
 

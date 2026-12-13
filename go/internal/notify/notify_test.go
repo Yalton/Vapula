@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -173,8 +174,10 @@ func TestDoneJobsPostOnlyPullRequests(t *testing.T) {
 func TestAlertPagesOncePerWindow(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	for i := 0; i < 3; i++ {
-		r.sig.Alert(ctx, "Disk usage at /state is 91%")
+	// The disk watch's text carries numbers that move every check; the key
+	// names the condition, so it still pages once.
+	for i, pct := range []int{92, 93, 95} {
+		r.sig.Alert(ctx, "disk:/state", fmt.Sprintf("Disk usage at /state is %d%% (%d GiB free)", pct, 9-i))
 		r.now = r.now.Add(5 * time.Minute)
 	}
 	if len(r.pager.pages) != 1 || len(r.feed.posts) != 0 {
@@ -195,7 +198,7 @@ func TestTestSendsOnceADay(t *testing.T) {
 func TestNilSignalsSendNothing(t *testing.T) {
 	var s *Signals
 	s.JobEnded(context.Background(), needsOwner("x", "verify_failed"))
-	s.Alert(context.Background(), "x")
+	s.Alert(context.Background(), "k", "x")
 	s.Test(context.Background())
 }
 
