@@ -14,7 +14,7 @@ import (
 // subagentACP is an OpenCode-like agent: one turn starts a subagent in
 // session "child", and session/load of "child" replays the subagent's own
 // tool calls. canLoad is the loadSession capability it advertises.
-func subagentACP(t *testing.T, canLoad bool) (*ACPSession, *[]string, func()) {
+func subagentACP(t *testing.T, canLoad bool, streamChild bool) (*ACPSession, *[]string, func()) {
 	t.Helper()
 	srvR, cliW := io.Pipe()
 	cliR, srvW := io.Pipe()
@@ -46,6 +46,11 @@ func subagentACP(t *testing.T, canLoad bool) (*ACPSession, *[]string, func()) {
 				sendUpdate(enc, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "sub-1", "title": "subagent", "kind": "think", "status": "completed",
 					"content":   []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": "The subagent is working in the background (sessionID: child)."}}},
 					"rawOutput": map[string]any{"metadata": map[string]any{"sessionID": "child", "status": "running", "truncated": false}}})
+				if streamChild {
+					// OpenCode streams the child's calls while the agent waits.
+					sendUpdate(enc, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "child:child-glob", "title": "Scan: glob", "status": "pending"})
+					sendUpdate(enc, map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "child:child-glob", "status": "completed"})
+				}
 				say(enc, "m1", "calc/ops.py defines add and sub.")
 				reply(map[string]any{"stopReason": "end_turn"})
 			case "session/load":
@@ -67,7 +72,7 @@ func subagentACP(t *testing.T, canLoad bool) (*ACPSession, *[]string, func()) {
 // the run they are read back with session/load and recorded under the call
 // that started the subagent (vap-wbar.5).
 func TestASubagentsToolCallsAreRecordedUnderItsCall(t *testing.T) {
-	sess, loads, done := subagentACP(t, true)
+	sess, loads, done := subagentACP(t, true, false)
 	defer done()
 	var calls []map[string]any
 	var messages []string
@@ -115,7 +120,7 @@ func TestASubagentsToolCallsAreRecordedUnderItsCall(t *testing.T) {
 // An agent that cannot load sessions is not asked to; the subagent call is
 // shown alone.
 func TestNoSessionLoadWithoutTheCapability(t *testing.T) {
-	sess, loads, done := subagentACP(t, false)
+	sess, loads, done := subagentACP(t, false, false)
 	defer done()
 	if _, err := sess.RunPromptLoop(context.Background(), "/workspace", "Look around", func(Event) {}); err != nil {
 		t.Fatal(err)
@@ -174,5 +179,32 @@ func TestASessionLoadWithNoAnswerIsGivenUp(t *testing.T) {
 	defer mu.Unlock()
 	if len(notes) != 1 || !strings.Contains(notes[0], "no answer") {
 		t.Fatalf("notes %q", notes)
+	}
+}
+
+// Calls the agent streamed for its subagent are nested as they arrive and
+// not replayed a second time.
+func TestStreamedSubagentCallsAreNestedOnce(t *testing.T) {
+	sess, _, done := subagentACP(t, true, true)
+	defer done()
+	var completed []string
+	_, err := sess.RunPromptLoop(context.Background(), "/workspace", "Look around", func(ev Event) {
+		if ev.Kind != "acp_tool_call" {
+			return
+		}
+		var c map[string]any
+		_ = json.Unmarshal([]byte(ev.Text), &c)
+		if c["callId"] != "sub-1" && c["parentCallId"] != "sub-1" {
+			t.Errorf("not nested: %v", c)
+		}
+		if c["status"] == "completed" && c["callId"] != "sub-1" {
+			completed = append(completed, c["callId"].(string))
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(completed, ",") != "child:child-glob,child-grep,child-write" {
+		t.Fatalf("completed calls %v", completed)
 	}
 }

@@ -120,6 +120,7 @@ type ACPSession struct {
 	// subagent sessions seen this run (acp_subagents.go).
 	canLoad   bool
 	subagents []subagentRun
+	streamed  map[string]bool // subagent calls the agent streamed itself
 	// sent holds the requests already written to the agent before this
 	// session attached (its request log); RunPromptLoop continues from them.
 	sent []map[string]any
@@ -533,7 +534,7 @@ func (s *ACPSession) handleSessionUpdate(u map[string]any, msgBuf *strings.Build
 		if onEvent == nil {
 			return
 		}
-		onEvent(toolCallEvent(u, s.sessionID, ""))
+		onEvent(s.toolUpdate(u))
 	}
 }
 
