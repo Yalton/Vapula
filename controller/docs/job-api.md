@@ -122,7 +122,18 @@ Not served. `go/internal/jobs/direct.go` has the goal loop (`GoalSpec`, `RunGoal
 
 ## Deploying
 
-Jenkins runs `controller/deploy.sh` on every merge to `master`; `docs/runbook.md` describes it. For the job API, only `config.json` needs a hand: add or remove `api_clients` entries, then restart `vapula.service`. Team handoff from the beads server, which needed the Python scanner's own token, has no Go counterpart (see `docs/beads.md`).
+Jenkins runs `controller/deploy.sh` on every merge to `master`; `docs/runbook.md` describes it.
+
+What each API client may do can come from a versioned file instead of hand edits (vap-g8kk). Name it in the install configuration as `FLEET_API_CLIENTS_FILE`. It is an `api-clients.json` of the form `{"clients": [{"name": ..., "repos": [...], "contacts": [...], "may_write_beads": true, "max_open_jobs": 3, ...}]}`; `docs/api-clients.example.json` shows one. Every key of an `api_clients` entry is allowed except `token_sha256`, because the file holds no secrets.
+
+- deploy.sh checks the file with `vapula api-clients check FILE` on the host, installs it as `~/.config/vapula/api-clients.json`, and restarts vapulad when it changed.
+- The check refuses an unknown key, a token hash, a repeated or missing name, or a repository that is not owner/name. The deploy then stops before the restart.
+- At start, vapulad gives each `config.json` client the file's entry of the same name. The file's entry replaces everything about that client except its token hash.
+- A client the file does not name keeps what `config.json` says.
+- A name the file lists with no token in `config.json` cannot sign in, and vapulad logs it.
+- If the installed file cannot be read, vapulad logs that and the clients keep their `config.json` settings, rather than losing access.
+
+Tokens stay in `config.json` on the host. To add a client, put the SHA-256 hex of its token under `api_clients` there and give it an entry in the file. Team handoff from the beads server, which needed the Python scanner's own token, has no Go counterpart (see `docs/beads.md`).
 
 ## Compute offload
 
