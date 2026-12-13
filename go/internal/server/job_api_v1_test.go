@@ -320,3 +320,41 @@ func TestThreadListNamesTheSubmittingClient(t *testing.T) {
 		t.Fatalf("api_client = %v", got)
 	}
 }
+
+// A running job says when its agent last did something and what kind of
+// thing, never the command itself (vap-2pfy).
+func TestJobAPIShowsARunningJobsLastActivity(t *testing.T) {
+	_, url, st := jobAPIFixture(t)
+	ctx := context.Background()
+	for _, th := range []store.Thread{
+		{ID: "d-run", Kind: "direct", Contact: "local", Repo: "ancilla/x", Client: "orch", State: "running", CreatedAt: "2026-12-12T04:00:00Z"},
+		{ID: "d-new", Kind: "direct", Contact: "local", Repo: "ancilla/x", Client: "orch", State: "running", CreatedAt: "2026-12-12T05:00:00Z"},
+	} {
+		if err := st.CreateThread(ctx, th); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := `{"type":"tool_call","kind":"execute","tool":"shell","title":"curl -H 'Authorization: token SECRET' x","args":{"command":"curl SECRET"}}`
+	if _, err := st.AddEvent(ctx, store.ThreadEvent{ThreadID: "d-run", EventID: "e1", BodyJSON: body}); err != nil {
+		t.Fatal(err)
+	}
+	code, list, _ := apiCall(t, "GET", url+"/api/v1/jobs", "tok-orch", nil)
+	if code != http.StatusOK {
+		t.Fatalf("GET = %d %v", code, list)
+	}
+	jobs := map[string]map[string]any{}
+	for _, j := range list["jobs"].([]any) {
+		jobs[j.(map[string]any)["id"].(string)] = j.(map[string]any)
+	}
+	out := jobs["d-run"]
+	if out["last_activity"] != "ran a command" || out["last_activity_at"] == nil || out["last_activity_at"] == "" {
+		t.Fatalf("last activity = %v at %v", out["last_activity"], out["last_activity_at"])
+	}
+	raw, _ := json.Marshal(list)
+	if strings.Contains(string(raw), "SECRET") {
+		t.Fatal("the job API showed the command")
+	}
+	if jobs["d-new"]["last_activity"] != nil {
+		t.Fatalf("a job with no events yet: %v", jobs["d-new"]["last_activity"])
+	}
+}
