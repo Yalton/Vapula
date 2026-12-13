@@ -38,14 +38,34 @@ func (s *Store) StartAttempt(ctx context.Context, a Attempt, now time.Time) (int
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	return id, s.touchAttemptThread(ctx, id, now)
+}
+
+// touchAttemptThread moves the attempt's thread's updated_at. The job's
+// shown state follows its latest attempt (running or publishing), so each
+// attempt change is a change of the job (vap-j29d).
+func (s *Store) touchAttemptThread(ctx context.Context, id int64, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE vap_threads SET updated_at = ?
+		WHERE id = (SELECT thread_id FROM vap_attempts WHERE id = ?) AND updated_at < ?`,
+		now.UTC().Format(time.RFC3339), id, now.UTC().Format(time.RFC3339))
+	return err
 }
 
 // SetAttemptStage records how far a running attempt's publishing got.
 func (s *Store) SetAttemptStage(ctx context.Context, id int64, stage, verifyCommand string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE vap_attempts SET stage = ?, verify_command = ? WHERE id = ? AND finished_at = ''`,
-		stage, verifyCommand, id)
-	return err
+	res, err := s.db.ExecContext(ctx, `UPDATE vap_attempts SET stage = ?, verify_command = ? WHERE id = ? AND finished_at = '' AND stage != ?`,
+		stage, verifyCommand, id, stage)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	return s.touchAttemptThread(ctx, id, time.Now())
 }
 
 // FinishAttempt records how an attempt ended; an attempt already finished
@@ -54,9 +74,15 @@ func (s *Store) FinishAttempt(ctx context.Context, id int64, status, detail stri
 	if len(detail) > 2000 {
 		detail = detail[:2000]
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE vap_attempts SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND finished_at = ''`,
+	res, err := s.db.ExecContext(ctx, `UPDATE vap_attempts SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND finished_at = ''`,
 		status, detail, now.UTC().Format(time.RFC3339), id)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	return s.touchAttemptThread(ctx, id, now)
 }
 
 // LatestAttempt is a thread's newest attempt, or nil before its first.
