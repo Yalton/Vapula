@@ -1,28 +1,25 @@
-import { useState } from "react";
-import { OperatorInstallReply } from "./api";
+import { ConfigValue, EffectiveConfig } from "./api";
 
-const field = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
-
-export function InstallSettings({ reply, busy, onSave }: {
-  reply: OperatorInstallReply; busy: boolean; onSave: (values: Record<string, string>) => void;
-}) {
-  const [values, setValues] = useState(reply.values);
+/** The service values vapulad started with, read-only: they come from its env file on the host. */
+export function InstallSettings({ config }: { config: EffectiveConfig }) {
   return <div className="space-y-3 rounded-2xl border border-white/10 p-4">
     <h2 className="font-semibold text-white">Host and service settings</h2>
-    <p>{reply.pending_deploy ? "Saved on the host; run a guarded deploy to apply all affected services." :
-      "These host values are active. Saving a change requires a guarded deploy."}</p>
-    <p className="text-xs text-slate-400">The host file becomes the source for later deploys after the first save here. The deploy destination stays on the deploying machine.</p>
-    <div className="grid gap-3 sm:grid-cols-2">
-      {Object.entries(reply.fields).map(([key, description]) => <div key={key}>
-        <label className="block text-xs font-medium text-slate-300" htmlFor={`install-${key}`}>{key}</label>
-        <input id={`install-${key}`} className={field} value={values[key] ?? ""}
-          onChange={(event) => setValues({ ...values, [key]: event.target.value })} />
-        <p className="mt-1 text-xs text-slate-400">{description}</p>
-      </div>)}
-    </div>
-    <button type="button" onClick={() => onSave(values)} disabled={busy}
-      className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">
-      Save host settings
-    </button>
+    <p>Read from Vapula's environment file on the host when it starts. To change one, edit that file through the deploy, then restart Vapula. Secrets show only as set or not set.</p>
+    <ValueList label="Host and service settings" values={config.service} />
+    <details>
+      <summary className="cursor-pointer text-sm font-medium">Limits</summary>
+      <ValueList label="Limits" values={config.limits} />
+    </details>
   </div>;
+}
+
+export function ValueList({ label, values }: { label: string; values: ConfigValue[] }) {
+  return <dl aria-label={label} className="mt-2 grid gap-x-4 gap-y-2 text-xs sm:grid-cols-[minmax(10rem,auto)_1fr]">
+    {values.map((v) => <div key={v.key} className="contents">
+      <dt className="font-mono text-slate-300">{v.key}</dt>
+      <dd className="min-w-0 break-words text-slate-100">{v.value || <span className="text-slate-500">empty</span>}
+        <span className="ml-2 text-slate-500">({v.source})</span>
+        {v.note && <span className="block text-slate-400">{v.note}</span>}</dd>
+    </div>)}
+  </dl>;
 }

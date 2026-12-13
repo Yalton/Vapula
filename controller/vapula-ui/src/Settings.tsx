@@ -1,6 +1,6 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, OperatorConfigReply, OperatorInstallReply, OwnerConfig, Team } from "./api";
+import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, EffectiveConfig, OperatorConfigReply, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 import { ScannerTrustSettings } from "./ScannerTrustSettings";
@@ -158,7 +158,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [draft, setDraft] = useState<AgentSettings | null>(null);
   const [team, setTeam] = useState<Team | null>(null);
   const [ownerConfig, setOwnerConfig] = useState<OperatorConfigReply | null>(null);
-  const [hostConfig, setHostConfig] = useState<OperatorInstallReply | null>(null);
+  const [hostConfig, setHostConfig] = useState<EffectiveConfig | null>(null);
   const [credentialStatus, setCredentialStatus] = useState<CredentialStatus | null>(null);
   const [tab, setTab] = useState<keyof typeof TABS>("agents");
   // Each local engine's own server lists its models, fetched once per page.
@@ -192,7 +192,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   useEffect(() => { load(null); }, []);
   const reloadOther = () => {
     begin();
-    Promise.all([api.operatorConfig(), api.operatorInstall(), api.credentialStatus()])
+    Promise.all([api.operatorConfig(), api.effectiveConfig(), api.credentialStatus()])
       .then(([owner, host, credentials]) => {
         setOwnerConfig(owner); setHostConfig(host); setCredentialStatus(credentials);
         setNotice("Reloaded other configuration");
@@ -201,7 +201,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   useEffect(() => {
     if (tab !== "other") return;
     if (!ownerConfig) api.operatorConfig().then(setOwnerConfig).catch(fail);
-    if (!hostConfig) api.operatorInstall().then(setHostConfig).catch(fail);
+    if (!hostConfig) api.effectiveConfig().then(setHostConfig).catch(fail);
     if (!credentialStatus) api.credentialStatus().then(setCredentialStatus).catch(fail);
   }, [tab]);
   const limits = useTeamLimits();  // after the settings read above, so it reuses that reply
@@ -293,22 +293,6 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
     begin();
     api.saveSettings({ ...settings, team: chosen })
       .then((reply) => accept(reply, draft?.id || null, "Saved default team"))
-      .catch(fail).finally(() => setBusy(false));
-  };
-
-  const saveOwnerConfig = (chosen: OwnerConfig) => {
-    if (!ownerConfig) return;
-    begin();
-    api.saveOperatorConfig(chosen, ownerConfig.version)
-      .then((saved) => { setOwnerConfig(saved); setNotice("Saved owner settings; restart Vapula to apply"); })
-      .catch(fail).finally(() => setBusy(false));
-  };
-
-  const saveHostConfig = (chosen: Record<string, string>) => {
-    if (!hostConfig) return;
-    begin();
-    api.saveOperatorInstall(chosen, hostConfig.version)
-      .then((saved) => { setHostConfig(saved); setNotice("Saved host settings; run a guarded deploy to apply"); })
       .catch(fail).finally(() => setBusy(false));
   };
 
@@ -547,15 +531,13 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <button onClick={() => saveTeam(shownTeam)} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
     </section> : tab === "record" ? <TrackRecordPanel onError={fail} /> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
-      <p>Save the values below here. The page shows which changes need a restart or deploy before they become active.</p>
+      <p>Host and owner settings are shown here as Vapula read them. They are changed on the host, then Vapula is restarted.</p>
       <button type="button" onClick={reloadOther} disabled={busy}
         className="rounded-xl border border-white/20 px-3 py-2 text-xs font-semibold text-white hover:border-violet-300/50 disabled:opacity-50">
         Reload other configuration
       </button>
-      {hostConfig ? <InstallSettings key={hostConfig.version} reply={hostConfig} busy={busy}
-        onSave={saveHostConfig} /> : <p role="status">Loading host settings…</p>}
-      {ownerConfig ? <OwnerConfigSettings key={ownerConfig.version} reply={ownerConfig} busy={busy}
-        onSave={saveOwnerConfig} /> : <p role="status">Loading owner settings…</p>}
+      {hostConfig ? <InstallSettings config={hostConfig} /> : <p role="status">Loading host settings…</p>}
+      {ownerConfig ? <OwnerConfigSettings reply={ownerConfig} /> : <p role="status">Loading owner settings…</p>}
       <ScannerTrustSettings key={settings.version} fleet={fleet} busy={busy}
         onSave={(updated) => saveFleet(updated, "Saved scanner trust rules")} />
       {ownerConfig && credentialStatus && <CredentialSettings owner={ownerConfig} status={credentialStatus}

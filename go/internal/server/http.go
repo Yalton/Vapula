@@ -188,7 +188,6 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/track-record", s.requireAuth(http.HandlerFunc(s.handleTrackRecord)))
 	s.mux.Handle("GET /api/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	s.mux.Handle("GET /api/operator-config", s.requireAuth(http.HandlerFunc(s.handleOperatorConfig)))
-	s.mux.Handle("GET /api/operator-install", s.requireAuth(http.HandlerFunc(s.handleOperatorInstall)))
 	s.mux.Handle("GET /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleOperatorCredentials)))
 	s.mux.Handle("GET /api/v1/config/effective", s.requireAuth(http.HandlerFunc(s.handleEffectiveConfig)))
 	s.mux.Handle("GET /api/coordination/beads", s.requireAuth(http.HandlerFunc(s.handleCoordBeads)))
