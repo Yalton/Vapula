@@ -19,6 +19,7 @@ func TestAJobsPullRequestIsNotedForTheTrackRecord(t *testing.T) {
 	d := &turnDriver{turns: []map[string]string{{"work.txt": "one\ntwo\n"}}}
 	f := newRestartFixture(t, "test -f work.txt", d)
 	f.g.Store = f.st
+	f.localJob(t)
 	f.js.Model = "deep-coder"
 	_ = f.js.save(f.dir)
 	f.restart(t)

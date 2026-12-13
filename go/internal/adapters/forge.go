@@ -111,6 +111,14 @@ type PRCommenter interface {
 	CommentPR(ctx context.Context, owner, repo string, number int, body string) error
 }
 
+// PRLabeler is an optional capability on Forge implementations that puts a
+// label on a pull request, creating the label in the repository when it is
+// not there yet. A PR the local model wrote is labelled this way while it
+// waits for a frontier or owner review (vap-vvgh).
+type PRLabeler interface {
+	LabelPR(ctx context.Context, owner, repo string, number int, label string) error
+}
+
 // RepoCreator is an optional capability on Forge implementations that can
 // provision brand-new repositories for greenfield projects and direct tasks.
 type RepoCreator interface {

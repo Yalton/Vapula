@@ -315,7 +315,7 @@ func TestTickMovesAJobOverTheUsageGateToTheNextAgent(t *testing.T) {
 	holds := store.UsageHolds{"claude": {Reason: "claude is at 82% of its seven-day window (gate 70%)"}}
 	next := map[string]string{"claude": "codex", "codex": "gem"}
 	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, LeaseTTL: time.Minute,
-		UsageHolds: func() store.UsageHolds { return holds }, NextAgent: func(a string) string { return next[a] }}
+		UsageHolds: func() store.UsageHolds { return holds }, NextAgent: func(a string, _ bool) string { return next[a] }}
 	if n, err := sched.Tick(ctx, 4); err != nil || n != 1 {
 		t.Fatalf("tick = (%d, %v), want the moved job started", n, err)
 	}

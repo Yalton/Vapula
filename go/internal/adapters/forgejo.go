@@ -299,6 +299,41 @@ func (f *ForgejoClient) CanPush(ctx context.Context, owner, repo string) (bool, 
 }
 
 // CommentPR adds a comment to pull request number (an issue comment).
+// labelColor is the colour a label Vapula creates gets.
+const labelColor = "#e4b400"
+
+// LabelPR adds label to the PR. Forgejo and Gitea add labels by id, so the
+// repository's label of that name is looked up, and created when missing.
+func (f *ForgejoClient) LabelPR(ctx context.Context, owner, repo string, number int, label string) error {
+	var labels []struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}
+	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/labels?limit=200", owner, repo), nil, &labels); err != nil {
+		return err
+	}
+	id := int64(0)
+	for _, l := range labels {
+		if strings.EqualFold(l.Name, label) {
+			id = l.ID
+			break
+		}
+	}
+	if id == 0 {
+		var made struct {
+			ID int64 `json:"id"`
+		}
+		if _, err := f.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/labels", owner, repo),
+			map[string]string{"name": label, "color": labelColor}, &made); err != nil {
+			return err
+		}
+		id = made.ID
+	}
+	_, err := f.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/labels", owner, repo, number),
+		map[string][]int64{"labels": {id}}, nil)
+	return err
+}
+
 func (f *ForgejoClient) CommentPR(ctx context.Context, owner, repo string, number int, body string) error {
 	_, err := f.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, number), map[string]string{"body": body}, nil)
 	return err

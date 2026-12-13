@@ -56,6 +56,9 @@ type GitPipelineExecutor struct {
 	// ReviewAgent names the agent that reviews a PR the author agent opened
 	// (Server.ReviewAgent); nil turns the review off (tests only).
 	ReviewAgent func(author string) string
+	// HeldReviewLabel is the label a PR held for review gets (local_hold.go);
+	// nil means DefaultHeldReviewLabel, "" no label.
+	HeldReviewLabel func() string
 	// ReviewBroker gives a reviewer on another provider its broker grant;
 	// nil means the broker's admin socket.
 	ReviewBroker reviewGrants
@@ -186,6 +189,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	vs.review = func(ctx context.Context, headSHA string) (ExecutionOutcome, bool) {
 		return g.reviewGate(ctx, run, headSHA)
 	}
+	vs.holdForReview = func() string { return localHoldReason(js) }
 	return resumeHandler(js)(g, ctx, run)
 }
 

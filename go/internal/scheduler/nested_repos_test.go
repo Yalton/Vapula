@@ -27,8 +27,8 @@ func runNestedJob(t *testing.T, files map[string]string) (ExecutionOutcome, *fak
 	root, bare := seedRepo(t, `{"verify_command": "true", "git_authority": {"merge": "agent", "default_branch": "main"}}`)
 	pub := &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}
 	d := &plantDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": files}}, plant: makeNestedRepo}
-	g := GitPipelineExecutor{ForgeURL: root, Forge: &baseForge{fakePublishForge: pub}, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir()}
-	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{
+	g := GitPipelineExecutor{ForgeURL: root, Forge: &baseForge{fakePublishForge: pub}, Driver: d, Containers: newHostContainers(), JobsDir: t.TempDir(), ResolveAgent: frontierAuthor}
+	out := g.ExecuteWorkItem(context.Background(), &store.WorkItem{AgentID: "nova",
 		ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r",
 		PayloadJSON: `{"title":"Add work","description":"Add it."}`,
 	})

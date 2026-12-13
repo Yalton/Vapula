@@ -63,7 +63,11 @@ func newRestartFixtureWithFleet(t *testing.T, fleetJSON string, d *turnDriver) *
 		t.Fatalf("target: %v", err)
 	}
 	dir, _ := f.g.jobDir(f.item)
+	// The job runs on a frontier provider, so its PR may merge without a
+	// frontier review (local_hold.go); localJob makes it a local one.
+	f.g.ResolveAgent = frontierAuthor
 	js, out, ok := f.g.startJob(ctx, f.item, target, target.ForgeOwner(), target.Name, dir)
+	f.g.ResolveAgent = nil
 	if !ok {
 		t.Fatalf("startJob: %+v", out)
 	}

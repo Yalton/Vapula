@@ -74,7 +74,7 @@ func ladderRun(t *testing.T, payload string, fail ExecutionOutcome, rounds int) 
 }
 
 func workerFailed() ExecutionOutcome {
-	return workerFailureOutcome(harnesses.RunResult{Outcome: harnesses.OutcomeFailed, ErrorDetail: "tests still fail"})
+	return workerFailureOutcome(harnesses.RunResult{Outcome: harnesses.OutcomeFailed, ErrorDetail: "tests still fail"}, "")
 }
 
 // A failing bead is tried twice on each agent of its ladder, moving up, and
@@ -120,7 +120,7 @@ func TestAFailingBeadWithNoLadderIsRetriedOnceThenGoesToTheOwner(t *testing.T) {
 
 // Failures that are not the model's do not count and move nothing.
 func TestAnEnvironmentFailureNeverMovesABead(t *testing.T) {
-	oom := workerFailureOutcome(harnesses.RunResult{Outcome: harnesses.OutcomeOOM, ErrorDetail: "oom"})
+	oom := workerFailureOutcome(harnesses.RunResult{Outcome: harnesses.OutcomeOOM, ErrorDetail: "oom"}, "")
 	gitErr := ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_commit", ErrorKind: "git", ErrorDetail: "x"}
 	for _, o := range []ExecutionOutcome{oom, gitErr} {
 		seen, beads, _ := ladderRun(t, `{"database":"db","ladder":["local","frontier"]}`, o, 1)

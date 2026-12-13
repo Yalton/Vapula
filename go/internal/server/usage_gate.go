@@ -32,15 +32,19 @@ var windowNames = map[string]string{"five_hour": "five-hour", "seven_day": "seve
 // scheduler passes them to each claim.
 func (s *Server) UsageHolds() store.UsageHolds {
 	cfg, err := s.settings.Load()
-	if err != nil || cfg.Fleet.UsageThreshold <= 0 {
+	if err != nil {
 		return nil
 	}
+	// The usage gate needs a threshold; the frontier-out hold does not (a
+	// provider that refused a job is out whatever the threshold).
+	gated := cfg.Fleet.UsageThreshold > 0
 	var statuses map[string]harnesses.BrokerProviderStatus
 	read := false
 	holds := store.UsageHolds{}
 	for _, a := range cfg.Agents {
 		prov := pinnedFrontierProvider(a.Engine)
-		if a.Archived || prov == "" {
+		picks := picksProvider(a.Engine)
+		if a.Archived || (prov == "" && !picks) || (!picks && !gated) {
 			continue
 		}
 		if !read {
@@ -49,12 +53,46 @@ func (s *Server) UsageHolds() store.UsageHolds {
 				return nil
 			}
 		}
+		if picks {
+			if hold, ok := frontierOutHold(a, statuses, cfg.Fleet.UsageThreshold); ok {
+				holds[a.ID] = hold
+			}
+			continue
+		}
 		if hold, ok := usageHold(statuses[prov], prov, cfg.Fleet.UsageThreshold); ok {
 			hold.PastGate = a.PastUsageGate
 			holds[a.ID] = hold
 		}
 	}
 	return holds
+}
+
+// picksProvider reports whether an agent picks its frontier provider by
+// usage (auto runtime or frontier provider, such as Nova) from its models.
+func picksProvider(e EngineSettings) bool {
+	rt, prov := strings.TrimSpace(e.Runtime), strings.TrimSpace(e.Provider)
+	return (rt == "" || rt == "auto" || prov == "frontier") && len(e.Models) > 0
+}
+
+// frontierOutHold is the hold of an agent that picks its provider when every
+// one of its providers is out of usage: it runs a job safe for the local
+// model on its local fallback, and holds the others (UnsafeOnly) until a
+// provider has usage again (vap-vvgh).
+func frontierOutHold(a AgentSettings, statuses map[string]harnesses.BrokerProviderStatus, threshold float64) (store.UsageHold, bool) {
+	for p, m := range a.Engine.Models {
+		if strings.TrimSpace(m) != "" && !overUsage(statuses, p, threshold) {
+			return store.UsageHold{}, false
+		}
+	}
+	name := a.Name
+	if name == "" {
+		name = a.ID
+	}
+	return store.UsageHold{
+		Reason: fmt.Sprintf("every frontier provider of %s is out of usage, and this job is not safe for the local model "+
+			"(a size:l bead, a large job, or one a lower agent failed); it waits for a frontier provider", name),
+		UnsafeOnly: true,
+	}, true
 }
 
 // pinnedFrontierProvider is the frontier provider an agent always runs on,

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -118,6 +119,9 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	}
 	image := g.workerImage()
 	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(ctx, item, image, repoDir, threadID)
+	if errors.Is(err, errNoFrontier) {
+		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseNoFrontier, ErrorKind: PhaseNoFrontier, ErrorDetail: err.Error()}, false
+	}
 	if err != nil {
 		return envBlocked(err.Error())
 	}
@@ -236,18 +240,35 @@ type preparedRuntime struct {
 	idleTimeout time.Duration
 }
 
+// PhaseNoFrontier is a job not safe for the local model whose agent found no
+// frontier provider with usage when it started: it is requeued to wait.
+const PhaseNoFrontier = "no_frontier"
+
+// errNoFrontier is prepareAgentRuntime's refusal to run such a job on the
+// local model.
+var errNoFrontier = errors.New("this job is not safe for the local model and waits for a frontier provider")
+
 // brokerGrantDeadlineSeconds is 30 days: workers have no wall-clock limit.
 const brokerGrantDeadlineSeconds = 30 * 24 * 60 * 60
 
 func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *store.WorkItem, image, repoDir, threadID string) (preparedRuntime, func(), error) {
 	brokerClient := harnesses.DefaultBrokerAdminClient("")
 	eng := harnesses.AgentEngine{AgentID: item.AgentID, Name: item.AgentID, Runtime: "opencode", Provider: "local", Model: g.DefaultModel}
+	picks := false
 	if g.ResolveAgent != nil && item.AgentID != "" {
 		if resolved := g.ResolveAgent(item.AgentID); resolved.Runtime != "" || resolved.Provider != "" {
 			eng = resolved
+			rt := strings.TrimSpace(eng.Runtime)
+			picks = rt == "" || rt == "auto" || strings.TrimSpace(eng.Provider) == "frontier"
 		}
 	}
 	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
+	// The usage holds keep an unsafe job off an agent whose frontier
+	// providers are all out; this catches the rest (the broker unreadable,
+	// a provider that went out since the claim).
+	if picks && provName == "local" && g.Store != nil && !g.Store.WorkItemSafeForLocal(ctx, item) {
+		return preparedRuntime{}, func() {}, fmt.Errorf("%w: %s has no frontier provider with usage now", errNoFrontier, item.AgentID)
+	}
 	if ok, smokeErr := verify.CheckRepoWorkerSmoke(ctx, g.SmokeExecutor, g.Store, item.Repo, rtName, image, repoDir); !ok {
 		return preparedRuntime{}, func() {}, fmt.Errorf("%s", smokeErr)
 	}
@@ -373,6 +394,9 @@ func parseItemPrompt(item *store.WorkItem) (prompt, title, threadID string) {
 	}
 	if title == "" {
 		title = "Vapula automated update"
+	}
+	if review, _ := m[store.FrontierReviewKey].(string); review != "" {
+		prompt += "\n\n" + review
 	}
 	return store.FollowUpPrompt(prompt, m), title, threadID
 }

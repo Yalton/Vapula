@@ -20,16 +20,36 @@ type UsageHold struct {
 	// PastGate is the agent's own past_usage_gate, used by a job whose
 	// past_gate is "inherit".
 	PastGate bool
+	// UnsafeOnly holds only the jobs not safe for the local model
+	// (SafeForLocal): a frontier agent such as Nova, every one of whose
+	// providers is out of usage, runs the others on its local fallback
+	// model (vap-vvgh).
+	UnsafeOnly bool
 }
 
 // UsageHolds are the agents that hold their jobs, by agent ID. A nil or
 // empty map holds nothing.
 type UsageHolds map[string]UsageHold
 
-// reason is why item waits for usage, or "" when it may start. gates maps a
-// thread to its past_gate when that is "on" or "off".
-func (h UsageHolds) reason(item *WorkItem, gates map[string]string) string {
-	return h.ReasonFor(item.AgentID, gates[workItemThreadID(item)])
+// reason is why item waits for usage, or "" when it may start.
+func (h UsageHolds) reason(item *WorkItem, gates threadGates) string {
+	thread := workItemThreadID(item)
+	if hold, ok := h[item.AgentID]; ok && hold.UnsafeOnly {
+		// past_gate lets a job use a provider past the gate, not run an
+		// unsafe job on the local model, so it does not apply here.
+		if SafeForLocal(item, gates.large[thread]) {
+			return ""
+		}
+		return hold.Reason
+	}
+	return h.ReasonFor(item.AgentID, gates.gate[thread])
+}
+
+// threadGates is what a usage hold reads about the queued jobs' threads:
+// each past_gate set to "on" or "off", and the threads counted as large.
+type threadGates struct {
+	gate  map[string]string
+	large map[string]bool
 }
 
 // ReasonFor is why a job on agentID whose thread's past_gate is gate ("on",
@@ -81,7 +101,7 @@ func (s *Store) UsageHeldWorkItems(ctx context.Context, holds UsageHolds) ([]Usa
 	var out []UsageHeld
 	for i := range items {
 		if holds.reason(&items[i], gates) != "" {
-			out = append(out, UsageHeld{Item: items[i], Gate: gates[workItemThreadID(&items[i])]})
+			out = append(out, UsageHeld{Item: items[i], Gate: gates.gate[workItemThreadID(&items[i])]})
 		}
 	}
 	return out, nil
@@ -101,23 +121,46 @@ func workItemThreadID(item *WorkItem) string {
 }
 
 // threadGatesTx maps each thread whose past_gate is set to "on" or "off" to
-// that value; it is read only when some agent holds its jobs.
-func threadGatesTx(ctx context.Context, tx *sql.Tx, holds UsageHolds) (map[string]string, error) {
+// that value, and, when a hold is UnsafeOnly, lists the large threads; it
+// is read only when some agent holds its jobs.
+func threadGatesTx(ctx context.Context, tx *sql.Tx, holds UsageHolds) (threadGates, error) {
+	out := threadGates{gate: map[string]string{}, large: map[string]bool{}}
 	if len(holds) == 0 {
-		return nil, nil
+		return out, nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT id, past_gate FROM vap_threads WHERE past_gate IN ('on', 'off')`)
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	defer rows.Close()
-	out := map[string]string{}
 	for rows.Next() {
 		var id, gate string
 		if err := rows.Scan(&id, &gate); err != nil {
-			return nil, err
+			return out, err
 		}
-		out[id] = gate
+		out.gate[id] = gate
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	unsafeOnly := false
+	for _, h := range holds {
+		unsafeOnly = unsafeOnly || h.UnsafeOnly
+	}
+	if !unsafeOnly {
+		return out, nil
+	}
+	large, err := tx.QueryContext(ctx, `SELECT thread_id FROM vap_large_jobs`)
+	if err != nil {
+		return out, err
+	}
+	defer large.Close()
+	for large.Next() {
+		var id string
+		if err := large.Scan(&id); err != nil {
+			return out, err
+		}
+		out.large[id] = true
+	}
+	return out, large.Err()
 }

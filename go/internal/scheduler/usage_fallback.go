@@ -25,9 +25,17 @@ const PhaseBrokerRefused = "broker_refused"
 func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
 	next := ""
 	if s.NextAgent != nil {
-		next = s.NextAgent(item.AgentID)
+		next = s.NextAgent(item.AgentID, s.Store.WorkItemSafeForLocal(ctx, item))
 	}
 	threadID := itemThreadID(item)
+	if next == item.AgentID {
+		s.runAgainOnAnotherProvider(ctx, item, outcome, now)
+		return
+	}
+	if next == "" && heldReviewOf(item) {
+		s.backToHeld(ctx, item, outcome, now)
+		return
+	}
 	if next == "" {
 		outcome.FinalState = store.WorkStateNeedsOwner
 		outcome.Phase = PhaseUsageLimit + "_exhausted"
@@ -44,6 +52,74 @@ func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome 
 		_ = s.Store.ReassignThread(ctx, threadID, next, "queued", "")
 	}
 	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s is out of usage; the job moves to %s and starts again.", item.AgentID, next))
+}
+
+// maxProviderSwitches bounds how often an agent that picks its provider
+// runs a job again after a usage limit, in case the refused provider is not
+// left out (no ProviderRefused hook).
+const maxProviderSwitches = 4
+
+// runAgainOnAnotherProvider requeues a job whose agent picks its provider:
+// the provider that refused it is out for a while, so the agent picks
+// another. After maxProviderSwitches the job goes to the owner, or a held
+// PR's review back to waiting.
+func (s *Scheduler) runAgainOnAnotherProvider(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
+	threadID := itemThreadID(item)
+	n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
+	if err == nil && n >= maxProviderSwitches {
+		if heldReviewOf(item) {
+			s.backToHeld(ctx, item, outcome, now)
+			return
+		}
+		outcome.FinalState = store.WorkStateNeedsOwner
+		outcome.Phase = PhaseUsageLimit + "_exhausted"
+		outcome.ErrorDetail = fmt.Sprintf("%s's providers refused the job for usage %d times: %s", item.AgentID, n, outcome.ErrorDetail)
+		s.usageNotice(ctx, threadID, item, now, outcome.ErrorDetail)
+		return
+	}
+	who := outcome.Provider
+	if who == "" {
+		who = "its provider"
+	}
+	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s is out of usage; %s runs the job again on another provider.", who, item.AgentID))
+}
+
+// waitForFrontier handles a job its agent would not run on the local model
+// (PhaseNoFrontier): a held PR's review goes back to waiting; any other job
+// is requeued, and goes to the owner after maxProviderSwitches.
+func (s *Scheduler) waitForFrontier(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
+	if heldReviewOf(item) {
+		s.backToHeld(ctx, item, outcome, now)
+		return
+	}
+	n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
+	if err == nil && n >= maxProviderSwitches {
+		outcome.FinalState = store.WorkStateNeedsOwner
+		outcome.Phase = PhaseNoFrontier + "_exhausted"
+		outcome.ErrorDetail = fmt.Sprintf("no frontier provider had usage across %d starts: %s", n, outcome.ErrorDetail)
+	}
+	s.usageNotice(ctx, itemThreadID(item), item, now, outcome.ErrorDetail)
+}
+
+// heldReviewOf reports whether item is a frontier review of a held PR
+// (ReviewHeldPRs).
+func heldReviewOf(item *store.WorkItem) bool {
+	var p map[string]any
+	_ = json.Unmarshal([]byte(item.PayloadJSON), &p)
+	r, _ := p[store.FrontierReviewKey].(string)
+	return r != ""
+}
+
+// backToHeld returns a held PR's frontier review that no frontier provider
+// could run to waiting, its PR still held, without counting the run against
+// maxFrontierReviews: the next frontier recovery queues it again.
+func (s *Scheduler) backToHeld(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
+	_ = s.Store.UncountFrontierReview(ctx, item.ID)
+	outcome.FinalState = store.WorkStateDone
+	outcome.Phase = "pr_opened"
+	outcome.ErrorKind = store.ErrorKindHeldForReview
+	outcome.ErrorDetail = "no frontier provider had usage for the review (" + outcome.ErrorDetail + "); " + heldReviewNote
+	s.usageNotice(ctx, itemThreadID(item), item, now, "No frontier provider has usage for the review; the PR waits for the next one, or for the owner.")
 }
 
 func (s *Scheduler) usageNotice(ctx context.Context, threadID string, item *store.WorkItem, now time.Time, text string) {
@@ -78,7 +154,8 @@ func (s *Scheduler) moveOffDegenerateModel(ctx context.Context, item *store.Work
 	reason := fmt.Sprintf("%s's model produced degenerate output: %s", item.AgentID, outcome.ErrorDetail)
 	next := ""
 	if s.NextAgent != nil {
-		next = s.NextAgent(item.AgentID)
+		// Never down to the local model: the job did not run out of usage.
+		next = s.NextAgent(item.AgentID, false)
 	}
 	threadID := itemThreadID(item)
 	if next != "" && next != item.AgentID {
@@ -110,11 +187,12 @@ func (s *Scheduler) moveUsageHeld(ctx context.Context, holds store.UsageHolds, n
 	}
 	for _, h := range held {
 		item := h.Item
-		next := s.NextAgent(item.AgentID)
-		// The fallback order is short (fallbackProviders); the bound guards
-		// a settings loop.
+		localOK := s.Store.WorkItemSafeForLocal(ctx, &item)
+		next := s.NextAgent(item.AgentID, localOK)
+		// The fallback order is short (fleet.fallback_order); the bound
+		// guards a settings loop.
 		for i := 0; next != "" && holds.ReasonFor(next, h.Gate) != "" && i < 8; i++ {
-			next = s.NextAgent(next)
+			next = s.NextAgent(next, localOK)
 		}
 		if next == "" || next == item.AgentID || holds.ReasonFor(next, h.Gate) != "" {
 			continue

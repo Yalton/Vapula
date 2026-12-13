@@ -55,6 +55,9 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	// review reviews the PR at a head commit once CI is green (stage_review.go)
 	// and, when it returns true, has carried the job to its end; nil: none.
 	review func(context.Context, string) (ExecutionOutcome, bool),
+	// hold says why a PR git authority lets Vapula merge must still wait for
+	// a review (local_hold.go); "" or nil: it may merge.
+	hold func() string,
 	// integrationBranch is the integration branch the job chose at its start,
 	// from the default branch's .fleet.json; "" when it has none. It is not
 	// read from the checkout, which the job's own commits may change.
@@ -123,7 +126,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			if out, stop := gate(); stop {
 				return out
 			}
-			return handOver
+			return g.ownerHandOver(ctx, hold, owner, repoName, handOver)
 		}
 		if ciErr != nil {
 			return ExecutionOutcome{
@@ -142,7 +145,10 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			return out
 		}
 		if ownerMerges {
-			return handOver
+			return g.ownerHandOver(ctx, hold, owner, repoName, handOver)
+		}
+		if held, ok := g.heldForReview(ctx, hold, owner, repoName, handOver); ok {
+			return held
 		}
 
 		mergeErr := g.mergePR(ctx, owner, repoName, branch, baseBranch, pr.Number, headSHA, auth)

@@ -595,8 +595,13 @@ each claim, vapulad reads the broker's measured usage (cached for 30 s). An
 agent pinned to Claude or Codex whose provider is at or over
 `fleet.usage_threshold` (settings.json, editable on the settings page) on its
 five-hour or seven-day window starts no new job. Each of its queued jobs moves
-to the next agent in the fallback order (Claude, then Codex, then
-Antigravity), skipping agents that are over their own gate. The job keeps
+to the next agent in the fallback order, skipping agents that are over their
+own gate. The order is `fleet.fallback_order` in settings.json. Its default is
+Claude, then Antigravity (Gemini), then Codex, then the local model (the
+owner, 2026-12-13, vap-vvgh). The local model is a step only for a job that
+is safe for it. A size:l bead, a large job, or a bead that has already moved
+up its ladder is not safe. The PR of a job that falls to local is held for
+review (see "Local-model PRs wait for a frontier or owner review"). The job keeps
 its place in the queue, its thread names the new agent, and a `usage_gate`
 note in the thread gives the reason (the owner, 2026-12-12: move rather than
 wait). A job with no such agent stays queued, is passed over so the jobs
@@ -610,7 +615,10 @@ window resets. The last of the subscription stays free for the owner.
   keeps the gate even when the agent waives it. API clients cannot set `on`;
   it is the owner's.
 - Local agents never wait. The frontier agent (Nova) does not wait either: it
-  moves to another provider, or to local (below).
+  moves to another provider in `fleet.fallback_order`, or to local (below).
+  When every one of its providers is out, only the jobs that are safe for
+  local run on its local fallback. The others wait, with the reason in
+  `queue.reason`, until a provider has usage again.
 - Nothing waits when the broker cannot be read, or reports a provider without
   measured usage (needs login, for one). Such a job starts, and a refusal
   sends it to the next agent as before.
@@ -831,7 +839,7 @@ session degenerates too (or a Claude Code or Antigravity turn degenerates at
 all), the job fails as `model_degenerate`. Its reason names the agent, the
 model and what repeated, and it is not run on that model again. A direct or
 project job moves once to the next provider's agent (the usage fallback
-order, Claude, then Codex, then Antigravity); a local agent has none, so its
+order, `fleet.fallback_order`); a local agent has none, so its
 job stays failed. A bead skips its second try on the same agent and moves
 straight up its repository's ladder, or is labelled `fleet:failed` at the
 top. A frontier worker's
@@ -1147,8 +1155,8 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   A reviewer that does not finish, or still leaves no valid verdict, sends
   the PR to the owner as `review_failed`, unmerged.
 - **Out of usage.** A reviewer that its provider stops with a usage limit
-  reviews again on the next provider the reviewer agent names (Nova: Claude,
-  then Codex), with a grant of its own there, and on its local fallback
+  reviews again on the next provider the reviewer agent names (Nova: in
+  `fleet.fallback_order`), with a grant of its own there, and on its local fallback
   model when none is left. A usage limit on local, or a fourth one, sends the
   PR to the owner as `review_failed`.
 - A rebase onto the base after a merge conflict is not reviewed again; it
@@ -1171,6 +1179,51 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   `ARC_REV`) may be older or newer than the version a repository's CI pins.
   If CI then rejects the regenerated map, the job takes the normal CI-failure
   route.
+
+#### Local-model PRs wait for a frontier or owner review (vap-vvgh)
+
+The owner's decision of 2026-12-13 (yalt/map
+`decisions/2026-12-13-survive-a-frontier-outage.md`): a job whose agent ran
+on the local model never has its PR merged by vapulad on its own, whatever
+the repository's `git_authority.merge` says.
+
+- **In the job.** The PR is still reviewed. When the reviewer ran on a
+  frontier provider and approved, the PR merges as any other does. When the
+  reviewer ran on the local model (its frontier providers were out of
+  usage), or there was no review, the job ends `done`/`pr_opened` with
+  error kind `held_for_review`. The PR stays open and gets the label
+  `fleet.held_review_label` (default `fleet:needs-review`; `"-"` for none).
+  In a repository where the owner merges, the PR gets the label too and
+  waits for the owner as before; it is not queued for a frontier review.
+- **When frontier usage is back.** On each owner-PR pass (every few
+  minutes) vapulad asks which agent can run on a frontier provider now:
+  `fleet.held_review_agent` when set, otherwise the first active, unpaused
+  agent on a frontier provider of `fleet.fallback_order` (default
+  `claude, antigravity, codex, local`) whose usage is under
+  `fleet.usage_threshold`. The broker meters Claude and Codex. Antigravity,
+  which it does not meter, counts as having usage until it refuses a job
+  (below). When the broker cannot be read, no agent counts. The held job is then queued again on that agent
+  (phase `frontier_review`), on the same branch. The agent is told that the
+  local model did the work, and that it should review it and fix what is
+  wrong. Its run is a frontier job, so its PR is verified, reviewed and
+  merged under the repository's git authority.
+- **Limits.** Each held job gets at most two frontier runs. After that, or
+  while no frontier agent has usage, its PR waits for the owner. A review
+  run that no frontier provider could take (each refused it for usage, or
+  none had usage when it started) goes back to waiting as held and is not
+  counted. A PR the owner merges or closes in the meantime settles the job
+  as usual.
+- **A provider that refuses a job is out for an hour.** When a provider
+  refuses a job for its usage or rate limit, vapulad counts it as out of
+  usage for an hour (`go/internal/server/provider_refusals.go`), on top of
+  what the broker reports, and also while the broker cannot be read. This is
+  how the fleet learns that Antigravity is out. Nova leaves the provider out
+  of its models and runs the job again itself, on its next provider. A job
+  not safe for the local model then waits (the unsafe-only hold, whatever
+  `past_usage_gate` says). If such a job still finds only the local model
+  when it starts (the broker went down, or a provider went out since the
+  claim), it is requeued (phase `no_frontier`). After four such starts, or
+  four refusals in a row, it goes to the owner.
 
 #### What a CI repair is told about the failure
 
