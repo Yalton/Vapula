@@ -208,3 +208,35 @@ func TestStreamedSubagentCallsAreNestedOnce(t *testing.T) {
 		t.Fatalf("completed calls %v", completed)
 	}
 }
+
+// OpenCode's ACP kind is a category: glob and grep are both "search", a
+// subagent is "think". Events carry the tool's name, from the call's first
+// title, and keep the kind beside it, even once later updates retitle the
+// call with its command (shapes from live OpenCode 2.5 captures; vap-9vfc).
+func TestToolCallsAreNamedByTheToolNotTheKind(t *testing.T) {
+	var n toolNames
+	tool := func(u map[string]any) (string, string) {
+		var m map[string]any
+		_ = json.Unmarshal([]byte(n.event(u, "s1", "").Text), &m)
+		k, _ := m["kind"].(string)
+		return m["tool"].(string), k
+	}
+	steps := []struct {
+		u          map[string]any
+		tool, kind string
+	}{
+		{map[string]any{"sessionUpdate": "tool_call", "toolCallId": "a", "kind": "execute", "title": "shell"}, "shell", "execute"},
+		{map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "a", "kind": "execute", "title": "cd /workspace && npx vitest run"}, "shell", "execute"},
+		{map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed"}, "shell", ""},
+		{map[string]any{"sessionUpdate": "tool_call", "toolCallId": "b", "kind": "search", "title": "glob"}, "glob", "search"},
+		{map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c", "kind": "search", "title": "grep"}, "grep", "search"},
+		{map[string]any{"sessionUpdate": "tool_call", "toolCallId": "d", "kind": "think", "title": "subagent"}, "subagent", "think"},
+		{map[string]any{"sessionUpdate": "tool_call", "toolCallId": "e", "kind": "search", "title": "Explore repo top-level files: glob"}, "glob", "search"},
+		{map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "f", "kind": "read", "title": "src/app.ts"}, "read", "read"},
+	}
+	for i, s := range steps {
+		if got, kind := tool(s.u); got != s.tool || kind != s.kind {
+			t.Fatalf("step %d: tool %q kind %q, want %q %q", i, got, kind, s.tool, s.kind)
+		}
+	}
+}

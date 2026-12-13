@@ -54,11 +54,11 @@ func (s *ACPSession) toolUpdate(u map[string]any) Event {
 					s.streamed = map[string]bool{}
 				}
 				s.streamed[call] = true
-				return toolCallEvent(u, child, r.call)
+				return s.tools.event(u, child, r.call)
 			}
 		}
 	}
-	return toolCallEvent(u, s.sessionID, "")
+	return s.tools.event(u, s.sessionID, "")
 }
 
 // replaySubagents loads each noted child session and records its tool
@@ -112,7 +112,7 @@ func (s *ACPSession) loadSubagent(sc *bufio.Scanner, cwd string, r subagentRun, 
 				return
 			}
 			if kind, _ := u["sessionUpdate"].(string); kind == "tool_call" || kind == "tool_call_update" {
-				emit(toolCallEvent(u, r.session, r.call))
+				emit(s.tools.event(u, r.session, r.call))
 			}
 		}, nil)
 		done <- err
@@ -139,13 +139,10 @@ func (s *ACPSession) loadSubagent(sc *bufio.Scanner, cwd string, r subagentRun, 
 // toolCallEvent is the timeline event for one ACP tool update. messageID is
 // the session it ran in; parentCallID, for a subagent's call, is the call
 // that started the subagent.
-func toolCallEvent(u map[string]any, messageID, parentCallID string) Event {
+func toolCallEvent(u map[string]any, messageID, parentCallID, tool string) Event {
 	callID, _ := u["toolCallId"].(string)
-	tool, _ := u["kind"].(string)
+	kind, _ := u["kind"].(string)
 	title, _ := u["title"].(string)
-	if tool == "" {
-		tool = title
-	}
 	status, _ := u["status"].(string)
 	if status == "" {
 		status = "in_progress"
@@ -160,6 +157,7 @@ func toolCallEvent(u map[string]any, messageID, parentCallID string) Event {
 		"args":      u["rawInput"],
 		"output":    extractACPContent(u["content"]),
 		"title":     title,
+		"kind":      kind,
 		"timestamp": time.Now().UTC().UnixMilli(),
 	}
 	if parentCallID != "" {
@@ -167,4 +165,54 @@ func toolCallEvent(u map[string]any, messageID, parentCallID string) Event {
 	}
 	payload, _ := json.Marshal(ev)
 	return Event{ID: "tc-" + callID + "-" + status, Kind: "acp_tool_call", Text: string(payload), Timestamp: time.Now()}
+}
+
+// toolNames remembers the tool name of each call. ACP's kind is a category
+// (OpenCode reports glob and grep both as "search", a subagent as "think"),
+// so the name comes from the title instead. A call's first update titles
+// it with the tool's name, "shell" or "read", or for a subagent's call
+// "<what it is for>: glob"; later updates retitle it with the command or
+// the path, so the name is kept from the first update that has one
+// (vap-9vfc). The replay of a subagent session runs in its own goroutine,
+// hence the lock.
+type toolNames struct {
+	mu    sync.Mutex
+	names map[string]string
+}
+
+// event is the tool call event for update u, under the call's tool name.
+func (n *toolNames) event(u map[string]any, messageID, parentCallID string) Event {
+	callID, _ := u["toolCallId"].(string)
+	key := messageID + "\x00" + callID
+	n.mu.Lock()
+	tool := n.names[key]
+	if tool == "" {
+		if tool = toolNameOf(u); tool != "" && callID != "" {
+			if n.names == nil {
+				n.names = map[string]string{}
+			}
+			n.names[key] = tool
+		}
+	}
+	n.mu.Unlock()
+	if tool == "" {
+		tool, _ = u["kind"].(string)
+	}
+	return toolCallEvent(u, messageID, parentCallID, tool)
+}
+
+// toolNameOf is the tool name an update's title gives: the title when it
+// is one word, or the word after its last ": ". A title that is a command
+// or a sentence names no tool, and neither does a first update's title
+// alone when it is not one word.
+func toolNameOf(u map[string]any) string {
+	title, _ := u["title"].(string)
+	title = strings.TrimSpace(title)
+	if i := strings.LastIndex(title, ": "); i >= 0 {
+		title = strings.TrimSpace(title[i+2:])
+	}
+	if title == "" || len(title) > 40 || strings.ContainsAny(title, " \t\n/\\'\"$&|;<>=") {
+		return ""
+	}
+	return title
 }
