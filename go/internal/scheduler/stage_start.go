@@ -294,7 +294,9 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 		"VAPULA_AGENT_ID":  eng.Name,
 		"VAPULA_COORD_URL": g.CoordURL,
 	}
-	if rtName == "antigravity" {
+	// The PR reviewer runs in this container too, so the Antigravity login
+	// is mounted when the reviewer may run on Antigravity (vap-isog).
+	if rtName == "antigravity" || g.reviewerMayUseAntigravity(item.AgentID) {
 		if home, err := os.UserHomeDir(); err == nil {
 			agyAuth := filepath.Join(home, "agent-fleet", "antigravity", ".gemini")
 			if st, err := os.Stat(agyAuth); err == nil && st.IsDir() {
@@ -312,6 +314,20 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 		modelName: modelName, brokerURL: brokerURL, brokerToken: brokerToken, workerEnv: env,
 		idleTimeout: idleTimeout,
 	}, cleanup, nil
+}
+
+// reviewerMayUseAntigravity reports whether the agent that reviews author's
+// PRs may run on Antigravity: pinned to it, or picking it from its models.
+func (g GitPipelineExecutor) reviewerMayUseAntigravity(author string) bool {
+	if g.ReviewAgent == nil || g.ResolveAgent == nil || author == "" {
+		return false
+	}
+	reviewer := g.ReviewAgent(author)
+	if reviewer == "" {
+		return false
+	}
+	eng := g.ResolveAgent(reviewer)
+	return eng.Runtime == "antigravity" || eng.Provider == "antigravity" || strings.TrimSpace(eng.Models["antigravity"]) != ""
 }
 
 func (g GitPipelineExecutor) startWorkerPresence(ctx context.Context, threadID string, eng harnesses.AgentEngine, runtimeName, provName, modelName string, item *store.WorkItem) func() {
