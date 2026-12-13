@@ -59,9 +59,11 @@ func (a *AuthManager) revokeClient(name string) bool {
 	return ended
 }
 
-// allowCredentialGuess reports whether another current-password check may
-// run; wrong records a failed one.
-func (a *AuthManager) allowCredentialGuess(now time.Time) bool {
+// reserveCredentialGuess counts a current-password check as wrong before it
+// runs, so parallel guesses cannot all pass the limit; it reports false when
+// the limit is reached. A right password gives its slot back with
+// rightCredentialGuess.
+func (a *AuthManager) reserveCredentialGuess(now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	kept := a.credentialFailures[:0]
@@ -71,13 +73,22 @@ func (a *AuthManager) allowCredentialGuess(now time.Time) bool {
 		}
 	}
 	a.credentialFailures = kept
-	return len(kept) < credentialGuessLimit
+	if len(kept) >= credentialGuessLimit {
+		return false
+	}
+	a.credentialFailures = append(a.credentialFailures, now)
+	return true
 }
 
-func (a *AuthManager) wrongCredentialGuess(now time.Time) {
+func (a *AuthManager) rightCredentialGuess(at time.Time) {
 	a.mu.Lock()
-	a.credentialFailures = append(a.credentialFailures, now)
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	for i, t := range a.credentialFailures {
+		if t.Equal(at) {
+			a.credentialFailures = append(a.credentialFailures[:i], a.credentialFailures[i+1:]...)
+			return
+		}
+	}
 }
 
 // revokePrincipal stops the principal's token and its open sessions working

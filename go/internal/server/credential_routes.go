@@ -65,15 +65,16 @@ func (s *Server) handleCredentialChange(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, http.StatusConflict, "set the owner password on the host first: vapula password", "", nil)
 		return
 	}
-	if !s.auth.allowCredentialGuess(time.Now()) {
+	guessAt := time.Now()
+	if !s.auth.reserveCredentialGuess(guessAt) {
 		writeError(w, r, http.StatusTooManyRequests, "too many wrong passwords; try again in 15 minutes", "current_password", nil)
 		return
 	}
 	if !CheckScryptPassword(stored, req.CurrentPassword) {
-		s.auth.wrongCredentialGuess(time.Now())
 		writeError(w, r, http.StatusForbidden, "the current password is wrong", "current_password", nil)
 		return
 	}
+	s.auth.rightCredentialGuess(guessAt)
 	path, err := vapulaConfigPath()
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, "no config.json path", "", nil)

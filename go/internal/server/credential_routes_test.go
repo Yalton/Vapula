@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"vapula.dev/vapula/internal/config"
@@ -261,10 +262,27 @@ func TestSettingsChangesThatEndAccessApplyAtOnce(t *testing.T) {
 		t.Fatalf("the new password before a restart: %d", code)
 	}
 
-	for i := 0; i < credentialGuessLimit; i++ {
-		if code, _, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "password", "current_password": "guess", "new_password": "x23456789"}, ""); code != http.StatusForbidden {
-			t.Fatalf("guess %d: %d", i, code)
+	// Guesses sent all at once still stop at the limit.
+	codes := make(chan int, 2*credentialGuessLimit)
+	var wg sync.WaitGroup
+	for i := 0; i < 2*credentialGuessLimit; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			code, _, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "password", "current_password": "guess", "new_password": "x23456789"}, "")
+			codes <- code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	checked := 0
+	for code := range codes {
+		if code == http.StatusForbidden {
+			checked++
 		}
+	}
+	if checked != credentialGuessLimit {
+		t.Fatalf("%d parallel guesses were checked, want %d", checked, credentialGuessLimit)
 	}
 	if code, _, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "password", "current_password": "a new password", "new_password": "another password"}, ""); code != http.StatusTooManyRequests {
 		t.Fatalf("after %d wrong guesses the right password must wait: %d", credentialGuessLimit, code)

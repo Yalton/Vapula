@@ -133,7 +133,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.auth.password == "" && s.auth.passwordScrypt == "" {
+		if s.auth.password == "" && s.auth.currentPassword() == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
