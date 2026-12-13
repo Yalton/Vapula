@@ -24,21 +24,23 @@ type Server struct {
 	submitMu sync.Mutex
 	// largeMu makes the large-job budget check and count one step for
 	// MCP submits (large_budget.go); the REST submit holds submitMu.
-	largeMu     sync.Mutex
-	cfg         config.Config
-	vapulaCfg   VapulaConfig
-	coordV1     *coordV1State // the coordination principals and sessions, so Settings can revoke one
-	store       *store.Store
-	settings    *SettingsStore
-	auth        *AuthManager
-	hub         *SSEHub
-	sessions    *harnesses.SessionRegistry
-	jobStops    JobStopper
-	releaser    ThreadReleaser
-	forge       adapters.Forge
-	forgeToken  string
-	githubToken string
-	mux         *http.ServeMux
+	largeMu   sync.Mutex
+	cfg       config.Config
+	vapulaCfg VapulaConfig
+	// loginGuesses limits wrong passwords at POST /login (login_limit.go).
+	loginGuesses *loginLimiter
+	coordV1      *coordV1State // the coordination principals and sessions, so Settings can revoke one
+	store        *store.Store
+	settings     *SettingsStore
+	auth         *AuthManager
+	hub          *SSEHub
+	sessions     *harnesses.SessionRegistry
+	jobStops     JobStopper
+	releaser     ThreadReleaser
+	forge        adapters.Forge
+	forgeToken   string
+	githubToken  string
+	mux          *http.ServeMux
 	// limits are the limits vapulad loaded (WithLimits); nil in tests.
 	limits *config.LoadedLimits
 	// broker is the credential broker's admin socket, which lists the
@@ -70,14 +72,15 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 		auth.AddBearerHash(c.TokenSHA256, c.Name)
 	}
 	s := &Server{
-		cfg:       cfg,
-		vapulaCfg: vcfg,
-		store:     st,
-		settings:  NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json")),
-		auth:      auth,
-		hub:       NewSSEHub(),
-		broker:    harnesses.DefaultBrokerAdminClient(""),
-		mux:       http.NewServeMux(),
+		cfg:          cfg,
+		vapulaCfg:    vcfg,
+		store:        st,
+		settings:     NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json")),
+		auth:         auth,
+		hub:          NewSSEHub(),
+		broker:       harnesses.DefaultBrokerAdminClient(""),
+		mux:          http.NewServeMux(),
+		loginGuesses: newLoginLimiter(),
 	}
 	s.projectStates = newProjectStatesCache(vcfg.ProjectStates)
 	for _, opt := range opts {
