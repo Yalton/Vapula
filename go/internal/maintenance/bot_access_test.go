@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -21,6 +22,7 @@ type fakeGitea struct {
 	repos   []map[string]any
 	collabs map[string]bool // repo/user
 	puts    []string
+	perms   []string // user=permission for each PUT
 	refuse  bool
 }
 
@@ -47,6 +49,11 @@ func (f *fakeGitea) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		user := strings.SplitN(p, "/collaborators/", 2)[1]
 		if r.Method == http.MethodPut {
 			f.puts = append(f.puts, repo)
+			var body struct {
+				Permission string `json:"permission"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.perms = append(f.perms, repo+"/"+user+"="+body.Permission)
 			f.collabs[repo+"/"+user] = true
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -68,6 +75,14 @@ func writeJSON(w http.ResponseWriter, v []map[string]any) {
 			m["full_name"], m["owner"], m["archived"] == true, m["empty"] == true))
 	}
 	fmt.Fprint(w, "["+strings.Join(parts, ",")+"]")
+}
+
+func repos(gs []Grant) []string {
+	var out []string
+	for _, g := range gs {
+		out = append(out, g.Repo)
+	}
+	return out
 }
 
 func repo(full string, extra ...string) map[string]any {
@@ -100,7 +115,7 @@ func TestBotIsGivenWriteOnTheOwnersNewRepositories(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"yalt/new", "ancilla/hermes-guard"}
-	if !slices.Equal(rep.Granted, want) || !slices.Equal(g.puts, want) {
+	if !slices.Equal(repos(rep.Granted), want) || !slices.Equal(g.puts, want) {
 		t.Fatalf("granted %v, PUTs %v; want %v", rep.Granted, g.puts, want)
 	}
 	// The next pass has nothing to do.
@@ -134,5 +149,59 @@ func TestARefusedOwnerTokenIsReported(t *testing.T) {
 	b := BotAccess{Owner: adapters.NewForgejoClient(srv.URL, "t", 5*time.Second), Bot: "vapula-bot"}
 	if _, err := b.Grant(context.Background(), nil); !errors.Is(err, ErrOwnerTokenRefused) {
 		t.Fatalf("err = %v; want ErrOwnerTokenRefused", err)
+	}
+}
+
+// Accounts in Extra get their permission where they have no access, the
+// same way the bot does; an account that already has access, at whatever
+// level, is left alone.
+func TestExtraCollaboratorsAreGrantedLikeTheBot(t *testing.T) {
+	g := &fakeGitea{
+		collabs: map[string]bool{"yalt/new/vapula-bot": true, "yalt/new/reader": true},
+		repos:   []map[string]any{repo("yalt/new"), repo("yalt/other")},
+	}
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	b := BotAccess{
+		Owner: adapters.NewForgejoClient(srv.URL, "t", 5*time.Second), Bot: "vapula-bot",
+		Extra: []Collaborator{{Login: "agent-a", Permission: "write"}, {Login: "reader", Permission: "read"}},
+	}
+	rep, err := b.Grant(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"yalt/new/agent-a=write",
+		"yalt/other/vapula-bot=write", "yalt/other/agent-a=write", "yalt/other/reader=read",
+	}
+	if !slices.Equal(g.perms, want) || len(rep.Granted) != len(want) {
+		t.Fatalf("PUTs %v (granted %v); want %v", g.perms, rep.Granted, want)
+	}
+	if rep, _ := b.Grant(context.Background(), nil); len(rep.Granted) != 0 {
+		t.Fatalf("second pass granted %v; want none", rep.Granted)
+	}
+}
+
+// A bad extra_collaborators list stops the pass before any grant: an admin
+// permission is never sent.
+func TestAnInvalidExtraCollaboratorIsRefused(t *testing.T) {
+	for _, bad := range [][]Collaborator{
+		{{Login: "agent-a", Permission: "admin"}},
+		{{Login: "agent-a", Permission: ""}},
+		{{Login: "bad/login", Permission: "read"}},
+		{{Login: "agent-a", Permission: "read"}, {Login: "Agent-A", Permission: "write"}},
+		make([]Collaborator, maxCollaborators+1),
+	} {
+		g := &fakeGitea{collabs: map[string]bool{}, repos: []map[string]any{repo("yalt/new")}}
+		srv := httptest.NewServer(g)
+		b := BotAccess{Owner: adapters.NewForgejoClient(srv.URL, "t", 5*time.Second), Bot: "vapula-bot", Extra: bad}
+		_, err := b.Grant(context.Background(), nil)
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), "extra_collaborators") || len(g.puts) != 0 {
+			t.Fatalf("%v: err %v, PUTs %v; want refused with no PUT", bad, err, g.puts)
+		}
+	}
+	if err := ValidateCollaborators([]Collaborator{{Login: "agent.b_1", Permission: "read"}}); err != nil {
+		t.Fatalf("valid list refused: %v", err)
 	}
 }

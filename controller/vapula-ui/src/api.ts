@@ -320,6 +320,8 @@ export type FleetLimits = {
   usage_threshold: number; local_endpoint: string;
   /** "owner/repo" names the scan never grants the bot write on; edited in the file, kept by a UI save. */
   bot_grant_skip?: string[];
+  /** Accounts given read or write on the owner's new repositories alongside the bot (at most 50; never admin). Edited in the file, kept by a UI save. */
+  extra_collaborators?: { login: string; permission: "read" | "write" }[];
   /** Reviewer agent per author agent ID ("*": every other author) for the PRs Vapula jobs open; unset: the author's own agent in a fresh session. Edited in the file, kept by a UI save. */
   review_agents?: Record<string, string>;
   /** Provider order a job moves through when its provider is out of usage; unset: claude, antigravity, codex, local (vap-vvgh). Edited in the file, kept by a UI save. */

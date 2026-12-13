@@ -916,6 +916,28 @@ edit the file, and a later save from the page keeps it:
           "bot_grant_skip": ["example-owner/private-notes", "example-owner/website"]}
 ```
 
+**Other accounts on new repositories** (vap-vq55). Agent runtimes and
+services that use their own forge accounts need access to the owner's new
+personal repositories too; organisation repositories are covered by teams.
+List them in `fleet.extra_collaborators` in `settings.json`, and the same
+pass grants each one, by the same rule as the bot: only where the account has
+no access at all, never changing access it already has, skipping the same
+repositories, and logging each grant as
+`bot access: gave <login> <permission> on <owner>/<repo>`. The 10 grants per
+pass count every account together.
+
+```json
+"fleet": {"extra_collaborators": [
+  {"login": "example-agent", "permission": "write"},
+  {"login": "example-reader", "permission": "read"}]}
+```
+
+`permission` is `read` or `write`; admin is never granted. A list longer
+than 50, an invalid login, a login listed twice or another permission is
+refused on save from the settings page, and, if the file was edited by hand,
+stops the whole pass (logged once as `bot access: fleet.extra_collaborators:
+...; grants skipped`) until it is fixed. A UI save keeps the list.
+
 **Creating the owner token.** The owner does this once; `deploy.sh` never
 creates it. Signed in to Gitea as the owner, open Settings → Applications.
 Generate a token with the scopes `write:repository` and `read:user`, then save
