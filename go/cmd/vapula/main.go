@@ -12,7 +12,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: vapula <status|stop|bench|coord-principal|api-clients> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: vapula <status|stop|bench|coord-principal|api-clients|client-token|password|forge-token> [flags]")
 		os.Exit(2)
 	}
 	if os.Args[1] == "coord-principal" {
@@ -22,6 +22,15 @@ func main() {
 	if os.Args[1] == "api-clients" {
 		// Checks a file before deploy.sh ships it; it needs no running vapulad.
 		os.Exit(apiClientsCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	// Secrets are set on the host (vap-dqju.7).
+	switch os.Args[1] {
+	case "client-token":
+		os.Exit(clientTokenCommand(os.Args[2:], os.Stdout, os.Stderr))
+	case "password":
+		os.Exit(passwordCommand(os.Args[2:], os.Stdin, os.Stderr))
+	case "forge-token":
+		os.Exit(forgeTokenCommand(os.Args[2:], os.Stdin, os.Stderr))
 	}
 	cfg, err := config.LoadFromOS()
 	if err != nil {

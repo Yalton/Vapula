@@ -177,7 +177,8 @@ func (s *Server) apiClient(name string) *VapulaAPIClient {
 }
 
 // validWebSession says whether cookie is a live owner login: one this process issued, or one
-// saved before a restart, which is then cached in memory again.
+// saved before a restart and made after the password was last set, which is then cached in
+// memory again.
 func (s *Server) validWebSession(r *http.Request, cookie string) bool {
 	now := time.Now()
 	s.auth.mu.RLock()
@@ -186,8 +187,12 @@ func (s *Server) validWebSession(r *http.Request, cookie string) bool {
 	if cached || s.store == nil || cookie == "" {
 		return cached && now.Before(expires)
 	}
-	expiresAt, err := s.store.WebSessionExpiry(r.Context(), tokenSHA256(cookie))
+	createdAt, expiresAt, err := s.store.WebSession(r.Context(), tokenSHA256(cookie))
 	if err != nil || !now.Before(expiresAt) {
+		return false
+	}
+	// A login made before `vapula password` last changed the password is over (vap-dqju.7).
+	if set := s.vapulaCfg.PasswordSetAt; set > 0 && createdAt.Unix() < set {
 		return false
 	}
 	s.auth.mu.Lock()

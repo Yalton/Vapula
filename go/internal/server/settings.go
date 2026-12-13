@@ -485,11 +485,34 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
+// handleOperatorCredentials says which secrets are set, never their values.
+// They are changed on the host with the vapula command, not here: the web UI
+// is plain HTTP on the LAN (owner, vap-dqju.7).
 func (s *Server) handleOperatorCredentials(w http.ResponseWriter, _ *http.Request) {
+	clients := make([]string, 0, len(s.vapulaCfg.APIClients))
+	for _, c := range s.vapulaCfg.APIClients {
+		clients = append(clients, c.Name)
+	}
+	principals := make([]string, 0, len(s.vapulaCfg.Coordination.Principals))
+	for _, p := range s.vapulaCfg.Coordination.Principals {
+		principals = append(principals, p.ID)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"editable": false,
-		"gitea":    map[string]any{"forge": map[string]any{"configured": s.cfg.ForgeTokenFile != "", "version": nil}},
+		"password":                s.vapulaCfg.PasswordScrypt != "",
+		"forge":                   map[string]any{"configured": tokenFileSet(s.cfg.ForgeTokenFile), "file": s.cfg.ForgeTokenFile},
+		"owner_forge":             map[string]any{"configured": tokenFileSet(s.cfg.OwnerForgeTokenFile), "file": s.cfg.OwnerForgeTokenFile},
+		"api_clients":             clients,
+		"coordination_principals": principals,
 	})
+}
+
+// tokenFileSet reports whether path names a file with a token in it.
+func tokenFileSet(path string) bool {
+	if path == "" {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	return err == nil && strings.TrimSpace(string(raw)) != ""
 }
 
 func (s *Server) handleCoordBeads(w http.ResponseWriter, r *http.Request) {

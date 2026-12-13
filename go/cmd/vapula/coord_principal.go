@@ -4,8 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 
 	"vapula.dev/vapula/internal/server"
 )
@@ -45,12 +43,12 @@ func coordPrincipalCommand(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *path == "" {
-		home, err := os.UserHomeDir()
+		p, err := defaultConfigPath()
 		if err != nil {
 			fmt.Fprintf(stderr, "vapula coord-principal: %v\n", err)
 			return 1
 		}
-		*path = filepath.Join(home, ".config", "vapula", "config.json")
+		*path = p
 	}
 	edit := server.CoordPrincipalEdit{ID: name, BeadsActor: *actor, Revoke: *revoke, Enable: *enable}
 	if len(repos) > 0 {

@@ -19,7 +19,7 @@ start at boot without a login), plus Docker containers.
 
 | | |
 |---|---|
-| UI and job API | Vapula, user unit `vapula`, `127.0.0.1:8800` (or behind a same-host HTTPS proxy; see [Browser access](../controller/README.md#browser-access)); password set with `python3 -m vapula.passwd` |
+| UI and job API | Vapula, user unit `vapula`, `127.0.0.1:8800` (or behind a same-host HTTPS proxy; see [Browser access](../controller/README.md#browser-access)); password set with `vapula password` (see [Changing secrets](#changing-secrets)) |
 | Worker listener | Vapula's team MCP endpoint for workers, `172.17.0.1:8801/team-mcp`, reachable only from the `fleet-workers` bridge |
 | Scanner | `agent-fleet-scan.py`, user timer `agent-fleet-scan.timer` (5 minutes after boot, then every 3 minutes: a light pass, or a full sweep every 15 minutes) |
 | Watchdog | `agent-fleet-watchdog.timer` (every 5 minutes); files incidents in `FLEET_OPS_REPO` |
@@ -243,6 +243,33 @@ reach. `vapula-firewall` (`/usr/local/sbin`, from
   loses it does not stop Vapula.
 - `deploy.sh` reapplies the rules with every Vapula restart; running workers
   keep running through it.
+
+### Changing secrets
+
+Secrets are changed on the Vapula host with the `vapula` command, never from
+the web UI: the UI is plain HTTP on the LAN, so a password or token typed or
+shown there could be read off the network. Settings → Other configuration
+lists which secrets are set and these commands, read-only. Each command edits
+a file, needs no running vapulad, and takes effect after
+`systemctl --user restart vapula.service`. A new token is printed once, on
+stdout; only its SHA-256 is kept.
+
+```sh
+vapula password                              # owner password for the web UI (prompts twice, no echo)
+vapula client-token NAME --owner               # an API client that acts as the owner
+vapula client-token NAME --repo owner/name --contact AGENT   # a scoped client; rerun to rotate its token
+vapula client-token NAME --revoke
+vapula coord-principal NAME --repo owner/name --beads-actor NAME
+vapula forge-token --file PATH               # PATH: VAPULA_FORGE_TOKEN_FILE or VAPULA_OWNER_FORGE_TOKEN_FILE
+```
+
+`password`, `client-token` and `coord-principal` edit `~/.config/vapula/config.json`
+(`--config` for another file) and keep every other key. `forge-token` reads the
+token from the terminal or one line of stdin, checks it against the forge in
+`--forge-url` (default `VAPULA_FORGE_URL`) and refuses one the forge rejects.
+All files are written with mode 0600. The `vapula` binary is in the install's
+`bin` directory (`~/agent-fleet/current/bin/vapula` on a default install); it
+is not on `PATH` unless you add it.
 
 ## Persistence
 
@@ -879,9 +906,8 @@ Generate a token with the scopes `write:repository` and `read:user`, then save
 it on the host:
 
 ```sh
-ssh $HOST 'umask 077; mkdir -p ~/.config/agent-fleet; \
-    cat > ~/.config/agent-fleet/owner-gitea-token; chmod 600 ~/.config/agent-fleet/owner-gitea-token'
-# paste the token, then Ctrl-D
+ssh -t $HOST '~/agent-fleet/current/bin/vapula forge-token --file ~/.config/agent-fleet/owner-gitea-token'
+# paste the token at the prompt
 ```
 
 The next scan uses it. Delete the file to turn the grants off; the scan then
