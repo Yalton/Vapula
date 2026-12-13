@@ -260,10 +260,12 @@ the controller's allowlist, so per-repository images can be allowed later
 without changing the format.
 
 A run installs none of the repository's dependencies: the command does,
-into the workspace. The worker home is a `noexec` tmpfs, so a native
-extension installed there with `pip install --user` fails to load ("failed
-to map segment from shared object"). Install into a virtual environment
-under `/workspace` instead, for a uv workspace `uv sync --frozen
+into the workspace or the worker home. The home is a 1 GiB tmpfs mounted
+with `exec`, so `pip install --user` and the native extensions it puts
+under `~/.local` load (Docker mounts a tmpfs `noexec` unless told
+otherwise, which failed with "failed to map segment from shared object";
+vap-a1jb). It is still `nosuid,nodev`. Larger installs belong in a virtual
+environment under `/workspace`, for a uv workspace `uv sync --frozen
 --all-packages --all-extras` (`uv run` alone syncs only the root package,
 not the other members, and a test runner declared as a `dev` extra is
 installed only with `--all-extras`). A fleet job's worker is different: Vapula installs the declared

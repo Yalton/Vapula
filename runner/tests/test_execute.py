@@ -162,7 +162,7 @@ def fake(tmp_path, monkeypatch):
     return Fake(tmp_path, monkeypatch)
 
 
-HOME_TMPFS = "rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700"
+HOME_TMPFS = "rw,exec,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700"
 LABELS = ["--label", "vapula.runner=1", "--label", "vapula.runner.kind={}", "--label", "vapula.runner.run=r1"]
 
 
