@@ -20,7 +20,8 @@ For each clone it:
   - lists its issue ids and memory keys, runs beads-enroll and then
     beads-migrate --all from the kept embedded copy, and lists them again: the
     server must hold every one;
-  - copies .beads/hooks back from the kept copy when core.hooksPath points
+  - puts .gitignore back as it was (bd init strips its block from it), and
+    copies .beads/hooks back from the kept copy when core.hooksPath points
     into .beads, so the clone keeps its git hooks;
   - keeps the embedded copy as .beads.embedded-<ts>, hidden from git through
     .git/info/exclude, and never deletes it;
@@ -215,6 +216,16 @@ def hide_kept_copies(clone):
                            + "# kept embedded beads (beads-enroll-repos)\n" + pattern + "\n")
 
 
+def keep_gitignore(ignore, saved):
+    """Put .gitignore back as it was: bd init in server mode strips its own block
+    from it, which would leave the clone with a change nobody made."""
+    if saved is None:
+        if ignore.is_file():
+            ignore.unlink()
+    elif not ignore.is_file() or ignore.read_bytes() != saved:
+        ignore.write_bytes(saved)
+
+
 def restore_hooks(clone, kept):
     try:
         hooks = run(["git", "-C", clone, "config", "core.hooksPath"], clone, timeout=30).strip()
@@ -256,7 +267,10 @@ def enroll(clone, given, dry_run):
     plan = f"prefix {prefix}, database {database}, {len(before[0])} issues, {len(before[1])} memories"
     if dry_run:
         return f"would enroll: {plan}"
+    ignore = clone / ".gitignore"
+    saved = ignore.read_bytes() if ignore.is_file() else None
     said = run([ENROLL, prefix, "--database", database], clone)
+    keep_gitignore(ignore, saved)
     kept = re.search(r"kept the embedded database at (\S+)", said)
     if not kept:
         raise RuntimeError(f"beads-enroll kept no embedded copy:\n{said}")

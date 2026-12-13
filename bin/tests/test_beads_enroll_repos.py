@@ -98,6 +98,7 @@ def fake_tools(er, monkeypatch, repo, before, after):
             kept = repo / ".beads.embedded-1"
             (repo / ".beads").rename(kept)
             (repo / ".beads").mkdir()
+            (repo / ".gitignore").write_text("")  # bd init strips its block
             state["enrolled"] = True
             return "kept the embedded database at .beads.embedded-1\nenrolled: lg\n"
         if cmd[0] == er.MIGRATE:
@@ -125,6 +126,7 @@ def test_a_clone_is_enrolled_its_beads_imported_and_checked(tmp_path, monkeypatc
     assert "2 issues" in said and "Vapula 200" in said and "hooks copied back" in said
     assert (repo / ".beads" / "hooks" / "pre-commit").is_file()
     assert (repo / ".beads.embedded-1" / "metadata.json").is_file()
+    assert (repo / ".gitignore").read_text() == ".beads/\n"
     exclude = (repo / ".git" / "info" / "exclude").read_text()
     assert ".beads.embedded-*/" in exclude.splitlines()
 
