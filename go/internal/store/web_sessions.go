@@ -24,14 +24,21 @@ func (s *Store) SaveWebSession(ctx context.Context, tokenSHA256 string, now, exp
 // WebSessionExpiry is when the owner login tokenSHA256 names expires; the zero time when there
 // is no such login.
 func (s *Store) WebSessionExpiry(ctx context.Context, tokenSHA256 string) (time.Time, error) {
-	var expires int64
-	err := s.db.QueryRowContext(ctx, `SELECT expires_at FROM vap_web_sessions WHERE token_sha256 = ?`,
-		tokenSHA256).Scan(&expires)
+	_, expires, err := s.WebSession(ctx, tokenSHA256)
+	return expires, err
+}
+
+// WebSession is when the owner login tokenSHA256 names was made and when it expires; zero
+// times when there is no such login.
+func (s *Store) WebSession(ctx context.Context, tokenSHA256 string) (created, expires time.Time, err error) {
+	var c, e int64
+	err = s.db.QueryRowContext(ctx, `SELECT created_at, expires_at FROM vap_web_sessions WHERE token_sha256 = ?`,
+		tokenSHA256).Scan(&c, &e)
 	if errors.Is(err, sql.ErrNoRows) {
-		return time.Time{}, nil
+		return time.Time{}, time.Time{}, nil
 	}
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, time.Time{}, err
 	}
-	return time.Unix(expires, 0), nil
+	return time.Unix(c, 0), time.Unix(e, 0), nil
 }

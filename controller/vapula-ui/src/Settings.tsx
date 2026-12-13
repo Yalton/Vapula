@@ -540,8 +540,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       {ownerConfig ? <OwnerConfigSettings reply={ownerConfig} /> : <p role="status">Loading owner settings…</p>}
       <ScannerTrustSettings key={settings.version} fleet={fleet} busy={busy}
         onSave={(updated) => saveFleet(updated, "Saved scanner trust rules")} />
-      {ownerConfig && credentialStatus && <CredentialSettings owner={ownerConfig} status={credentialStatus}
-        onSettings={setOwnerConfig} onStatus={setCredentialStatus} onError={fail} />}
+      {credentialStatus && <CredentialSettings status={credentialStatus} />}
       <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Keep secrets out of <code>install.env</code>.</p>
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
       <p className="text-sm text-slate-400">These values are saved in <code>fleet-settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>

@@ -329,19 +329,19 @@ test("scanner trust rules save through the Settings API without replacing built-
   }, original);
 });
 
-// Changing secrets from Settings waits on the owner's answer about secrets over LAN HTTP;
-// vapulad reports credentials as not editable until vap-dqju.7 lands. Restore this then.
-test.fixme("the owner can rotate a password through the local Settings page without reading it back", async ({ page }) => {
+test("Settings shows which secrets are set and the command that changes each, with no form", async ({ page }) => {
   await openSettings(page);
   await page.getByRole("tab", { name: "Other configuration" }).click();
-  await page.getByLabel("Current password").fill("pw");
-  await page.getByLabel("New password").fill("new-owner-secret");
-  await page.getByRole("button", { name: "Change password" }).click();
-  await expect(page.getByText("Password saved; restart Vapula to apply")).toBeVisible();
-  await expect(page.getByLabel("Current password")).toBeEmpty();
-  await expect(page.getByLabel("New password")).toBeEmpty();
-  const response = await page.evaluate(async () => await (await fetch("/api/operator-config")).text());
-  expect(response).not.toContain("new-owner-secret");
+  const creds = page.getByRole("region", { name: "Credentials" });
+  await expect(creds).toContainText("Owner password");
+  await expect(creds).toContainText("vapula password");
+  await expect(creds).toContainText("vapula forge-token --file");
+  await expect(creds).toContainText("vapula client-token NAME");
+  await expect(creds).toContainText("vapula coord-principal NAME");
+  await expect(creds.locator("input, textarea, button")).toHaveCount(0);
+  if (process.env.CREDENTIALS_SCREENSHOT) await creds.screenshot({ path: process.env.CREDENTIALS_SCREENSHOT });
+  const response = await page.evaluate(async () => await (await fetch("/api/operator-credentials")).text());
+  expect(response).not.toContain("token_sha256");
   expect(response).not.toContain("password_scrypt");
 });
 

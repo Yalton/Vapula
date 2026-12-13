@@ -11,11 +11,14 @@ import (
 
 // VapulaConfig mirrors ~/.config/vapula/config.json for seamless drop-in cutover.
 type VapulaConfig struct {
-	PasswordScrypt string              `json:"password_scrypt"`
-	APIClients     []VapulaAPIClient   `json:"api_clients"`
-	Repos          []string            `json:"repos"`
-	Compute        VapulaComputeConfig `json:"compute"`
-	Coordination   CoordPrincipalsCfg  `json:"coordination"`
+	PasswordScrypt string `json:"password_scrypt"`
+	// PasswordSetAt is when `vapula password` last set it (Unix seconds); logins made
+	// before it are refused after a restart.
+	PasswordSetAt int64               `json:"password_set_at,omitempty"`
+	APIClients    []VapulaAPIClient   `json:"api_clients"`
+	Repos         []string            `json:"repos"`
+	Compute       VapulaComputeConfig `json:"compute"`
+	Coordination  CoordPrincipalsCfg  `json:"coordination"`
 	// Orchestrator is the daily brake GET /api/v1/orchestrator/budget
 	// reports to an orchestrator (vap-ygek.12).
 	Orchestrator OrchestratorBudgetCfg `json:"orchestrator"`
