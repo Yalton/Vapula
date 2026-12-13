@@ -41,10 +41,14 @@ func (s *Server) UsageHolds() store.UsageHolds {
 	var statuses map[string]harnesses.BrokerProviderStatus
 	read := false
 	holds := store.UsageHolds{}
+	drilling := len(cfg.Fleet.DrillFrontierOut) > 0
 	for _, a := range cfg.Agents {
 		prov := pinnedFrontierProvider(a.Engine)
+		if drilling {
+			prov = drillPinnedProvider(a.Engine)
+		}
 		picks := picksProvider(a.Engine)
-		if a.Archived || (prov == "" && !picks) || (!picks && !gated) {
+		if a.Archived || (prov == "" && !picks) || (!picks && !gated && !drilling) {
 			continue
 		}
 		if !read {
@@ -57,6 +61,14 @@ func (s *Server) UsageHolds() store.UsageHolds {
 			if hold, ok := frontierOutHold(a, statuses, cfg.Fleet.UsageThreshold); ok {
 				holds[a.ID] = hold
 			}
+			continue
+		}
+		if statuses[prov].State == drillState {
+			holds[a.ID] = store.UsageHold{AtLimit: true, Reason: fmt.Sprintf(
+				"%s is out of usage for a drill (settings fleet.drill_frontier_out); the job waits until the drill is cleared", prov)}
+			continue
+		}
+		if !gated {
 			continue
 		}
 		if hold, ok := usageHold(statuses[prov], prov, cfg.Fleet.UsageThreshold); ok {

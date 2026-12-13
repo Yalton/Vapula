@@ -70,6 +70,10 @@ type FleetLimits struct {
 	// provider has usage; unset means the first active frontier agent in
 	// FallbackOrder whose provider has usage.
 	HeldReviewAgent string `json:"held_review_agent,omitempty"`
+	// DrillFrontierOut names frontier providers to treat as out of usage
+	// for a drill, "*" every one; empty (the default) is no drill
+	// (drill.go, vap-htif).
+	DrillFrontierOut []string `json:"drill_frontier_out,omitempty"`
 }
 
 // FleetSettings mirrors controller/vapula-ui/src/api.ts FleetSettings.
@@ -586,7 +590,7 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 				FallbackModel: a.Engine.FallbackModel,
 				Order:         fallbackOrder(cfg),
 				IdleMinutes:   a.IdleMinutes,
-			}, cfg.Fleet.UsageThreshold)
+			}, cfg.Fleet.UsageThreshold, len(cfg.Fleet.DrillFrontierOut) > 0)
 		}
 	}
 	return harnesses.AgentEngine{AgentID: agentID}

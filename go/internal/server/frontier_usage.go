@@ -35,7 +35,8 @@ type usageCache struct {
 
 // providerStatuses is the broker's usage per provider, read at most once per
 // usageCacheTTL, with each provider that refused a job lately marked out
-// (providerRefusals.apply).
+// (providerRefusals.apply) and each provider of a drill marked out
+// (applyDrill).
 func (s *Server) providerStatuses() (map[string]harnesses.BrokerProviderStatus, error) {
 	read := s.usageStatus
 	if read == nil {
@@ -48,7 +49,7 @@ func (s *Server) providerStatuses() (map[string]harnesses.BrokerProviderStatus, 
 		c.data, c.err = read()
 		c.at = time.Now()
 	}
-	return s.refusals.apply(c.data, c.err, s.refusalClock())
+	return s.applyDrill(s.refusals.apply(c.data, c.err, s.refusalClock()))
 }
 
 // overUsage reports whether provider cannot take work: the broker reports
@@ -76,8 +77,18 @@ func overUsage(statuses map[string]harnesses.BrokerProviderStatus, provider stri
 
 // withUsageLeft is eng with the frontier providers over threshold removed
 // from its models; other engines are returned as they are.
-func (s *Server) withUsageLeft(eng harnesses.AgentEngine, threshold float64) harnesses.AgentEngine {
+// An agent pinned to a provider a drill has out runs on its local fallback,
+// as a pinned agent whose provider refused does (vap-htif); drilling is
+// whether settings name a drill at all.
+func (s *Server) withUsageLeft(eng harnesses.AgentEngine, threshold float64, drilling bool) harnesses.AgentEngine {
 	rt, prov := strings.TrimSpace(eng.Runtime), strings.TrimSpace(eng.Provider)
+	if p := drillPinnedProvider(EngineSettings{Runtime: rt, Provider: prov}); p != "" && drilling {
+		if statuses, err := s.providerStatuses(); err == nil && statuses[p].State == drillState {
+			return harnesses.AgentEngine{AgentID: eng.AgentID, Name: eng.Name, Runtime: "auto",
+				FallbackModel: eng.FallbackModel, Order: eng.Order, IdleMinutes: eng.IdleMinutes}
+		}
+		return eng
+	}
 	if !(rt == "" || rt == "auto" || prov == "frontier") || len(eng.Models) == 0 {
 		return eng
 	}
