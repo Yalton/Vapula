@@ -95,6 +95,10 @@ type VapulaAPIClient struct {
 	// MaxOpenJobs caps the scoped client's queued and running jobs; a
 	// submission past it gets 429 (default 10).
 	MaxOpenJobs int `json:"max_open_jobs,omitempty"`
+	// FromPolicyFile is set at load when api-clients.json names the client,
+	// so its settings come from that deployed file and an edit of them in
+	// config.json would not last past the next start (vap-g8kk).
+	FromPolicyFile bool `json:"-"`
 }
 
 // VapulaComputeConfig holds compute-pool runner registrations and policy.

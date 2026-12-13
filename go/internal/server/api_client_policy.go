@@ -87,6 +87,7 @@ func applyAPIClientPolicy(clients []VapulaAPIClient, policy []VapulaAPIClient) (
 			continue
 		}
 		p.TokenSHA256 = c.TokenSHA256
+		p.FromPolicyFile = true
 		clients[i] = p
 		used[c.Name] = true
 	}

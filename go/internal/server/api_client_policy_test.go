@@ -59,11 +59,11 @@ func TestAPIClientPolicyReplacesWhatAClientMayDoAndKeepsItsToken(t *testing.T) {
 		t.Fatalf("load: %v %+v", ok, cfg.APIClients)
 	}
 	p, o := cfg.APIClients[0], cfg.APIClients[1]
-	if p.TokenSHA256 != "h1" || len(p.Repos) != 1 || p.Repos[0] != "o/new" || !p.MayWriteBeads || p.MaxOpenJobs != 0 || len(p.Contacts) != 1 {
+	if p.TokenSHA256 != "h1" || len(p.Repos) != 1 || p.Repos[0] != "o/new" || !p.MayWriteBeads || p.MaxOpenJobs != 0 || len(p.Contacts) != 1 || !p.FromPolicyFile {
 		t.Errorf("picker: %+v", p)
 	}
 	// A client the file does not name keeps its config.json settings.
-	if o.TokenSHA256 != "h2" || !o.MayRunCompute {
+	if o.TokenSHA256 != "h2" || !o.MayRunCompute || o.FromPolicyFile {
 		t.Errorf("other: %+v", o)
 	}
 }
