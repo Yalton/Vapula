@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -166,7 +167,7 @@ func apiJobOpen(state string) bool {
 }
 
 // apiJob is the job body: the fields docs/job-api.md lists for a job.
-func (s *Server) apiJob(th store.Thread, prState string) map[string]any {
+func (s *Server) apiJob(ctx context.Context, th store.Thread, prState string) map[string]any {
 	var prNum, prURL, ps, ref any
 	if th.PRNumber > 0 {
 		prNum, ps = th.PRNumber, prState
@@ -195,6 +196,9 @@ func (s *Server) apiJob(th store.Thread, prState string) map[string]any {
 	if th.BaseBranch != "" {
 		job["base_branch"] = th.BaseBranch
 	}
+	if th.State == "running" {
+		job["last_activity_at"], job["last_activity"] = s.lastActivity(ctx, th.ID)
+	}
 	if s.cfg.PublicURL != "" {
 		job["url"] = strings.TrimRight(s.cfg.PublicURL, "/") + "/?contact=" + url.QueryEscape(th.Contact) + "&thread=" + url.QueryEscape(th.ID)
 	}
@@ -219,7 +223,7 @@ func (s *Server) apiJobs(r *http.Request, threads []store.Thread) []map[string]a
 	wg.Wait()
 	out := make([]map[string]any, 0, len(threads))
 	for i, th := range threads {
-		out = append(out, s.apiJob(th, states[i]))
+		out = append(out, s.apiJob(r.Context(), th, states[i]))
 	}
 	return out
 }
@@ -523,7 +527,7 @@ func (s *Server) admitLargeREST(w http.ResponseWriter, r *http.Request, contact 
 // writeCreatedJob writes th as created (201), counting it against large
 // when it is a large job.
 func (s *Server) writeCreatedJob(w http.ResponseWriter, r *http.Request, th store.Thread, large *largeBudget) {
-	job := s.apiJob(th, "")
+	job := s.apiJob(r.Context(), th, "")
 	if large != nil {
 		if err := s.countLarge(r.Context(), th.ID, large); err != nil {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
