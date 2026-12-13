@@ -523,14 +523,15 @@ lists them). Nothing a worker sends is passed to Gitea as a path, header or
 method. A skill such as `search-first` can use it to look in your own Gitea
 before package registries.
 
-It reads with `~/.config/agent-fleet/catalog-token`: a token of the owner's
-account with only the **Repository: Read** scope, so every repository of
-yours, including ones created later, is in the catalog with no setup, and the
-token can write nothing. Only owners in `FLEET_CATALOG_OWNERS` (install
-configuration) are listed or served, which matters if the token's account is
-a site admin that can read other users' repositories. To create or rotate the
-token: Gitea, Settings, Applications, Generate New Token, Repository: Read and
-nothing else. Then, from your workstation:
+It reads with `~/.config/agent-fleet/catalog-token`: a token of a read-only
+service account (for example `vapula-catalog`), not the owner's own account.
+That account is granted read on the owner's repositories and organisations,
+and its token has only the **Repository: Read** scope, so it can write
+nothing. A repository the account was not granted read on is not in the
+catalog. Only owners in `FLEET_CATALOG_OWNERS` (install configuration) are
+listed or served. To create or rotate the token: signed in to Gitea as the
+service account, Settings, Applications, Generate New Token, Repository: Read
+and nothing else. Then, from your workstation:
 
 ```bash
 ssh -t $HOST 'umask 077; cat > ~/.config/agent-fleet/catalog-token'   # paste, Enter, Ctrl-D
@@ -866,6 +867,17 @@ collaborators and the bot cannot add itself, so this step uses a separate
 **owner token** at `~/.config/agent-fleet/owner-gitea-token` on the host
 (`VAPULA_OWNER_FORGE_TOKEN_FILE` overrides the path). vapulad reads it on each
 pass, so a replaced token needs no restart. It does nothing else.
+
+**The owner token is an owner-held exception** (decided by the owner on
+2026-12-13). Every other agent and service uses its own non-admin forge
+account; this file alone is a token of the owner's admin account. The owner
+holds it: only the owner creates or replaces it, and it lives only on the
+Vapula host, in a file with mode 600. Its only use is the bot-access pass in
+`go/internal/maintenance/bot_access.go`, which adds the bot as a collaborator
+on the owner's new personal repositories, because Gitea personal
+repositories share only through per-repository collaborators. Nothing else
+in Vapula may read or use it; new code that needs forge access gets its own
+account.
 
 What it does:
 

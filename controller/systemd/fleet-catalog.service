@@ -5,8 +5,10 @@ Description=Fleet catalog (read-only Gitea search for workers; catalog/server.py
 Type=simple
 WorkingDirectory=%h/agent-fleet/controller
 Environment=FLEET_CATALOG_LISTEN=172.17.0.1:8792
-# Token: ~/.config/agent-fleet/catalog-token (the owner's read:repository
-# token) when present, else the scanner bot's gitea-token (catalog/service.py).
+# Token: ~/.config/agent-fleet/catalog-token (a read:repository token of a
+# read-only service account granted read on the owner's repositories and
+# organisations, not the owner's own account) when present, else the scanner
+# bot's gitea-token (catalog/service.py).
 # The install configuration (fleet/install_config.py, written by deploy.sh)
 # overrides the neutral defaults above.
 EnvironmentFile=-%h/.config/agent-fleet/install.env
