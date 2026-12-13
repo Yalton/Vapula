@@ -30,7 +30,9 @@ var longPrompt = "Work on bead lab-9 in " + repo + ": Add Public Holidays capabi
 var tickets = []ticket{
 	{bead: "lab-7", title: "Seeded ticket", state: "done", prompt: "Seeded ticket"},
 	// Running, with no work item, so the scheduler leaves it running.
-	{bead: "lab-8", title: "Live usage ticket", state: "running", prompt: "Live usage ticket"},
+	{bead: "lab-8", title: "Live usage ticket", state: "running", prompt: "Live usage ticket", events: []map[string]any{
+		// A check-in line Vapula writes on a running job (vap-bzdl).
+		{"id": "checkin-lab-8-1", "type": "fleet.checkin", "text": "Check-in: in the last 30 min the agent ran 12 commands, edited 5 files and read 3 files; last action 2 min ago."}}},
 	{bead: "lab-9", title: "Add Public Holidays capability", state: "done", prompt: longPrompt,
 		events: []map[string]any{{"id": "prompted-token", "source": "agent", "type": "token",
 			"messageId": "turn-1", "partId": "p1", "content": "I'll start by exploring the workspace."}}},

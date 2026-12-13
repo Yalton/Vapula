@@ -162,3 +162,13 @@ test("no working indicator when the server reports no liveness", async ({ page }
   await openLiveTicket(page, null);
   await expect(page.getByTestId("working-indicator")).toHaveCount(0);
 });
+
+test("a running job shows Vapula's check-in as a quiet note, not a chat message", async ({ page }) => {
+  await signIn(page);
+  await page.getByRole("button", { name: /lab-8: Live usage ticket/ }).click();
+  const note = page.getByTestId("checkin");
+  await expect(note).toHaveCount(1);
+  await expect(note).toHaveText(/^in the last 30 min the agent ran 12 commands, edited 5 files and read 3 files; last action 2 min ago\./);
+  await expect(note).toHaveAttribute("role", "note");
+  if (process.env.CHECKIN_SCREENSHOT) await page.screenshot({ path: process.env.CHECKIN_SCREENSHOT });
+});
