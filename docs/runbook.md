@@ -1224,6 +1224,21 @@ the repository's `git_authority.merge` says.
   when it starts (the broker went down, or a provider went out since the
   claim), it is requeued (phase `no_frontier`). After four such starts, or
   four refusals in a row, it goes to the owner.
+- **A drill shows the held path on purpose (vap-htif).** Set
+  `fleet.drill_frontier_out` in the fleet settings file to a list of providers
+  (`["claude", "antigravity"]`) or to `["*"]` for every frontier provider.
+  vapulad then treats them as out of usage, as in a real outage: Nova runs
+  on its local fallback, an agent pinned to a drilled provider holds its
+  queued jobs (even with `past_usage_gate`) and reviews on its local
+  fallback, unsafe jobs wait, and no agent counts as a held-PR reviewer. A
+  local job's PR is therefore reviewed on the local model and held with the
+  label. The broker's own report is ignored for drilled providers, and the
+  drill holds while the broker cannot be read. To end the drill, remove the
+  key or set it to `[]`. The file is read on each check, so the change
+  takes effect at once, with no restart; on the next owner-PR pass the held PRs get
+  a frontier review. Live check: set `["*"]`, submit a local job on a
+  scratch repository, see the PR labelled and open, clear the setting, and
+  see it reviewed and merged.
 
 #### What a CI repair is told about the failure
 

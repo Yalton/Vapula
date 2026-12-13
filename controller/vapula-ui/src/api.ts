@@ -328,6 +328,8 @@ export type FleetLimits = {
   held_review_label?: string;
   /** Agent that reviews held local PRs once its provider has usage; unset: the first frontier agent of fallback_order with usage. */
   held_review_agent?: string;
+  /** Frontier providers treated as out of usage for a drill, "*": every one; unset: no drill (vap-htif). Edited in the file, kept by a UI save. */
+  drill_frontier_out?: string[];
   /** Organisation name to the login that counts as the owner of its repositories. */
   org_owners?: Record<string, string>;
   /** Owner-configured CLI-spawnable frontier providers (vap-3nb1). */
