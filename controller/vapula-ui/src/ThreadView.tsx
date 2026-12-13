@@ -90,7 +90,8 @@ function agentText(event: CachedEvent["event"]): string {
 }
 
 function isConversationEvent(event: CachedEvent["event"]) {
-  return event.type === "fleet.screenshot" || event.type === PROMPT || event.type === AGENT_MESSAGE || event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
+  // A check-in stands on its own line; folded into a tool-activity group it would be read as a tool call.
+  return event.type === "fleet.screenshot" || event.type === PROMPT || event.type === CHECKIN || event.type === AGENT_MESSAGE || event.kind === "MessageEvent" || event.kind === "StreamingDeltaEvent" || Boolean(agentText(event));
 }
 
 function screenshotId(event: CachedEvent["event"]): number | null {
