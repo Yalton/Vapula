@@ -1,6 +1,6 @@
 import { FormEvent, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
-import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, ExternalLink, Gauge, GitBranch, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2, UserRoundCog, X } from "lucide-react";
+import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, Clock, ExternalLink, Gauge, GitBranch, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2, UserRoundCog, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Activity, api, ApiError, CachedEvent, Contact, Goal, isAuthLost, LiveUsage, OwnerMessage, PastGate, stream, Thread } from "./api";
@@ -29,6 +29,8 @@ const openCodeTypes = new Set(["token", "tool_call", "step_start", "step_finish"
 const SAY = "fleet.say";
 /** The prompt a worker was started on, once per attempt (PROMPT_TYPE in vapula/worker_events.py). */
 const PROMPT = "fleet.prompt";
+/** Vapula's periodic note on a running job: what the agent did since the last one (CheckinEventType in Go). */
+const CHECKIN = "fleet.checkin";
 
 /** Keep the stored event intact; omit a known broker transport notice from the UI. */
 function displayEvent(event: CachedEvent["event"]): CachedEvent["event"] {
@@ -227,6 +229,15 @@ function KickoffPrompt({ text, at }: { text: string; at: number }) {
 }
 
 const PROMPT_FOLD_CHARS = 600, PROMPT_FOLD_LINES = 8;
+
+/** Vapula's check-in on a running job: a quiet status line, not a chat bubble. */
+function CheckinNote({ text, at }: { text: string; at: number }) {
+  return <div data-testid="checkin" role="note" className="flex items-baseline gap-2 px-1 text-xs text-slate-400">
+    <Clock size={12} aria-hidden="true" className="shrink-0 translate-y-0.5 text-slate-500" />
+    <span className="min-w-0 break-words">{text.replace(/^Check-in: /, "")}</span>
+    {!Number.isNaN(at) && <span className="ml-auto shrink-0 text-slate-500" title={fullTime(at)}>{clockTime(at)}</span>}
+  </div>;
+}
 /** Past this long without a worker event, the indicator stops spinning and says so. */
 const STALE_MS = 5 * 60_000;
 const ACTIVITY_TICK_MS = 15_000;
@@ -434,7 +445,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       if (piece !== null && piece_id !== piece) return false;
       // The owner's message already has its own bubble; its echo would show it twice.
       if (origin === "owner" && isUserMessage(event)) return false;
-      return event.kind === "AgentErrorEvent" || event.type === SAY || event.type === PROMPT || event.type === "fleet.screenshot" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
+      return event.kind === "AgentErrorEvent" || event.type === SAY || event.type === PROMPT || event.type === CHECKIN || event.type === "fleet.screenshot" || openCodeTypes.has(String(event.type ?? "")) || shouldRenderEvent(event as never);
     });
   }, [shown, piece]);
   // The owner's messages belong to no piece.
@@ -443,7 +454,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
   const grouped = useMemo(() => groupEntries(entries), [entries]);
   // No word from the agent itself, only tool activity: the owner should see the work, not a blank chat.
   const silentRun = grouped.some((e) => e.kind === "activity") && !grouped.some((e) => e.kind === "tokens"
-    || (e.kind === "event" && e.event.type !== PROMPT && e.event.type !== SAY && !isUserMessage(e.event)
+    || (e.kind === "event" && e.event.type !== PROMPT && e.event.type !== SAY && e.event.type !== CHECKIN && !isUserMessage(e.event)
       && isConversationEvent(e.event)));
   const lastActivity = grouped.map((e) => e.kind).lastIndexOf("activity");
   const spans = useMemo(() => sectionSpans(entries), [entries]);
@@ -777,6 +788,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
               <div className="mt-1 text-right text-[11px] text-slate-400"><Stamp at={entry.at} />
                 {!entry.message.delivered && <span className="ml-2 rounded bg-amber-400/15 px-1.5 py-0.5 text-amber-200">queued</span>}</div>
             </div> : entry.kind === "event" && entry.event.type === PROMPT ? <KickoffPrompt text={contentText(entry.event.text)} at={entry.at} />
+            : entry.kind === "event" && entry.event.type === CHECKIN ? <CheckinNote text={contentText(entry.event.text)} at={entry.at} />
             : entry.kind === "event" && entry.event.type === AGENT_MESSAGE ? <AgentMessageRow event={entry.event} at={entry.at} seq={entry.seq} label={label} />
             : entry.kind === "activity" ? <ActivityBlock events={entry.events} all={all} visibleLength={visible.length} subagents={subagents} actor={entry.actor}
               defaultOpen={silentRun && position === lastActivity} /> : entry.kind === "event" && isUserMessage(entry.event) && entry.origin === "controller" ?
