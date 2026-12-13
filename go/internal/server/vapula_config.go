@@ -129,6 +129,7 @@ func LoadVapulaConfig(path string) (VapulaConfig, bool) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return VapulaConfig{}, false
 	}
+	loadAPIClientPolicy(filepath.Dir(path), &cfg)
 	return cfg, true
 }
 

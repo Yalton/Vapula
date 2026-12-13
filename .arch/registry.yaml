@@ -243,6 +243,7 @@ concepts:
       - "controller/worker-image/**"
       - "controller/*.txt"
       - "controller/install.env.example"
+      - "controller/api-clients.example.json"  # the form of an install's FLEET_API_CLIENTS_FILE (vap-g8kk), beside install.env.example
       - "scripts/*"
 
 # Import restrictions: files matching from may not depend on files matching deny.

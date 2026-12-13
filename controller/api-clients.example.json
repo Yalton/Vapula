@@ -1,0 +1,16 @@
+{
+  "clients": [
+    {
+      "name": "example-picker",
+      "contacts": ["frontier"],
+      "repos": ["example-owner/*"],
+      "may_write_beads": true,
+      "max_open_jobs": 3
+    },
+    {
+      "name": "example-compute",
+      "may_submit_jobs": false,
+      "may_run_compute": true
+    }
+  ]
+}

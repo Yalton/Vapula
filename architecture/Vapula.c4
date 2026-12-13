@@ -31,7 +31,7 @@ model {
   }
 
   Vapula.go_cmd -[uses]-> Vapula.go_core {
-    description 'imports (26)'
+    description 'imports (27)'
   }
 }
 

@@ -153,7 +153,21 @@ ssh "$HOST" "{ ${prune}; } || echo 'could not prune the fleet images or build ca
 # is read from disk on every request and the worker image is taken when a job
 # starts, so neither needs a restart. A merge that touches only docs, the
 # runner or the worker image leaves vapulad and its running jobs alone.
-vapulad_hash="$(git -C "$ROOT" rev-parse HEAD:go HEAD:controller/systemd/vapula.service | sha256sum | cut -c1-12)"
+# The install's API client policy (vap-g8kk): FLEET_API_CLIENTS_FILE names an
+# api-clients.json on the deploying machine, kept in the install's own
+# versioned repository. It holds no secrets: token hashes stay in config.json
+# on the host. A change to it restarts vapulad like a code change does.
+API_CLIENTS_FILE="${FLEET_API_CLIENTS_FILE:-$(read_env_key "$install_config" FLEET_API_CLIENTS_FILE)}"
+api_clients_hash=""
+if [ -n "$API_CLIENTS_FILE" ]; then
+  if [ ! -f "$API_CLIENTS_FILE" ]; then
+    echo "refusing to deploy: FLEET_API_CLIENTS_FILE ${API_CLIENTS_FILE} does not exist" >&2
+    exit 1
+  fi
+  api_clients_hash="$(sha256sum < "$API_CLIENTS_FILE" | cut -c1-12)"
+fi
+vapulad_hash="$({ git -C "$ROOT" rev-parse HEAD:go HEAD:controller/systemd/vapula.service; \
+  [ -z "$api_clients_hash" ] || echo "api-clients ${api_clients_hash}"; } | sha256sum | cut -c1-12)"
 remote_vapulad_hash="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/vapulad.sha256 2>/dev/null || true")"
 restart_vapulad=yes
 if [ "$force" != yes ] && [ "$first_install" != yes ] && [ "$vapulad_hash" = "$remote_vapulad_hash" ] \
@@ -162,6 +176,20 @@ if [ "$force" != yes ] && [ "$first_install" != yes ] && [ "$vapulad_hash" = "$r
 fi
 if [ "$restart_vapulad" = yes ]; then
   "$ROOT/scripts/deploy-go.sh" --host "$HOST"
+  if [ -n "$API_CLIENTS_FILE" ]; then
+    # Checked on the host with the vapula just deployed, the same parser
+    # vapulad uses, before it replaces the live file. A refused file stops the
+    # deploy before vapulad restarts, and the live file stays as it was.
+    scp -q "$API_CLIENTS_FILE" "$HOST:/tmp/vapula-api-clients.json"
+    if ! ssh "$HOST" "mkdir -p \$HOME/.config/vapula \
+      && \$HOME/agent-fleet/current/bin/vapula api-clients check /tmp/vapula-api-clients.json \
+      && install -m 0600 /tmp/vapula-api-clients.json \$HOME/.config/vapula/api-clients.json.next \
+      && mv -f \$HOME/.config/vapula/api-clients.json.next \$HOME/.config/vapula/api-clients.json; \
+      rc=\$?; rm -f /tmp/vapula-api-clients.json; exit \$rc"; then
+      echo "refusing to deploy: ${API_CLIENTS_FILE} was refused; vapulad was not restarted" >&2
+      exit 1
+    fi
+  fi
 fi
 
 # 2. Build and deploy Vapula UI when its source tree hash changed (or --force).
