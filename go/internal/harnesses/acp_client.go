@@ -121,6 +121,7 @@ type ACPSession struct {
 	canLoad   bool
 	subagents []subagentRun
 	streamed  map[string]bool // subagent calls the agent streamed itself
+	tools     toolNames       // each call's tool name, from its first update
 	// sent holds the requests already written to the agent before this
 	// session attached (its request log); RunPromptLoop continues from them.
 	sent []map[string]any
