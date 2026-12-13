@@ -409,9 +409,10 @@ func jobView(th map[string]any) map[string]any {
 	if th["kind"] == "direct" && id != "" {
 		branch = scheduler.BranchName(id)
 	}
-	// Done means no agent works on it now or will without a new message: the
-	// same rule as the web app's "deletable".
-	done := state != "" && state != "queued" && state != "running"
+	// Done means no agent works on it now or will without a new message.
+	// "publishing" is a running job whose work is being checked or pushed
+	// (threadToUI), so it is not done (vap-j29d).
+	done := state != "" && state != "publishing" && !apiJobOpen(state)
 	return map[string]any{
 		"job_id": id, "kind": th["kind"], "contact": th["contact"], "repo": th["repo"],
 		"title": th["title"], "state": state, "done": done, "reason": th["reason"],

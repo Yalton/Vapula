@@ -255,3 +255,16 @@ func TestMailMCPMovedToItsOwnPath(t *testing.T) {
 		t.Fatalf("mail tools = %d, want 7", n)
 	}
 }
+
+// A job is done only once no agent works on it: a publishing job (a running
+// job whose work is being checked or pushed) is not (vap-j29d).
+func TestJobViewIsDoneOnlyInAFinishedState(t *testing.T) {
+	for state, want := range map[string]bool{
+		"queued": false, "held": false, "running": false, "publishing": false, "": false,
+		"done": true, "merged": true, "needs-you": true, "stalled": true, "failed": true, "cancelled": true,
+	} {
+		if got := jobView(map[string]any{"id": "d-1", "kind": "direct", "state": state})["done"]; got != want {
+			t.Errorf("state %q: done %v, want %v", state, got, want)
+		}
+	}
+}
