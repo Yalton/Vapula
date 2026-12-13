@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -354,7 +355,19 @@ func TestJobAPIShowsARunningJobsLastActivity(t *testing.T) {
 	if strings.Contains(string(raw), "SECRET") {
 		t.Fatal("the job API showed the command")
 	}
-	if jobs["d-new"]["last_activity"] != nil {
+	if _, err := st.AddEvent(ctx, store.ThreadEvent{ThreadID: "d-run", EventID: scheduler.CheckinEventPrefix + "t1-1",
+		BodyJSON: `{"type":"fleet.checkin","text":"Check-in: in the last 30 min the agent ran 3 commands; last action just now."}`}); err != nil {
+		t.Fatal(err)
+	}
+	_, list, _ = apiCall(t, "GET", url+"/api/v1/jobs", "tok-orch", nil)
+	for _, j := range list["jobs"].([]any) {
+		jobs[j.(map[string]any)["id"].(string)] = j.(map[string]any)
+	}
+	ci, _ := jobs["d-run"]["checkin"].(map[string]any)
+	if ci["text"] != "Check-in: in the last 30 min the agent ran 3 commands; last action just now." || ci["at"] == "" {
+		t.Fatalf("checkin = %v", jobs["d-run"]["checkin"])
+	}
+	if jobs["d-new"]["last_activity"] != nil || jobs["d-new"]["checkin"] != nil {
 		t.Fatalf("a job with no events yet: %v", jobs["d-new"]["last_activity"])
 	}
 }

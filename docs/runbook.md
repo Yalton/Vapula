@@ -322,6 +322,7 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `model_retry_window` | `20m` | how long a turn retries a failing model server; keep it below `idle_timeout` |
 | `max_repairs` | `2` | repair turns for a failing verify command |
 | `idle_timeout` | `30m` | stop a worker idle this long, unless its agent sets `idle_minutes`; `0s` never stops |
+| `checkin_interval` | `30m` | how often a running job's record gets a line saying what its agent did since the last one (the job API's `checkin`); `0s` never. Only `idle_timeout` stops a job; there is no total-time cap |
 | `ci_poll_interval` | `15s` | how often a PR's CI is checked |
 | `ci_wait_timeout` | `15m` | how long to wait for a PR's CI |
 | `max_rebases` | `2` | rebases of a PR after a merge conflict |

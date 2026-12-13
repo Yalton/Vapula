@@ -182,6 +182,8 @@ func executorWithLimits(g scheduler.GitPipelineExecutor, lim config.Limits) sche
 	g.ForgeRetryWindow, g.PublishRetryWindow = lim.ForgeRetryWindow, lim.PublishRetryWindow
 	idle := lim.IdleTimeout
 	g.IdleTimeout = &idle
+	checkin := lim.CheckinInterval
+	g.CheckinInterval = &checkin
 	return g
 }
 

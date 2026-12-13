@@ -101,7 +101,7 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	}
 	if js.CIResult == nil {
 		g.recordPromptEvent(ctx, js.ThreadID, tag, 0, js.CIPrompt)
-		hRes := g.Driver.Run(ctx, spec, func(ev harnesses.Event) { g.recordWorkerEvent(ctx, js.ThreadID, tag, ev) })
+		hRes := g.runAgent(ctx, js.ThreadID, tag, spec)
 		if stopped(ctx) {
 			return stoppedOutcome(pr)
 		}

@@ -299,7 +299,7 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 				return next
 			}
 			g.recordPromptEvent(ctx, js.ThreadID, tag, 0, spec.Prompt)
-			hRes := g.Driver.Run(ctx, spec, func(ev harnesses.Event) { g.recordWorkerEvent(ctx, js.ThreadID, tag, ev) })
+			hRes := g.runAgent(ctx, js.ThreadID, tag, spec)
 			if stopped(ctx) {
 				return stoppedOutcome(pr) // the grant stays for the reattached reviewer
 			}

@@ -46,6 +46,9 @@ type Limits struct {
 	// committed and only publishing remains.
 	ForgeRetryWindow   time.Duration
 	PublishRetryWindow time.Duration
+	// CheckinInterval is how often a running job's record gets a line saying
+	// what its agent did since the last one (vap-bzdl). Zero turns it off.
+	CheckinInterval time.Duration
 }
 
 // DefaultLimits returns the limits vapulad uses when config.json sets none.
@@ -65,6 +68,7 @@ func DefaultLimits() Limits {
 		MaxReviewRepairs:   2,
 		ForgeRetryWindow:   2 * time.Minute,
 		PublishRetryWindow: 15 * time.Minute,
+		CheckinInterval:    30 * time.Minute,
 	}
 }
 
@@ -130,6 +134,7 @@ func LimitFields() []LimitField {
 		countField("max_ci_repairs", "agent rounds that fix a PR whose CI failed", func(l *Limits) *int { return &l.MaxCIRepairs }),
 		countField("max_review_repairs", "agent rounds that fix what the PR reviewer asked to change", func(l *Limits) *int { return &l.MaxReviewRepairs }),
 		durationField("forge_retry_window", "how long a job retries a forge that is down before it is requeued", false, func(l *Limits) *time.Duration { return &l.ForgeRetryWindow }),
+		durationField("checkin_interval", "how often a running job's record says what its agent did since the last check-in (0s: never)", true, func(l *Limits) *time.Duration { return &l.CheckinInterval }),
 		durationField("publish_retry_window", "the same, once the work is committed and only publishing remains", false, func(l *Limits) *time.Duration { return &l.PublishRetryWindow }),
 	}
 }
