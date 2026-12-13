@@ -335,6 +335,29 @@ func (s *Store) ListEventsAfter(ctx context.Context, threadID string, after int6
 	return out, rows.Err()
 }
 
+// OwnerMessageEvents is threadID's events whose id has prefix, in order: the
+// owner's messages, which the server writes as "owner-…" events.
+func (s *Store) OwnerMessageEvents(ctx context.Context, threadID, prefix string) ([]ThreadEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, thread_id, event_id, series, bead_seq, piece_id, role, body_json, created_at
+		FROM vap_events WHERE thread_id = ? AND substr(event_id, 1, ?) = ? ORDER BY seq ASC
+	`, threadID, len(prefix), prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ThreadEvent
+	for rows.Next() {
+		var ev ThreadEvent
+		if err := rows.Scan(&ev.Seq, &ev.ThreadID, &ev.EventID, &ev.Series,
+			&ev.BeadSeq, &ev.PieceID, &ev.Role, &ev.BodyJSON, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
 // MarkRepoCreated records that threadID's job created repo itself
 // (vap-wbar.6); Thread.RepoCreated reads it back.
 func (s *Store) MarkRepoCreated(ctx context.Context, threadID, repo string) error {

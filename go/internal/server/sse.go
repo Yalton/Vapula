@@ -89,20 +89,23 @@ func (s *Server) handleThreadEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	items := make([]map[string]any, 0, len(evs))
+	sent := s.ownerTexts(r.Context(), id)
 	nextSeq := after
 	for _, ev := range evs {
 		role := ev.Role
 		if role == "worker" {
 			role = ""
 		}
-		items = append(items, map[string]any{
+		item := map[string]any{
 			"seq":      ev.Seq,
 			"series":   ev.Series,
 			"bead_seq": ev.BeadSeq,
 			"piece_id": ev.PieceID,
 			"role":     role,
 			"event":    normalizeEventBody(ev.EventID, ev.BodyJSON),
-		})
+		}
+		tagOrigin(item, sent)
+		items = append(items, item)
 		if ev.Seq > nextSeq {
 			nextSeq = ev.Seq
 		}
@@ -127,11 +130,14 @@ func (s *Server) handleThreadStream(w http.ResponseWriter, r *http.Request) {
 	defer unsub()
 
 	if th, err := s.store.GetThread(r.Context(), id); err == nil && th != nil {
-		if raw, err := json.Marshal(map[string]any{"type": "thread", "thread": s.threadToUI(*th)}); err == nil {
+		view := s.threadToUI(*th)
+		view["messages"] = s.ownerMessages(r.Context(), th.ID)
+		if raw, err := json.Marshal(map[string]any{"type": "thread", "thread": view}); err == nil {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 		}
 	}
 	if evs, err := s.store.ListEventsAfter(r.Context(), id, after); err == nil {
+		sent := s.ownerTexts(r.Context(), id)
 		for _, ev := range evs {
 			role := ev.Role
 			if role == "worker" {
@@ -146,6 +152,7 @@ func (s *Server) handleThreadStream(w http.ResponseWriter, r *http.Request) {
 				"role":     role,
 				"event":    normalizeEventBody(ev.EventID, ev.BodyJSON),
 			}
+			tagOrigin(frame, sent)
 			if raw, err := json.Marshal(frame); err == nil {
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 			}

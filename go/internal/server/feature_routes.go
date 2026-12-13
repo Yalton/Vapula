@@ -102,6 +102,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		if u := s.liveUsage(r.Context(), *th); u != nil {
 			out["live_usage"] = u
 		}
+		out["messages"] = s.ownerMessages(r.Context(), th.ID)
 		writeJSON(w, http.StatusOK, out)
 	})))
 
@@ -212,24 +213,17 @@ func (s *Server) handleThreadMessage(w http.ResponseWriter, r *http.Request) {
 	if releasedConflict(w, r, th) {
 		return
 	}
-	evID := "owner-" + time.Now().UTC().Format("20060102T150405.000000000")
-	evPayload := map[string]any{
-		"id":   evID,
-		"kind": "MessageEvent",
-		"llm_message": map[string]any{
-			"role":    "user",
-			"content": []map[string]string{{"type": "text", "text": body.Text}},
-		},
-		"timestamp": time.Now().UTC().UnixMilli(),
-	}
-	rawEv, _ := json.Marshal(evPayload)
-	seq, _ := s.store.AddEvent(r.Context(), store.ThreadEvent{
-		ThreadID: id, EventID: evID, Role: "", BodyJSON: string(rawEv),
-	})
-	if seq > 0 {
-		s.hub.Publish(id, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": evPayload})
+	// The message joins the thread only once it is delivered or queued: a
+	// refused one is not shown as sent (vap-wbar.2).
+	record := func(delivery string) {
+		evID, evPayload, raw := ownerMessageEvent(body.Text, delivery, time.Now())
+		seq, _ := s.store.AddEvent(r.Context(), store.ThreadEvent{ThreadID: id, EventID: evID, BodyJSON: raw})
+		if seq > 0 {
+			s.hub.Publish(id, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "origin": "owner", "event": evPayload})
+		}
 	}
 	if s.sessions != nil && s.sessions.Steer(id, body.Text) {
+		record("delivered")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": "delivered"})
 		return
 	}
@@ -262,6 +256,7 @@ func (s *Server) handleThreadMessage(w http.ResponseWriter, r *http.Request) {
 	if prior == store.WorkStateDone || prior == store.WorkStateNeedsOwner || prior == store.WorkStateFailed || prior == store.WorkStateHeld {
 		_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "", th.PRNumber, th.PRURL)
 	}
+	record("queued")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": "queued"})
 }
 

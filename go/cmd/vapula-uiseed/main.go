@@ -115,7 +115,7 @@ func seedDirectThread(ctx context.Context, st *store.Store) error {
 		CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)}); err != nil {
 		return err
 	}
-	return addEvents(ctx, st, id,
+	if err := addEvents(ctx, st, id,
 		with(message("agent", "seeded-agent-text"), "id", "ev-msg"),
 		map[string]any{"id": "ev-act", "source": "agent", "kind": "ActionEvent", "thought": text("run it"),
 			"thinking_blocks": []any{}, "tool_name": "terminal", "tool_call_id": "call-1",
@@ -143,8 +143,19 @@ func seedDirectThread(ctx context.Context, st *store.Store) error {
 				map[string]any{"type": "image", "image_urls": []string{"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lAAAAABJRU5ErkJggg=="}},
 			}}},
 		with(message("user", "seeded-user-event"), "id", "ev-user"),
+		// The owner's delivered message, then the agent's echo of it.
+		with(message("user", "seeded-delivered-message"), "id", "owner-seeded", "delivery", "delivered"),
 		with(message("user", "seeded-delivered-message"), "id", "ev-echo"),
-	)
+	); err != nil {
+		return err
+	}
+	// Parked for the owner, so a message to it queues as a follow-up and the
+	// scheduler does not start it.
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:" + id, SourceKind: "direct", Repo: repo,
+		ExternalID: id, AgentID: "local", PayloadJSON: `{"thread_id":"d-seeded","instruction":"Seeded direct task"}`}, at); err != nil {
+		return err
+	}
+	return st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateNeedsOwner, "seeded", "seeded", "seeded stall reason", at)
 }
 
 // seedAPIJob: a job an API client submitted; stalled so the engine leaves it alone.

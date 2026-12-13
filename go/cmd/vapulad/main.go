@@ -114,7 +114,7 @@ func main() {
 		SmokeExecutor: smokeExec,
 		Forge:         forge,
 		Store:         st,
-		OnPublish:     srv.Hub().Publish,
+		OnPublish:     srv.PublishEvent,
 		JobsDir:       filepath.Join(cfg.StateDir, "jobs"),
 	}
 	// The release route pushes a stopped job's held checkout (vap-dqju.5).
