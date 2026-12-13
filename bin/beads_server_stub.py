@@ -123,6 +123,22 @@ def _signal(pid, sig):
         pass
 
 
+def _running(pid):
+    """Whether pid still runs. A zombie does not: it can write nothing, and
+    in a container with no init reaping orphans it never goes away."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return True
+    return stat[stat.rfind(")") + 2:][:1] != "Z"
+
+
 def kill_tree(proc, *, settle=10.0):
     """Kill proc, its process group and every descendant, wherever its
     session, and wait until they are gone (or *settle* seconds pass).
@@ -154,16 +170,7 @@ def kill_tree(proc, *, settle=10.0):
     deadline = time.monotonic() + settle
     alive = found - {proc.pid}
     while alive and time.monotonic() < deadline:
-        live = set()
-        for pid in alive:
-            try:
-                os.kill(pid, 0)
-                live.add(pid)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                live.add(pid)
-        alive = live
+        alive = {pid for pid in alive if _running(pid)}
         if alive:
             time.sleep(0.05)
 
