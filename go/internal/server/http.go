@@ -27,6 +27,7 @@ type Server struct {
 	largeMu     sync.Mutex
 	cfg         config.Config
 	vapulaCfg   VapulaConfig
+	coordV1     *coordV1State // the coordination principals and sessions, so Settings can revoke one
 	store       *store.Store
 	settings    *SettingsStore
 	auth        *AuthManager
@@ -189,6 +190,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
 	s.mux.Handle("GET /api/operator-config", s.requireAuth(http.HandlerFunc(s.handleOperatorConfig)))
 	s.mux.Handle("GET /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleOperatorCredentials)))
+	s.mux.Handle("POST /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleCredentialChange)))
 	s.mux.Handle("GET /api/v1/config/effective", s.requireAuth(http.HandlerFunc(s.handleEffectiveConfig)))
 	s.mux.Handle("GET /api/coordination/beads", s.requireAuth(http.HandlerFunc(s.handleCoordBeads)))
 

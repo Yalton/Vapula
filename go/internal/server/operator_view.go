@@ -46,7 +46,7 @@ func (s *Server) handleOperatorConfig(w http.ResponseWriter, _ *http.Request) {
 		"version":              "1",
 		"api_clients":          names,
 		"coordination_enabled": s.vapulaCfg.Coordination.Enabled,
-		"password_configured":  s.auth.password != "" || s.auth.passwordScrypt != "",
+		"password_configured":  s.auth.password != "" || s.auth.currentPassword() != "",
 	})
 }
 

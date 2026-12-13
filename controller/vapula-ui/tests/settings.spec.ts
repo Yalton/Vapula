@@ -329,20 +329,46 @@ test("scanner trust rules save through the Settings API without replacing built-
   }, original);
 });
 
-test("Settings shows which secrets are set and the command that changes each, with no form", async ({ page }) => {
+test("the owner creates an API client token in Settings, shown once, after typing the current password", async ({ page }) => {
   await openSettings(page);
   await page.getByRole("tab", { name: "Other configuration" }).click();
   const creds = page.getByRole("region", { name: "Credentials" });
-  await expect(creds).toContainText("Owner password");
-  await expect(creds).toContainText("vapula password");
-  await expect(creds).toContainText("vapula forge-token --file");
-  await expect(creds).toContainText("vapula client-token NAME");
-  await expect(creds).toContainText("vapula coord-principal NAME");
-  await expect(creds.locator("input, textarea, button")).toHaveCount(0);
-  if (process.env.CREDENTIALS_SCREENSHOT) await creds.screenshot({ path: process.env.CREDENTIALS_SCREENSHOT });
-  const response = await page.evaluate(async () => await (await fetch("/api/operator-credentials")).text());
-  expect(response).not.toContain("token_sha256");
-  expect(response).not.toContain("password_scrypt");
+  await expect(creds.getByText("Owner password")).toBeVisible();
+  await creds.getByText("Add a client").click();
+  await creds.getByLabel("Name").first().fill("e2e-desk");
+  await creds.getByLabel("Repositories (owner/name, comma separated)").fill("acme/agent-integration-lab");
+  await creds.getByRole("button", { name: "Create client" }).click();
+  await expect(creds.getByRole("alert")).toHaveText("Type your current password first.");
+  await creds.getByLabel("Current password (needed for every change)").fill("not the password");
+  await creds.getByRole("button", { name: "Create client" }).click();
+  await expect(creds.getByRole("alert")).toHaveText("the current password is wrong");
+  await creds.getByLabel("Current password (needed for every change)").fill("pw");
+  await creds.getByRole("button", { name: "Create client" }).click();
+  await expect(creds.getByRole("status")).toContainText("Created e2e-desk. Restart Vapula to apply.");
+  const token = await creds.getByTestId("revealed-token").textContent();
+  expect(token).toMatch(/^vap_[0-9a-f]{64}$/);
+  await expect(creds.getByLabel("Current password (needed for every change)")).toBeEmpty();
+  if (process.env.CREDENTIALS_SCREENSHOT) {
+    await page.setViewportSize({ width: 1440, height: 2200 });
+    await creds.screenshot({ path: process.env.CREDENTIALS_SCREENSHOT });
+  }
+  const status = await page.evaluate(async () => await (await fetch("/api/operator-credentials")).text());
+  expect(status).not.toContain(token!);
+  expect(status).not.toContain("token_sha256");
+  expect(status).not.toContain("password_scrypt");
+  await page.reload();
+  await page.getByRole("tab", { name: "Other configuration" }).click();
+  await expect(page.getByTestId("revealed-token")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Credentials" })).toContainText("e2e-desk");
+  await expect(page.getByRole("region", { name: "Credentials" })).toContainText("restart Vapula to apply them");
+  // Replacing a token asks twice, and the new one differs.
+  const again = page.getByRole("region", { name: "Credentials" });
+  await again.getByLabel("Current password (needed for every change)").fill("pw");
+  await again.getByRole("button", { name: "New token" }).click();
+  await expect(again.getByTestId("revealed-token")).toHaveCount(0);
+  await again.getByRole("button", { name: "Confirm: replace token" }).click();
+  await expect(again.getByRole("status")).toContainText("New token for e2e-desk");
+  await expect(again.getByTestId("revealed-token")).not.toHaveText(token!);
 });
 
 test("the ticket hint names both ticket tiers", async ({ page }) => {
