@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,6 +18,11 @@ import (
 // each child session is loaded (session/load replays its history) and its
 // tool calls are recorded with parentCallId set to the call that started
 // it, so the job page nests them under that call.
+
+// While the agent waits for its subagent, OpenCode also streams the
+// subagent's calls in the parent session, with callId
+// "<child session>:<call>". Those are nested as they arrive, and the replay
+// skips them so no call is shown twice.
 
 // subagentRun is a subagent call and the session its work ran in.
 type subagentRun struct{ session, call string }
@@ -36,6 +42,23 @@ func (s *ACPSession) noteSubagent(u map[string]any) {
 		}
 	}
 	s.subagents = append(s.subagents, subagentRun{session: child, call: call})
+}
+
+// toolUpdate is the event for a tool update in the agent's own stream.
+func (s *ACPSession) toolUpdate(u map[string]any) Event {
+	call, _ := u["toolCallId"].(string)
+	if child, _, ok := strings.Cut(call, ":"); ok {
+		for _, r := range s.subagents {
+			if r.session == child {
+				if s.streamed == nil {
+					s.streamed = map[string]bool{}
+				}
+				s.streamed[call] = true
+				return toolCallEvent(u, child, r.call)
+			}
+		}
+	}
+	return toolCallEvent(u, s.sessionID, "")
 }
 
 // replaySubagents loads each noted child session and records its tool
@@ -84,6 +107,10 @@ func (s *ACPSession) loadSubagent(sc *bufio.Scanner, cwd string, r subagentRun, 
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.waitForResponse(sc, id, func(u map[string]any) {
+			call, _ := u["toolCallId"].(string)
+			if s.streamed[r.session+":"+call] {
+				return
+			}
 			if kind, _ := u["sessionUpdate"].(string); kind == "tool_call" || kind == "tool_call_update" {
 				emit(toolCallEvent(u, r.session, r.call))
 			}
