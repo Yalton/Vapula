@@ -9,6 +9,7 @@ that holds one. A --local that is itself on the server is refused.
     beads-migrate --compare vap --local .beads.embedded-20261006 --dry-run
     beads-migrate --compare vap --local . --select vap-1,some-key
     beads-migrate --compare vap --local . # interactive
+    beads-migrate --compare vap --local .beads.embedded-20261006 --all
     beads-migrate --compare Example-App --local . --dry-run # database Example_App
 
 PREFIX is the issue prefix; the server database defaults to it with hyphens
@@ -176,7 +177,10 @@ def main(argv=None):
     parser.add_argument("--local", default=".", help="clone holding the local copy (default: .)")
     parser.add_argument("--server-dir", help="an existing workspace for the server database")
     parser.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
-    parser.add_argument("--select", default=None, help="comma-separated ids/keys to import")
+    pick = parser.add_mutually_exclusive_group()
+    pick.add_argument("--select", default=None, help="comma-separated ids/keys to import")
+    pick.add_argument("--all", action="store_true",
+                        help="import every bead and memory the server lacks (beads-enroll-repos)")
     args = parser.parse_args(argv)
     if not HOST and not args.server_dir:
         print("beads-migrate: no beads server host: set BEADS_SERVER_HOST or add it to "
@@ -209,7 +213,9 @@ def run(args):
         if args.dry_run:
             print(f"dry run: {len(items)} item(s) would be offered; nothing written")
             return 0
-        if args.select is not None:
+        if args.all:
+            chosen = items
+        elif args.select is not None:
             wanted = {name.strip() for name in args.select.split(",") if name.strip()}
             unknown = wanted - {item[1] for item in items}
             if unknown:

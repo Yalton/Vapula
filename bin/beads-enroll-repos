@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""beads-enroll-repos FILE [--dry-run]: move each listed clone from embedded
+beads onto the shared beads server, and check that nothing was lost (vap-5y5p).
+
+FILE lists one clone per line: its path, then optionally the server database
+to use. Blank lines and # comments are skipped. The list is yours, kept outside
+this repository; the server is BEADS_SERVER_HOST, as for beads-enroll.
+
+    ~/Projects/Stolas
+    ~/Projects/loadgate  loadgate
+
+For each clone it:
+  - skips a clone already on the server (it still checks Vapula sees it), one
+    whose .beads/ files git tracks (untrack them in that repository first: a
+    server stub names the server's address), and one a running process has as
+    its working directory (another session may be writing its beads);
+  - picks the database Vapula finds the repository by: the embedded name when
+    it matches the forge repository's name, else that name, and refuses one
+    the server already has;
+  - lists its issue ids and memory keys, runs beads-enroll and then
+    beads-migrate --all from the kept embedded copy, and lists them again: the
+    server must hold every one;
+  - copies .beads/hooks back from the kept copy when core.hooksPath points
+    into .beads, so the clone keeps its git hooks;
+  - keeps the embedded copy as .beads.embedded-<ts>, hidden from git through
+    .git/info/exclude, and never deletes it;
+  - asks Vapula (GET /api/v1/beads?repo=OWNER/NAME, the token bin/vapula uses)
+    whether it now lists the repository's beads, when the clone has a remote.
+
+--dry-run prints what it would do and changes nothing. Exit 1 when any clone
+failed or was skipped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BD = os.environ.get("BD_BIN", "bd")
+ENROLL = os.environ.get("BEADS_ENROLL_BIN") or str(HERE / "beads-enroll")
+MIGRATE = os.environ.get("BEADS_MIGRATE_BIN") or str(HERE / "beads-migrate")
+DATABASE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+
+def _load(name, path):
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+migrate_tool = _load("beads_migrate", HERE / "beads-migrate")  # its export, stub and failure helpers
+client_setting = migrate_tool.client_setting
+
+
+class Skip(Exception):
+    """The clone was left as it was, for the reason given."""
+
+
+def run(cmd, cwd, timeout=600):
+    return subprocess.run([str(c) for c in cmd], cwd=cwd, check=True, capture_output=True, text=True,
+                          timeout=timeout).stdout
+
+
+def read(call, *args, **kwargs):
+    """call(*args) for a read that changes nothing, tried up to 3 times: on a busy
+    machine bd is now and then ended by a signal (exit -15) before it answers."""
+    for attempt in range(3):
+        try:
+            return call(*args, **kwargs)
+        except subprocess.CalledProcessError as error:
+            if error.returncode >= 0 or attempt == 2:
+                raise
+
+
+def read_inventory(path):
+    entries = []
+    for number, line in enumerate(Path(path).read_text().splitlines(), 1):
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) > 2:
+            raise SystemExit(f"{path}:{number}: expected PATH [DATABASE], got {line!r}")
+        database = fields[1] if len(fields) == 2 else ""
+        if database and not DATABASE_NAME.match(database):
+            raise SystemExit(f"{path}:{number}: database {database!r} must match {DATABASE_NAME.pattern}")
+        entries.append((Path(fields[0]).expanduser().resolve(), database))
+    return entries
+
+
+def metadata(clone):
+    try:
+        meta = json.loads((clone / ".beads" / "metadata.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def norm(name):
+    return name.strip().lower().replace("-", "_")
+
+
+def remote_repo(clone):
+    """OWNER/NAME of the clone's origin, or "" when it has none."""
+    try:
+        url = run(["git", "-C", clone, "remote", "get-url", "origin"], clone, timeout=30).strip()
+    except subprocess.CalledProcessError:
+        return ""
+    found = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$", url)
+    return f"{found.group(1)}/{found.group(2)}" if found else ""
+
+
+def choose_database(embedded, repo, given):
+    if given:
+        return given
+    name = repo.split("/", 1)[1] if repo else ""
+    if not name or norm(embedded) == norm(name):
+        return embedded
+    return re.sub(r"[^A-Za-z0-9_]", "_", name)
+
+
+# Agent harnesses that write beads; a server or shell left in a clone is not one.
+# BEADS_SESSION_COMMANDS (comma-separated process names) replaces the list.
+SESSION_COMMANDS = {name.strip() for name in (os.environ.get("BEADS_SESSION_COMMANDS")
+                    or "claude,codex,opencode,antigravity,agy,gemini,bd").split(",") if name.strip()}
+
+
+def live_processes(clone):
+    """Agent sessions, other than this one and its parents, working in clone."""
+    if not Path("/proc").is_dir():
+        return []
+    mine, pid = set(), os.getpid()
+    while pid > 1 and pid not in mine:
+        mine.add(pid)
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) in mine:
+            continue
+        try:
+            cwd = Path(os.readlink(entry / "cwd"))
+            comm = (entry / "comm").read_text().strip()
+        except OSError:
+            continue
+        if comm in SESSION_COMMANDS and (cwd == clone or clone in cwd.parents):
+            found.append(f"{comm}[{entry.name}]")
+    return sorted(found)
+
+
+def contents(workspace):
+    """(issue ids, memory keys) bd exports from workspace."""
+    issues, memories = read(migrate_tool.export, workspace)
+    return set(issues), set(memories)
+
+
+def server_has(database, prefix):
+    with tempfile.TemporaryDirectory() as tmp:
+        stub = migrate_tool._server_stub_module()
+        root = migrate_tool.server_stub(database, Path(tmp) / "probe", prefix=prefix)
+        return read(stub.has_database, BD, root, database, timeout=60)
+
+
+def vapula_status(repo):
+    """HTTP status of Vapula's bead list for repo, or a reason it was not asked."""
+    url = client_setting("VAPULA_URL")
+    token = os.environ.get("VAPULA_TOKEN", "").strip()
+    if not token:
+        try:
+            token = Path("~/.config/vapula/token").expanduser().read_text().strip()
+        except OSError:
+            token = ""
+    if not url or not token:
+        return "not asked (no VAPULA_URL or token)"
+    query = urllib.parse.urlencode({"repo": repo, "limit": "1"})
+    request = urllib.request.Request(f"{url.rstrip('/')}/api/v1/beads?{query}",
+                                     headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return str(response.status)
+    except urllib.error.HTTPError as error:
+        return str(error.code)
+    except (urllib.error.URLError, OSError) as error:
+        return f"unreachable ({error})"
+
+
+def hide_kept_copies(clone):
+    try:
+        exclude = Path(clone, run(["git", "-C", clone, "rev-parse", "--git-path", "info/exclude"],
+                                  clone, timeout=30).strip())
+    except subprocess.CalledProcessError:
+        return
+    pattern = ".beads.embedded-*/"
+    text = exclude.read_text() if exclude.exists() else ""
+    if pattern not in text.splitlines():
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        exclude.write_text(text + ("" if text.endswith("\n") or not text else "\n")
+                           + "# kept embedded beads (beads-enroll-repos)\n" + pattern + "\n")
+
+
+def restore_hooks(clone, kept):
+    try:
+        hooks = run(["git", "-C", clone, "config", "core.hooksPath"], clone, timeout=30).strip()
+    except subprocess.CalledProcessError:
+        return ""
+    target = Path(hooks) if Path(hooks).is_absolute() else clone / hooks
+    beads = clone / ".beads"
+    if target != beads and beads not in target.parents:
+        return ""
+    source = kept / target.relative_to(beads)
+    if target.exists() or not source.is_dir():
+        return ""
+    shutil.copytree(source, target)
+    return f"; hooks copied back to {target.relative_to(clone)}"
+
+
+def enroll(clone, given, dry_run):
+    meta = metadata(clone)
+    repo = remote_repo(clone)
+    if meta.get("dolt_mode") == "server":
+        seen = vapula_status(repo) if repo else "no remote"
+        return f"already on the server (database {meta.get('dolt_database')}); Vapula {seen}"
+    if not (clone / ".beads").is_dir():
+        raise Skip("no .beads here")
+    tracked = run(["git", "-C", clone, "ls-files", ".beads"], clone, timeout=30).split()
+    if tracked:
+        raise Skip(f"git tracks {len(tracked)} file(s) under .beads/; untrack them in that repository first")
+    busy = live_processes(clone)
+    if busy:
+        raise Skip(f"an agent session works here ({', '.join(busy[:4])}); ask it first")
+    prefix = json.loads(read(run, [BD, "-C", clone, "config", "get", "issue_prefix", "--json"], clone,
+                             timeout=60)).get("value") or ""
+    if not prefix:
+        raise Skip("no issue_prefix in its config")
+    database = choose_database(meta.get("dolt_database") or prefix.replace("-", "_"), repo, given)
+    if server_has(database, prefix):
+        raise Skip(f"the server already has a database {database}; name another in FILE")
+    before = contents(clone)
+    plan = f"prefix {prefix}, database {database}, {len(before[0])} issues, {len(before[1])} memories"
+    if dry_run:
+        return f"would enroll: {plan}"
+    said = run([ENROLL, prefix, "--database", database], clone)
+    kept = re.search(r"kept the embedded database at (\S+)", said)
+    if not kept:
+        raise RuntimeError(f"beads-enroll kept no embedded copy:\n{said}")
+    kept = clone / kept.group(1)
+    hide_kept_copies(clone)
+    note = restore_hooks(clone, kept)
+    run([MIGRATE, "--compare", prefix, "--database", database, "--local", kept, "--all"], clone)
+    after = contents(clone)
+    lost_ids, lost_keys = before[0] - after[0], before[1] - after[1]
+    if lost_ids or lost_keys:
+        raise RuntimeError(f"the server lacks {sorted(lost_ids)[:5]} {sorted(lost_keys)[:5]} "
+                           f"(kept copy: {kept.name})")
+    seen = vapula_status(repo) if repo else "not asked (no remote)"
+    return f"enrolled: {plan}; server now {len(after[0])} issues; kept {kept.name}{note}; Vapula {seen}"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("file", help="the clones to enroll, one path [database] per line")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan, change nothing")
+    args = parser.parse_args(argv)
+    if not client_setting("BEADS_SERVER_HOST"):
+        print("beads-enroll-repos: no beads server host: set BEADS_SERVER_HOST or add it to "
+              "~/.config/vapula/client.env", file=sys.stderr)
+        return 2
+    status = 0
+    for clone, database in read_inventory(args.file):
+        try:
+            print(f"{clone}: {enroll(clone, database, args.dry_run)}", flush=True)
+        except Skip as why:
+            print(f"{clone}: skipped: {why}", flush=True)
+            status = 1
+        except subprocess.CalledProcessError as error:
+            print(f"{clone}: failed: {' '.join(map(str, error.cmd))}: {migrate_tool.failure(error)}",
+                  flush=True)
+            status = 1
+        except (RuntimeError, subprocess.TimeoutExpired, OSError, ValueError) as error:
+            print(f"{clone}: failed: {error}", flush=True)
+            status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
