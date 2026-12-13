@@ -124,7 +124,7 @@ Not served. `go/internal/jobs/direct.go` has the goal loop (`GoalSpec`, `RunGoal
 
 Jenkins runs `controller/deploy.sh` on every merge to `master`; `docs/runbook.md` describes it.
 
-What each API client may do can come from a versioned file instead of hand edits (vap-g8kk). Name it in the install configuration as `FLEET_API_CLIENTS_FILE`. It is an `api-clients.json` of the form `{"clients": [{"name": ..., "repos": [...], "contacts": [...], "may_write_beads": true, "max_open_jobs": 3, ...}]}`; `controller/api-clients.example.json` shows one. Every key of an `api_clients` entry is allowed except `token_sha256`, because the file holds no secrets.
+What each API client may do can come from a versioned file instead of hand edits (vap-g8kk). Name it in the install configuration as `FLEET_API_CLIENTS_FILE`. It is an `api-clients.json` of the form `{"clients": [{"name": ..., "repos": [...], "contacts": [...], "may_write_beads": true, "max_open_jobs": 3, ...}]}`; `docs/api-clients.example.json` shows one. Every key of an `api_clients` entry is allowed except `token_sha256`, because the file holds no secrets.
 
 - deploy.sh checks the file with `vapula api-clients check FILE` on the host, installs it as `~/.config/vapula/api-clients.json`, and restarts vapulad when it changed.
 - The check refuses an unknown key, a token hash, a repeated or missing name, or a repository that is not owner/name. The deploy then stops before the restart.
