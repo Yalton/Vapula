@@ -21,8 +21,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `POST /api/alerts/dismiss` — dismiss one alert by `{text, time}` (its first or last time; 404 when none matches), or all with `{"all": true}`.
 - `GET /api/track-record` — how the owner treated the fleet's pull requests: `{settled, open, since, by_risk, by_tier, by_model}`, each group with its outcome counts, `unchanged_rate`, `evidence_rate`, `median_merge_seconds` and `median_lines` (vap-dqju.10).
 - `GET /api/models` — list available models for a configured provider.
-- `GET /api/operator-config` — read operator configuration summary for Settings UI.
-- `GET /api/operator-install` — read host install settings summary for Settings UI.
+- `GET /api/operator-config` — read-only: the access part of `config.json` this vapulad loaded at start: `config.api_clients` (name and scopes) and `config.coordination` (enabled; principals with id, scopes, repos, beads_actor), `source` (the file path), `password_configured`. Token hashes and secrets are never included. Settings shows it without a Save button; the file is edited on the host and read on restart (owner's decision 2026-12-13, vap-dqju.6). The host's env values are shown from `GET /api/v1/config/effective`.
 - `GET /api/operator-credentials` — read credential configuration status for Settings UI.
 - `GET /api/v1/config/effective?repo=owner/name` — vapulad's effective configuration (settings, limits, agents, and with `repo` the pipeline's policy there), each value tagged with its source; secrets only as set or not set (`vapula config show`).
 - `GET /api/v1/bench/suites` — the benchmark suites shipped with vapulad, with their tasks and configurations (`vapula bench suites`).

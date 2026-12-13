@@ -485,31 +485,6 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-func (s *Server) handleOperatorConfig(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"config": map[string]any{
-			"repos": []string{}, "new_repo_org": "", "public_url": "",
-			"team": map[string]int{}, "mcp_origins": []string{}, "api_clients": []any{},
-			"coordination": map[string]any{"enabled": true, "heartbeat_seconds": 30, "lease_seconds": 120, "principals": []any{}},
-		},
-		"version": "1", "pending_restart": false, "api_clients": []string{},
-		"coordination_enabled": true, "password_configured": false,
-		"team_defaults": map[string]any{},
-	})
-}
-
-func (s *Server) handleOperatorInstall(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"values": map[string]string{
-			"VAPULA_FORGE_URL":      s.cfg.ForgeURL,
-			"VAPULA_MODEL_BASE_URL": s.cfg.ModelBaseURL,
-			"VAPULA_MODEL_ID":       s.cfg.ModelID,
-			"VAPULA_WORKER_IMAGE":   s.cfg.WorkerImage,
-		},
-		"version": "1", "pending_deploy": false, "fields": map[string]string{},
-	})
-}
-
 func (s *Server) handleOperatorCredentials(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"editable": false,

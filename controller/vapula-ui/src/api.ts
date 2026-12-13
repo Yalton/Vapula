@@ -329,15 +329,18 @@ export type FleetLimits = {
 };
 /** The settings document; its version rides inside and is also sent at the top level of a save. */
 export type FleetSettings = { version: number; agents: AgentSettings[]; fleet: FleetLimits; team: Team | null };
-export type OwnerConfig = { repos: string[]; new_repo_org: string; public_url: string;
-  team: Record<string, number>; mcp_origins: string[]; api_clients: Record<string, unknown>[];
-  coordination: { enabled: boolean; heartbeat_seconds: number; lease_seconds: number;
-    principals: Record<string, unknown>[] } };
-export type OperatorConfigReply = { config: OwnerConfig; version: string; pending_restart: boolean;
-  api_clients: string[]; coordination_enabled: boolean; password_configured: boolean;
-  team_defaults: Record<string, number | null> };
-export type OperatorInstallReply = { values: Record<string, string>; version: string;
-  pending_deploy: boolean; fields: Record<string, string> };
+/** An API client's access, as config.json grants it; token hashes are never sent. */
+export type ApiClientAccess = { name: string; owner: boolean; contacts: string[]; repos: string[];
+  may_submit_jobs: boolean; may_create_repo: boolean; may_hand_off_projects: boolean; may_run_compute: boolean;
+  may_manage_compute: boolean; may_write_beads: boolean; max_open_jobs: number };
+export type CoordPrincipal = { id: string; scopes: string[]; repos: string[]; beads_actor: string };
+/** The access part of config.json, read-only (GET /api/operator-config). */
+export type OperatorConfigReply = { read_only: boolean; source: string; version: string;
+  config: { api_clients: ApiClientAccess[]; coordination: { enabled: boolean; principals: CoordPrincipal[] } };
+  api_clients: string[]; coordination_enabled: boolean; password_configured: boolean };
+/** One value vapulad runs with and where it came from (GET /api/v1/config/effective). */
+export type ConfigValue = { key: string; value: string; source: string; note?: string };
+export type EffectiveConfig = { service: ConfigValue[]; limits: ConfigValue[]; agents: ConfigValue[] };
 export type CredentialStatus = { editable: boolean; gitea: Record<string, { configured: boolean; version: string | null }> };
 export type CredentialReply = { settings?: OperatorConfigReply; token?: string; callback_secret?: string | null;
   configured?: boolean; version?: string; login?: string; pending_restart?: boolean };
@@ -465,11 +468,7 @@ export const api = {
   settings: () => settingsReply().then((reply) => reply.settings),
   settingsDetail: () => settingsReply(),
   operatorConfig: () => call<OperatorConfigReply>("/api/operator-config"),
-  saveOperatorConfig: (config: OwnerConfig, version: string) =>
-    call<OperatorConfigReply>("/api/operator-config", { method: "PUT", body: JSON.stringify({ config, version }) }),
-  operatorInstall: () => call<OperatorInstallReply>("/api/operator-install"),
-  saveOperatorInstall: (values: Record<string, string>, version: string) =>
-    call<OperatorInstallReply>("/api/operator-install", { method: "PUT", body: JSON.stringify({ values, version }) }),
+  effectiveConfig: () => call<EffectiveConfig>("/api/v1/config/effective"),
   credentialStatus: () => call<CredentialStatus>("/api/operator-credentials"),
   credentialAction: (action: Record<string, unknown>) =>
     call<CredentialReply>("/api/operator-credentials", { method: "POST", body: JSON.stringify(action) }),

@@ -285,51 +285,30 @@ test("settings explains which changes save now and which need a deploy or restar
   await expect(page.getByText("Later worker launches and capacity decisions", { exact: false })).toBeVisible();
   await page.getByRole("tab", { name: "Other configuration" }).click();
   const other = page.getByRole("region", { name: "Other configuration" });
-  await expect(other.getByLabel("GITEA_URL")).toBeVisible();
-  await expect(other.getByRole("button", { name: "Save host settings" })).toBeVisible();
-  await expect(other.getByText("~/.config/vapula/config.json", { exact: true })).toBeVisible();
-  await expect(other.getByText("These values are active.", { exact: false })).toBeVisible();
+  await expect(other.getByText("Read from Vapula's environment file on the host", { exact: false })).toBeVisible();
+  await expect(other.getByText("config.json", { exact: false }).first()).toBeVisible();
   await expect(other.getByLabel("Organisation owners")).toBeVisible();
   await expect(other.getByLabel("Trusted labelers")).toHaveCount(0);
   await expect(other.getByRole("button", { name: "Save scanner trust rules" })).toBeVisible();
 });
 
-test("host settings save from the page and report that deploy is still needed", async ({ page }) => {
+// Host and owner settings are read-only (owner's decision 2026-12-13, vap-dqju.6): the page
+// shows what vapulad read, with no Save button, and secrets only as set or not set.
+test("host and owner settings are shown as Vapula read them, with no Save button", async ({ page }) => {
   await openSettings(page);
   await page.getByRole("tab", { name: "Other configuration" }).click();
-  const original = await page.evaluate(async () => await (await fetch("/api/operator-install")).json());
-  await page.getByLabel("GITEA_URL").fill("https://new-gitea.example.test");
-  await page.getByRole("button", { name: "Save host settings" }).click();
-  await expect(page.getByRole("status")).toHaveText("Saved host settings; run a guarded deploy to apply");
-  const saved = await page.evaluate(async () => await (await fetch("/api/operator-install")).json());
-  expect(saved.values.GITEA_URL).toBe("https://new-gitea.example.test");
-  expect(saved.pending_deploy).toBe(true);
-  await page.evaluate(async (values) => {
-    const current = await (await fetch("/api/operator-install")).json();
-    const response = await fetch("/api/operator-install", { method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ version: current.version, values }) });
-    if (!response.ok) throw new Error(`restore failed: ${response.status}`);
-  }, original.values);
-});
-
-test("owner repository settings save with a clear pending restart state", async ({ page }) => {
-  await openSettings(page);
-  await page.getByRole("tab", { name: "Other configuration" }).click();
-  const original = await page.evaluate(async () => await (await fetch("/api/operator-config")).json());
-  const repos = page.getByLabel("Repositories offered for jobs");
-  await repos.fill([...original.config.repos, "acme/another-scratch"].join("\n"));
-  await page.getByRole("button", { name: "Save owner settings" }).click();
-  await expect(page.getByRole("status")).toHaveText("Saved owner settings; restart Vapula to apply");
-  await expect(page.getByText("Saved on the host; restart Vapula", { exact: false })).toBeVisible();
-  const saved = await page.evaluate(async () => await (await fetch("/api/operator-config")).json());
-  expect(saved.pending_restart).toBe(true);
-  expect(saved.config.repos).toContain("acme/another-scratch");
-  await page.evaluate(async (config) => {
-    const current = await (await fetch("/api/operator-config")).json();
-    const response = await fetch("/api/operator-config", { method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ version: current.version, config }) });
-    if (!response.ok) throw new Error(`restore failed: ${response.status}`);
-  }, original.config);
+  const other = page.getByRole("region", { name: "Other configuration" });
+  const host = other.getByRole("definition").filter({ hasText: /\(/ });
+  await expect(other.getByLabel("Host and service settings", { exact: true })).toContainText("forge_url");
+  await expect(other.getByLabel("Host and service settings", { exact: true })).toContainText("model_base_url");
+  await expect(host.first()).toBeVisible();
+  await expect(other.getByRole("heading", { name: "Owner access" })).toBeVisible();
+  await expect(other.getByRole("button", { name: /Save (host|owner) settings/ })).toHaveCount(0);
+  await expect(other.getByRole("textbox", { name: /Repositories offered|API clients/ })).toHaveCount(0);
+  const reply = await page.evaluate(async () => await (await fetch("/api/operator-config")).text());
+  expect(reply).not.toContain("token_sha256");
+  const put = await page.evaluate(async () => (await fetch("/api/operator-config", { method: "PUT", body: "{}" })).status);
+  expect(put).toBeGreaterThanOrEqual(400);
 });
 
 test("scanner trust rules save through the Settings API without replacing built-in exclusions", async ({ page }) => {
@@ -350,7 +329,9 @@ test("scanner trust rules save through the Settings API without replacing built-
   }, original);
 });
 
-test("the owner can rotate a password through the local Settings page without reading it back", async ({ page }) => {
+// Changing secrets from Settings waits on the owner's answer about secrets over LAN HTTP;
+// vapulad reports credentials as not editable until vap-dqju.7 lands. Restore this then.
+test.fixme("the owner can rotate a password through the local Settings page without reading it back", async ({ page }) => {
   await openSettings(page);
   await page.getByRole("tab", { name: "Other configuration" }).click();
   await page.getByLabel("Current password").fill("pw");
