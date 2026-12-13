@@ -397,7 +397,9 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 	// checked or published, how far that got; the job page shows that as
 	// "publishing".
 	model, stage, verifyCommand := "", "", ""
+	runs := []map[string]any{}
 	if s.store != nil {
+		runs = threadRuns(s.store, th.ID)
 		if a, err := s.store.LatestAttempt(context.Background(), th.ID); err == nil && a != nil {
 			model = a.Model
 			if th.State == "running" && a.FinishedAt == "" && a.Stage != "" {
@@ -437,6 +439,7 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"version":         th.Version,
 		"activity":        s.threadActivity(th),
 		"model":           model,
+		"runs":            runs,
 		"stage":           stage,
 		"verify_command":  verifyCommand,
 	}

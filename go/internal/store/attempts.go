@@ -75,3 +75,25 @@ func (s *Store) LatestAttempt(ctx context.Context, threadID string) (*Attempt, e
 	}
 	return &a, nil
 }
+
+// ListAttempts is every agent run of a thread, oldest first: a bead run
+// again (a retry, or a step up to another agent) adds a run to its one
+// thread (vap-ukce).
+func (s *Store) ListAttempts(ctx context.Context, threadID string) ([]Attempt, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, thread_id, work_item_id, agent, runtime, provider, model,
+		stage, verify_command, status, detail, started_at, finished_at FROM vap_attempts WHERE thread_id = ? ORDER BY id`, threadID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Attempt
+	for rows.Next() {
+		var a Attempt
+		if err := rows.Scan(&a.ID, &a.ThreadID, &a.WorkItemID, &a.Agent, &a.Runtime, &a.Provider, &a.Model,
+			&a.Stage, &a.VerifyCommand, &a.Status, &a.Detail, &a.StartedAt, &a.FinishedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
