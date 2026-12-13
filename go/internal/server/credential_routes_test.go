@@ -82,6 +82,11 @@ func TestTheOwnerChangesSecretsFromSettings(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "forge-token")
 	url, c := credServer(t, forge.URL, tokenFile)
 
+	req, _ := http.NewRequest(http.MethodPost, url+"/api/operator-credentials", strings.NewReader(`{"kind":"api-client","current_password":"owner password","name":"x","owner":true}`))
+	req.Header.Set("Content-Type", "text/plain")
+	if resp, err := c.Do(req); err != nil || resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("a text/plain body (a cross-site form) must be refused: %v %v", err, resp)
+	}
 	if code, out, _ := postCred(t, c, url, map[string]any{"kind": "password", "current_password": "wrong", "new_password": "a new password"}, ""); code != http.StatusForbidden {
 		t.Fatalf("a wrong current password: %d %v", code, out)
 	}

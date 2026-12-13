@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -44,6 +45,12 @@ func vapulaConfigPath() (string, error) {
 
 func (s *Server) handleCredentialChange(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// A cross-site HTML form can post only form or text bodies; a JSON body
+	// needs a same-origin script.
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+		writeError(w, r, http.StatusUnsupportedMediaType, "send JSON", "", nil)
+		return
+	}
 	var req credentialRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
 		writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
