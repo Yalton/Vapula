@@ -5,36 +5,28 @@ model {
     description 'Vapula is a self-hosted system that assigns software work to coding agents and keeps repositories maintained. A Go controller (`vapulad`) serves a React web UI, an HTTP/SSE/MCP job API, a multi-agent team orchestrator, and an autonomous repository beads intake and scheduler loop. A credential broker fronts model providers, a compute-pool runner executes heavy builds and tests for `vapula run`, and adapters connect external agent harnesses to Vapula\'s coordination hub.'
     ui = component 'Web UI' {
       description 'React/Vite messaging-style web app for tasks, teams, inbox, projects and settings, with Playwright helper scripts.'
-      technology '248 files, 757 symbols'
     }
     runner = component 'Compute runner' {
       description 'Daemon on a pool host that runs `vapula run` tickets in hardened containers and speaks the data-port protocol.'
-      technology '19 files, 89 symbols'
     }
     coordination_bridge = component 'Coordination bridge' {
       description 'Standard-library CLI and hook that let a harness without a native adapter register, message peers and read its inbox via the coordination API.'
-      technology '5 files, 132 symbols'
     }
     opencode_adapter = component 'OpenCode adapter' {
       description 'OpenCode plugin providing presence, mailbox, approvals, bead claiming and handoff against the Vapula API.'
-      technology '12 files, 21 symbols'
     }
     cli = component 'Operator CLI and helpers' {
       description 'The `vapula` command (job submission, `vapula run` offload) plus beads and fleet helper scripts.'
-      technology '12 files, 22 symbols'
     }
     go_core = component 'Go core packages' {
       summary 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, …'
       description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).'
-      technology '197 files, 736 symbols'
     }
     go_cmd = component 'Go binary entrypoints' {
       description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
-      technology '20 files, 0 symbols'
     }
     deploy = component 'Deployment and operations' {
       description 'Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts.'
-      technology '36 files, 0 symbols'
     }
   }
 
@@ -53,49 +45,49 @@ views {
 
   view Vapula_ui of Vapula.ui {
     title 'Web UI — Component Focus'
-    description 'Focused view for ui (248 files, 757 symbols)'
+    description 'Focused view for ui'
     include Vapula.ui
     autoLayout LeftRight
   }
 
   view Vapula_runner of Vapula.runner {
     title 'Compute runner — Component Focus'
-    description 'Focused view for runner (19 files, 89 symbols)'
+    description 'Focused view for runner'
     include Vapula.runner
     autoLayout LeftRight
   }
 
   view Vapula_opencode_adapter of Vapula.opencode_adapter {
     title 'OpenCode adapter — Component Focus'
-    description 'Focused view for opencode-adapter (12 files, 21 symbols)'
+    description 'Focused view for opencode-adapter'
     include Vapula.opencode_adapter
     autoLayout LeftRight
   }
 
   view Vapula_cli of Vapula.cli {
     title 'Operator CLI and helpers — Component Focus'
-    description 'Focused view for cli (12 files, 22 symbols)'
+    description 'Focused view for cli'
     include Vapula.cli
     autoLayout LeftRight
   }
 
   view Vapula_go_core of Vapula.go_core {
     title 'Go core packages — Component Focus'
-    description 'Focused view for go-core (197 files, 736 symbols)'
+    description 'Focused view for go-core'
     include Vapula.go_core
     autoLayout LeftRight
   }
 
   view Vapula_go_cmd of Vapula.go_cmd {
     title 'Go binary entrypoints — Component Focus'
-    description 'Focused view for go-cmd (20 files, 0 symbols)'
+    description 'Focused view for go-cmd'
     include Vapula.go_cmd
     autoLayout LeftRight
   }
 
   view Vapula_deploy of Vapula.deploy {
     title 'Deployment and operations — Component Focus'
-    description 'Focused view for deploy (36 files, 0 symbols)'
+    description 'Focused view for deploy'
     include Vapula.deploy
     autoLayout LeftRight
   }

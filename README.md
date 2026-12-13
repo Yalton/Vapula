@@ -159,7 +159,7 @@ their job. It is distinct from the client-facing `/mcp` job API.
 | [controller/](controller/) | Fleet scanner, Vapula server and web UI, team engine, repository maintenance, worker harnesses, credential broker, module catalog, evals, systemd units, and tests. |
 | [runner/](runner/) | Compute-pool runner daemon (`vapula_runner`), warm container pools, runner images, and host installer ([runner/README.md](runner/README.md)). |
 | [adapters/](adapters/) | Workstation and harness integrations: `coordination-bridge` (mailbox MCP & hooks) and `opencode-vapula` (OpenCode plugin). |
-| [bin/](bin/) | Workstation CLIs: `vapula` (compute offload), `beads-enroll` / `beads-init` / `beads-doctor` / `beads-migrate`, `fleet-handoff`, `install-presence-hook`, and `sync-fleet-skills`. |
+| [bin/](bin/) | Workstation CLIs: `vapula` (compute offload), `beads-enroll` / `beads-init` / `beads-doctor` / `beads-migrate` / `beads-enroll-repos`, `fleet-handoff`, `install-presence-hook`, and `sync-fleet-skills`. |
 | [architecture/](architecture/) | LikeC4 architecture maps for the controller, fleet scanner, runner, adapters, and web UI. |
 | [controller/docs/job-api.md](controller/docs/job-api.md) | The jobs MCP (`POST /mcp`), its bearer tokens, and the compute pool routes. |
 | [controller/docs/coordination-api.md](controller/docs/coordination-api.md) | Live session registration, heartbeats, mailbox, owner approvals, and delegation handoffs. |

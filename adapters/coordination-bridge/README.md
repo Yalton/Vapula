@@ -45,7 +45,7 @@ unsupported; Beads delegation acceptance remains unavailable.
 The client-side tools run on your own machine and never read the server's
 `install.env`: these hooks, `bridge.py`, `mail_mcp.py`, the OpenCode plugin in
 `adapters/opencode-vapula`, and `bin/vapula`, `bin/fleet-handoff`,
-`bin/beads-init`, `bin/beads-enroll`, `bin/beads-doctor`, `bin/beads-migrate`
+`bin/beads-init`, `bin/beads-enroll`, `bin/beads-doctor`, `bin/beads-migrate`, `bin/beads-enroll-repos`
 and `bin/sync-fleet-skills`. Each reads its settings in this order:
 
 1. the environment variable, when it is set and not empty;
