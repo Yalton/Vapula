@@ -95,3 +95,49 @@ func TestTheOwnerSeesAndDismissesControllerAlerts(t *testing.T) {
 		t.Fatalf("after 25 alerts: %d kept, newest %q; want the newest 20", len(got), got[0].Text)
 	}
 }
+
+// An alert about a job opens it: GET /api/alerts gives the job's thread,
+// the contact it sits under and its title (vap-wmv6). An alert whose
+// thread is gone, or that is about no job, has no link.
+func TestAnAlertAboutAJobLinksToTheJob(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/vapula.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := t.Context()
+	if err := st.CreateThread(ctx, store.Thread{ID: "bead-r-1", Kind: "ticket", Contact: "local", Repo: "org/r", Title: "r-1: Add work"}); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 12, 12, 9, 0, 0, 0, time.UTC)
+	for _, a := range []struct{ msg, repo, thread string }{
+		{"org/r r-1: launch failed after 3 attempts", "org/r", "bead-r-1"},
+		{"org/r r-2: forge kept failing", "org/r", "bead-gone"},
+		{"Disk usage at /state is 91%", "", ""},
+	} {
+		if err := st.RecordJobAlert(ctx, a.msg, a.repo, a.thread, t0); err != nil {
+			t.Fatal(err)
+		}
+		t0 = t0.Add(time.Minute)
+	}
+	srv := New(config.Config{StateDir: t.TempDir()}, st)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, httptest.NewRequest("GET", "/api/alerts", nil))
+	var got []map[string]any
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got) != 3 {
+		t.Fatalf("alerts: %d %s", w.Code, w.Body.String())
+	}
+	by := map[string]map[string]any{}
+	for _, a := range got {
+		by[strings.SplitN(a["text"].(string), ":", 2)[0]] = a
+	}
+	if a := by["org/r r-1"]; a["thread"] != "bead-r-1" || a["contact"] != "local" || a["job"] != "r-1: Add work" || a["repo"] != "org/r" {
+		t.Fatalf("job alert = %v", a)
+	}
+	if a := by["org/r r-2"]; a["thread"] != nil || a["contact"] != nil || a["repo"] != "org/r" {
+		t.Fatalf("alert for a deleted thread = %v", a)
+	}
+	if a := by["Disk usage at /state is 91%"]; a["thread"] != nil || a["repo"] != nil {
+		t.Fatalf("alert about no job = %v", a)
+	}
+}

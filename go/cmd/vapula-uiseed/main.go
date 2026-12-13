@@ -177,9 +177,10 @@ func seedCreatedRepo(ctx context.Context, st *store.Store) error {
 	return st.MarkRepoCreated(ctx, id, "fleet/kindling-dating-app")
 }
 
-// seedAlerts: controller alerts, one naming a ticket the UI links.
+// seedAlerts: controller alerts, one about the lab-7 ticket, which the UI
+// links to (vap-wmv6).
 func seedAlerts(ctx context.Context, st *store.Store) error {
-	if err := st.RecordAlert(ctx, "Could not publish acme/agent-integration-lab#7: seeded-push-rejected", at.Add(-20*time.Minute)); err != nil {
+	if err := st.RecordJobAlert(ctx, "Could not publish "+repo+" lab-7: seeded-push-rejected", repo, store.BeadThreadID("lab-7"), at.Add(-20*time.Minute)); err != nil {
 		return err
 	}
 	return st.RecordAlert(ctx, "Watchdog could not publish to Gitea (seeded-alert)", at.Add(-15*time.Minute))

@@ -343,6 +343,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}
 
+	s.alertGaveUp(ctx, item, outcome, nowFn())
 	s.settleWalk(ctx, item, outcome)
 
 	// A requeued job is cleaned up before it is queued: once queued, the

@@ -267,7 +267,7 @@ export type TrackRecord = {
   settled: number; open: number; since: string | null;
   by_risk: TrackRecordGroup[]; by_tier: TrackRecordGroup[]; by_model: TrackRecordGroup[];
 };
-export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null };
+export type Alert = { text: string; time: string; first: string; count: number; repo: string | null; issue: number | null; thread: string | null; contact: string | null; job?: string | null };
 export type MaintenanceEvent = { at: string; kind: "setup" | "scan" | "live" | "error" | "outcome" | "status"; text: string;
   url?: string; modules?: number; created?: number; deferred?: number; upkeep_created?: boolean;
   issue?: number; status?: string; evidence?: string;

@@ -22,7 +22,7 @@ type Alert struct {
 	First  string `json:"first"`
 	Count  int    `json:"count"`
 	Repo   string `json:"-"`
-	Thread string `json:"-"`
+	Thread string `json:"-"` // the job's thread, when the alert is about one
 }
 
 var (
@@ -44,6 +44,13 @@ func cleanAlertText(message string) string {
 // RecordAlert lists an alert for the owner, or counts a repeat of one already listed. Only
 // the newest maxAlerts are kept.
 func (s *Store) RecordAlert(ctx context.Context, message string, now time.Time) error {
+	return s.RecordJobAlert(ctx, message, "", "", now)
+}
+
+// RecordJobAlert is RecordAlert for an alert about one job: repo and
+// thread name it, so the alerts panel can open the job (vap-wmv6). A
+// repeat counts only against the same job's alert.
+func (s *Store) RecordJobAlert(ctx context.Context, message, repo, thread string, now time.Time) error {
 	text := cleanAlertText(message)
 	if text == "" {
 		return nil
@@ -54,12 +61,12 @@ func (s *Store) RecordAlert(ctx context.Context, message string, now time.Time) 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `UPDATE vap_alerts SET last_at = ?, count = count + 1 WHERE text = ? AND dismissed = 0`, at, text)
+	res, err := tx.ExecContext(ctx, `UPDATE vap_alerts SET last_at = ?, count = count + 1 WHERE text = ? AND thread_id = ? AND dismissed = 0`, at, text, thread)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO vap_alerts (text, first_at, last_at) VALUES (?, ?, ?)`, text, at, at); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vap_alerts (text, first_at, last_at, repo, thread_id) VALUES (?, ?, ?, ?, ?)`, text, at, at, repo, thread); err != nil {
 			return err
 		}
 	}
@@ -105,4 +112,3 @@ func (s *Store) DismissAllAlerts(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_alerts`)
 	return err
 }
-
