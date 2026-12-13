@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -77,5 +78,74 @@ func TestAMessageToAJobWhosePRClosedIsRefused(t *testing.T) {
 	}
 	if _, ok, _ := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"local": 1}, time.Minute, time.Now()); ok {
 		t.Fatal("the closed job was queued again")
+	}
+}
+
+func userEvent(id, text string) string {
+	raw, _ := json.Marshal(map[string]any{"id": id, "kind": "MessageEvent",
+		"llm_message": map[string]any{"role": "user", "content": []map[string]string{{"type": "text", "text": text}}}})
+	return string(raw)
+}
+
+// A refused message is not shown as sent; a queued one is listed as queued
+// until a run starts after it, and the events say who wrote each user
+// message, so the web app shows the owner's once and Vapula's own prompts
+// as instructions (vap-wbar.2).
+func TestOwnerMessagesAreListedAndTaggedAndRefusedOnesAreDropped(t *testing.T) {
+	_, ts, st := newTestServer(t)
+	ctx := context.Background()
+	if err := st.CreateThread(ctx, store.Thread{ID: "d-m1", Kind: "direct", Contact: "local", Repo: "org/a", Instruction: "Fix it"}); err != nil {
+		t.Fatal(err)
+	}
+	// No work item yet: the message has nothing to ride on and is refused.
+	if code := postMessage(t, ts.URL+"/api/threads/d-m1/messages", "too early"); code != http.StatusConflict {
+		t.Fatalf("refused message: status %d", code)
+	}
+	if evs, _ := st.ListEventsAfter(ctx, "d-m1", 0); len(evs) != 0 {
+		t.Fatalf("a refused message left %d events", len(evs))
+	}
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:d-m1", SourceKind: "direct", Repo: "org/a",
+		ExternalID: "d-m1", AgentID: "local", PayloadJSON: `{"thread_id":"d-m1","instruction":"Fix it"}`}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.TransitionWorkItem(ctx, "direct:d-m1", store.WorkStateNeedsOwner, "x", "code_fail", "x", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if code := postMessage(t, ts.URL+"/api/threads/d-m1/messages", "Docker is there now"); code != http.StatusOK {
+		t.Fatalf("queued message: status %d", code)
+	}
+	var th map[string]any
+	getJSON(t, ts.URL+"/api/threads/d-m1", &th)
+	msgs, _ := th["messages"].([]any)
+	if len(msgs) != 1 || msgs[0].(map[string]any)["text"] != "Docker is there now" || msgs[0].(map[string]any)["delivered"] != false {
+		t.Fatalf("messages = %v", th["messages"])
+	}
+	// The agent's echo of the message, and a prompt Vapula wrote.
+	for _, ev := range []store.ThreadEvent{
+		{ThreadID: "d-m1", EventID: "echo", BodyJSON: userEvent("echo", "Docker is there now")},
+		{ThreadID: "d-m1", EventID: "prompt", BodyJSON: userEvent("prompt", "Fix it. Run the tests.")},
+	} {
+		if _, err := st.AddEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var events struct {
+		Items []map[string]any `json:"items"`
+	}
+	getJSON(t, ts.URL+"/api/threads/d-m1/events", &events)
+	origins := map[string]any{}
+	for _, it := range events.Items {
+		origins[it["event"].(map[string]any)["id"].(string)] = it["origin"]
+	}
+	if origins["echo"] != "owner" || origins["prompt"] != "controller" || len(origins) != 3 {
+		t.Fatalf("origins = %v", origins)
+	}
+	// A run that starts after the message carries it.
+	if _, err := st.StartAttempt(ctx, store.Attempt{ThreadID: "d-m1", WorkItemID: "direct:d-m1", Agent: "local"}, time.Now().Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	getJSON(t, ts.URL+"/api/threads/d-m1", &th)
+	if m := th["messages"].([]any)[0].(map[string]any); m["delivered"] != true {
+		t.Fatalf("after a run started: %v", m)
 	}
 }
