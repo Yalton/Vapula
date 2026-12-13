@@ -193,6 +193,13 @@ func TestSchedulerStopsRetryingAfterMaxLaunchFailures(t *testing.T) {
 	if err != nil || len(items) != 1 || items[0].State != store.WorkStateNeedsOwner || items[0].Phase != "launch_failed_exhausted" {
 		t.Fatalf("final items = (%+v, %v), want needs_owner / launch_failed_exhausted", items, err)
 	}
+	// Giving up lists an alert naming the job, so the owner can open it
+	// from the alerts panel (vap-wmv6).
+	alerts, err := st.ListAlerts(ctx)
+	if err != nil || len(alerts) != 1 || alerts[0].Repo != "org/r" || alerts[0].Thread != store.BeadThreadID("b-launch") ||
+		!strings.Contains(alerts[0].Text, "b-launch") || !strings.Contains(alerts[0].Text, "launch failed after 3 attempts") {
+		t.Fatalf("alerts = %+v, %v; want one naming org/r b-launch and its thread", alerts, err)
+	}
 }
 
 func TestSchedulerStopsRequeuingWhenModelStaysDown(t *testing.T) {

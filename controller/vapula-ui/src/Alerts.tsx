@@ -77,8 +77,8 @@ export function Alerts({ onOpenThread, onAuthLost }:
                 {alert.count > 1 && <span data-testid="alert-repeats"> · {alert.count} times since {when(alert.first)}</span>}</div>
               <p className="mt-1 break-words text-sm leading-5 text-slate-100">{alert.text}</p>
               {alert.thread && alert.contact ? <button onClick={() => { setOpen(false); onOpenThread(alert.contact!, alert.thread!); }}
-                className="mt-2 inline-flex items-center gap-1 rounded-lg text-xs font-medium text-violet-200 hover:text-violet-100"><span>Open {alert.repo}#{alert.issue}</span><ArrowUpRight size={13} /></button>
-                : alert.repo && <div className="mt-2 text-xs text-slate-500">{alert.repo}#{alert.issue}</div>}
+                className="mt-2 inline-flex items-center gap-1 rounded-lg text-xs font-medium text-violet-200 hover:text-violet-100"><span>Open {alertSubject(alert)}</span><ArrowUpRight size={13} /></button>
+                : alert.repo && <div className="mt-2 text-xs text-slate-500">{alertSubject(alert)}</div>}
             </div>
             <button onClick={() => dismiss(alert)} aria-label="Dismiss alert" title="Dismiss"
               className="-mr-1 -mt-1 shrink-0 rounded-lg p-1.5 text-slate-500 hover:bg-white/5 hover:text-white"><X size={15} /></button>
@@ -88,4 +88,11 @@ export function Alerts({ onOpenThread, onAuthLost }:
       </ul>
     </div>}
   </div>;
+}
+
+// What an alert is about: the job's title when it names a job, else its
+// repository (and the issue, for alerts from before jobs were named).
+function alertSubject(alert: Alert): string {
+  if (alert.job) return alert.job;
+  return alert.issue != null ? `${alert.repo}#${alert.issue}` : alert.repo ?? "";
 }

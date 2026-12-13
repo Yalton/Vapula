@@ -370,11 +370,20 @@ func (s *Server) handleGetAlerts(w http.ResponseWriter, r *http.Request) {
 		}
 		return v
 	}
+	// An alert about a job opens it: the job's thread and the contact it
+	// sits under, with its title to name it (vap-wmv6). A thread since
+	// deleted leaves the alert unlinked.
 	out := make([]map[string]any, 0, len(alerts))
 	for _, a := range alerts {
+		var thread, contact, title any
+		if a.Thread != "" {
+			if th, err := s.store.GetThread(r.Context(), a.Thread); err == nil && th != nil {
+				thread, contact, title = th.ID, orNil(th.Contact), orNil(th.Title)
+			}
+		}
 		out = append(out, map[string]any{
 			"text": a.Text, "time": a.Time, "first": a.First, "count": a.Count,
-			"repo": orNil(a.Repo), "issue": nil, "thread": orNil(a.Thread), "contact": nil,
+			"repo": orNil(a.Repo), "issue": nil, "thread": thread, "contact": contact, "job": title,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)

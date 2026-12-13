@@ -354,7 +354,12 @@ test("controller alerts show in the agent rail and can be dismissed", async ({ p
   await expect(panel.getByTestId("alert")).toHaveCount(2);
   await expect(panel.getByTestId("alert").first()).toContainText("seeded-alert");
   await page.screenshot({ path: "test-results/alerts-panel.png" });
-  // Go alerts carry only their text; linking one to its job is vap-wmv6.
+  // An alert about a job opens the job (vap-wmv6).
+  const jobAlert = panel.getByTestId("alert").filter({ hasText: "seeded-push-rejected" });
+  await jobAlert.getByRole("button", { name: "Open lab-7: Seeded ticket" }).click();
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByRole("main").getByRole("region", { name: "Prompt sent to the agent" })).toContainText("Seeded ticket");
+  await page.getByRole("button", { name: /Controller alerts/ }).click();
   await panel.getByTestId("alert").filter({ hasText: "seeded-alert" }).getByRole("button", { name: "Dismiss alert" }).click();
   await expect(panel.getByTestId("alert")).toHaveCount(1);
   await expect(page.getByTestId("alert-count")).toHaveText("1");
