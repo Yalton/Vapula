@@ -35,7 +35,7 @@ from vapula_runner import server as srv
 from vapula_runner import ticket
 
 SECRET = "runner-secret-" + "s" * 30
-HOME_TMPFS = "rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700"
+HOME_TMPFS = "rw,exec,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=700"
 
 
 # --- building snapshots ------------------------------------------------------

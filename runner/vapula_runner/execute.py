@@ -74,7 +74,7 @@ RUN_DIR_MARKER = ".vapula-runner"
 RUN_UID = 10001
 RUN_HOME = "/home/worker"
 WORKSPACE_MOUNT = "/workspace"
-_HOME_TMPFS = f"rw,nosuid,nodev,size=1g,uid={RUN_UID},gid={RUN_UID},mode=700"
+_HOME_TMPFS = f"rw,exec,nosuid,nodev,size=1g,uid={RUN_UID},gid={RUN_UID},mode=700"
 
 # Reported instead of the container's own status, which is 137 either way.
 TIMEOUT_STATUS = 124        # as timeout(1); the client prints the reason
