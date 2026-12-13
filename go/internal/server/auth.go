@@ -96,6 +96,11 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 		return
 	}
+	addr, guessAt := loginAddr(r), time.Now()
+	if !s.loginGuesses.reserve(addr, guessAt) {
+		writeError(w, r, http.StatusTooManyRequests, "too many wrong passwords; try again later", "password", nil)
+		return
+	}
 	if stored := s.auth.currentPassword(); stored != "" {
 		if !CheckScryptPassword(stored, body.Password) {
 			writeError(w, r, http.StatusUnauthorized, "invalid password", "password", nil)
@@ -105,6 +110,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusUnauthorized, "invalid password", "password", nil)
 		return
 	}
+	s.loginGuesses.right(addr, guessAt)
 	raw := make([]byte, 24)
 	_, _ = rand.Read(raw)
 	sid := hex.EncodeToString(raw)

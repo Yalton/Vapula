@@ -10,7 +10,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 ## Core & Settings Routes (`vap-f9m4.7`)
 
 - `GET /healthz` — readiness probe verifying SQLite WAL store connectivity.
-- `POST /login` — operator password authentication issuing an `HttpOnly` session cookie.
+- `POST /login` — operator password authentication issuing an `HttpOnly` session cookie. Wrong passwords are limited: 5 per client address per 15 minutes, and 30 per minute across all addresses; beyond that it answers 429. A right password does not count.
 - `GET /avatars/{name}` — serve agent pictures: an uploaded one from the state directory's `avatars/` (immutable caching; its name carries its hash), else the UI's built-in ones.
 - `POST /api/agents/{id}/avatar` — `{"image": "<base64 or data: URL>"}`: a WebP or PNG of at most 512 KB and 1024x1024, checked by its own header. It is stored as `<id>-<12 hex of SHA-256>.<webp|png>`, set as the agent's `avatar` and saved to settings; pictures no agent names are removed. Replies `{avatar, version}`; 400 for a bad picture, 404 for an unknown agent, 409 on a settings version conflict. The owner's only.
 - `GET /api/contacts` — list configured agents formatted as Web UI contacts.
