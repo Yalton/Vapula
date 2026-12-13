@@ -42,3 +42,11 @@ func (s *Store) WebSession(ctx context.Context, tokenSHA256 string) (created, ex
 	}
 	return time.Unix(c, 0), time.Unix(e, 0), nil
 }
+
+// EndWebSessionsExcept deletes every owner login but the one keepSHA256
+// names ("" keeps none), so a password change ends the other logins at once
+// whatever second they were made in (vap-9riw).
+func (s *Store) EndWebSessionsExcept(ctx context.Context, keepSHA256 string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_web_sessions WHERE token_sha256 != ?`, keepSHA256)
+	return err
+}

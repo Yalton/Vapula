@@ -155,6 +155,21 @@ func (s *Server) applyCredentialChange(r *http.Request, req credentialRequest, r
 				keep = c.Value
 			}
 			s.auth.changedPassword(cfg.PasswordScrypt, cfg.PasswordSetAt, keep)
+			// The cutoff by PasswordSetAt counts whole seconds, so a login
+			// made in the second of the change would survive it; ending the
+			// stored logins does not depend on the clock (vap-9riw).
+			if s.store != nil {
+				keepSHA := ""
+				if keep != "" {
+					keepSHA = tokenSHA256(keep)
+				}
+				if err := s.store.EndWebSessionsExcept(r.Context(), keepSHA); err != nil {
+					// The cutoff by PasswordSetAt still ends logins made
+					// before the change's second; say the rest may survive.
+					reply["other_logins_ended"] = false
+					reply["other_logins_error"] = err.Error()
+				}
+			}
 			reply["pending_restart"] = false
 		}
 	case "api-client":
