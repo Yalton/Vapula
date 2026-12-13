@@ -52,29 +52,29 @@ func TestLoginLimitWindows(t *testing.T) {
 	l := newLoginLimiter()
 	t0 := time.Date(2026, 12, 13, 1, 0, 0, 0, time.UTC)
 	for i := 0; i < loginGuessLimit; i++ {
-		if !l.reserve("10.0.0.9", t0.Add(time.Duration(i)*time.Second)) {
+		if !l.reserve("192.0.2.9", t0.Add(time.Duration(i)*time.Second)) {
 			t.Fatalf("guess %d refused", i)
 		}
 	}
-	if l.reserve("10.0.0.9", t0.Add(10*time.Second)) {
+	if l.reserve("192.0.2.9", t0.Add(10*time.Second)) {
 		t.Fatal("sixth guess allowed")
 	}
-	if !l.reserve("10.0.0.2", t0.Add(10*time.Second)) {
+	if !l.reserve("192.0.2.2", t0.Add(10*time.Second)) {
 		t.Fatal("another address held by the first one's guesses")
 	}
 	after := t0.Add(loginGuessWindow + 5*time.Second)
-	if !l.reserve("10.0.0.9", after) {
+	if !l.reserve("192.0.2.9", after) {
 		t.Fatal("guess after the window refused")
 	}
 
 	g := newLoginLimiter()
 	for i := 0; i < loginGlobalLimit; i++ {
-		g.reserve("10.0.1."+string(rune('a'+i%26))+string(rune('a'+i/26)), t0)
+		g.reserve("203.0.113."+string(rune('a'+i%26))+string(rune('a'+i/26)), t0)
 	}
-	if g.reserve("10.0.2.1", t0.Add(time.Second)) {
+	if g.reserve("198.51.100.1", t0.Add(time.Second)) {
 		t.Fatal("cap across addresses not applied")
 	}
-	if !g.reserve("10.0.2.1", t0.Add(loginGlobalWindow+time.Second)) {
+	if !g.reserve("198.51.100.1", t0.Add(loginGlobalWindow+time.Second)) {
 		t.Fatal("cap across addresses did not lift")
 	}
 }
