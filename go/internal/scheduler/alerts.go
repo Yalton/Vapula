@@ -35,7 +35,8 @@ func (s *Scheduler) alertGaveUp(ctx context.Context, item *store.WorkItem, outco
 // a page when the owner is needed, a feed post for an outcome worth
 // reporting. A requeued job has not ended and sends nothing.
 func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome) {
-	if s.Signals == nil || outcome.FinalState == store.WorkStateQueued {
+	// A benchmark task's result is a measurement, not an outcome to report.
+	if s.Signals == nil || outcome.FinalState == store.WorkStateQueued || item.SourceKind == SourceKindBench {
 		return
 	}
 	var p struct {

@@ -71,8 +71,15 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A benchmark task that fails is a measurement: it sends nothing.
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "bench:run1:t1", SourceKind: SourceKindBench, ExternalID: "bench-t1", Repo: "org/r",
+		AgentID: "local", Priority: 1, PayloadJSON: "{}"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	exec := &stubWorkExecutor{fn: func(item *store.WorkItem) ExecutionOutcome {
 		switch item.ExternalID {
+		case "bench-t1":
+			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed"}
 		case "b-owner":
 			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: "tests failed"}
 		case "b-pr":
@@ -80,9 +87,9 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 		}
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable"}
 	}}
-	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 3},
+	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 4},
 		LeaseTTL: time.Minute, MaxInfraRequeues: 99, Signals: signals}
-	if _, err := sched.Tick(ctx, 3); err != nil {
+	if _, err := sched.Tick(ctx, 4); err != nil {
 		t.Fatal(err)
 	}
 	sched.Wait()

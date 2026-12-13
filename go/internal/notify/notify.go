@@ -115,16 +115,18 @@ func (s *Signals) JobEnded(ctx context.Context, e JobEnd) {
 }
 
 // Alert pages an owner alert vapulad raised outside a job, such as its disk
-// filling up. A repeat of the same alert is held back by the dedup window.
-func (s *Signals) Alert(ctx context.Context, text string) {
+// filling up. key names the condition, not its current numbers ("disk:" and
+// the directory), so the same condition pages once per dedup window however
+// its text changes.
+func (s *Signals) Alert(ctx context.Context, key, text string) {
 	if s == nil {
 		return
 	}
 	text = store.CleanAlertText(text)
-	if text == "" {
+	if text == "" || key == "" {
 		return
 	}
-	s.page(ctx, "alert:"+text, Page{Title: "Vapula alert", Message: text, Tags: []string{"warning"}})
+	s.page(ctx, "alert:"+key, Page{Title: "Vapula alert", Message: text, Tags: []string{"warning"}})
 }
 
 // Test sends one test page and one test post, at most once a day, so a new
