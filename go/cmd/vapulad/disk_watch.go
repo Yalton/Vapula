@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"time"
 
+	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -43,7 +44,8 @@ func diskAlert(dir string, usedPercent float64, free uint64, threshold int) stri
 }
 
 // runDiskWatch checks the state directory's disk every five minutes and on start.
-func runDiskWatch(ctx context.Context, st *store.Store, dir string) {
+// The alert also pages the owner, at most once in the pager's dedup window.
+func runDiskWatch(ctx context.Context, st *store.Store, dir string, signals *notify.Signals) {
 	check := func() {
 		pct, free, err := diskUsage(dir)
 		if err != nil {
@@ -55,6 +57,7 @@ func runDiskWatch(ctx context.Context, st *store.Store, dir string) {
 			if err := st.RecordAlert(ctx, msg, time.Now()); err != nil {
 				fmt.Fprintf(os.Stderr, "disk watch: could not record the alert: %v\n", err)
 			}
+			signals.Alert(ctx, msg)
 		}
 	}
 	check()

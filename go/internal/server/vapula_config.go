@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"vapula.dev/vapula/internal/maintenance"
+	"vapula.dev/vapula/internal/notify"
 )
 
 // VapulaConfig mirrors ~/.config/vapula/config.json for seamless drop-in cutover.
@@ -32,6 +33,10 @@ type VapulaConfig struct {
 	// bead in on a schedule, so factory faults become Vapula beads
 	// (vap-yk2y.10, docs/beads.md "Canary"). Off unless set.
 	Canary maintenance.CanaryConfig `json:"canary"`
+	// Signals names the pager and the outcome feed: a page when a job needs
+	// the owner, a post per job outcome (vap-yk2y.3, docs/signals.md). Off
+	// unless set.
+	Signals notify.Config `json:"signals"`
 }
 
 // LargeJobsBudgetCfg sizes the daily large-job budget:
@@ -138,6 +143,11 @@ func LoadVapulaConfig(path string) (VapulaConfig, bool) {
 	}
 	loadAPIClientPolicy(filepath.Dir(path), &cfg)
 	return cfg, true
+}
+
+// SignalsConfig is config.json "signals", read when vapulad started.
+func (s *Server) SignalsConfig() notify.Config {
+	return s.vapulaCfg.Signals
 }
 
 // CanaryConfig is config.json "canary", read when vapulad started, with

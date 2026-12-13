@@ -1,0 +1,110 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"vapula.dev/vapula/internal/notify"
+	"vapula.dev/vapula/internal/store"
+)
+
+// A job that ends needing the owner pages ntfy and posts to Agora once,
+// through the real clients against fake servers (vap-yk2y.3); a job that
+// opens a pull request posts only; a requeue sends nothing.
+func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
+	var mu sync.Mutex
+	var pages []string
+	var posts []map[string]any
+	ntfy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		pages = append(pages, r.Header.Get("Title")+"|"+string(raw))
+		mu.Unlock()
+	}))
+	defer ntfy.Close()
+	agora := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer agora-tk" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var p map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		posts = append(posts, p)
+		mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer agora.Close()
+
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "agora-token")
+	if err := os.WriteFile(tokenFile, []byte("agora-tk\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	signals, err := notify.New(notify.Config{
+		Pager: notify.PagerConfig{URL: ntfy.URL + "/vapula"},
+		Feed:  notify.FeedConfig{URL: agora.URL, TokenFile: tokenFile},
+	}, st)
+	if err != nil || signals == nil {
+		t.Fatalf("notify.New = (%v, %v)", signals, err)
+	}
+
+	ctx := context.Background()
+	payload := `{"title":"Fix the login","labels":["order:trip"]}`
+	for _, id := range []string{"b-owner", "b-pr", "b-retry"} {
+		if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "bead:org/r:" + id, SourceKind: "bead", ExternalID: id, Repo: "org/r",
+			AgentID: "local", Priority: 2, PayloadJSON: payload}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec := &stubWorkExecutor{fn: func(item *store.WorkItem) ExecutionOutcome {
+		switch item.ExternalID {
+		case "b-owner":
+			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: "tests failed"}
+		case "b-pr":
+			return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: store.PhasePROpened, PRNumber: 4, PRURL: "https://forge.example/org/r/pulls/4"}
+		}
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable"}
+	}}
+	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 3},
+		LeaseTTL: time.Minute, MaxInfraRequeues: 99, Signals: signals}
+	if _, err := sched.Tick(ctx, 3); err != nil {
+		t.Fatal(err)
+	}
+	sched.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(pages) != 1 || !strings.Contains(pages[0], "needs you - org/r") || !strings.Contains(pages[0], "b-owner Fix the login") {
+		t.Fatalf("pages = %q, want one for b-owner", pages)
+	}
+	if len(posts) != 2 {
+		t.Fatalf("posts = %v, want b-owner's and b-pr's", posts)
+	}
+	var sawPR bool
+	for _, p := range posts {
+		if p["tag"] != "order-trip" {
+			t.Fatalf("post tag = %v, want order-trip", p["tag"])
+		}
+		if p["link"] == "https://forge.example/org/r/pulls/4" && strings.HasPrefix(p["headline"].(string), "PR opened: org/r b-pr") {
+			sawPR = true
+		}
+	}
+	if !sawPR {
+		t.Fatalf("no PR-opened post: %v", posts)
+	}
+}

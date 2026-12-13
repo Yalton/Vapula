@@ -13,6 +13,7 @@ import (
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/intake"
+	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -83,6 +84,10 @@ type Scheduler struct {
 	// Stops lets the operator stop a running job by its thread (POST
 	// /api/threads/{id}/stop).
 	Stops *JobStops
+
+	// Signals pages the owner and posts job outcomes to the feed
+	// (vap-yk2y.3); nil sends nothing.
+	Signals *notify.Signals
 
 	wg     sync.WaitGroup
 	active atomic.Int64
@@ -363,6 +368,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	}
 
 	s.alertGaveUp(ctx, item, outcome, nowFn())
+	s.signalEnd(ctx, item, outcome)
 	s.settleWalk(ctx, item, outcome)
 
 	// A requeued job is cleaned up before it is queued: once queued, the

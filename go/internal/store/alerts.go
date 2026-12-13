@@ -30,8 +30,8 @@ var (
 	alertCredential = regexp.MustCompile(`(?i)\b(?:key|token|secret|authorization|password)\s*[:=]\s*\S+`)
 )
 
-// cleanAlertText keeps an alert to one short line with no endpoint or credential in it.
-func cleanAlertText(message string) string {
+// CleanAlertText keeps an alert to one short line with no endpoint or credential in it.
+func CleanAlertText(message string) string {
 	text := strings.Join(strings.Fields(message), " ")
 	text = alertURL.ReplaceAllString(text, "[redacted endpoint]")
 	text = alertCredential.ReplaceAllString(text, "[redacted credential]")
@@ -51,7 +51,7 @@ func (s *Store) RecordAlert(ctx context.Context, message string, now time.Time) 
 // thread name it, so the alerts panel can open the job (vap-wmv6). A
 // repeat counts only against the same job's alert.
 func (s *Store) RecordJobAlert(ctx context.Context, message, repo, thread string, now time.Time) error {
-	text := cleanAlertText(message)
+	text := CleanAlertText(message)
 	if text == "" {
 		return nil
 	}
