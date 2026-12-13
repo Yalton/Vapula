@@ -163,3 +163,110 @@ func TestSettingsLeavesAPolicyFileClientsScopes(t *testing.T) {
 		t.Fatalf("rotating its token: %d %v", code, out)
 	}
 }
+
+// What a Settings change takes away works at once, without a restart: a
+// changed password ends other logins and the old password, a replaced or
+// revoked token stops working, and guessing the current password is limited
+// (vap-dqju.7 security review).
+func TestSettingsChangesThatEndAccessApplyAtOnce(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, ".config", "vapula", "config.json")
+	if err := SetOwnerPassword(path, "owner password"); err != nil {
+		t.Fatal(err)
+	}
+	clientToken, err := EditAPIClient(path, APIClientEdit{Name: "pre", Owner: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	principalToken, err := EditCoordPrincipal(path, CoordPrincipalEdit{ID: "desk", Repos: []string{"a/b"}, Enable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(home, "v.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ts := httptest.NewServer(New(config.Config{StateDir: home, DBPath: filepath.Join(home, "v.db"), UIDir: home, RequireAuth: true}, st, WithScryptAuth()).Handler())
+	defer ts.Close()
+	login := func(pw string) (*http.Client, int) {
+		jar, _ := cookiejar.New(nil)
+		c := &http.Client{Jar: jar}
+		resp, err := c.Post(ts.URL+"/login", "application/json", strings.NewReader(`{"password":"`+pw+`"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return c, resp.StatusCode
+	}
+	get := func(c *http.Client, bearer string) int {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/contacts", nil)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	register := func() int {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/coordination/sessions", strings.NewReader(`{"agentId":"a1","runtime":"claude","repository":"a/b","instanceId":"i1"}`))
+		req.Header.Set("Authorization", "Bearer "+principalToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	owner, _ := login("owner password")
+	other, _ := login("owner password")
+
+	if code := get(http.DefaultClient, clientToken); code != http.StatusOK {
+		t.Fatalf("the client token before: %d", code)
+	}
+	if code, out, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "api-client", "current_password": "owner password", "name": "pre", "revoke": true}, ""); code != http.StatusOK || out["old_token_ended"] != true {
+		t.Fatalf("revoke: %d %v", code, out)
+	}
+	if code := get(http.DefaultClient, clientToken); code != http.StatusUnauthorized {
+		t.Fatalf("a revoked token still works: %d", code)
+	}
+
+	if code := register(); code >= 300 {
+		t.Fatalf("the principal before: %d", code)
+	}
+	if code, out, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "coordination", "current_password": "owner password", "name": "desk"}, ""); code != http.StatusOK || out["token"] == nil {
+		t.Fatalf("replace the principal's token: %d %v", code, out)
+	}
+	if code := register(); code != http.StatusUnauthorized {
+		t.Fatalf("a replaced principal token still works: %d", code)
+	}
+
+	if code, out, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "password", "current_password": "owner password", "new_password": "a new password"}, ""); code != http.StatusOK || out["pending_restart"] != false {
+		t.Fatalf("password: %d %v", code, out)
+	}
+	if code := get(other, ""); code != http.StatusUnauthorized {
+		t.Fatalf("another login survived the password change: %d", code)
+	}
+	if code := get(owner, ""); code != http.StatusOK {
+		t.Fatalf("the login that changed it was ended: %d", code)
+	}
+	if _, code := login("owner password"); code == http.StatusOK {
+		t.Fatal("the old password still logs in")
+	}
+	if _, code := login("a new password"); code != http.StatusOK {
+		t.Fatalf("the new password before a restart: %d", code)
+	}
+
+	for i := 0; i < credentialGuessLimit; i++ {
+		if code, _, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "password", "current_password": "guess", "new_password": "x23456789"}, ""); code != http.StatusForbidden {
+			t.Fatalf("guess %d: %d", i, code)
+		}
+	}
+	if code, _, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "password", "current_password": "a new password", "new_password": "another password"}, ""); code != http.StatusTooManyRequests {
+		t.Fatalf("after %d wrong guesses the right password must wait: %d", credentialGuessLimit, code)
+	}
+}

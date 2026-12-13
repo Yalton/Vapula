@@ -27,6 +27,7 @@ type Server struct {
 	largeMu     sync.Mutex
 	cfg         config.Config
 	vapulaCfg   VapulaConfig
+	coordV1     *coordV1State // the coordination principals and sessions, so Settings can revoke one
 	store       *store.Store
 	settings    *SettingsStore
 	auth        *AuthManager

@@ -40,7 +40,11 @@ export function CredentialSettings({ status, onStatus }: { status: CredentialSta
     try {
       const reply = await api.credentialChange({ ...change, current_password: current });
       if (reply.token) setRevealed({ what, token: reply.token });
-      setNotice(`${what}${reply.login ? ` (belongs to ${reply.login})` : ""}. Restart Vapula to apply.`);
+      const after = change.kind === "password" ? "Other logins are signed out; the new password works now."
+        : reply.old_token_ended && change.revoke ? "It stopped working now."
+        : reply.old_token_ended ? "The old token stopped working now; the new one works after Vapula restarts."
+        : "Restart Vapula to apply.";
+      setNotice(`${what}${reply.login ? ` (belongs to ${reply.login})` : ""}. ${after}`);
       setCurrent(""); done();
       onStatus(await api.credentialStatus());
     } catch (caught) {
@@ -57,7 +61,7 @@ export function CredentialSettings({ status, onStatus }: { status: CredentialSta
 
   return <section aria-label="Credentials" className="space-y-4 rounded-2xl border border-white/10 p-4 text-sm text-slate-300">
     <h2 className="font-semibold text-white">Credentials</h2>
-    <p>Stored secrets are never shown. A new token appears once, below, after you create it. Changes apply when Vapula restarts.
+    <p>Stored secrets are never shown. A new token appears once, below, after you create it. A new password, and a revoked or replaced token, take effect at once; a new token works after Vapula restarts.
       This page travels over plain HTTP, so someone watching your network could read what you type here; on the host,
       {" "}<code>vapula password</code>, <code>vapula client-token</code> and <code>vapula forge-token</code> do the same.</p>
     <div>

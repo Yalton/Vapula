@@ -30,6 +30,10 @@ type AuthManager struct {
 	sessions    map[string]time.Time // cookie -> when the login expires
 	tokens      map[string]string    // raw token -> client name
 	tokenHashes map[string]string    // sha256 hex -> client name
+	// passwordSetAt is when Settings last changed the password (unix); logins
+	// saved before it are over.
+	passwordSetAt      int64
+	credentialFailures []time.Time // wrong current passwords typed in Settings
 }
 
 // NewAuthManager creates an AuthManager. An empty password allows LAN-only access.
@@ -92,8 +96,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 		return
 	}
-	if s.auth.passwordScrypt != "" {
-		if !CheckScryptPassword(s.auth.passwordScrypt, body.Password) {
+	if stored := s.auth.currentPassword(); stored != "" {
+		if !CheckScryptPassword(stored, body.Password) {
 			writeError(w, r, http.StatusUnauthorized, "invalid password", "password", nil)
 			return
 		}
@@ -192,7 +196,10 @@ func (s *Server) validWebSession(r *http.Request, cookie string) bool {
 		return false
 	}
 	// A login made before `vapula password` last changed the password is over (vap-dqju.7).
-	if set := s.vapulaCfg.PasswordSetAt; set > 0 && createdAt.Unix() < set {
+	s.auth.mu.RLock()
+	set := max(s.vapulaCfg.PasswordSetAt, s.auth.passwordSetAt)
+	s.auth.mu.RUnlock()
+	if set > 0 && createdAt.Unix() < set {
 		return false
 	}
 	s.auth.mu.Lock()

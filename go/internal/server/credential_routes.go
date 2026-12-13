@@ -60,11 +60,17 @@ func (s *Server) handleCredentialChange(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, http.StatusForbidden, "secrets are changed by the owner in Settings, not with an API token", "", nil)
 		return
 	}
-	if s.vapulaCfg.PasswordScrypt == "" {
+	stored := s.auth.currentPassword()
+	if stored == "" {
 		writeError(w, r, http.StatusConflict, "set the owner password on the host first: vapula password", "", nil)
 		return
 	}
-	if !CheckScryptPassword(s.vapulaCfg.PasswordScrypt, req.CurrentPassword) {
+	if !s.auth.allowCredentialGuess(time.Now()) {
+		writeError(w, r, http.StatusTooManyRequests, "too many wrong passwords; try again in 15 minutes", "current_password", nil)
+		return
+	}
+	if !CheckScryptPassword(stored, req.CurrentPassword) {
+		s.auth.wrongCredentialGuess(time.Now())
 		writeError(w, r, http.StatusForbidden, "the current password is wrong", "current_password", nil)
 		return
 	}
@@ -92,9 +98,11 @@ func (s *Server) handleCredentialChange(w http.ResponseWriter, r *http.Request) 
 			reply["login"] = login
 		}
 	case "api-client":
-		if c := s.apiClient(req.Name); c != nil && c.FromPolicyFile && (req.Owner || req.Repos != nil || req.Contacts != nil) {
-			writeError(w, r, http.StatusConflict, "the deployed api-clients.json sets what this client may do; only its token can change here", "", nil)
-			return
+		if req.Owner || req.Repos != nil || req.Contacts != nil {
+			if onDisk, _ := LoadVapulaConfig(""); fromPolicyFile(onDisk, req.Name) {
+				writeError(w, r, http.StatusConflict, "the deployed api-clients.json sets what this client may do; only its token can change here", "", nil)
+				return
+			}
 		}
 		var token string
 		token, err = EditAPIClient(path, APIClientEdit{Name: req.Name, Owner: req.Owner, Repos: req.Repos, Contacts: req.Contacts, Revoke: req.Revoke})
@@ -116,6 +124,7 @@ func (s *Server) handleCredentialChange(w http.ResponseWriter, r *http.Request) 
 		writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 		return
 	}
+	s.applyCredentialChange(r, req, reply)
 	writeJSON(w, http.StatusOK, reply)
 }
 
@@ -132,4 +141,35 @@ func (s *Server) checkForgeToken(ctx context.Context, token string) (string, err
 		return "", errors.New("the forge refused the token; nothing changed")
 	}
 	return login, nil
+}
+
+// applyCredentialChange makes the parts of a saved change that end access
+// take effect now; what it grants waits for the restart.
+func (s *Server) applyCredentialChange(r *http.Request, req credentialRequest, reply map[string]any) {
+	switch req.Kind {
+	case "password":
+		if cfg, ok := LoadVapulaConfig(""); ok {
+			keep := ""
+			if c, err := r.Cookie(sessionCookieName); err == nil {
+				keep = c.Value
+			}
+			s.auth.changedPassword(cfg.PasswordScrypt, cfg.PasswordSetAt, keep)
+			reply["pending_restart"] = false
+		}
+	case "api-client":
+		// Every edit replaces the token or revokes it, so the old one ends.
+		reply["old_token_ended"] = s.auth.revokeClient(req.Name)
+	case "coordination":
+		reply["old_token_ended"] = s.coordV1.revokePrincipal(req.Name)
+	}
+}
+
+// fromPolicyFile reports whether api-clients.json names the client.
+func fromPolicyFile(cfg VapulaConfig, name string) bool {
+	for _, c := range cfg.APIClients {
+		if c.Name == name {
+			return c.FromPolicyFile
+		}
+	}
+	return false
 }

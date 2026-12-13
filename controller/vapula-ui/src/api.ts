@@ -351,7 +351,7 @@ export type CredentialChange = { kind: "password" | "forge" | "owner_forge" | "a
   current_password: string; new_password?: string; token?: string; name?: string; owner?: boolean;
   repos?: string[]; contacts?: string[]; beads_actor?: string; revoke?: boolean };
 /** A new token is here once; it is never stored or shown again. */
-export type CredentialChangeReply = { pending_restart: boolean; token?: string; login?: string };
+export type CredentialChangeReply = { pending_restart: boolean; token?: string; login?: string; old_token_ended?: boolean };
 /** What the server enforces on a team job (LIMITS in vapula/server.py), sent beside the settings. */
 export type TeamLimits = { repos: number; builders: number; max_parallel: number; instruction_length: number };
 /** Used until GET /api/settings answers, or when it carries no limits (a server from before they were sent). */

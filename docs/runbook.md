@@ -252,9 +252,13 @@ for `~/.config/vapula/config.json`. In Settings every change needs the current
 password typed again, works only from a web login (never an API token), and a
 new token is shown once. The page is plain HTTP on the LAN, so someone who can
 watch that network could read a password or token typed there; use the host
-commands when that matters. A change takes effect after
+commands when that matters. In Settings, what a change takes away applies at
+once: a new password signs out every other login and the old password stops
+working, and a revoked or replaced token stops working. A new token, and any
+change made with the host commands, waits for
 `systemctl --user restart vapula.service`; until then Settings says a restart
-is pending. On the host a new token is printed once, on stdout; only its
+is pending. Five wrong current passwords in 15 minutes pause Settings changes
+for the rest of that window. On the host a new token is printed once, on stdout; only its
 SHA-256 is kept.
 
 ```sh

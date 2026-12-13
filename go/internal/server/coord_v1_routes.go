@@ -93,6 +93,7 @@ func (c *coordV1State) authSession(r *http.Request) (*coordV1Session, bool) {
 
 func (s *Server) registerCoordV1Routes() {
 	cv := newCoordV1State(s.vapulaCfg.Coordination)
+	s.coordV1 = cv
 	s.registerCoordV1SessionRoutes(cv)
 	s.registerCoordV1MailRoutes(cv)
 	s.registerCoordV1ApprovalRoutes(cv)
