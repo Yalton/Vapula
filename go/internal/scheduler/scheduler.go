@@ -24,7 +24,7 @@ type WorkExecutor interface {
 
 // ExecutionOutcome summarizes the result of running one WorkItem asynchronously.
 type ExecutionOutcome struct {
-	FinalState  string // store.WorkStateDone | WorkStateFailed | WorkStateNeedsOwner | WorkStateHeld | WorkStateQueued
+	FinalState  string // store.WorkStateDone | WorkStateBlocked | WorkStateFailed | WorkStateNeedsOwner | WorkStateHeld | WorkStateQueued
 	Phase       string
 	ErrorKind   string
 	ErrorDetail string

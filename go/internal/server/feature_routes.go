@@ -254,7 +254,7 @@ func (s *Server) handleThreadMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusConflict, why, "id", nil)
 		return
 	}
-	if prior == store.WorkStateDone || prior == store.WorkStateNeedsOwner || prior == store.WorkStateFailed || prior == store.WorkStateHeld {
+	if prior == store.WorkStateDone || prior == store.WorkStateBlocked || prior == store.WorkStateNeedsOwner || prior == store.WorkStateFailed || prior == store.WorkStateHeld {
 		_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "", th.PRNumber, th.PRURL)
 	}
 	record("queued")

@@ -63,7 +63,7 @@ func jobsMCPTools() []map[string]any {
 		{
 			"name":        "job_status",
 			"title":       "Job status",
-			"description": "The job's state (queued, running, done, failed, stopped, needs-you, ...), done (true once it is neither queued nor running), its branch, PR url, pr_state (open, merged, closed or unknown when the forge cannot be read; null without a PR) and reason. A queued job also has queue: why it has not started (blocker slots, dependencies or lock; reason in words; running and slots of its agent; ahead, the jobs for that agent queued before it).",
+			"description": "The job's state (queued, running, done, blocked — it ended with no commit and no pull request, waiting on an owner or supervisor — failed, stopped, needs-you, ...), done (true once it is neither queued nor running), its branch, PR url, pr_state (open, merged, closed or unknown when the forge cannot be read; null without a PR) and reason. A queued job also has queue: why it has not started (blocker slots, dependencies or lock; reason in words; running and slots of its agent; ahead, the jobs for that agent queued before it).",
 			"inputSchema": obj(map[string]any{"job_id": jobIDSchema}, "job_id"),
 		},
 		{

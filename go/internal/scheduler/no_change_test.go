@@ -18,11 +18,12 @@ func (d answerDriver) Run(context.Context, harnesses.RunSpec, harnesses.EventSin
 	return harnesses.RunResult{Outcome: harnesses.OutcomeCompleted, FinalMessage: d.answer}
 }
 
-// A direct job whose agent decides no change is needed ends done with the
-// agent's answer, not failed (d-dc555c4c7a5f was told to change nothing,
-// did so, and showed as failed). A bead sent to change something still
-// fails, quoting the agent.
-func TestNoChangeDirectJobEndsDoneWithTheAgentsAnswer(t *testing.T) {
+// A direct job whose agent decides no change is needed ends blocked with the
+// agent's answer, not done: owners and supervisors read done as finished and
+// would never act on it (CIT-215; d-dc555c4c7a5f was told to change nothing,
+// did so, and showed as failed before that, and d-870a1f8f038a showed done).
+// A bead sent to change something still fails, quoting the agent.
+func TestNoChangeDirectJobEndsBlockedWithTheAgentsAnswer(t *testing.T) {
 	root := t.TempDir()
 	bare := filepath.Join(root, "org", "r.git")
 	seed := filepath.Join(root, "seed")
@@ -43,8 +44,8 @@ func TestNoChangeDirectJobEndsDoneWithTheAgentsAnswer(t *testing.T) {
 		ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
 		PayloadJSON: `{"instruction":"Reply that no change is needed and make no commit."}`,
 	})
-	if out.FinalState != store.WorkStateDone || out.Phase != PhaseNoChangeNeeded || out.ErrorDetail != "No change made: "+answer || out.PRNumber != 0 {
-		t.Fatalf("direct job outcome = %+v, want done, %s, with the agent's answer and no PR", out, PhaseNoChangeNeeded)
+	if out.FinalState != store.WorkStateBlocked || out.Phase != PhaseNoChangeNeeded || out.ErrorDetail != "No change made: "+answer || out.PRNumber != 0 {
+		t.Fatalf("direct job outcome = %+v, want blocked, %s, with the agent's answer and no PR", out, PhaseNoChangeNeeded)
 	}
 
 	out = g.ExecuteWorkItem(context.Background(), &store.WorkItem{

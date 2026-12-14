@@ -65,7 +65,7 @@ func TestADirectJobClaimsTheBeadItNames(t *testing.T) {
 		"d-taken": {FinalState: store.WorkStateDone, Phase: "merged", PRNumber: 10},
 		"d-done":  {FinalState: store.WorkStateDone, Phase: "merged", PRNumber: 11},
 		"d-plain": {FinalState: store.WorkStateFailed, Phase: "worker_failed"},
-		"d-none":  {FinalState: store.WorkStateDone, Phase: PhaseNoChangeNeeded, ErrorDetail: "nothing to change"},
+		"d-none":  {FinalState: store.WorkStateBlocked, Phase: PhaseNoChangeNeeded, ErrorDetail: "nothing to change"},
 		"d-open":  {FinalState: store.WorkStateDone, Phase: store.PhasePROpened, PRNumber: 12},
 	}
 	instr := map[string]string{"d-merge": "bead: r-merge", "d-fail": "bead: r-fail", "d-stop": "bead: r-stop",

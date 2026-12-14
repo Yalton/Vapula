@@ -19,6 +19,10 @@ const (
 	WorkStateNeedsOwner = "needs_owner"
 	WorkStateFailed     = "failed"
 	WorkStateDone       = "done"
+	// WorkStateBlocked ends a job whose worker changed nothing and left no
+	// pull request: it is not done, so owners and supervisors can see it
+	// waits on them (CIT-215). Its ErrorDetail carries the worker's answer.
+	WorkStateBlocked = "blocked"
 )
 
 // WorkItem is a single unit of work scheduled by Vapula regardless of producer
@@ -96,7 +100,7 @@ func (s *Store) EnqueueNewWorkItem(ctx context.Context, item WorkItem, now time.
 	return n > 0, err
 }
 
-// RequeueWorkItemForThread resets a failed/needs_owner/held work item matching
+// RequeueWorkItemForThread resets a failed/needs_owner/held/blocked work item matching
 // threadID or (repo, externalID) back to queued so the scheduler claims it again
 // under normal per-agent slot limits. Returns true if an existing item was requeued.
 func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
@@ -105,14 +109,14 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 		UPDATE work_items
 		SET state = ?, phase = 'requeued', error_kind = '', error_detail = '',
 		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?
-		WHERE state IN (?, ?, ?)
+		WHERE state IN (?, ?, ?, ?)
 		  AND (
 		    external_id = ?
 		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
 		    OR payload_json LIKE ?
 		  )
 	`, WorkStateQueued, ts,
-		WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld,
+		WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld, WorkStateBlocked,
 		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
 	if err != nil {
 		return false, err
@@ -174,14 +178,14 @@ func (s *Store) ReassignWorkItemForThread(ctx context.Context, threadID, repo, e
 		UPDATE work_items
 		SET agent_id = ?, state = ?, phase = 'handoff', error_kind = '', error_detail = '',
 		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?
-		WHERE state IN (?, ?, ?, ?)
+		WHERE state IN (?, ?, ?, ?, ?)
 		  AND (
 		    external_id = ?
 		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
 		    OR payload_json LIKE ?
 		  )
 	`, newAgentID, WorkStateQueued, ts,
-		WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld, WorkStateQueued,
+		WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld, WorkStateBlocked, WorkStateQueued,
 		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
 	if err != nil {
 		return false, err
@@ -382,7 +386,7 @@ func (s *Store) HeartbeatWorkItem(ctx context.Context, id, owner string, leaseTT
 }
 
 // TransitionWorkItem moves a WorkItem to newState. Any terminal or parked state
-// (done, failed, held, needs_owner, queued) atomically releases all resource_locks.
+// (done, blocked, failed, held, needs_owner, queued) atomically releases all resource_locks.
 func (s *Store) TransitionWorkItem(
 	ctx context.Context,
 	id, newState, phase, errKind, errDetail string,
@@ -394,7 +398,7 @@ func (s *Store) TransitionWorkItem(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	release := newState == WorkStateDone || newState == WorkStateFailed ||
+	release := newState == WorkStateDone || newState == WorkStateBlocked || newState == WorkStateFailed ||
 		newState == WorkStateHeld || newState == WorkStateNeedsOwner || newState == WorkStateQueued
 
 	if release && newState != WorkStateQueued && errKind != "stopped" && phase != "merged" {

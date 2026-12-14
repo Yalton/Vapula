@@ -93,15 +93,17 @@ func parsePorcelainPaths(statusOut string) []string {
 }
 
 // PhaseNoChangeNeeded is a direct job whose agent finished without changing
-// anything: it decided, and says in its answer, that no change is needed.
+// anything: it decided, and says in its answer, that no change is needed. The
+// job ends blocked (CIT-215), not done.
 const PhaseNoChangeNeeded = "no_change_needed"
 
-// noChangesOutcome reports a worker that changed nothing. A direct job ends
-// done with the agent's own answer, since deciding no change is needed is a
-// result the submitter asked for. A bead, team piece or benchmark task was
-// sent to change something, so it fails, quoting the agent; when none of the
-// files the bead names exist, it says the bead may be in the wrong
-// repository.
+// noChangesOutcome reports a worker that changed nothing and left no pull
+// request. A direct job ends blocked with the agent's own answer: it decided
+// no change is needed, and an owner or supervisor reads that as a decision to
+// check, not work finished (d-870a1f8f038a ended done and was treated as
+// such). A bead, team piece or benchmark task was sent to change something, so
+// it fails, quoting the agent; when none of the files the bead names exist, it
+// says the bead may be in the wrong repository.
 func noChangesOutcome(item *store.WorkItem, repoDir, prompt, answer string) ExecutionOutcome {
 	answer = strings.TrimSpace(answer)
 	if len(answer) > 1500 {
@@ -112,7 +114,7 @@ func noChangesOutcome(item *store.WorkItem, repoDir, prompt, answer string) Exec
 		if answer != "" {
 			detail = "No change made: " + answer
 		}
-		return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: PhaseNoChangeNeeded, ErrorDetail: detail}
+		return ExecutionOutcome{FinalState: store.WorkStateBlocked, Phase: PhaseNoChangeNeeded, ErrorDetail: detail}
 	}
 	missing := missingNamedFiles(repoDir, prompt)
 	if len(missing) == 0 {

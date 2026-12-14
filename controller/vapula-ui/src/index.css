@@ -79,6 +79,8 @@ summary::-webkit-details-marker { display: none; }
 .state-final-review { background: var(--pill-active-bg); color: var(--pill-active-ink); }
 .state-usage-wait { background: var(--pill-wait-bg); color: var(--pill-wait-ink); }
 .state-needs-you { background: var(--pill-wait-bg); color: var(--pill-wait-ink); }
+/* blocked (CIT-215): the worker ended with no change and no PR; it waits on a person, like needs-you. */
+.state-blocked { background: var(--pill-wait-bg); color: var(--pill-wait-ink); }
 
 /* Piece graph boxes: the state-pill palette, on the app's surface. */
 .piece-box { background-color: var(--piece-bg); border-color: var(--piece-border); }

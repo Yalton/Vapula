@@ -66,7 +66,7 @@ func TestAChangeThatIsOnlyATriedItRecordIsNoChange(t *testing.T) {
 }
 
 // A direct question the agent answers without changing anything still ends
-// done with its answer when it also writes a record.
+// blocked with its answer when it also writes a record (CIT-215).
 func TestARecordAloneLeavesADirectJobsAnswerStanding(t *testing.T) {
 	root, _ := seedRepo(t, `{"verify_command": "false"}`)
 	d := &ciDriver{files: map[string]map[string]string{"": {".fleet-evidence/tried-it.md": "Not user-reachable: a question\n"}}}
@@ -75,7 +75,7 @@ func TestARecordAloneLeavesADirectJobsAnswerStanding(t *testing.T) {
 		ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
 		PayloadJSON: `{"instruction":"Is the cache warm?"}`,
 	})
-	if out.FinalState != store.WorkStateDone || out.Phase != PhaseNoChangeNeeded {
-		t.Fatalf("outcome = %+v; want done %s", out, PhaseNoChangeNeeded)
+	if out.FinalState != store.WorkStateBlocked || out.Phase != PhaseNoChangeNeeded {
+		t.Fatalf("outcome = %+v; want blocked %s", out, PhaseNoChangeNeeded)
 	}
 }

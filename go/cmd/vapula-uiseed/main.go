@@ -37,7 +37,7 @@ func main() {
 }
 
 func seed(ctx context.Context, st *store.Store) error {
-	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedCreatedRepo, seedTickets, seedSubagent, seedAlerts} {
+	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedBlockedJob, seedCreatedRepo, seedTickets, seedSubagent, seedAlerts} {
 		if err := step(ctx, st); err != nil {
 			return err
 		}
@@ -163,6 +163,24 @@ func seedAPIJob(ctx context.Context, st *store.Store) error {
 	return st.CreateThread(ctx, store.Thread{ID: "d-seeded-api", Kind: "direct", Contact: "local", Repo: repo,
 		Title: "Seeded API job", Instruction: "Seeded API job", State: "stalled", Reason: "seeded api stall",
 		Client: "cibot", CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)})
+}
+
+// seedBlockedJob: a direct job whose worker changed nothing and left no pull
+// request ends blocked with the worker's answer, not done (CIT-215). The job
+// page shows the state and the reason, and offers Retry.
+func seedBlockedJob(ctx context.Context, st *store.Store) error {
+	const id = "d-seeded-blocked"
+	const reason = "No change made: the seeded answer says no change is needed."
+	if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "local", Repo: repo,
+		Title: "Seeded blocked task", Instruction: "Seeded blocked task", State: store.WorkStateBlocked, Reason: reason,
+		CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)}); err != nil {
+		return err
+	}
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:" + id, SourceKind: "direct", Repo: repo,
+		ExternalID: id, AgentID: "local", PayloadJSON: `{"thread_id":"` + id + `","instruction":"Seeded blocked task"}`}, at); err != nil {
+		return err
+	}
+	return st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateBlocked, "no_change_needed", "", reason, at)
 }
 
 // seedCreatedRepo: a merged job that created its own repository, which the
