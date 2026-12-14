@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from vapula_runner import bundle
+from vapula_runner import bundle, update
 from vapula_runner import server as srv
 
 RUNNER = Path(__file__).resolve().parent.parent
@@ -298,6 +298,45 @@ def test_build_images_builds_the_local_ones_from_their_directories(host):
     assert host.calls("systemctl") == ["systemctl --user daemon-reload"]
     # What was built is recorded, so the controller can tell when a host's images are older.
     assert (host.code / "images.sha256").read_text().strip() == bundle.images_hash(RUNNER)
+
+
+def test_a_self_update_builds_the_images_of_the_configuration_it_keeps(host):
+    # A runner updating itself (update.py) runs install --build-images with no secrets and no
+    # --image: the images built are the configuration's, and the configuration stays as it is.
+    assert host.install().returncode == 0
+    before = host.config.read_bytes()
+    host.log.write_text("")
+    done = host.run("install", "--python", sys.executable, "--no-start", "--build-images")
+    assert done.returncode == 0, said(done)
+    assert host.config.read_bytes() == before
+    images = json.loads(before)["images"]
+    built = [f"docker build -t {image} {RUNNER}/images/{image[:-len(':local')]}"
+             for image in images if image.endswith(":local")]
+    assert built and host.calls("docker build") == built
+    assert (host.code / "images.sha256").read_text().strip() == bundle.images_hash(RUNNER)
+
+
+def test_a_self_update_installs_the_deployed_bundle_with_this_script(host, tmp_path):
+    # End to end: the bundle controller/deploy.sh packs, fetched and installed the way a
+    # runner updates itself, with the real install.sh from inside the bundle.
+    assert host.install().returncode == 0
+    before = host.config.read_bytes()
+    want = bundle.pack(RUNNER, tmp_path / "runner.tar.gz")
+    data = (tmp_path / "runner.tar.gz").read_bytes()
+    (host.code / "vapula_runner/__init__.py").write_text("__version__ = 'old'\n")
+    assert bundle.code_hash(host.code) != want
+    host.log.write_text("")
+    env = {"HOME": str(host.home), "PATH": f"{host.bin}:/usr/bin:/bin", "STUB_LOG": str(host.log),
+           "STUB_DIR": str(host.dir), "LC_ALL": "C"}
+    work = tmp_path / "work"
+    work.mkdir()
+    update.apply(lambda path, limit: data, want, bundle.images_hash(RUNNER), True, work_root=str(work), fence=True,
+                 run=lambda command, **options: subprocess.run(command, env=env, **options))
+    assert bundle.code_hash(host.code) == want
+    assert host.config.read_bytes() == before
+    assert host.calls("docker build") and host.calls("systemctl") == ["systemctl --user daemon-reload"]
+    assert (host.code / "images.sha256").read_text().strip() == bundle.images_hash(RUNNER)
+    assert list(work.iterdir()) == []
 
 
 def test_a_second_install_without_secrets_keeps_the_configuration(host):

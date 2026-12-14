@@ -32,7 +32,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from . import __version__, bundle
+from . import __version__, bundle, update
 from . import execute as ex
 from .cores import Elsewhere
 from .server import Config, Record, Service, controller_address
@@ -150,9 +150,24 @@ class Controller:
     def post(self, path: str, payload: dict, timeout: Optional[float] = None) -> Tuple[int, Optional[dict]]:
         """(status, the answer's JSON object or None). ControllerError when there is no answer
         in time. A redirect is an answer like any other: its status, and nothing is followed."""
+        status, data = self._exchange("POST", path, json.dumps(payload).encode(), MAX_ANSWER_BYTES, timeout)
+        try:
+            answer = json.loads(bytes(data).decode("utf-8"))
+        except (ValueError, RecursionError):
+            answer = None
+        return status, answer if isinstance(answer, dict) else None
+
+    def fetch(self, path: str, limit: int, timeout: Optional[float] = None) -> bytes:
+        """GET *path*'s body, at most *limit* bytes; ControllerError unless the answer is 200."""
+        status, data = self._exchange("GET", path, None, limit, timeout)
+        if status != 200:
+            raise ControllerError(f"the controller answered {status}")
+        return bytes(data)
+
+    def _exchange(self, method: str, path: str, body: Optional[bytes], limit: int,
+                  timeout: Optional[float]) -> Tuple[int, bytearray]:
         allowed = self.timeout if timeout is None else timeout
         deadline = self._clock() + allowed
-        body = json.dumps(payload).encode()
         kind = http.client.HTTPSConnection if self._secure else http.client.HTTPConnection
         connection = kind(self._host, self._port, timeout=allowed)
         response = None
@@ -168,9 +183,10 @@ class Controller:
                 return left
 
             remaining()
-            connection.request("POST", self._prefix + PREFIX + path, body=body, headers={
-                "Authorization": f"Bearer {self._token}", "Content-Type": "application/json",
-                "Accept": "application/json", "Connection": "close"})
+            headers = {"Authorization": f"Bearer {self._token}", "Connection": "close"}
+            if body is not None:
+                headers.update({"Content-Type": "application/json", "Accept": "application/json"})
+            connection.request(method, self._prefix + PREFIX + path, body=body, headers=headers)
             remaining()
             response = connection.getresponse()
             data = bytearray()
@@ -180,7 +196,7 @@ class Controller:
                 if not block:
                     break
                 data += block
-                if len(data) > MAX_ANSWER_BYTES:
+                if len(data) > limit:
                     raise ControllerError("the controller's answer is too large")
             status = response.status
         except ControllerError:
@@ -199,11 +215,7 @@ class Controller:
                         held.close()
                     except OSError:
                         pass
-        try:
-            answer = json.loads(bytes(data).decode("utf-8"))
-        except (ValueError, RecursionError):
-            answer = None
-        return status, answer if isinstance(answer, dict) else None
+        return status, data
 
 
 class Control:
@@ -244,6 +256,9 @@ class Control:
         self._unreported: "OrderedDict[str, dict]" = self._load_unreported()
         # The runner code this process runs, hashed once at start (vapula_runner.bundle).
         self._code_hash = bundle.code_hash(CODE_DIR)
+        # A newer runner from the controller, when the configuration asks for it (update.py).
+        self.updates = update.Updates(config.self_update, self._code_hash, bundle.built_images_hash(CODE_DIR))
+        self.on_updated: Optional[Callable[[], None]] = None    # the new code is in place: stop
         self._registered = False
         self._registered_labels: list = []     # the labels the last registration offered
         self._was_missing: list = []            # the run images last found missing, for the log
@@ -535,6 +550,8 @@ class Control:
                     # What the slots and caches held when last measured; never asks Docker and never waits.
                     "disk": {"warm_bytes": self.service.slots.total_bytes(),
                              "cache_bytes": caches.total_bytes() if caches is not None else 0}}
+            if self.updates.error:
+                beat["update_error"] = self.updates.error
             with self._lock:
                 prune_result = self._prune_result
             if prune_result is not None:
@@ -593,6 +610,7 @@ class Control:
                 with self._lock:
                     if self._prune_result is prune_result:
                         self._prune_result = None
+            self.updates.wanted(answer.get("runner"))
             prune_cmd = answer.get("prune")
             if (isinstance(prune_cmd, dict) and isinstance(prune_cmd.get("id"), str)
                     and prune_cmd["id"] != self._prune_seen and self.on_prune is not None):
@@ -655,6 +673,7 @@ class Control:
                     log.info("the controller answers again after %d failed heartbeats", self._beat_failures)
                 self._beat_failures = 0
                 self._next_beat = now + self.interval
+                self._consider_update()
         due = self._next_beat
         if self.unreported():
             if self._clock() >= self._next_report:
@@ -668,6 +687,39 @@ class Control:
             if self.unreported():
                 due = min(due, self._next_report)
         return max(0.0, due - self._clock())
+
+    def _consider_update(self) -> None:
+        """Start updating the runner if the controller has a newer one and no run is going. From the
+        moment Service.updating is set no run is reserved (Service.reserve), and a run reserved
+        before it is seen here, so the restart that follows an update cancels nothing."""
+        if not self.updates.due() or self.on_updated is None or self.running_runs():
+            return
+        self.service.updating = "the runner is updating itself"
+        if self.running_runs():         # a run was reserved just before: try again when it is over
+            self.service.updating = ""
+            return
+        self.updates.running = True
+        target = self.updates.target()
+        threading.Thread(target=self._update, args=(target, self.updates.build_images()),
+                         name="vapula-update", daemon=True).start()
+
+    def _update(self, target: tuple, build_images: bool) -> None:
+        u, (code, images) = self.updates, target
+        try:
+            update.apply(self.controller.fetch, code, images, build_images,
+                         work_root=self.config.work_root, fence=self.config.docker_network == "vapula-run")
+        except Exception as error:      # UpdateError says why; anything else is a bug, logged whole
+            if not isinstance(error, update.UpdateError):
+                log.exception("the runner update failed")
+            why = self._shown(error)
+            log.warning("runner %s not installed: %s; runs are taken again", code[:12], why)
+            u.failed(target, why)
+            u.running = False
+            self.service.updating = ""
+            self._wake.set()
+            return
+        log.info("runner %s installed; stopping so that systemd starts it", code[:12])
+        self.on_updated()
 
     def flush(self, seconds: float = SHUTDOWN_REPORT_SECONDS) -> List[str]:
         """Try once more, for at most *seconds* in all, to report what is unreported; what is left."""

@@ -93,3 +93,95 @@ func TestThePoolShowsHostsWithAnOlderRunnerAsStale(t *testing.T) {
 		t.Fatalf("after a deploy a = %+v; want runner stale, images current", h)
 	}
 }
+
+// A runner learns the wanted hashes from its heartbeat answer, downloads the
+// bundle with its own token, and reports a failed update (vap-mqap.2).
+func TestRunnersGetTheBundleAndTheWantedHashesFromTheController(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/vapula.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	sum := func(tok string) string { s := sha256.Sum256([]byte(tok)); return hex.EncodeToString(s[:]) }
+	bundle := t.TempDir()
+	secret := "0123456789abcdef0123456789abcdef"
+	srv := New(config.Config{StateDir: t.TempDir()}, st, WithPassword("s3cr3t"), func(s *Server) {
+		s.vapulaCfg = VapulaConfig{
+			APIClients: []VapulaAPIClient{{Name: "ops", TokenSHA256: sum("ops-tok"), MayRunCompute: true}},
+			Compute: VapulaComputeConfig{Enabled: true, RunnerBundleDir: bundle, Runners: []VapulaComputeRunner{
+				{Name: "a", TokenSHA256: sum("a-tok"), TicketSecret: secret},
+			}},
+		}
+		s.auth.AddBearerHash(sum("ops-tok"), "ops")
+	})
+	call := func(method, path, token, body string) (int, []byte) {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, req)
+		return w.Code, w.Body.Bytes()
+	}
+	if code, out := call(http.MethodPost, "/api/v1/compute/hosts/register", "a-tok", `{"cores":4,"code_hash":"old"}`); code != http.StatusOK {
+		t.Fatalf("register: %d %s", code, out)
+	}
+	beat := func(body string) map[string]any {
+		code, out := call(http.MethodPost, "/api/v1/compute/hosts/heartbeat", "a-tok", body)
+		if code != http.StatusOK {
+			t.Fatalf("heartbeat: %d %s", code, out)
+		}
+		var answer map[string]any
+		if err := json.Unmarshal(out, &answer); err != nil {
+			t.Fatal(err)
+		}
+		return answer
+	}
+	if answer := beat(`{}`); answer["runner"] != nil {
+		t.Fatalf("answer with nothing deployed = %v; want no runner", answer)
+	}
+	if code, _ := call(http.MethodGet, "/api/v1/compute/runner/bundle", "a-tok", ""); code != http.StatusNotFound {
+		t.Fatalf("bundle with nothing deployed: %d; want 404", code)
+	}
+
+	for name, v := range map[string]string{"runner.sha256": "new\n", "images.sha256": "img\n", "runner.tar.gz": "tarball"} {
+		if err := os.WriteFile(filepath.Join(bundle, name), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := map[string]any{"code_hash": "new", "images_hash": "img"}
+	if got, _ := beat(`{}`)["runner"].(map[string]any); got["code_hash"] != want["code_hash"] || got["images_hash"] != want["images_hash"] {
+		t.Fatalf("runner in answer = %v; want %v", got, want)
+	}
+	if code, out := call(http.MethodGet, "/api/v1/compute/runner/bundle", "a-tok", ""); code != http.StatusOK || string(out) != "tarball" {
+		t.Fatalf("bundle: %d %q", code, out)
+	}
+	if code, out := call(http.MethodGet, "/api/v1/compute/runner/bundle?code_hash=new", "a-tok", ""); code != http.StatusOK || string(out) != "tarball" {
+		t.Fatalf("bundle for the deployed hash: %d %q", code, out)
+	}
+	if code, _ := call(http.MethodGet, "/api/v1/compute/runner/bundle?code_hash=older", "a-tok", ""); code != http.StatusConflict {
+		t.Fatalf("bundle for a hash no longer deployed: %d; want 409", code)
+	}
+	for _, tok := range []string{"ops-tok", "wrong"} {
+		if code, _ := call(http.MethodGet, "/api/v1/compute/runner/bundle", tok, ""); code != http.StatusUnauthorized {
+			t.Fatalf("bundle with %s: %d; want 401 (runner tokens only)", tok, code)
+		}
+	}
+
+	errorOf := func() string {
+		_, out := call(http.MethodGet, "/api/v1/compute/pool", "ops-tok", "")
+		var body struct {
+			Hosts []computeHostState `json:"hosts"`
+		}
+		if err := json.Unmarshal(out, &body); err != nil || len(body.Hosts) != 1 {
+			t.Fatalf("pool: %v %s", err, out)
+		}
+		return body.Hosts[0].UpdateError
+	}
+	beat(`{"update_error":"install.sh exited 1"}`)
+	if got := errorOf(); got != "install.sh exited 1" {
+		t.Fatalf("update_error = %q", got)
+	}
+	beat(`{}`)
+	if got := errorOf(); got != "" {
+		t.Fatalf("update_error after a clean heartbeat = %q; want it cleared", got)
+	}
+}

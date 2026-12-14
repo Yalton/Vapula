@@ -477,7 +477,7 @@ copy_code() {
     run mkdir -p "$CODE_DIR"
     run rm -rf "$CODE_DIR/vapula_runner" "$CODE_DIR/images" "$CODE_DIR/systemd"
     run cp -R "$SRC/vapula_runner" "$SRC/images" "$SRC/systemd" "$CODE_DIR/"
-    run cp "$SRC/install.sh" "$SRC/README.md" "$CODE_DIR/"
+    run cp "$SRC/install.sh" "$CODE_DIR/"; [ ! -e "$SRC/README.md" ] || run cp "$SRC/README.md" "$CODE_DIR/"  # a bundle has none
     run find "$CODE_DIR" -depth -name __pycache__ -exec rm -rf '{}' ';'
 }
 
@@ -580,8 +580,8 @@ except ConfigError as error:
         warn "no fence: run containers will be on Docker's default bridge and can reach private addresses"
     fi
 
-    if [ "$build" = 1 ]; then
-        local image name
+    if [ "$build" = 1 ]; then  # with no --image, the images of the configuration kept (a self-update)
+        local image name; [ ${#images[@]} -gt 0 ] || [ ! -e "$CONFIG" ] || mapfile -t images < <("$python" -c 'import json, sys; print(*json.load(open(sys.argv[1])).get("images", []), sep="\n")' "$CONFIG")
         for image in ${images[@]+"${images[@]}"}; do
             name=${image%:local}
             if [ "$name" != "$image" ] && [ -d "$SRC/images/$name" ]; then run docker build -t "$image" "$SRC/images/$name"

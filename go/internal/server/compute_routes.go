@@ -36,7 +36,9 @@ type computeHostState struct {
 	ImagesHash string `json:"images_hash,omitempty"`
 	Runner     string `json:"runner,omitempty"`
 	Images     string `json:"images,omitempty"`
-	Enabled    bool   `json:"enabled"`
+	// UpdateError is why the runner's last self-update failed, from its heartbeat.
+	UpdateError string `json:"update_error,omitempty"`
+	Enabled     bool   `json:"enabled"`
 	// DisabledReason is what the operator gave with `vapula pool disable`.
 	DisabledReason string `json:"disabled_reason,omitempty"`
 	LastSeenAt     int64  `json:"last_seen_at"`
@@ -167,6 +169,7 @@ func (s *Server) registerComputePoolRoutes() {
 			FreeCores   float64         `json:"free_cores"`
 			RunningRuns []string        `json:"running_runs"`
 			PruneResult json.RawMessage `json:"prune_result"`
+			UpdateError string          `json:"update_error"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		cp.mu.Lock()
@@ -182,6 +185,7 @@ func (s *Server) registerComputePoolRoutes() {
 			h.FreeCores = body.FreeCores
 		}
 		h.LastSeenAt = time.Now().Unix()
+		h.UpdateError = body.UpdateError
 		// A run its client gave up (POST .../stop) is stopped by its runner here (vap-abki).
 		stop := []string{}
 		for _, id := range body.RunningRuns {
@@ -194,6 +198,10 @@ func (s *Server) registerComputePoolRoutes() {
 		answer := map[string]any{"ok": true, "stop": stop}
 		if prune != nil {
 			answer["prune"] = prune
+		}
+		// The runner the host should run; one with self_update on updates when idle.
+		if code, images := wantedRunner(runnerBundleDir(s.vapulaCfg.Compute)); code != "" {
+			answer["runner"] = map[string]string{"code_hash": code, "images_hash": images}
 		}
 		writeJSON(w, http.StatusOK, answer)
 	})
@@ -217,6 +225,14 @@ func (s *Server) registerComputePoolRoutes() {
 			"hosts":              hosts,
 		})
 	})))
+
+	s.mux.HandleFunc("GET /api/v1/compute/runner/bundle", func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := cp.authRunner(r); !ok {
+			writeError(w, r, http.StatusUnauthorized, "invalid runner token", "", nil)
+			return
+		}
+		serveRunnerBundle(w, r, runnerBundleDir(s.vapulaCfg.Compute))
+	})
 
 	s.registerComputeRunRoutes(cp)
 	s.registerComputeManageRoutes(cp)

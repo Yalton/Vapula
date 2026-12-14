@@ -23,7 +23,7 @@ def test_pool_list_shows_running_runs_and_stale_runners(capsys):
         {"name": "alpha", "enabled": True, "live": True, "active_runs": 2, "free_cores": 1, "cores": 4,
          "labels": ["go"], "runner": "current", "images": "current"},
         {"name": "beta", "enabled": True, "live": False, "active_runs": 0, "free_cores": 4, "cores": 4,
-         "labels": [], "runner": "stale", "images": "stale"},
+         "labels": [], "runner": "stale", "images": "stale", "update_error": "install.sh exited 1"},
         {"name": "gamma", "enabled": True, "live": True, "active_runs": 0, "free_cores": 4, "cores": 4,
          "labels": [], "runner": "current", "images": "stale"},
         {"name": "delta", "enabled": False, "live": True, "active_runs": 0, "free_cores": 4, "cores": 4,
@@ -33,5 +33,6 @@ def test_pool_list_shows_running_runs_and_stale_runners(capsys):
     lines = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[1:] if line.strip()}
     assert lines["alpha"][1:5] == ["ready", "1/4", "2", "current"]
     assert lines["beta"][1:5] == ["offline", "4/4", "0", "stale"]
+    assert " ".join(lines["beta"]).endswith("update failed: install.sh exited 1")
     assert lines["gamma"][1:6] == ["ready", "4/4", "0", "images", "stale"]
     assert lines["delta"][1:5] == ["disabled", "4/4", "0", "unknown"] and lines["delta"][-1] == "updating"

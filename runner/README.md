@@ -326,6 +326,7 @@ are open to change once step 1 has been measured.
 | `controller_url` | none | The controller's address, `http://HOST:PORT` (`https` works too; a path prefix is kept). With it the runner joins the pool (below). A URL with a user name, password, query or fragment is refused. Goes with `runner_token`: one without the other is refused. |
 | `runner_token` | none | This runner's token, `vaprun_...`, as printed once by `python3 -m vapula.apitoken --runner NAME` on the controller. |
 | `labels` | none | What this host offers, such as `["linux", "python", "dotnet8"]`: at most 32 names of lower-case letters, digits, `_`, `.` and `-`. A run goes only to a host that has every label it requires. Label `X` is not offered while the image `run-X:TAG` named in `images` is missing from Docker on the host (checked at most once a minute); the runner logs a warning and registers again without it, then again with it once the image is built. |
+| `self_update` | `false` | With the controller, update this runner to the one the controller last deployed, when no run is going (`docs/compute-offload.md`, "Which runner a host runs"). |
 | `controller_timeout` | 5 | Seconds, in all, one call to the controller may take. |
 
 ## In the pool, or standing alone
