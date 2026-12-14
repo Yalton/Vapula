@@ -1042,6 +1042,32 @@ good.
   [Resuming a stuck bead](runbook.md#resuming-a-stuck-bead) says which holds a
   person can release by removing the label.
 
+### Pre-flight access check (CIT-227)
+
+A job's worker starts in a container with no credentials of its own, so work
+that needs a system outside the checkout — a push to the job's repository, an
+SSH host, a Jenkins, a Cloudflare — either works from there or it does not;
+finding out after hours of agent work wastes the run and ends it as done.
+Before any agent work, Vapula therefore checks exactly the systems the job's
+text names:
+
+- the push every publishing job exists to make: a dry-run push of the fresh
+  checkout to a probe ref under the job's own branch, with the credentials the
+  job will publish with (bench and walk jobs never push and skip it);
+- each SSH or SCP target on a line that names `ssh`/`scp`, each Jenkins
+  endpoint (URL or hostname), and Cloudflare when the word appears — probed
+  inside the job's own worker container, the network and credential-less
+  environment the work would run in.
+
+Systems the text does not name are never probed: a job that would succeed by
+another route is not refused for a system it never mentioned. A check that
+fails refuses the job before its worker starts: the job ends `blocked` with
+phase `preflight_access`, the thread carries the reason, the bead it stands
+for is labelled `needs:owner` and gets the missing access as a note. A forge
+that is down requeues the job like any other step; only a refusal that
+actually answers is refused. The owner grants the missing access (or rescopes
+the task) and retries the thread.
+
 ### Bug reports: reproduce first (vap-ec0r.11)
 
 Work labelled `bug` (a Gitea issue's live label, a repo bead's label, or a

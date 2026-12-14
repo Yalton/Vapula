@@ -1,0 +1,406 @@
+package scheduler
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
+)
+
+// needKeys lists needs as "kind target" for comparison.
+func needKeys(needs []accessNeed) []string {
+	out := make([]string, 0, len(needs))
+	for _, n := range needs {
+		out = append(out, n.Kind+" "+n.Target)
+	}
+	return out
+}
+
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestNamedAccessReadsWhatTheTextNames(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want []string
+	}{
+		{"user@host after ssh", "ssh deploy@10.0.0.5 and restart the service", []string{"ssh deploy@10.0.0.5"}},
+		{"options between ssh and target", "run ssh -i key.pem ops@box.example.com now", []string{"ssh ops@box.example.com"}},
+		{"explicit port", "ssh deploy@box.example.com:2222 then check", []string{"ssh deploy@box.example.com:2222"}},
+		{"scp target", "scp backup@nas.example.org:/srv/backups .", []string{"ssh backup@nas.example.org"}},
+		{"bare host after ssh", "ssh host.example.com -v", []string{"ssh host.example.com"}},
+		{"prepositions are not hosts", "ssh into the nas and check", nil},
+		{"email without an ssh mention", "contact admin@example.com about it", nil},
+		{"email after the ssh word is not a login", "contact admin@example.com, or ssh to the box", nil},
+		{"ssh-keygen is no ssh run", "ssh-keygen -f /root/.ssh/id_ed25519", nil},
+		{"two hosts on one line", "ssh deploy@box.example.com and scp backup@nas.example.org:/srv .", []string{"ssh deploy@box.example.com", "ssh backup@nas.example.org"}},
+		{"deduplicated", "ssh ops@box.example.com\nagain: ssh ops@box.example.com", []string{"ssh ops@box.example.com"}},
+		{"jenkins URL", "see https://ci.example.com/jenkins/job/x for the build", []string{"jenkins https://ci.example.com/jenkins/job/x"}},
+		{"jenkins hostname", "the jenkins.example.net queue is stuck", []string{"jenkins http://jenkins.example.net"}},
+		{"bare Jenkins names no endpoint", "the Jenkins queue is stuck, ask #ci", nil},
+		{"cloudflare word", "update the Cloudflare DNS record for api.example.com", []string{"cloudflare Cloudflare API"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := needKeys(namedAccess(c.text))
+			if !equalStrings(got, c.want) {
+				t.Fatalf("namedAccess(%q) = %v, want %v", c.text, got, c.want)
+			}
+		})
+	}
+}
+
+func TestNamedAccessIsCapped(t *testing.T) {
+	var b strings.Builder
+	for i := range 20 {
+		b.WriteString("ssh ops")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(".")
+		b.WriteString(string(rune('a' + i)))
+		b.WriteString(".example.com\n")
+	}
+	if got := namedAccess(b.String()); len(got) != preflightMaxNeeds {
+		t.Fatalf("namedAccess capped at %d, got %d needs", preflightMaxNeeds, len(got))
+	}
+}
+
+// gitRun runs git in dir for the tests below.
+func gitRun(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+	return string(out)
+}
+
+func TestPreflightGitPushPassesAgainstLocalForge(t *testing.T) {
+	forgeRoot := newLocalForge(t)
+	dir := t.TempDir()
+	work := filepath.Join(dir, "repo")
+	gitRun(t, dir, "clone", "-q", filepath.Join(forgeRoot, "org", "r.git"), work)
+	askpass, err := writeAskPass(dir, "vapula-bot", "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := GitPipelineExecutor{ForgeURL: forgeRoot}
+	item := &store.WorkItem{ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r"}
+	if out := g.preflightGitPush(context.Background(), item, askpass, work); out.FinalState != "" {
+		t.Fatalf("preflightGitPush on a working forge: %+v", out)
+	}
+}
+
+func TestPreflightGitPushRefusesWhenTheForgeAnswers403(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	work := filepath.Join(dir, "repo")
+	gitRun(t, dir, "init", "-q", "-b", "main", work)
+	gitRun(t, work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+	gitRun(t, work, "remote", "add", "origin", srv.URL)
+	askpass, err := writeAskPass(dir, "vapula-bot", "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := GitPipelineExecutor{ForgeURL: srv.URL}
+	item := &store.WorkItem{ID: "bead:org/r:r-1", SourceKind: "bead", ExternalID: "r-1", Repo: "org/r"}
+	out := g.preflightGitPush(context.Background(), item, askpass, work)
+	if out.FinalState != store.WorkStateBlocked || out.Phase != PhasePreflightDenied {
+		t.Fatalf("preflightGitPush against a 403 forge = %+v, want blocked preflight_access", out)
+	}
+	if !strings.Contains(out.ErrorDetail, "cannot push to org/r") {
+		t.Fatalf("refusal does not name the repo: %q", out.ErrorDetail)
+	}
+}
+
+// startedHostContainers is a hostContainers whose Start has already run, so
+// Run works without a pipeline around it.
+func startedHostContainers(t *testing.T) *hostContainers {
+	t.Helper()
+	ctrs := newHostContainers()
+	if err := ctrs.Start(context.Background(), harnesses.RunSpec{WorkerName: "w-1", WorkspaceDir: t.TempDir()}); err != nil {
+		t.Fatal(err)
+	}
+	return ctrs
+}
+
+func TestPreflightNamedAccessRefusesUnreachableSSHHost(t *testing.T) {
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Restart the service","description":"ssh deploy@127.0.0.1:1 and restart the service, then verify."}`,
+	}
+	start := time.Now()
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if !denied {
+		t.Fatalf("a job naming an unreachable SSH host was not refused")
+	}
+	if elapsed := time.Since(start); elapsed > 25*time.Second {
+		t.Fatalf("the refusal took %v; probes must be short", elapsed)
+	}
+	for _, want := range []string{"SSH to deploy@127.0.0.1:1", "cannot reach", "127.0.0.1 port 1"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("refusal %q does not say %q", detail, want)
+		}
+	}
+}
+
+func TestPreflightNamedAccessPassesWhenNothingIsNamed(t *testing.T) {
+	ctrs := startedHostContainers(t)
+	g := GitPipelineExecutor{Containers: ctrs}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Fix the typo","description":"Correct README.md and commit the change."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if denied || detail != "" {
+		t.Fatalf("a job naming no system was refused: %q %v", detail, denied)
+	}
+	ctrs.mu.Lock()
+	defer ctrs.mu.Unlock()
+	if len(ctrs.runs) != 0 {
+		t.Fatalf("the probe ran anyway: %v", ctrs.runs)
+	}
+}
+
+func TestPreflightNamedAccessRefusesCloudflareWithoutACredential(t *testing.T) {
+	if os.Getenv("CLOUDFLARE_API_TOKEN") != "" || os.Getenv("CLOUDFLARE_TOKEN") != "" {
+		t.Skip("this host carries a Cloudflare credential; the check would pass")
+	}
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Point the API at the new host","description":"Update the Cloudflare DNS record for api.example.com."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if !denied {
+		t.Fatalf("a job naming Cloudflare without a credential was not refused")
+	}
+	if !strings.Contains(detail, "Cloudflare") || !strings.Contains(detail, "no Cloudflare credential") {
+		t.Fatalf("refusal does not say what is missing: %q", detail)
+	}
+}
+
+func TestPreflightNamedAccessRefusesUnreachableJenkins(t *testing.T) {
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Trigger the build","description":"The release runs on jenkins.example.invalid; trigger it after the fix."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if !denied {
+		t.Fatalf("a job naming an unreachable Jenkins was not refused")
+	}
+	if !strings.Contains(detail, "Jenkins at http://jenkins.example.invalid") || !strings.Contains(detail, "cannot reach") {
+		t.Fatalf("refusal does not name the Jenkins: %q", detail)
+	}
+}
+
+// A Jenkins the worker CAN reach passes the check: a real curl probe against
+// a live server whose URL names Jenkins.
+func TestPreflightNamedAccessPassesAReachableJenkins(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Trigger the build","description":"Trigger it at ` + srv.URL + `/jenkins/job/release after the fix."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if denied {
+		t.Fatalf("a reachable Jenkins was refused: %q", detail)
+	}
+	if hits == 0 {
+		t.Fatal("the probe never reached the Jenkins server")
+	}
+}
+
+func TestPreflightNamedAccessSkipsBenchAndWalkJobs(t *testing.T) {
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	bench := &store.WorkItem{SourceKind: SourceKindBench, ExternalID: "b-1", Repo: "org/r",
+		PayloadJSON: `{"bench":{"task_id":"t"},"description":"ssh deploy@127.0.0.1:1 and go"}`}
+	if _, denied := g.preflightNamedAccess(context.Background(), bench, "w-1"); denied {
+		t.Fatalf("a bench job was refused by the pre-flight check")
+	}
+}
+
+func TestParsePreflightVerdicts(t *testing.T) {
+	out := "some noise from the container\n" +
+		"OK\tssh\tdeploy@box.example.com\n" +
+		"FAIL\tjenkins\thttp://jenkins.example.net\tJenkins at http://jenkins.example.net answered HTTP 502\n" +
+		"\nFAIL\tcloudflare\tCloudflare API\tthe task names Cloudflare but the worker container has no credential\t(extra)\n"
+	vs := parsePreflightVerdicts(out)
+	if len(vs) != 3 {
+		t.Fatalf("parsed %d verdicts from %q", len(vs), out)
+	}
+	if vs[0].status != "OK" || vs[0].kind != "ssh" || vs[0].target != "deploy@box.example.com" {
+		t.Fatalf("verdict 0 = %+v", vs[0])
+	}
+	if vs[1].status != "FAIL" || !strings.Contains(vs[1].reason, "HTTP 502") {
+		t.Fatalf("verdict 1 = %+v", vs[1])
+	}
+	if vs[2].status != "FAIL" || !strings.Contains(vs[2].reason, "(extra)") {
+		t.Fatalf("verdict 2 = %+v", vs[2])
+	}
+}
+
+func TestMarkPreflightOwnerLabelsTheBeadsJobStandsFor(t *testing.T) {
+	ctx := context.Background()
+	outcome := ExecutionOutcome{FinalState: store.WorkStateBlocked, Phase: PhasePreflightDenied, ErrorKind: "access_denied",
+		ErrorDetail: "SSH to deploy@10.0.0.5 is missing"}
+
+	t.Run("bead job", func(t *testing.T) {
+		beads := &notingBeads{}
+		s := &Scheduler{Beads: beads}
+		item := &store.WorkItem{ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+			PayloadJSON: `{"database":"vap"}`}
+		s.markPreflightOwner(ctx, item, outcome, time.Now())
+		if got := beads.labels["z-9"]; len(got) != 1 || got[0] != "needs:owner" {
+			t.Fatalf("labels on the bead = %v", got)
+		}
+		notes := beads.notes["z-9"]
+		if len(notes) != 1 || !strings.Contains(notes[0], "SSH to deploy@10.0.0.5 is missing") {
+			t.Fatalf("notes on the bead = %v", notes)
+		}
+	})
+
+	t.Run("direct job naming a bead", func(t *testing.T) {
+		beads := &notingBeads{}
+		s := &Scheduler{Beads: beads, BeadsDirFor: func(string) string { return "vap" }}
+		item := &store.WorkItem{ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
+			PayloadJSON: `{"instruction":"Do the work.\nbead: vap-77\n"}`}
+		s.markPreflightOwner(ctx, item, outcome, time.Now())
+		if got := beads.labels["vap-77"]; len(got) != 1 || got[0] != "needs:owner" {
+			t.Fatalf("labels on the named bead = %v", got)
+		}
+	})
+
+	t.Run("no bead to label", func(t *testing.T) {
+		beads := &notingBeads{}
+		s := &Scheduler{Beads: beads}
+		item := &store.WorkItem{ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
+			PayloadJSON: `{"instruction":"Do the work."}`}
+		s.markPreflightOwner(ctx, item, outcome, time.Now())
+		if len(beads.labels) != 0 {
+			t.Fatalf("a job naming no bead was labelled: %v", beads.labels)
+		}
+	})
+}
+
+// TestSchedulerRefusesBeadJobNamingUnreachableHost is the bead's own test: a
+// job for a bead naming a host its worker cannot reach is refused in under a
+// minute with the reason, and the bead is labelled needs:owner. It runs the
+// real pipeline — claim, clone, push pre-check, container probe, refusal,
+// bead label — against a local forge; only the worker container stands in for
+// docker (commands run on the host, as in every scheduler test here).
+func TestSchedulerRefusesBeadJobNamingUnreachableHost(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	forgeRoot := newLocalForge(t)
+	ctrs := newHostContainers()
+	beads := &notingBeads{}
+	jobsDir := t.TempDir()
+	g := GitPipelineExecutor{ForgeURL: forgeRoot, Forge: &fakePublishForge{}, Containers: ctrs, JobsDir: jobsDir, Store: st}
+
+	item := store.WorkItem{
+		ID: "bead:org/r:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r", AgentID: "local",
+		PayloadJSON: `{"database":"vap","title":"Restart the service","description":"ssh deploy@127.0.0.1:1 and restart the service, then verify it answers."}`,
+	}
+	if err := st.EnqueueWorkItem(ctx, item, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sched := &Scheduler{OwnerID: "vapulad", Store: st, Beads: beads, Executor: g,
+		AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute}
+
+	start := time.Now()
+	if _, err := sched.Tick(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	sched.Wait()
+	elapsed := time.Since(start)
+
+	items, err := st.ListWorkItemsByEpic(ctx, "")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("items = %+v, %v", items, err)
+	}
+	got := items[0]
+	if got.State != store.WorkStateBlocked || got.Phase != PhasePreflightDenied {
+		t.Fatalf("item state = %q phase = %q, want blocked %q", got.State, got.Phase, PhasePreflightDenied)
+	}
+	for _, want := range []string{"deploy@127.0.0.1:1", "cannot reach"} {
+		if !strings.Contains(got.ErrorDetail, want) {
+			t.Fatalf("refusal %q does not say %q", got.ErrorDetail, want)
+		}
+	}
+	if elapsed > time.Minute {
+		t.Fatalf("the job took %v to be refused; it must be under a minute", elapsed)
+	}
+
+	// The bead carries the label and the reason.
+	if labels := beads.labels["z-9"]; len(labels) != 1 || labels[0] != "needs:owner" {
+		t.Fatalf("labels on the bead = %v, want [needs:owner]", labels)
+	}
+	notes := beads.notes["z-9"]
+	if len(notes) == 0 || !strings.Contains(notes[0], "deploy@127.0.0.1:1") {
+		t.Fatalf("the bead does not carry the reason: %v", notes)
+	}
+	// The job is blocked, not released: it waits for the owner, and a retry
+	// claims it again.
+	beads.mu.Lock()
+	released := strings.Contains(strings.Join(beads.released, ","), "z-9")
+	beads.mu.Unlock()
+	if released {
+		t.Fatalf("a refused job's bead was released")
+	}
+
+	// The thread the owner sees carries the state and the reason.
+	th, err := st.GetThread(ctx, store.BeadThreadID("z-9"))
+	if err != nil || th == nil {
+		t.Fatalf("thread for the bead: %v %v", th, err)
+	}
+	if th.State != store.WorkStateBlocked || !strings.Contains(th.Reason, "deploy@127.0.0.1:1") {
+		t.Fatalf("thread = state %q reason %q", th.State, th.Reason)
+	}
+
+	// Nothing was left running: the container is removed and the job dir gone.
+	ctrs.mu.Lock()
+	removed := strings.Join(ctrs.removed, ",")
+	ctrs.mu.Unlock()
+	if !strings.Contains(removed, harnesses.WorkerName("z-9")) {
+		t.Fatalf("worker container %q was not removed (removed: %s)", harnesses.WorkerName("z-9"), removed)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(jobsDir, "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("the refused job left %v behind", leftovers)
+	}
+}

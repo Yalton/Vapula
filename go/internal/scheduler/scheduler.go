@@ -335,37 +335,12 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if namedBeadEnded(outcome) {
 		s.releaseNamedBead(ctx, item, outcome)
 	}
-	if item.SourceKind == "bead" && s.Beads != nil {
-		db := extractDatabase(item.PayloadJSON)
-		switch {
-		case outcome.FinalState == store.WorkStateDone && outcome.Phase == store.PhasePROpened:
-			// The owner merges this PR: the bead stays claimed until then, and
-			// FollowOwnerPRs closes or releases it.
-			if noter, ok := s.Beads.(adapters.BeadNoter); ok {
-				_ = noter.Note(ctx, db, item.ExternalID, fmt.Sprintf("PR #%d (%s) is open for the owner to merge; the bead closes when it is merged.", outcome.PRNumber, outcome.PRURL))
-			}
-		case outcome.FinalState == store.WorkStateDone:
-			reason := "Merged"
-			if outcome.PRNumber > 0 && outcome.PRURL != "" {
-				reason = fmt.Sprintf("Merged in PR #%d (%s)", outcome.PRNumber, outcome.PRURL)
-			} else if outcome.PRNumber > 0 {
-				reason = fmt.Sprintf("Merged in PR #%d", outcome.PRNumber)
-			}
-			if cerr := s.Beads.Close(ctx, db, item.ExternalID, reason); cerr != nil {
-				fmt.Printf("vapulad bead close failed bead=%s db=%s err=%v\n", item.ExternalID, db, cerr)
-			}
-		case outcome.FinalState == store.WorkStateQueued, outcome.FinalState == store.WorkStateHeld,
-			outcome.FinalState == store.WorkStateFailed, outcome.FinalState == store.WorkStateNeedsOwner:
-			_ = s.Beads.Release(ctx, db, item.ExternalID)
-		}
-		if note := failureNote(outcome, nowFn()); note != "" {
-			if noter, ok := s.Beads.(adapters.BeadNoter); ok {
-				if nerr := noter.Note(ctx, db, item.ExternalID, note); nerr != nil {
-					fmt.Printf("vapulad bead note failed bead=%s db=%s err=%v\n", item.ExternalID, db, nerr)
-				}
-			}
-		}
+	if outcome.Phase == PhasePreflightDenied {
+		// The job was refused before its worker started: the bead it stands
+		// for is labelled needs:owner and carries the missing access.
+		s.markPreflightOwner(ctx, item, outcome, nowFn())
 	}
+	s.recordBeadOutcome(ctx, item, outcome, nowFn)
 
 	s.alertGaveUp(ctx, item, outcome, nowFn())
 	s.signalEnd(ctx, item, outcome)
@@ -383,6 +358,45 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	}
 	if err := s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail, nowFn()); err == nil && !requeue && outcome.Cleanup != nil {
 		outcome.Cleanup()
+	}
+}
+
+// recordBeadOutcome records how a bead job ended on the bead itself: closed
+// when merged, released when it goes back to the queue or fails, and always
+// carrying the failure reason as a note. The owner reads Beads first, so this
+// is where the outcome has to show up, not only in vapulad's state.
+func (s *Scheduler) recordBeadOutcome(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome, nowFn func() time.Time) {
+	if item.SourceKind != "bead" || s.Beads == nil {
+		return
+	}
+	db := extractDatabase(item.PayloadJSON)
+	switch {
+	case outcome.FinalState == store.WorkStateDone && outcome.Phase == store.PhasePROpened:
+		// The owner merges this PR: the bead stays claimed until then, and
+		// FollowOwnerPRs closes or releases it.
+		if noter, ok := s.Beads.(adapters.BeadNoter); ok {
+			_ = noter.Note(ctx, db, item.ExternalID, fmt.Sprintf("PR #%d (%s) is open for the owner to merge; the bead closes when it is merged.", outcome.PRNumber, outcome.PRURL))
+		}
+	case outcome.FinalState == store.WorkStateDone:
+		reason := "Merged"
+		if outcome.PRNumber > 0 && outcome.PRURL != "" {
+			reason = fmt.Sprintf("Merged in PR #%d (%s)", outcome.PRNumber, outcome.PRURL)
+		} else if outcome.PRNumber > 0 {
+			reason = fmt.Sprintf("Merged in PR #%d", outcome.PRNumber)
+		}
+		if cerr := s.Beads.Close(ctx, db, item.ExternalID, reason); cerr != nil {
+			fmt.Printf("vapulad bead close failed bead=%s db=%s err=%v\n", item.ExternalID, db, cerr)
+		}
+	case outcome.FinalState == store.WorkStateQueued, outcome.FinalState == store.WorkStateHeld,
+		outcome.FinalState == store.WorkStateFailed, outcome.FinalState == store.WorkStateNeedsOwner:
+		_ = s.Beads.Release(ctx, db, item.ExternalID)
+	}
+	if note := failureNote(outcome, nowFn()); note != "" {
+		if noter, ok := s.Beads.(adapters.BeadNoter); ok {
+			if nerr := noter.Note(ctx, db, item.ExternalID, note); nerr != nil {
+				fmt.Printf("vapulad bead note failed bead=%s db=%s err=%v\n", item.ExternalID, db, nerr)
+			}
+		}
 	}
 }
 

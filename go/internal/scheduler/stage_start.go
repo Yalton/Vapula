@@ -105,6 +105,16 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
 
+	// The pre-flight access check (CIT-227 leg 1): a job whose worker would
+	// discover a missing credential hours from now is refused here, before any
+	// agent work. First the push every publishing job exists to make; bench
+	// and walk jobs never push and are skipped.
+	if itemBench(item) == nil && itemWalk(item) == nil {
+		if out := g.preflightGitPush(ctx, item, askpass, repoDir); out.FinalState != "" {
+			return nil, out, false
+		}
+	}
+
 	tryIt := ""
 	if walk := itemWalk(item); walk != nil {
 		// A walk is told how the program starts in its own prompt; its
@@ -139,6 +149,16 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err := g.containers().Start(ctx, spec); err != nil {
 		cleanupGrant()
 		return nil, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(harnesses.OutcomeStartupEnvError), ErrorDetail: err.Error()}, false
+	}
+	// Then the systems the job's text names (an SSH host, a Jenkins, a
+	// Cloudflare), probed inside the worker container itself — the network and
+	// the credential-less environment the work would run in — before the agent
+	// is given any of it. A probe that fails refuses the job; the container and
+	// its grant are removed and the reason goes to the owner.
+	if detail, denied := g.preflightNamedAccess(ctx, item, js.WorkerName); denied {
+		cleanupGrant()
+		g.containers().Remove(js.WorkerName)
+		return nil, ExecutionOutcome{FinalState: store.WorkStateBlocked, Phase: PhasePreflightDenied, ErrorKind: "access_denied", ErrorDetail: detail}, false
 	}
 	if err := js.save(dir); err != nil {
 		cleanupGrant()
