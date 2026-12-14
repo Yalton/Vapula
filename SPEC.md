@@ -55,7 +55,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `POST /api/v1/coordination/sessions/{id}/heartbeat` — renew a coordination-bridge desk session lease.
 - `DELETE /api/v1/coordination/sessions/{id}` — disconnect a coordination-bridge desk session.
 - `GET /api/v1/coordination/agents` — list active sessions for coordination-bridge mail MCP clients.
-- `POST /api/v1/coordination/messages` — send inter-agent mail from a coordination-bridge session.
+- `POST /api/v1/coordination/messages` — send inter-agent mail from a coordination-bridge session; `to` is a `sessionId`, an `agentId`, or a standing `mailbox` name (vap-9z5x).
+- `GET /api/v1/coordination/mailboxes` — the standing mailboxes the calling session may mail (the owner's sessions only); `controller/docs/coordination-api.md`, "Standing mailboxes".
 - `GET /api/v1/coordination/inbox` — fetch unread inter-agent mail for a coordination-bridge session, oldest first, each with its `seq`; `?after=<seq>` returns only later mail, and `nextCursor` is the last `seq` returned.
 - `POST /api/v1/coordination/messages/{id}/ack` — acknowledge an inter-agent mail message.
 - `POST /api/v1/coordination/approvals/images?alt=TEXT` — upload a picture for a question to the owner: a still PNG as the body, at most 4 MiB and 4096 px a side, alt text at most 300 characters. Returns `201 {"id": "am-…"}`. A picture no batch names within a day is dropped, and an agent may hold at most 40 such pictures.

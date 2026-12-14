@@ -52,7 +52,7 @@ A job for a frontier agent whose `bead:` line names a bead labelled `size:l` is 
 
 A client token writes beads only when its `api_clients` entry has `"may_write_beads": true` (default false); without it `create_bead`, `add_label` and `note_bead` are refused with `this token may not write beads` (HTTP 403) before anything runs. Reading beads needs no flag. Either way the token is held to the repositories its `repos` globs allow, and the repository must be enrolled with Vapula (otherwise 404).
 
-The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`, `withdraw_questions`) are a separate MCP server at `POST /mail-mcp`, with the same transport and auth. Workstation sessions reach mail through the coordination bridge's REST calls instead (`controller/docs/coordination-api.md`).
+The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `check_answers`, `mark_acted`, `withdraw_questions`) are a separate MCP server at `POST /mail-mcp`, with the same transport and auth. Workstation sessions reach mail through the coordination bridge's REST calls instead (`controller/docs/coordination-api.md`). A scoped client token is refused at `/mail-mcp` unless its entry names standing mailboxes (`"mailboxes": ["paperclip-supervisor"]`). It then reads, acks and sends only as those mailboxes ("Standing mailboxes" in `controller/docs/coordination-api.md`).
 
 ### Client setup
 

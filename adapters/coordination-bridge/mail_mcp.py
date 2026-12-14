@@ -62,12 +62,14 @@ INSTRUCTIONS = (
 TOOLS = [
     {"name": "list_agents", "title": "List connected agents",
      "description": "Connected agent sessions you can mail: name (use it in send), runtime, repository "
-                    "(or none), status, and the Bead each works on. Your own session is marked.",
+                    "(or none), status, and the Bead each works on. Your own session is marked. Standing "
+                    "mailboxes (agents with no session, such as paperclip-supervisor) are listed too.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "send", "title": "Send mail",
      "description": "Send a message to another agent session by name, in any repository, or to every "
                     "other agent in your repository. Mail to an agent that went offline in the last week "
-                    "is held for its next session in that repository.",
+                    "is held for its next session in that repository. A standing mailbox name from "
+                    "list_agents (such as paperclip-supervisor) works too.",
      "inputSchema": {"type": "object", "properties": {
          "to": {"type": "string", "description": "A name or session id from list_agents, or \"all\" for "
                                                  "every other agent in your repository"},
@@ -360,16 +362,28 @@ class Mail:
                         "online": a.get("online", True) is not False, "agentId": a.get("agentId"),
                         "you": a["sessionId"] == state["sessionId"]} for a in agents]
 
+    def mailboxes(self):
+        """Standing mailbox names this session may mail (vap-9z5x); [] when the coordinator has none."""
+        try:
+            _, reply = self.request("/mailboxes")
+        except ToolError:
+            return []  # an older coordinator without standing mailboxes
+        rows = reply.get("mailboxes") if isinstance(reply, dict) else None
+        return [m["name"] for m in rows or [] if isinstance(m, dict) and isinstance(m.get("name"), str)
+                and m.get("mailable", True) is not False]
+
     def list_agents(self, arguments):
         state, agents = self.agents()
-        if not agents:
+        boxes = self.mailboxes()
+        if not agents and not boxes:
             return "No agents you can reach are connected.", {"agents": []}
         lines = [f"{a['name']}{' (you)' if a['you'] else ''}: {a['runtime']} in "
                  f"{a['repository'] or 'no repository'}, {a['status']}"
                  + (f", on {a['beadId']}" if a.get("beadId") else "") for a in agents]
+        lines += [f"{b}: standing mailbox (an agent with no session; mail waits until it reads it)" for b in boxes]
         if not state.get("repository"):
             lines.append("This session has no repository: mail agents by name; send to all is not available.")
-        return "\n".join(lines), {"agents": agents}
+        return "\n".join(lines), {"agents": agents, "mailboxes": boxes}
 
     def send(self, arguments):
         to, body = arguments.get("to"), arguments.get("body")
@@ -406,7 +420,11 @@ class Mail:
             except ToolError as missing:
                 if "matches several" in str(missing):
                     raise
-                targets = [self.resolve_offline(to, missing)]
+                if to.lower() in self.mailboxes():
+                    targets = [{"name": to.lower(), "mailbox": to.lower(), "sessionId": None,
+                                "repository": None, "online": True}]
+                else:
+                    targets = [self.resolve_offline(to, missing)]
         sent, failed = [], []
         for target in targets:
             # One clientRef per recipient: the coordinator ties a clientRef to one message and recipient.
@@ -417,9 +435,13 @@ class Mail:
                 mail_signing.mailbox_recipient(target.get("agentId"), target.get("repository"))
                 if not target.get("online", True) else None
             )
+            address = {"sessionId": target["sessionId"]}
+            if target.get("mailbox"):
+                # A standing mailbox (vap-9z5x) is addressed by name and has no session to sign for.
+                address, sign_recipient = {"mailbox": target["mailbox"]}, "box:" + target["mailbox"]
             try:
                 _, reply = self.request("/messages", "POST", {
-                    "to": {"sessionId": target["sessionId"]}, "body": body, "priority": priority,
+                    "to": address, "body": body, "priority": priority,
                     "clientRef": ref}, sign=sign, sign_recipient=sign_recipient)
                 sent.append({"to": target["name"], "sessionId": target["sessionId"],
                              "messageId": reply.get("messageId"), "created": reply.get("created"),

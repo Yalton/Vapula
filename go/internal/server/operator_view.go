@@ -26,7 +26,7 @@ func (s *Server) handleOperatorConfig(w http.ResponseWriter, _ *http.Request) {
 			"may_submit_jobs": mayAdd, "may_create_repo": c.MayCreateRepo,
 			"may_hand_off_projects": c.MayHandOffProjects, "may_run_compute": c.MayRunCompute,
 			"may_manage_compute": c.MayManageCompute, "may_write_beads": c.MayWriteBeads,
-			"max_open_jobs": c.MaxOpenJobs,
+			"max_open_jobs": c.MaxOpenJobs, "mailboxes": orEmpty(c.Mailboxes),
 		})
 	}
 	principals := make([]map[string]any, 0, len(s.vapulaCfg.Coordination.Principals))

@@ -100,6 +100,11 @@ type VapulaAPIClient struct {
 	// MayWriteBeads lets a scoped client create and label beads in its
 	// repositories (create_bead, add_label; vap-9hmq). Reading needs no flag.
 	MayWriteBeads bool `json:"may_write_beads,omitempty"`
+	// Mailboxes are standing vapula-mail mailbox names (for example
+	// paperclip-supervisor) this scoped client reads, acks and sends as on
+	// POST /mail-mcp; the owner's sessions mail them by name (vap-9z5x,
+	// standing_mailbox.go). Without one, /mail-mcp is refused.
+	Mailboxes []string `json:"mailboxes,omitempty"`
 	// MaxOpenJobs caps the scoped client's queued and running jobs; a
 	// submission past it gets 429 (default 10).
 	MaxOpenJobs int `json:"max_open_jobs,omitempty"`

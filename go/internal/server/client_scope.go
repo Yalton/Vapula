@@ -100,8 +100,11 @@ func (c *VapulaAPIClient) submitRefusal(contact, repo string, newRepo bool) stri
 // client may use only its own jobs (REST or /mcp), the agent and model lists,
 // the beads of its repositories (writing them only with may_write_beads),
 // projects with may_hand_off_projects, the compute pool with
-// may_run_compute and its host controls with may_manage_compute; every other authenticated route (settings, agents,
-// maintenance, alerts, mail, benchmarks) is the owner's (vap-pb5u).
+// may_run_compute and its host controls with may_manage_compute, and
+// vapula-mail (/mail-mcp) only for the standing mailboxes its entry names,
+// each call held to them (standing_mailbox.go); every other authenticated
+// route (settings, agents, maintenance, alerts, mail, benchmarks) is the
+// owner's (vap-pb5u).
 func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
 	_, route, _ := strings.Cut(r.Pattern, " ")
 	switch {
@@ -144,6 +147,8 @@ func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
 		return http.StatusForbidden, "this token may not write beads"
 	case strings.HasPrefix(route, "/api/v1/beads"):
 		// The handler holds the client to its repositories.
+	case route == "/mail-mcp" && len(c.Mailboxes) > 0:
+		// scopedMailMCP holds every call to the client's own mailboxes.
 	case route == "/mcp", route == "/api/contacts" && r.Method == http.MethodGet,
 		route == "/api/models" && r.Method == http.MethodGet:
 		// The jobs MCP checks each call; the lists are what a submitter reads.

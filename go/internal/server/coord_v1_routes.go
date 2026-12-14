@@ -282,6 +282,7 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	})
 
 	s.mux.HandleFunc("POST /api/v1/coordination/messages", s.coordV1Send(cv))
+	s.mux.HandleFunc("GET /api/v1/coordination/mailboxes", s.handleStandingMailboxes(cv))
 
 	s.mux.HandleFunc("GET /api/v1/coordination/inbox", func(w http.ResponseWriter, r *http.Request) {
 		sess, ok := cv.sessionWith(w, r, scopeMessage)
@@ -378,6 +379,7 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 			To struct {
 				SessionID string `json:"sessionId"`
 				AgentID   string `json:"agentId"`
+				Mailbox   string `json:"mailbox"`
 			} `json:"to"`
 			Body      string          `json:"body"`
 			Priority  string          `json:"priority"`
@@ -392,7 +394,10 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 		if body.To.SessionID == "" {
 			address = "a:" + body.To.AgentID
 		}
-		if body.To.SessionID == "" && body.To.AgentID == "" {
+		if body.To.Mailbox != "" {
+			address = "m:" + body.To.Mailbox
+		}
+		if body.To.SessionID == "" && body.To.AgentID == "" && body.To.Mailbox == "" {
 			writeError(w, r, http.StatusBadRequest, "recipient required", "", nil)
 			return
 		}
@@ -418,12 +423,25 @@ func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 		_, _ = rand.Read(b)
 		msgID := "cm-" + hex.EncodeToString(b)
 		now := time.Now()
-		to, held, life, err := s.mailRecipient(r.Context(), sess, body.To.SessionID, body.To.AgentID, now)
-		if err != nil {
+		var to string
+		var held bool
+		var life time.Duration
+		if body.To.Mailbox != "" {
+			// A standing mailbox (vap-9z5x) is in no repository: mail to it
+			// crosses repositories and needs message:any-repo.
+			if _, ok := s.standingMailboxes()[body.To.Mailbox]; !ok {
+				writeError(w, r, http.StatusNotFound, "no standing mailbox "+body.To.Mailbox, "to", nil)
+				return
+			}
+			if p, _ := cv.principalOf(sess); !mayMailStanding(p) {
+				writeError(w, r, http.StatusForbidden, "this agent's credential does not allow mail to a standing mailbox: it needs message:any-repo", "to", nil)
+				return
+			}
+			to, life = store.StandingMailboxKey(body.To.Mailbox), HeldMailWindow
+		} else if to, held, life, err = s.mailRecipient(r.Context(), sess, body.To.SessionID, body.To.AgentID, now); err != nil {
 			mailRecipientError(w, r, err)
 			return
-		}
-		if !s.mayMailSession(r, cv, sess, body.To.SessionID) {
+		} else if !s.mayMailSession(r, cv, sess, body.To.SessionID) {
 			writeError(w, r, http.StatusForbidden, "this agent's credential does not allow mail to that session: mail across repositories needs message:any-repo on both sides", "to", nil)
 			return
 		}
