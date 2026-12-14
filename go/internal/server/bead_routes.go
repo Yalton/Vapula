@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -12,7 +13,7 @@ import (
 )
 
 // Bead routes behind the jobs MCP's list_beads and show_bead (vap-gl41) and
-// create_bead and add_label (vap-9hmq): a dispatching agent reads a
+// create_bead and add_label (vap-9hmq) and note_bead (vap-ioyc): a dispatching agent reads a
 // repository's beads to pick work, and files the work it splits out. A scoped
 // client reads only the repositories its api_clients entry allows, and writes
 // them only with may_write_beads (guardScope).
@@ -33,6 +34,7 @@ func (s *Server) registerBeadRoutes() {
 	s.mux.Handle("GET /api/v1/beads/{id}", s.requireAuth(http.HandlerFunc(s.handleShowBead)))
 	s.mux.Handle("POST /api/v1/beads", s.requireAuth(http.HandlerFunc(s.handleCreateBead)))
 	s.mux.Handle("POST /api/v1/beads/{id}/labels", s.requireAuth(http.HandlerFunc(s.handleAddBeadLabel)))
+	s.mux.Handle("POST /api/v1/beads/{id}/notes", s.requireAuth(http.HandlerFunc(s.handleNoteBead)))
 }
 
 // beadsDatabase resolves the ?repo= of a bead request, or writes the refusal.
@@ -155,6 +157,18 @@ func (s *Server) callBeadTool(outer *http.Request, name string, args map[string]
 			return nil, err
 		}
 		return out, nil
+	case "note_bead":
+		id := str("id")
+		if id == "" {
+			return nil, errors.New("id is required")
+		}
+		text, _ := args["text"].(string)
+		var out map[string]any
+		if err := s.replay(outer, http.MethodPost, "/api/v1/beads/"+url.PathEscape(id)+"/notes",
+			map[string]any{"repo": str("repo"), "text": text}, &out); err != nil {
+			return nil, err
+		}
+		return out, nil
 	}
 	return nil, errors.New("unknown bead tool " + name)
 }
@@ -261,6 +275,64 @@ func (s *Server) handleAddBeadLabel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bd.AddLabel(r.Context(), db, id, strings.TrimSpace(req.Label)); err != nil {
+		writeError(w, r, http.StatusBadGateway, err.Error(), "", nil)
+		return
+	}
+	b, err := bd.Get(r.Context(), db, id)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"id": id})
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
+}
+
+// maxBeadNote caps one note_bead text: a timestamped line or a short
+// paragraph, not a document.
+const maxBeadNote = 2048
+
+// beadNoteText is why text may not be appended as a note ("" when it may):
+// it must be non-empty, at most maxBeadNote bytes, and free of control
+// characters other than newlines and tabs.
+func beadNoteText(text string) string {
+	switch {
+	case strings.TrimSpace(text) == "":
+		return "text is required"
+	case len(text) > maxBeadNote:
+		return fmt.Sprintf("text is %d bytes; a note may be up to %d", len(text), maxBeadNote)
+	case strings.IndexFunc(text, func(c rune) bool { return unicode.IsControl(c) && c != '\n' && c != '\t' }) >= 0:
+		return "text may not contain control characters other than newlines and tabs"
+	}
+	return ""
+}
+
+// handleNoteBead appends text to a bead's notes (bd update --append-notes),
+// and returns the bead. The same rules as add_label: may_write_beads for a
+// scoped client (guardScope), only its own repositories, and only an
+// enrolled one.
+func (s *Server) handleNoteBead(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Repo string `json:"repo"`
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		writeError(w, r, http.StatusBadRequest, "body must be JSON: "+err.Error(), "", nil)
+		return
+	}
+	if refusal := beadNoteText(req.Text); refusal != "" {
+		writeError(w, r, http.StatusBadRequest, refusal, "text", nil)
+		return
+	}
+	db, ok := s.beadsDatabaseOf(w, r, req.Repo)
+	if !ok {
+		return
+	}
+	bd := adapters.CLIBeadsClient{}
+	id := r.PathValue("id")
+	if _, err := bd.Get(r.Context(), db, id); err != nil {
+		writeError(w, r, http.StatusNotFound, err.Error(), "id", nil)
+		return
+	}
+	if err := bd.Note(r.Context(), db, id, req.Text); err != nil {
 		writeError(w, r, http.StatusBadGateway, err.Error(), "", nil)
 		return
 	}
