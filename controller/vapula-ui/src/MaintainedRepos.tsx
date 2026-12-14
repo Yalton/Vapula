@@ -162,7 +162,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
             repos[repo].status === "unenrolled" ? "Unenrolled" : "Maintained"}</span>
         </button>)}
       </div>
-      <button type="button" onClick={refresh} className="flex items-center gap-2 border-t border-white/8 px-5 py-3 text-xs text-slate-400 hover:text-white">
+      <button type="button" onClick={refresh} className="flex items-center gap-2 border-t border-white/8 px-5 py-3 text-xs text-slate-400 hover:text-white max-sm:mx-3 max-sm:mb-3 max-sm:justify-center max-sm:rounded-lg max-sm:border max-sm:border-white/12 max-sm:bg-white/5 max-sm:py-2 max-sm:text-sm max-sm:text-slate-200">
         <RefreshCw size={14} /> Refresh
       </button>
     </section>
