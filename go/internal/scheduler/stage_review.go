@@ -223,7 +223,13 @@ func reviewComment(rs *reviewState) string {
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	return fmt.Sprintf("%s (reviewer: %s, commit %s)\n\n%s", head, rs.Reviewer, short, reviewFindingsText(*v))
+	// The provider is named beside the agent: an agent that picks its
+	// provider (Nova) may have reviewed on its local fallback (vap-mglj).
+	reviewer := rs.Reviewer
+	if p := strings.TrimSpace(rs.Provider); p != "" {
+		reviewer += " on " + p
+	}
+	return fmt.Sprintf("%s (reviewer: %s, commit %s)\n\n%s", head, reviewer, short, reviewFindingsText(*v))
 }
 
 // reviewGate is called by publishAndMergePR once CI is green on headSHA. It

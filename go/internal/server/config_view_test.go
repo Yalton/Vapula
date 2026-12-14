@@ -14,6 +14,7 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -111,6 +112,12 @@ func TestEffectiveConfigView(t *testing.T) {
 	if v := find(out.Service, "worker_image"); v.Source != "default" {
 		t.Fatalf("worker_image = %+v", v)
 	}
+	if v := find(out.Service, "settings_file"); v.Value != filepath.Join(tmp, "settings.json") || v.Source != "env VAPULA_STATE_DIR" {
+		t.Fatalf("settings_file = %+v", v)
+	}
+	if v := find(out.Service, "drill_frontier_out"); v.Value != "off" {
+		t.Fatalf("drill off = %+v", v)
+	}
 	if v := find(out.Limits, "limits.ci_wait_timeout"); v.Value != "40m" || v.Source != "config.json" {
 		t.Fatalf("ci_wait_timeout = %+v", v)
 	}
@@ -140,6 +147,20 @@ func TestEffectiveConfigView(t *testing.T) {
 	}
 	if v := find(out.Repo.Values, "beads.database"); v.Value != "shared_db" {
 		t.Fatalf("beads.database = %+v", v)
+	}
+
+	// A drill set in the settings file shows as on, with the providers out
+	// (vap-mglj: a drill set in another file showed nowhere).
+	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) { return nil, nil }
+	_ = os.WriteFile(filepath.Join(tmp, "settings.json"), []byte(`{"version":2,"fleet":{"drill_frontier_out":["*"]},"agents":[
+		{"id":"local","name":"Forge","engine":{"runtime":"opencode","provider":"local"}},
+		{"id":"nova","name":"Nova","engine":{"runtime":"auto","provider":"frontier","models":{"claude":"opus","codex":"x"}}}]}`), 0o600)
+	out, _ = get("")
+	if v := find(out.Service, "drill_frontier_out"); !strings.HasPrefix(v.Value, "on: ") || !strings.Contains(v.Value, "claude") || !strings.Contains(v.Value, "codex") {
+		t.Fatalf("drill on = %+v", v)
+	}
+	if v := find(out.Agents, "agents.nova.runtime"); !strings.Contains(v.Value, "/ local /") {
+		t.Fatalf("drilled nova = %+v", v)
 	}
 
 	// No .fleet.json: the verify command is the one the pipeline detects.

@@ -114,6 +114,9 @@ func NewSettingsStore(path string) *SettingsStore {
 	return &SettingsStore{path: path}
 }
 
+// Path is the file the settings are read from and saved to.
+func (ss *SettingsStore) Path() string { return ss.path }
+
 // Load returns the current FleetSettings or sane defaults if the file does not exist yet.
 func (ss *SettingsStore) Load() (FleetSettings, error) {
 	ss.mu.Lock()

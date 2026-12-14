@@ -92,7 +92,7 @@ func (s *Server) serviceConfigValues() []ConfigValue {
 		}
 		return ConfigValue{Key: key, Value: v, Source: src(env)}
 	}
-	return []ConfigValue{
+	return append([]ConfigValue{
 		plain("listen_addr", "VAPULA_LISTEN_ADDR", c.ListenAddr),
 		plain("public_url", "VAPULA_PUBLIC_URL", c.PublicURL),
 		plain("forge_url", "VAPULA_FORGE_URL", c.ForgeURL),
@@ -103,7 +103,34 @@ func (s *Server) serviceConfigValues() []ConfigValue {
 		secret("model_api_key", "VAPULA_MODEL_API_KEY", c.ModelAPIKey != ""),
 		plain("worker_image", "VAPULA_WORKER_IMAGE", c.WorkerImage),
 		plain("require_auth", "VAPULA_REQUIRE_AUTH", fmt.Sprint(c.RequireAuth)),
+		{Key: "settings_file", Value: s.settings.Path(), Source: src("VAPULA_STATE_DIR"),
+			Note: "the agent settings file vapulad reads (settings.json in the state directory); edit this one"},
+	}, s.drillValue())
+}
+
+// drillValue is the frontier-out drill as vapulad applies it now: the
+// providers settings fleet.drill_frontier_out makes out, or "off". A drill
+// set in some other file than settings_file shows "off" here (vap-mglj).
+func (s *Server) drillValue() ConfigValue {
+	v := ConfigValue{Key: "drill_frontier_out", Value: "off", Source: sourceSettings,
+		Note: "frontier providers treated as out of usage for a drill (docs/runbook.md)"}
+	cfg, err := s.settings.Load()
+	if err != nil {
+		v.Value, v.Note = "unreadable", err.Error()
+		return v
 	}
+	if len(cfg.Fleet.DrillFrontierOut) == 0 {
+		v.Source = sourceDefault
+		return v
+	}
+	statuses, _ := s.providerStatuses()
+	var names []string
+	for p := range drilledProviders(cfg, statuses) {
+		names = append(names, p)
+	}
+	sort.Strings(names)
+	v.Value = "on: " + strings.Join(names, ", ")
+	return v
 }
 
 func (s *Server) limitValues() []ConfigValue {

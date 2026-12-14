@@ -424,7 +424,7 @@ repository's enrolled Beads database instead.
 The Settings page edits agent identities, engines and models, the default team,
 per-agent concurrency limits, the usage threshold, the local endpoint and scanner trust rules. Vapula validates
 these changes and saves them in
-`~/.config/agent-fleet/fleet-settings.json`; later worker launches and capacity
+vapulad's `$VAPULA_STATE_DIR/settings.json`; later worker launches and capacity
 decisions use them without a restart, including within an existing team job.
 Already launched worker attempts keep their launch configuration. The Other
 configuration tab also edits host and owner settings, and reports when a deploy
@@ -432,8 +432,8 @@ or restart is still needed.
 
 | Setting | Source of truth after bootstrap | Apply step |
 | --- | --- | --- |
-| Agents, models, default team, per-agent concurrency limits, usage threshold, local endpoint | Settings page → `fleet-settings.json` | Save in UI; later worker launches and capacity decisions use the new values. |
-| Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | Settings page → `fleet-settings.json` under `fleet` | Save in the Other configuration tab; the next scanner run reads the new rules. `bot_grant_skip` lists the `owner/name` repositories the scan never grants the bot write access on; it defaults to none. |
+| Agents, models, default team, per-agent concurrency limits, usage threshold, local endpoint | Settings page → `settings.json` | Save in UI; later worker launches and capacity decisions use the new values. |
+| Scanner `trusted_labelers`, `repo_trusted_labelers`, `bot_grant_skip` | Settings page → `settings.json` under `fleet` | Save in the Other configuration tab; the next scanner run reads the new rules. `bot_grant_skip` lists the `owner/name` repositories the scan never grants the bot write access on; it defaults to none. |
 | Deploy destination (`FLEET_HOST`) | `~/.config/agent-fleet/deploy.env` (or `controller/install.env`, or `FLEET_INSTALL_CONFIG`) on the deploying machine | Choose the target when running `controller/deploy.sh`; the running host cannot change its own deploy destination. |
 | Gitea URL, catalog/ops repositories, broker upstream, model service defaults, search, Beads host/backup, skills, Eyesol8, remote MCP tunnel, Docker bridge and browser exposure/origin | Settings page → `~/.config/agent-fleet/install.env.pending` on the host after the first UI save | Save in Other configuration, then run the guarded `controller/deploy.sh` and verify affected services. A marker makes later deploys read the UI-managed host values, so an older deploy-machine file cannot silently replace them. |
 | Repository list, new-repository owner, API client policy, coordination, team job limits, MCP origins and `public_url` | Settings page → `~/.config/vapula/config.json` on the host | Save in Other configuration, then restart `vapula.service`; the page shows pending restart until that happens. |
@@ -443,7 +443,7 @@ or restart is still needed.
 | Vapula Gitea token | Settings page → `~/.config/vapula/gitea-token` (private file) | Rotate under Credentials, then restart `vapula.service`. Bootstrap may use a separate token; rotate each identity independently. |
 
 `contacts` and `max_direct_workers` in `config.json` are bootstrap inputs only;
-once `fleet-settings.json` exists, use the UI. `FLEET_OPENCODE_BASE_URL` and
+once `settings.json` exists, use the UI. `FLEET_OPENCODE_BASE_URL` and
 `FLEET_OPENCODE_MODEL` seed the first fleet settings file; later host edits do
 not replace UI-saved agent settings. Credential controls require the HTTPS proxy
 profile or loopback-only browser mode; the existing LAN HTTP profile refuses
