@@ -1,6 +1,7 @@
 import { expect, test } from "./fixtures";
 
-test("maintained repos show pilot outcomes and allow enrollment through a review PR", async ({ page }) => {
+// Enrollment is hidden until vap-ygek.2 makes maintenance real; turn these back on with it.
+test.skip("maintained repos show pilot outcomes and allow enrollment through a review PR", async ({ page }) => {
   let enrolled = false;
   let stopped = false;
   let submitted: Record<string, unknown> | null = null;
@@ -64,7 +65,8 @@ test("maintained repos show pilot outcomes and allow enrollment through a review
   expect((submitted as unknown as { settings: Record<string, unknown> }).settings).not.toHaveProperty("verify_command");
 });
 
-test("a Python repository is labelled by its ecosystem and enrolls with a verify command", async ({ page }) => {
+// Enrollment is hidden until vap-ygek.2 makes maintenance real; turn these back on with it.
+test.skip("a Python repository is labelled by its ecosystem and enrolls with a verify command", async ({ page }) => {
   let submitted: { repo: string; settings: Record<string, unknown> } | null = null;
   await page.route("**/api/maintenance/repos**", (route) => {
     const url = new URL(route.request().url());
@@ -113,7 +115,8 @@ test("a Python repository is labelled by its ecosystem and enrolls with a verify
     ecosystem: "python", verify_command: "python -m compileall -q main.py modules" } });
 });
 
-test("late issue and preview responses cannot change the selected repository", async ({ page }) => {
+// Enrollment is hidden until vap-ygek.2 makes maintenance real; turn these back on with it.
+test.skip("late issue and preview responses cannot change the selected repository", async ({ page }) => {
   let releaseIssues: (() => Promise<void>) | undefined;
   let releasePreview: (() => Promise<void>) | undefined;
   await page.route("**/api/maintenance/repos**", (route) => {
@@ -164,4 +167,14 @@ test("late issue and preview responses cannot change the selected repository", a
   await expect(dialog.getByRole("button", { name: "Propose enrollment" })).toBeDisabled();
   await dialog.getByRole("button", { name: "Check repository" }).click();
   await expect(dialog.getByText("acme/second · GO · protected main")).toBeVisible();
+});
+
+test("adding a maintained repository is hidden until maintenance scans for real", async ({ page }) => {
+  await page.route("**/api/maintenance/repos**", (route) => route.fulfill({ json: { gitea_url: "https://gitea.test", repos: {} } }));
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Maintained repos" }).click();
+  await expect(page.getByText("Adding repositories is turned off for now", { exact: false })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add repository" })).toHaveCount(0);
 });

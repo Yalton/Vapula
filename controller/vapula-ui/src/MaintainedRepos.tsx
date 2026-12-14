@@ -19,6 +19,11 @@ function when(value?: string) {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
+// Enrollment is hidden until repository maintenance is real (vap-ygek.2):
+// the enroll route reports a scan that never ran, so the owner ruled on
+// 2026-12-13 to take the action away rather than show a fake result.
+const ENROLLMENT_OPEN = false;
+
 export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
   const [repos, setRepos] = useState<Record<string, MaintainedRepo>>({});
   const [giteaUrl, setGiteaUrl] = useState("");
@@ -135,14 +140,15 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
       <header className="flex items-center justify-between gap-3 border-b border-white/8 px-5 py-5">
         <div><div className="text-[11px] font-semibold uppercase tracking-[.16em] text-violet-300">Repositories</div>
           <h1 className="mt-1 text-xl font-semibold text-white">Maintained repos</h1></div>
-        <button type="button" onClick={() => { setAdding(true); setError(""); }} aria-label="Add repository" title="Add repository"
-          className="rounded-xl bg-violet-400/15 p-2.5 text-violet-200 hover:bg-violet-400/25"><Plus size={20} /></button>
+        {ENROLLMENT_OPEN && <button type="button" onClick={() => { setAdding(true); setError(""); }} aria-label="Add repository" title="Add repository"
+          className="rounded-xl bg-violet-400/15 p-2.5 text-violet-200 hover:bg-violet-400/25"><Plus size={20} /></button>}
       </header>
       <div className="flex-1 overflow-y-auto px-3 py-3">
         {loading && names.length === 0 && <p className="px-2 py-4 text-sm text-slate-400">Loading repositories…</p>}
         {!loading && names.length === 0 && <div className="px-3 py-7 text-sm leading-6 text-slate-400">
           <ShieldCheck className="mb-4 text-violet-300" size={28} />
-          Add a Go or Python repository to propose maintenance settings. Scanning starts after you merge the enrollment PR.
+          {ENROLLMENT_OPEN ? "Add a Go or Python repository to propose maintenance settings. Scanning starts after you merge the enrollment PR." :
+            "Adding repositories is turned off for now: repository maintenance does not scan yet."}
         </div>}
         {names.map((repo) => <button key={repo} type="button" onClick={() => setSelected(repo)}
           aria-current={selected === repo ? "page" : undefined}
@@ -214,7 +220,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
         </div>
       </div> : <div className="flex h-full items-center justify-center text-sm text-slate-400">Choose a maintained repository.</div>}
     </main>
-    {adding && <div role="dialog" aria-modal="true" aria-label="Add maintained repository" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
+    {ENROLLMENT_OPEN && adding && <div role="dialog" aria-modal="true" aria-label="Add maintained repository" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
       <form onSubmit={submit} className="w-full max-w-lg rounded-2xl border border-white/10 bg-(--surface-band) p-6 shadow-2xl">
         <div className="flex items-start justify-between"><div><h2 className="text-xl font-semibold text-white">Add maintained repository</h2>
           <p className="mt-1 text-sm text-slate-400">Requires Gitea Actions and a CI workflow on the default or integration branch. Scanning starts after you merge the settings PR.</p></div>
