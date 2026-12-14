@@ -24,7 +24,7 @@ const jobsMCPInstructions = "Dispatch coding jobs to the Vapula agent fleet and 
 	"submit_job queues a task in one repository (or a new one with new_repo); job_status shows its state, " +
 	"branch and PR; send_message steers it (a running job gets the text at once, a finished one runs again); " +
 	"stop_job stops it; list_jobs lists recent jobs. handoff_project enrolls a repository's beads epics so the " +
-	"fleet works them in order; list_beads and show_bead read a repository's beads; create_bead and add_label write them.  A client token sees and acts only on the jobs it submitted, within the agents and " +
+	"fleet works them in order; list_beads and show_bead read a repository's beads; create_bead, add_label and note_bead write them. A client token sees and acts only on the jobs it submitted, within the agents and " +
 	"repositories its api_clients entry allows; the owner sees every job."
 
 var jobIDSchema = map[string]any{"type": "string", "description": "The job id submit_job returned, e.g. d-3f2a9c"}
@@ -127,6 +127,13 @@ func jobsMCPTools() []map[string]any {
 			"title":       "Label a bead",
 			"description": "Add one label to a bead and return the bead. A client token needs may_write_beads and may label only in its own repositories.",
 			"inputSchema": obj(map[string]any{"repo": str("owner/name"), "id": str("The bead id"), "label": str("The label")}, "repo", "id", "label"),
+		},
+		{
+			"name":  "note_bead",
+			"title": "Add a note to a bead",
+			"description": "Append text (up to 2048 bytes) to a bead's notes and return the bead. A client token needs " +
+				"may_write_beads and may note only in its own repositories.",
+			"inputSchema": obj(map[string]any{"repo": str("owner/name"), "id": str("The bead id"), "text": str("The note to append, e.g. a timestamped line")}, "repo", "id", "text"),
 		},
 		{
 			"name":  "handoff_project",
@@ -263,7 +270,7 @@ func (s *Server) callJobTool(outer *http.Request, name string, args map[string]a
 			return nil, err
 		}
 		return jobView(th), nil
-	case "list_beads", "show_bead", "create_bead", "add_label":
+	case "list_beads", "show_bead", "create_bead", "add_label", "note_bead":
 		return s.callBeadTool(outer, name, args)
 	case "list_jobs":
 		var out struct {

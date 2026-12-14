@@ -247,9 +247,11 @@ func (c CLIBeadsClient) ReclaimExpired(ctx context.Context, database string, old
 	return err
 }
 
-// Note appends text to the bead's notes field.
+// Note appends text to the bead's notes field. The text goes in a
+// --append-notes=value argument and the id after --, so neither is read as a
+// flag of its own.
 func (c CLIBeadsClient) Note(ctx context.Context, database, beadID, text string) error {
-	_, err := c.run(ctx, database, "update", beadID, "--append-notes", text)
+	_, err := c.run(ctx, database, "update", "--append-notes="+text, "--", beadID)
 	return err
 }
 
