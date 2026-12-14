@@ -173,7 +173,7 @@ func (s *Server) registerMCPRoutes(mail coord.Service) {
 		if c := requestClient(r); c.scoped() {
 			return s.scopedMailMCP(r, c, req)
 		}
-		return mail.HandleMCP(r.Context(), req)
+		return mail.HandleMCP(r.Context(), s.ownerMailArgs(req))
 	}))
 	for _, p := range []string{"/mcp", "/mail-mcp"} {
 		for _, m := range []string{"GET", "DELETE"} {

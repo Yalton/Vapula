@@ -168,6 +168,13 @@ func (s *Server) sendFromMailbox(ctx context.Context, box, to string, args map[s
 	if err != nil {
 		return nil, err
 	}
+	// mailWithinLimits counts sends per session; a mailbox has none, so its
+	// hourly limit is counted here by its name.
+	if n, err := s.store.MailSentByPrincipalSince(ctx, box, now.Unix()-3600); err != nil {
+		return nil, err
+	} else if n >= store.MailSendsPerHour {
+		return nil, fmt.Errorf("%s has sent %d messages in the last hour, its limit; nothing was sent, try again later", box, n)
+	}
 	life := liveMailLife
 	if held || strings.HasPrefix(key, "box:") {
 		life = HeldMailWindow
@@ -309,4 +316,28 @@ func (s *Server) handleStandingMailboxes(cv *coordV1State) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"mailboxes": out})
 	}
+}
+
+// ownerMailArgs rewrites a standing mailbox name in an owner's /mail-mcp
+// send or inbox to the mailbox's key, so the owner's tools reach the same
+// mailbox the scoped client and the sessions use; any other call is
+// unchanged.
+func (s *Server) ownerMailArgs(req coord.MCPRequest) coord.MCPRequest {
+	if req.Method != "tools/call" || req.Params == nil {
+		return req
+	}
+	name, _ := req.Params["name"].(string)
+	args, _ := req.Params["arguments"].(map[string]any)
+	if (name != "send" && name != "inbox") || args == nil {
+		return req
+	}
+	boxes := s.standingMailboxes()
+	for _, k := range []string{"recipient", "to", "to_agent", "agent_id"} {
+		if v, ok := args[k].(string); ok {
+			if _, standing := boxes[strings.TrimSpace(v)]; standing {
+				args[k] = store.StandingMailboxKey(strings.TrimSpace(v))
+			}
+		}
+	}
+	return req
 }

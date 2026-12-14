@@ -245,6 +245,9 @@ held to the client's own mailboxes, and the client gets only four tools:
 
 The owner's tools (`ask_owner`, `check_answers`, `mark_acted`) are not offered
 to such a client.
+A mailbox's sends count against the hourly send limit by its name. On the
+owner's own `/mail-mcp`, `send` and `inbox` take a standing mailbox name as
+`recipient` too.
 
 ## Owner approvals
 

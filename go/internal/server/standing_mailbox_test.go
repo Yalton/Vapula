@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"vapula.dev/vapula/internal/store"
 )
 
 // standingMailboxFixture is a vapulad with two coordination principals (the
@@ -218,5 +220,38 @@ func TestAPIClientPolicyChecksMailboxes(t *testing.T) {
 	}
 	if got, err := ParseAPIClientPolicy([]byte(`{"clients":[{"name":"a","mailboxes":["paperclip-supervisor"]}]}`)); err != nil || got[0].Mailboxes[0] != "paperclip-supervisor" {
 		t.Errorf("a good mailbox = %v %v", got, err)
+	}
+}
+
+// A standing mailbox's sends count against MailSendsPerHour by its name,
+// since it has no session for the per-session limit (vap-9z5x).
+func TestStandingMailboxSendsAreRateLimited(t *testing.T) {
+	_, url := standingMailboxFixture(t)
+	pc := &mcpClient{t: t, url: url + "/mail-mcp", token: "tok-pc"}
+	for i := 0; i < store.MailSendsPerHour; i++ {
+		if _, text, isErr := pc.call("send", map[string]any{"to": "other-box", "body": "n"}); isErr {
+			t.Fatalf("send %d = %s", i, text)
+		}
+	}
+	if _, text, isErr := pc.call("send", map[string]any{"to": "other-box", "body": "one too many"}); !isErr || !strings.Contains(text, "its limit") {
+		t.Errorf("send past the hourly limit = %q (error %v), want refused", text, isErr)
+	}
+}
+
+// The owner's /mail-mcp reaches a standing mailbox by its name: a send lands
+// where its holder reads, and inbox by the name shows it.
+func TestOwnerMailMCPReachesAStandingMailboxByName(t *testing.T) {
+	srv, url := standingMailboxFixture(t)
+	srv.auth.AddBearerToken("tok-owner", "me")
+	owner := &mcpClient{t: t, url: url + "/mail-mcp", token: "tok-owner"}
+	if _, text, isErr := owner.call("send", map[string]any{"recipient": "paperclip-supervisor", "body": "from the owner"}); isErr {
+		t.Fatalf("owner send = %s", text)
+	}
+	pc := &mcpClient{t: t, url: url + "/mail-mcp", token: "tok-pc"}
+	if msgs, text, _ := inboxOf(t, pc, map[string]any{}); len(msgs) != 1 || msgs[0]["body"] != "from the owner" {
+		t.Errorf("paperclip inbox = %s, want the owner's mail", text)
+	}
+	if msgs, text, _ := inboxOf(t, owner, map[string]any{"recipient": "paperclip-supervisor"}); len(msgs) != 1 {
+		t.Errorf("owner inbox by name = %s, want the mail", text)
 	}
 }

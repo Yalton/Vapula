@@ -386,6 +386,17 @@ func (s *Store) PruneCoordMail(ctx context.Context, now time.Time) (int64, error
 	return n, nil
 }
 
+// MailSentByPrincipalSince counts the messages sender (a principal or
+// standing mailbox name) sent with no sender session after since: the
+// per-hour send limit for a standing mailbox, which has no session for
+// mailWithinLimits to count by (vap-9z5x).
+func (s *Store) MailSentByPrincipalSince(ctx context.Context, sender string, since int64) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vap_coord_mail WHERE sender_principal = ? AND sender_session = '' AND created_at > ?`,
+		sender, since).Scan(&n)
+	return n, err
+}
+
 // HasMailFromSession reports whether session sender ever sent mail that is
 // still stored to recipient (read or not): a standing mailbox may reply to
 // it even after it went offline (vap-9z5x).
