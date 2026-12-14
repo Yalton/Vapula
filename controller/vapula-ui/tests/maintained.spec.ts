@@ -95,3 +95,25 @@ test("adding a maintained repository is hidden until maintenance scans for real"
   await expect(page.getByText("Choose a maintained repository.")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Add repository" })).toHaveCount(0);
 });
+
+test("on a phone the maintained repos sit beside the rail, rows and refresh in view", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/maintenance/repos**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/issues")) return route.fulfill({ json: { issues: [] } });
+    return route.fulfill({ json: { gitea_url: "https://gitea.test", repos: {
+      "acme/gradio": { status: "maintained", ecosystem: "python", modules: 12, deferred: 0, events: [] },
+      "acme/watchtower": { status: "maintained", ecosystem: "go", modules: 145, deferred: 98, events: [] },
+    } } });
+  });
+  await page.goto("/");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Maintained repos" }).click();
+  for (const name of [/acme\/gradio/, /acme\/watchtower/]) await expect(page.getByRole("button", { name })).toBeInViewport();
+  await expect(page.getByRole("button", { name: /Refresh/ })).toBeInViewport();
+  const rail = await page.getByRole("button", { name: "Maintained repos" }).boundingBox();
+  const row = await page.getByRole("button", { name: /acme\/gradio/ }).boundingBox();
+  expect(row!.x).toBeGreaterThanOrEqual(rail!.x + rail!.width);   // beside the rail, not below it
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
