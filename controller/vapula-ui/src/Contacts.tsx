@@ -51,7 +51,7 @@ export function Contacts({ contacts, selected, onSelect, alerts, onSettings, onM
       className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${maintainedActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>
       <span className="flex h-[42px] w-[42px] shrink-0 items-center justify-center rounded-2xl bg-violet-400/15 text-violet-200 ring-1 ring-violet-300/20"><ShieldCheck size={20} aria-hidden="true" /></span>
       <span className="min-w-0 max-lg:hidden"><span className="block truncate text-sm font-semibold text-slate-100">Maintained repos</span>
-        <span className="block truncate text-xs text-slate-400">Scans and enrollment</span></span>
+        <span className="block truncate text-xs text-slate-400">Repository upkeep</span></span>
     </button>}
     {onConnected && <button onClick={onConnected} aria-current={connectedActive ? "page" : undefined} aria-label="Connected agents" title="Connected agents"
       className={`mb-4 flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left transition max-lg:justify-center max-lg:px-1.5 ${connectedActive ? "bg-violet-300/11 ring-1 ring-violet-300/15" : "hover:bg-white/5"}`}>

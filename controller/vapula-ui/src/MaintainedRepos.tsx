@@ -139,7 +139,8 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
     <section className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:h-60 max-sm:w-full max-sm:border-b" aria-label="Maintained repositories">
       <header className="flex items-center justify-between gap-3 border-b border-white/8 px-5 py-5">
         <div><div className="text-[11px] font-semibold uppercase tracking-[.16em] text-violet-300">Repositories</div>
-          <h1 className="mt-1 text-xl font-semibold text-white">Maintained repos</h1></div>
+          <h1 className="mt-1 text-xl font-semibold text-white">Maintained repos</h1>
+          {!ENROLLMENT_OPEN && <p role="note" className="mt-2 text-sm leading-5 text-amber-200">Adding repositories is off for now: dependency scans do not work yet.</p>}</div>
         {ENROLLMENT_OPEN && <button type="button" onClick={() => { setAdding(true); setError(""); }} aria-label="Add repository" title="Add repository"
           className="rounded-xl bg-violet-400/15 p-2.5 text-violet-200 hover:bg-violet-400/25"><Plus size={20} /></button>}
       </header>
@@ -148,7 +149,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
         {!loading && names.length === 0 && <div className="px-3 py-7 text-sm leading-6 text-slate-400">
           <ShieldCheck className="mb-4 text-violet-300" size={28} />
           {ENROLLMENT_OPEN ? "Add a Go or Python repository to propose maintenance settings. Scanning starts after you merge the enrollment PR." :
-            "Adding repositories is turned off for now: repository maintenance does not scan yet."}
+            "No maintained repositories."}
         </div>}
         {names.map((repo) => <button key={repo} type="button" onClick={() => setSelected(repo)}
           aria-current={selected === repo ? "page" : undefined}
@@ -218,7 +219,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
               className="mt-3 block text-sm text-violet-200 hover:underline">#{issue.number} {issue.id} in {issue.component} {issue.version} — {issue.reason}</a>)}
           </article>)}
         </div>
-      </div> : <div className="flex h-full items-center justify-center text-sm text-slate-400">Choose a maintained repository.</div>}
+      </div> : names.length === 0 ? null : <div className="flex h-full items-center justify-center text-sm text-slate-400">Choose a maintained repository.</div>}
     </main>
     {ENROLLMENT_OPEN && adding && <div role="dialog" aria-modal="true" aria-label="Add maintained repository" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
       <form onSubmit={submit} className="w-full max-w-lg rounded-2xl border border-white/10 bg-(--surface-band) p-6 shadow-2xl">
