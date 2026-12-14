@@ -29,7 +29,14 @@ type computeHostState struct {
 	FreeCores     float64  `json:"free_cores"`
 	Load1m        float64  `json:"load_1m"`
 	RunnerVersion string   `json:"runner_version"`
-	Enabled       bool     `json:"enabled"`
+	// CodeHash and ImagesHash are what the host's runner reports it runs and
+	// last built (vap-mqap); Runner and Images say whether they match the
+	// deployed bundle: current, stale or unknown. Set when the pool is listed.
+	CodeHash   string `json:"code_hash,omitempty"`
+	ImagesHash string `json:"images_hash,omitempty"`
+	Runner     string `json:"runner,omitempty"`
+	Images     string `json:"images,omitempty"`
+	Enabled    bool   `json:"enabled"`
 	// DisabledReason is what the operator gave with `vapula pool disable`.
 	DisabledReason string `json:"disabled_reason,omitempty"`
 	LastSeenAt     int64  `json:"last_seen_at"`
@@ -125,10 +132,16 @@ func (s *Server) registerComputePoolRoutes() {
 			Cores         int      `json:"cores"`
 			MemoryMB      int      `json:"memory_mb"`
 			RunnerVersion string   `json:"runner_version"`
+			Version       string   `json:"version"`
+			CodeHash      string   `json:"code_hash"`
+			ImagesHash    string   `json:"images_hash"`
 			MaxRunCPUs    float64  `json:"max_run_cpus"`
 			MaxRunMemory  int64    `json:"max_run_memory_bytes"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.RunnerVersion == "" {
+			body.RunnerVersion = body.Version // a runner from before runner_version
+		}
 		cp.mu.Lock()
 		reason, disabled := cp.disabled[rn.Name]
 		cp.hosts[rn.Name] = &computeHostState{
@@ -136,6 +149,7 @@ func (s *Server) registerComputePoolRoutes() {
 			Cores: body.Cores, MemoryMB: body.MemoryMB, FreeCores: float64(body.Cores),
 			RunnerVersion: body.RunnerVersion, Enabled: !disabled, DisabledReason: reason, LastSeenAt: time.Now().Unix(),
 			MaxRunCPUs: body.MaxRunCPUs, MaxRunMemoryBytes: body.MaxRunMemory,
+			CodeHash: body.CodeHash, ImagesHash: body.ImagesHash,
 		}
 		cp.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "host": rn.Name})
@@ -185,12 +199,14 @@ func (s *Server) registerComputePoolRoutes() {
 	})
 
 	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		wantCode, wantImages := wantedRunner(runnerBundleDir(s.vapulaCfg.Compute))
 		cp.mu.RLock()
 		hosts := make([]computeHostState, 0, len(cp.hosts))
 		now := time.Now()
 		for _, h := range cp.hosts {
 			c := *h
 			c.Live = h.live(now)
+			c.Runner, c.Images = staleness(h.CodeHash, wantCode), staleness(h.ImagesHash, wantImages)
 			hosts = append(hosts, c)
 		}
 		configured := len(cp.secrets)

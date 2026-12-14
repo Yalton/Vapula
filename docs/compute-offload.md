@@ -569,6 +569,22 @@ For each run it:
 5. On exit, packs the declared outputs for the client, reports the result
    to the controller, and deletes the workspace directory.
 
+### Which runner a host runs
+
+Each runner reports two hashes when it registers (`runner/vapula_runner/bundle.py`):
+`code_hash`, of the runner code it runs (`vapula_runner/`, `systemd/`,
+`install.sh` and `images/`, without tests or caches), and `images_hash`, of
+the run images' build contexts as `install.sh install --build-images` last
+built them (kept in `~/vapula-runner/images.sha256`). `controller/deploy.sh`
+packs the runner of the commit it deploys into `runner.tar.gz` on the
+controller host, with the same two hashes in `runner.sha256` and
+`images.sha256`, in `compute.runner_bundle_dir` (default
+`~/agent-fleet/runner-bundle`). The pool listing compares them: the `RUNNER`
+column of `vapula pool list` says `current`, `stale`, `images stale`, or
+`unknown` for a runner from before the hashes. Updating a stale host is still
+a hand step (`runner/README.md`, install); vap-mqap.2 makes runners update
+themselves from the bundle when idle.
+
 ### Warm build directories
 
 A fresh tree per run means every run compiles the whole project. For a

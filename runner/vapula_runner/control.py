@@ -32,7 +32,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from . import __version__
+from . import __version__, bundle
 from . import execute as ex
 from .cores import Elsewhere
 from .server import Config, Record, Service, controller_address
@@ -40,6 +40,8 @@ from .server import Config, Record, Service, controller_address
 log = logging.getLogger("vapula_runner")
 
 PREFIX = "/api/v1/compute"
+# Where the runner's code is installed (~/vapula-runner on a pool host, runner/ in a checkout).
+CODE_DIR = Path(__file__).resolve().parent.parent
 HEARTBEAT_SECONDS = 5.0         # until the controller says otherwise in its answer to register
 MAX_HEARTBEAT_SECONDS = 15.0    # the controller forgets a host that is silent for longer
 BACKOFF_CAP_SECONDS = 15.0      # the longest pause between tries while the controller does not answer
@@ -240,6 +242,8 @@ class Control:
         self._lock = threading.Lock()
         self._unreported_path = Path(config.work_root) / "unreported.json"
         self._unreported: "OrderedDict[str, dict]" = self._load_unreported()
+        # The runner code this process runs, hashed once at start (vapula_runner.bundle).
+        self._code_hash = bundle.code_hash(CODE_DIR)
         self._registered = False
         self._registered_labels: list = []     # the labels the last registration offered
         self._was_missing: list = []            # the run images last found missing, for the log
@@ -436,8 +440,12 @@ class Control:
         # once, the controller sends here only what this runner will take.
         labels = self._offered_labels()
         self._registered_labels = labels
+        # code_hash and images_hash tell the controller whether this host runs the runner it
+        # deployed last (vap-mqap); runner_version is the key the Go controller reads.
         base = {"labels": labels, "cores": self.config.pool_cores,
-                "memory_mb": memory_mb(), "version": __version__, "data_url": self.address}
+                "memory_mb": memory_mb(), "version": __version__, "runner_version": __version__,
+                "code_hash": self._code_hash, "images_hash": bundle.built_images_hash(CODE_DIR),
+                "data_url": self.address}
         facts = {**base, "max_runs": self.config.max_runs, "max_run_cpus": self.config.cpu_limit,
                  "max_run_memory_bytes": self.config.memory_limit}
         busy = self._busy()

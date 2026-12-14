@@ -584,12 +584,11 @@ except ConfigError as error:
         local image name
         for image in ${images[@]+"${images[@]}"}; do
             name=${image%:local}
-            if [ "$name" != "$image" ] && [ -d "$SRC/images/$name" ]; then
-                run docker build -t "$image" "$SRC/images/$name"
-            else
-                say "not built: $image (only NAME:local with a directory images/NAME is built here)"
-            fi
+            if [ "$name" != "$image" ] && [ -d "$SRC/images/$name" ]; then run docker build -t "$image" "$SRC/images/$name"
+            else say "not built: $image (only NAME:local with a directory images/NAME is built here)"; fi
         done
+        # Record what was built, so the controller can tell a host with older images (bundle.py, vap-mqap).
+        [ "$DRY" = 1 ] || (cd "$SRC" && "$python" -m vapula_runner.bundle images-hash .) > "$CODE_DIR/images.sha256"
     fi
     if docker_usable; then
         local image

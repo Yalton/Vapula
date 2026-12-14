@@ -220,6 +220,27 @@ if [ -f "$ui_dir/package.json" ]; then
   fi
 fi
 
+# 2b. The runner bundle (vap-mqap): the runner code and run images' build
+# contexts this commit has, packed with their hashes into
+# ~/agent-fleet/runner-bundle on the host (vapulad's compute.runner_bundle_dir
+# default). vapulad compares each pool host's reported hashes with them, so
+# `vapula pool list` shows a host that runs an older runner as stale. Packed
+# from a clean export of HEAD, so local edits never reach the pool.
+runner_stage="$(mktemp -d)"
+git -C "$ROOT" archive HEAD:runner | tar -C "$runner_stage" -xf -
+runner_hash="$(PYTHONPATH="$runner_stage" python3 -m vapula_runner.bundle pack "$runner_stage" "$runner_stage.tar.gz")"
+runner_images_hash="$(PYTHONPATH="$runner_stage" python3 -m vapula_runner.bundle images-hash "$runner_stage")"
+remote_runner_hash="$(ssh "$HOST" "cat \$HOME/agent-fleet/runner-bundle/runner.sha256 2>/dev/null || true")"
+if [ "$force" = yes ] || [ "$runner_hash" != "$remote_runner_hash" ]; then
+  ssh "$HOST" "mkdir -p \$HOME/agent-fleet/runner-bundle && cat > \$HOME/agent-fleet/runner-bundle/runner.tar.gz.next" < "$runner_stage.tar.gz"
+  ssh "$HOST" "cd \$HOME/agent-fleet/runner-bundle && mv -f runner.tar.gz.next runner.tar.gz \
+    && printf '%s\n' '${runner_images_hash}' > images.sha256 && printf '%s\n' '${runner_hash}' > runner.sha256"
+  echo "runner bundle: updated (${runner_hash:0:12})"
+else
+  echo "runner bundle: unchanged (${runner_hash:0:12})"
+fi
+rm -rf "$runner_stage" "$runner_stage.tar.gz"
+
 write_deployed_json() {
   local status="$1" pending_json="$2"
   local full_sha branch dirty now_utc payload
