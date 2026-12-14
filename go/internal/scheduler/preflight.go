@@ -63,15 +63,11 @@ var (
 	// carries at least one letter. The match only runs on a line that names
 	// ssh or scp, so an email address in other prose is not an SSH need.
 	sshTargetRE = regexp.MustCompile(`([A-Za-z0-9._%+-]+)@(` + sshHostALT + `)(?::(\d{1,5}))?`)
-	// jenkinsURLRE matches an http(s) URL whose text names Jenkins.
+	// jenkinsURLRE matches an http(s) URL whose text names Jenkins. A jenkins
+	// need is only ever one this pattern or jenkinsHostRE below matched: the
+	// endpoint's own host or path must identify Jenkins, so the worker's
+	// credential is sent only to a host that verifiably is the named Jenkins.
 	jenkinsURLRE = regexp.MustCompile(`(?i)https?://[^\s<>"'` + "`" + `|()\[\]]*jenkins[^\s<>"'` + "`" + `|()\[\]]*`)
-	// jenkinsWordRE matches a standalone mention of Jenkins ("trigger
-	// Jenkins at ..."), not "jenkinsfile" or part of a longer word.
-	jenkinsWordRE = regexp.MustCompile(`(?i)\bjenkins\b`)
-	// anyURLRE matches any http(s) URL, the endpoint a line that names
-	// Jenkins sits beside even when the URL itself does not say jenkins
-	// ("trigger Jenkins at https://ci.example.com").
-	anyURLRE = regexp.MustCompile(`(?i)https?://[^\s<>"'` + "`" + `|()\[\]]+`)
 	// jenkinsHostRE matches a bare hostname containing "jenkins" (jenkins.example.net,
 	// ci.jenkins.homelab), not one inside a longer word or an email.
 	jenkinsHostRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9._@-])((?:[A-Za-z0-9-]+\.)*jenkins(?:-[A-Za-z0-9-]+)?\.(?:[A-Za-z0-9-]+\.)*[A-Za-z]{2,})(?:$|[^A-Za-z0-9._-])`)
@@ -108,11 +104,16 @@ var fileExtBlacklist = map[string]bool{
 
 // namedAccess reads the systems a job's text names and that the pre-flight
 // check probes: SSH and SCP targets on lines that name ssh or scp, Jenkins
-// endpoints (a URL naming Jenkins, a hostname naming Jenkins, or the endpoint
-// a line names beside its mention of Jenkins), and Cloudflare. A bare mention
-// of Jenkins with no endpoint anywhere near it names nothing concrete to
-// probe, so it is left alone; Cloudflare's access is one credential, so the
-// word alone is a need. Needs are deduplicated and capped at preflightMaxNeeds.
+// endpoints — a URL naming Jenkins or a hostname naming Jenkins, so the
+// endpoint's own host or path identifies it — and Cloudflare. A bare mention
+// of Jenkins, or a URL or host merely sitting beside one ("trigger Jenkins
+// after the merge; discussion at https://github.com/…"), names no endpoint
+// verified as Jenkins and is left alone: task text an attacker can edit puts
+// any address next to the word, so probing such a target with the worker's
+// credential would hand that credential to a host that is not verifiably the
+// named Jenkins, and refusing on it would refuse a job for a system it never
+// verifiably needed. Cloudflare's access is one credential, so the word alone
+// is a need. Needs are deduplicated and capped at preflightMaxNeeds.
 func namedAccess(text string) []accessNeed {
 	var needs []accessNeed
 	seen := map[string]bool{}
@@ -159,25 +160,6 @@ func namedAccess(text string) []accessNeed {
 	}
 	for _, m := range jenkinsHostRE.FindAllStringSubmatch(text, -1) {
 		add(accessNeed{Kind: "jenkins", Target: "http://" + m[1]})
-	}
-	// A mention of Jenkins names its endpoint even when the word and the
-	// address sit apart ("trigger Jenkins at https://ci.example.com"): a URL
-	// or a bare host on the same line as the standalone word is that
-	// endpoint. The URL itself need not contain "jenkins" (that is what
-	// jenkinsURLRE above already covers); hosts are held to the same bare-host
-	// shape sshBareHosts uses, so filenames and prose words are not endpoints.
-	for _, line := range strings.Split(text, "\n") {
-		if !jenkinsWordRE.MatchString(line) {
-			continue
-		}
-		for _, u := range anyURLRE.FindAllString(line, -1) {
-			add(accessNeed{Kind: "jenkins", Target: strings.TrimRight(u, ".,;:!?/")})
-		}
-		for _, f := range strings.Fields(line) {
-			if t := strings.Trim(f, ".,:;!?()[]{}\"'`"); isBareHost(t) {
-				add(accessNeed{Kind: "jenkins", Target: "http://" + t})
-			}
-		}
 	}
 	if cloudflareRE.MatchString(text) {
 		add(accessNeed{Kind: "cloudflare", Target: "Cloudflare API"})
@@ -463,7 +445,10 @@ pf_ssh() {
 # pf_jcurl is one request to a Jenkins API endpoint: it prints "code
 # content-type" and never the body or a credential. It sends the worker's own
 # Jenkins credential (JENKINS_USER with JENKINS_TOKEN or JENKINS_API_TOKEN)
-# when the container has one, and goes in anonymously otherwise.
+# when the container has one, and goes in anonymously otherwise. Only an
+# endpoint whose own host or path identifies Jenkins reaches here as a jenkins
+# need (namedAccess decides that), so this credential is never sent to a host
+# that is not verifiably the named Jenkins.
 pf_jcurl() {
 	if [ -n "$pf_user" ] && [ -n "$pf_tok" ]; then
 		curl -sS -u "$pf_user:$pf_tok" -o /dev/null -w '%{http_code} %{content_type}' --max-time 8 "$1" 2>"$pf_e"

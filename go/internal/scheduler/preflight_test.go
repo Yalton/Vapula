@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,8 +62,12 @@ func TestNamedAccessReadsWhatTheTextNames(t *testing.T) {
 		{"deduplicated", "ssh ops@box.example.com\nagain: ssh ops@box.example.com", []string{"ssh ops@box.example.com"}},
 		{"jenkins URL", "see https://ci.example.com/jenkins/job/x for the build", []string{"jenkins https://ci.example.com/jenkins/job/x"}},
 		{"jenkins hostname", "the jenkins.example.net queue is stuck", []string{"jenkins http://jenkins.example.net"}},
-		{"jenkins named beside its URL", "trigger Jenkins at https://ci.example.com now", []string{"jenkins https://ci.example.com"}},
-		{"jenkins named beside a host", "the release builds on ci.internal.example.net through Jenkins; trigger it after the fix", []string{"jenkins http://ci.internal.example.net"}},
+		// A URL or host merely sitting beside the word Jenkins is not verified
+		// as Jenkins, so it is never probed with the worker's credential (and
+		// never refuses the job for a system it did not verifiably name).
+		{"a URL beside Jenkins that is not Jenkins is not probed", "trigger Jenkins at https://ci.example.com now", nil},
+		{"a host beside Jenkins that is not Jenkins is not probed", "the release builds on ci.internal.example.net through Jenkins; trigger it after the fix", nil},
+		{"a co-mentioned non-Jenkins URL is never a need", "trigger Jenkins after the merge; discussion at https://github.com/org/repo/issues/5", nil},
 		{"bare Jenkins names no endpoint", "the Jenkins queue is stuck, ask #ci", nil},
 		{"cloudflare word", "update the Cloudflare DNS record for api.example.com", []string{"cloudflare Cloudflare API"}},
 	}
@@ -330,6 +335,76 @@ func TestPreflightNamedAccessRefusesARejectedJenkinsCredential(t *testing.T) {
 	}
 	if !strings.Contains(detail, "rejected the worker's Jenkins credential") || !strings.Contains(detail, "HTTP 403") {
 		t.Fatalf("refusal does not name the rejected credential: %q", detail)
+	}
+}
+
+// The security finding this repair fixes (vap-z2jh review round 2): task or
+// bead text can put any address beside the word Jenkins ("discussion at
+// https://github.com/..."), and the probe must never send the worker's
+// JENKINS_USER/JENKINS_TOKEN to a host that is not verifiably the named
+// Jenkins — nor refuse the job for such a host. The co-mentioned URL is not
+// probed at all: no request reaches it, let alone one carrying the credential.
+func TestPreflightNeverContactsAHostThatIsNotVerifiablyJenkins(t *testing.T) {
+	t.Setenv("JENKINS_USER", jenkinsCredentialUser)
+	t.Setenv("JENKINS_TOKEN", jenkinsCredentialToken)
+	var hits int64
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt64(&hits, 1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>issues</html>"))
+	}))
+	defer other.Close()
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Merge and report","description":"Trigger Jenkins after the merge; discussion at ` + other.URL + `/org/repo/issues/5."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if denied {
+		t.Fatalf("a job naming no verifiable system was refused: %q", detail)
+	}
+	if n := atomic.LoadInt64(&hits); n != 0 {
+		t.Fatalf("the probe contacted the co-mentioned non-Jenkins host %d time(s); the worker's Jenkins credential could have been sent to it", n)
+	}
+}
+
+// A verified Jenkins endpoint beside a co-mentioned unrelated URL is still
+// checked with the worker's credential; the unrelated host is never contacted.
+func TestPreflightProbesTheVerifiedJenkinsButNeverTheCoMentionedHost(t *testing.T) {
+	t.Setenv("JENKINS_USER", jenkinsCredentialUser)
+	t.Setenv("JENKINS_TOKEN", jenkinsCredentialToken)
+	var otherHits int64
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt64(&otherHits, 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer other.Close()
+	var authedHits int64
+	jenkinsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/api/json") || r.Header.Get("Authorization") != jenkinsBasicAuth() {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		atomic.AddInt64(&authedHits, 1)
+		w.Header().Set("Content-Type", "application/json;charset=utf8")
+		_, _ = w.Write([]byte(`{"mode":"NORMAL"}`))
+	}))
+	defer jenkinsSrv.Close()
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Trigger the build","description":"Trigger Jenkins at ` + jenkinsSrv.URL + `/jenkins/job/release after the merge; discussion at ` + other.URL + `/org/repo/issues/5."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if denied {
+		t.Fatalf("the verified Jenkins was refused: %q", detail)
+	}
+	if n := atomic.LoadInt64(&authedHits); n == 0 {
+		t.Fatal("the probe never reached the verified Jenkins API as the worker's principal")
+	}
+	if n := atomic.LoadInt64(&otherHits); n != 0 {
+		t.Fatalf("the co-mentioned non-Jenkins host was contacted %d time(s)", n)
 	}
 }
 
