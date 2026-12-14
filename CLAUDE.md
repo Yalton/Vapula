@@ -5,7 +5,11 @@ Shared conventions (`base`, `web-service`, `orchestrator`), git authority, and t
 ## Build & Test
 
 ```bash
-cd controller && python3 -m pytest tests -q
+# Go core (the verify command in .fleet.json); run the full suite on the pool:
+bin/vapula run --wait 1800 --profile go -- sh -c 'cd go && go test -race ./...'
+# Python parts CI also runs:
+(cd runner && python3 -m pytest tests -q)
+python3 -m pytest bin/tests -q
 ```
 
 ## Notes
