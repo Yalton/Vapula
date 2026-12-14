@@ -341,6 +341,14 @@ if the tool reports no presence state, compare its `agy` ancestor with the
 presence hook's recorded `ownerPid` and `ownerBirth` before changing the
 harness lookup.
 
+### Standing mailboxes
+
+`list_agents` also lists the coordinator's standing mailboxes, such as
+`paperclip-supervisor`. These are agents with no session; Paperclip's Supervisor
+is one. `send` takes the name and posts with `"to": {"mailbox": ...}`. Only the
+owner's sessions (`message:any-repo`) see and mail them. The details are under
+"Standing mailboxes" in `controller/docs/coordination-api.md`.
+
 ## Signed standing orders
 
 The presence hook can recognize Ed25519 standing orders from the orchestrator

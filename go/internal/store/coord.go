@@ -142,6 +142,16 @@ func MailboxKey(agentID, repo string) string {
 	return "p:" + agentID + ":" + repo
 }
 
+// StandingMailboxKey is the recipient key of standing mailbox name: a mailbox
+// that belongs to no session, read by the API client its api_clients entry
+// grants it to (vap-9z5x).
+func StandingMailboxKey(name string) string {
+	if name == "" {
+		return ""
+	}
+	return "box:" + name
+}
+
 // sessionMailKey is where mail for session id goes now: the session while it
 // is live, else its agent's mailbox in its repository, so that agent's next
 // session there reads it.
@@ -374,6 +384,16 @@ func (s *Store) PruneCoordMail(ctx context.Context, now time.Time) (int64, error
 		}
 	}
 	return n, nil
+}
+
+// HasMailFromSession reports whether session sender ever sent mail that is
+// still stored to recipient (read or not): a standing mailbox may reply to
+// it even after it went offline (vap-9z5x).
+func (s *Store) HasMailFromSession(ctx context.Context, sender, recipient string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM vap_coord_mail WHERE sender_session = ? AND recipient_key = ?`,
+		sender, recipient).Scan(&n)
+	return n > 0, err
 }
 
 // AckCoordMailFor marks a message read if it was sent to one of recipients;

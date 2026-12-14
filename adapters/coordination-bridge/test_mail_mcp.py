@@ -51,6 +51,7 @@ class Coordinator:
         self.mail, self.refs, self.calls = [], {}, []
         self.images, self.batches = {}, {}  # owner approvals (vap-zm2c)
         self.gone = []  # sessions gone offline lately, newest first; mail to them is held (vap-z4yi)
+        self.boxes = ["paperclip-supervisor"]  # standing mailboxes (vap-9z5x)
 
     def session(self, token):
         return self.sessions.get(token)
@@ -67,6 +68,21 @@ class Coordinator:
                 live += [dict(s, model={"id": "m"}, mailable=True, online=False) for s in self.gone
                          if self.mailable(me, s)]
             return 200, live
+        if path == "/api/v1/coordination/mailboxes":
+            return 200, {"mailboxes": [{"name": b, "mailable": True} for b in self.boxes]
+                         if me["agentId"] in OWNER else []}
+        if path == "/api/v1/coordination/messages" and method == "POST" and "mailbox" in body["to"]:
+            # A standing mailbox (vap-9z5x): only the owner's sessions mail it.
+            if body["to"]["mailbox"] not in self.boxes:
+                return 404, {"error": "no standing mailbox"}
+            if me["agentId"] not in OWNER:
+                return 403, {"error": "it needs message:any-repo"}
+            message_id = f"cm-{len(self.mail) + 1:024x}"
+            self.mail.append({"messageId": message_id, "to": "box:" + body["to"]["mailbox"], "state": "queued",
+                              "from": {"agentId": me["agentId"], "sessionId": me["sessionId"]},
+                              "repository": me["repository"], "body": body["body"],
+                              "priority": body["priority"], "createdAt": 1793000000.0})
+            return 201, {"messageId": message_id, "created": True, "held": False}
         if path == "/api/v1/coordination/messages" and method == "POST":
             if not me["repository"] and me["agentId"] not in OWNER:
                 return 403, {"error": "messaging not allowed"}
@@ -424,6 +440,30 @@ class MailTests(unittest.TestCase):
         self.assertTrue(error)
         self.assertIn("went offline in the last week", text)
         self.assertEqual(self.coordinator.mail, [])
+
+    def test_a_standing_mailbox_is_listed_and_mailed_by_name(self):
+        # vap-9z5x: paperclip-supervisor has no session; the owner's sessions mail it by name.
+        self.write_state()
+        error, text, data = self.call("list_agents")
+        self.assertFalse(error, text)
+        self.assertIn("paperclip-supervisor: standing mailbox", text)
+        self.assertEqual(data["mailboxes"], ["paperclip-supervisor"])
+        error, text, data = self.call("send", to="Paperclip-Supervisor", body="desk check: PR 860")
+        self.assertFalse(error, text)
+        self.assertIn("Sent to paperclip-supervisor", text)
+        self.assertEqual(self.coordinator.mail[-1]["to"], "box:paperclip-supervisor")
+        sends = [c for c in self.coordinator.calls if c[1] == "/api/v1/coordination/messages"]
+        self.assertEqual(sends[-1][3]["to"], {"mailbox": "paperclip-supervisor"})
+
+    def test_a_coordinator_without_standing_mailboxes_still_lists_agents(self):
+        self.coordinator.boxes = []
+        self.write_state()
+        error, text, data = self.call("list_agents")
+        self.assertFalse(error, text)
+        self.assertNotIn("standing mailbox", text)
+        error, text, _ = self.call("send", to="paperclip-supervisor", body="hi")
+        self.assertTrue(error)
+        self.assertIn("list_agents", text)
 
     def test_send_to_an_unknown_name_is_refused(self):
         self.write_state()

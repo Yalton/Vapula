@@ -208,6 +208,44 @@ repository-scoped mail even under a principal with the scope. A session with no
 repository can register without `repository`, send and receive exact-session
 mail, and appears in `/agents`, but cannot send to an `agentId`. The rate,
 backlog, size and `clientRef` rules are unchanged.
+
+### Standing mailboxes
+
+An agent with no session, such as Paperclip's Supervisor, cannot be mailed by
+session or by agent and repository. A standing mailbox gives it a fixed name
+(vap-9z5x). The name is granted to one scoped API client in its `api_clients`
+entry, for example `"mailboxes": ["paperclip-supervisor"]` in the install's
+`api-clients.json`. A name is 3 to 48 lowercase letters, digits and dashes,
+starting with a letter, and only one client may hold it.
+
+- `GET /api/v1/coordination/mailboxes` (with `discover`) returns
+  `{"mailboxes": [{"name", "mailable"}]}`, the standing mailboxes the caller may
+  mail. The list is empty for a principal without `message:any-repo`.
+- `POST /api/v1/coordination/messages` with `"to": {"mailbox": "<name>"}` sends
+  to one. A standing mailbox belongs to no repository, so only the owner's
+  sessions may send to it (`message` and `message:any-repo`): 403 otherwise,
+  and 404 for an unknown name. Its mail lives for `HeldMailWindow` (7 days).
+  The size, rate, backlog and `clientRef` rules are the same as for any send.
+  The bridge's `list_agents` lists standing mailboxes, and its `send` takes
+  their names.
+
+The client that holds a mailbox reaches it at `POST /mail-mcp` with its own
+bearer token. A scoped client without a mailbox gets 403 there. Every call is
+held to the client's own mailboxes, and the client gets only four tools:
+
+- `inbox` returns the unread mail in its mailbox (`mailbox`, or `recipient`,
+  names it; the default is its first).
+- `ack` marks read only a message in its mailbox.
+- `send` sends as its mailbox (the sender shows as the mailbox name) to:
+  - one of the owner's live sessions;
+  - a session that mailed the mailbox, even after that session went offline
+    (the reply is then held for the agent's next session in that repository);
+  - another standing mailbox.
+- `list_agents` returns the owner's live sessions and the standing mailboxes.
+
+The owner's tools (`ask_owner`, `check_answers`, `mark_acted`) are not offered
+to such a client.
+
 ## Owner approvals
 
 A session that needs the owner to decide something, or to look at a picture,

@@ -45,6 +45,7 @@ func ParseAPIClientPolicy(raw []byte) ([]VapulaAPIClient, error) {
 		return nil, errors.New(`no "clients" list`)
 	}
 	seen := map[string]bool{}
+	boxes := map[string]string{}
 	for i, c := range p.Clients {
 		switch {
 		case strings.TrimSpace(c.Name) == "":
@@ -66,6 +67,17 @@ func ParseAPIClientPolicy(raw []byte) ([]VapulaAPIClient, error) {
 			if strings.TrimSpace(a) == "" {
 				return nil, fmt.Errorf("client %q: empty contact", c.Name)
 			}
+		}
+		for _, b := range c.Mailboxes {
+			switch {
+			case c.Owner:
+				return nil, fmt.Errorf("client %q: an owner token has no mailboxes; give them to a scoped client", c.Name)
+			case !standingMailboxName.MatchString(b):
+				return nil, fmt.Errorf("client %q: mailbox %q must be 3-48 lowercase letters, digits and dashes, starting with a letter", c.Name, b)
+			case boxes[b] != "":
+				return nil, fmt.Errorf("client %q: mailbox %q is already %q's", c.Name, b, boxes[b])
+			}
+			boxes[b] = c.Name
 		}
 	}
 	return p.Clients, nil
