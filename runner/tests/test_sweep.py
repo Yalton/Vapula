@@ -677,6 +677,7 @@ def test_a_container_that_cannot_be_removed_keeps_its_directory_and_ends_the_pas
 
 def test_a_removal_that_hangs_is_given_up_after_its_time_limit(port, docker, monkeypatch):
     orphan(port, docker, "r1")
+    normal = ex._CONTROL_TIMEOUT
     monkeypatch.setattr(ex, "_CONTROL_TIMEOUT", 0.3)
     docker.mode("rm-hangs")
     began = time.monotonic()
@@ -684,6 +685,9 @@ def test_a_removal_that_hangs_is_given_up_after_its_time_limit(port, docker, mon
     assert time.monotonic() - began < 10
     assert done.directories == [] and "timed out" in done.failures[0] and "vrun-r1" in left(port)
     docker.mode("exit:0")
+    # The next sweep has the normal limit: on a loaded host one docker call of the stand-in can
+    # take longer than 0.3 s, and the removal would time out again (vap-as8i).
+    monkeypatch.setattr(ex, "_CONTROL_TIMEOUT", normal)
     assert sweeper(port).sweep().directories == ["r1"]
 
 
