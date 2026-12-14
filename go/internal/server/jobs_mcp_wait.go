@@ -29,7 +29,7 @@ func jobsWaitTools() []map[string]any {
 		{
 			"name":  "wait_for_job",
 			"title": "Wait for a job",
-			"description": fmt.Sprintf("Block until the job is done (merged, failed, stopped) or needs input (needs-you), or until "+
+			"description": fmt.Sprintf("Block until the job is done (merged, failed, stopped, blocked) or needs input (needs-you), or until "+
 				"timeout_seconds (default %d, at most %d) pass; then return job_status with timed_out. Call it again to keep waiting.",
 				waitDefaultSeconds, waitLimitSeconds),
 			"inputSchema": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"job_id"},

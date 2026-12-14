@@ -68,7 +68,7 @@ func (s *Server) registerCoordRoutes() {
 				if store.DismissedNow(dismissed, th) {
 					continue // the owner dismissed it, and nothing has changed since (vap-dqju.4)
 				}
-				if th.State == "needs_owner" || th.State == "needs-you" || th.State == "stalled" || th.State == "usage-wait" {
+				if th.State == "needs_owner" || th.State == "needs-you" || th.State == "stalled" || th.State == "usage-wait" || th.State == "blocked" {
 					why := th.Reason
 					if why == "" {
 						why = "Waiting on owner"

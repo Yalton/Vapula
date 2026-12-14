@@ -30,8 +30,9 @@ const followUpPending = "follow_up_pending"
 // AddFollowUpForThread carries an owner's message to the work item of threadID or
 // (repo, externalID) when no agent session is there to take it (vap-ygek.36). The
 // message is added to the prompt of the item's next attempt: a queued item keeps
-// waiting; one that ended (done, needs_owner, failed or held) is queued again; one
-// whose attempt is in flight between agent turns runs again when that attempt ends.
+// waiting; one that ended (done, blocked, needs_owner, failed or held) is queued
+// again; one whose attempt is in flight between agent turns runs again when that
+// attempt ends.
 // It returns the item's state before the call and whether the message was taken:
 // not when the thread has no work item, nor when its job merged.
 func (s *Store) AddFollowUpForThread(ctx context.Context, threadID, repo, externalID, text string, now time.Time) (string, bool, error) {
