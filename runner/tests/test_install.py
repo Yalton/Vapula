@@ -496,7 +496,7 @@ def test_name_servers_can_be_named_or_left_out(host, tmp_path):
     assert done.returncode == 0
     assert "-A VAPULA-RUN-FWD -d 192.168.1.2 -p udp -m udp --dport 53 -j RETURN" in done.stdout
     assert "-d 10.0.0.2" not in done.stdout
-    assert host.run("root-install", "--dry-run", "--user", "nobody", "--allow-dns", "router.lan").returncode == 2
+    assert host.run("root-install", "--dry-run", "--user", "nobody", "--allow-dns", "router.example.lan").returncode == 2
 
 
 def test_the_data_port_is_opened_in_ufw_when_ufw_is_active(host):
@@ -534,7 +534,7 @@ def test_root_install_without_the_fence_only_opens_the_port_and_lingers(host):
     ("--user", "root"), ("--user", "no such user"), ("--user", "nobody", "--port", "0"),
     ("--user", "nobody", "--port", "70000"), ("--user", "nobody", "--allow-from", "192.168.1.0/33"),
     ("--user", "nobody", "--allow-from", "lan"), ("--user", "nobody", "--allow", "192.168.1.10"),
-    ("--user", "nobody", "--allow", "cache.lan:3142"), ("--user", "nobody", "--allow", "192.168.1.300:80"),
+    ("--user", "nobody", "--allow", "cache.example.lan:3142"), ("--user", "nobody", "--allow", "192.168.1.300:80"),
     ("--user", "nobody", "--allow", "192.168.1.10:80; reboot"), ("--user", "nobody", "--frobnicate")])
 def test_root_install_refuses_what_it_cannot_read(host, arguments):
     done = host.run("root-install", "--dry-run", "--allow-dns", "none", *arguments)
