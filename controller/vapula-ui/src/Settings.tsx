@@ -543,7 +543,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       {credentialStatus && <CredentialSettings status={credentialStatus} onStatus={setCredentialStatus} />}
       <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Keep secrets out of <code>install.env</code>.</p>
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
-      <p className="text-sm text-slate-400">These values are saved in <code>fleet-settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
+      <p className="text-sm text-slate-400">These values are saved in <code>settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
       <div>
         <label htmlFor="fleet-threshold" className={label}>Usage threshold (%)</label>
         <input id="fleet-threshold" type="number" min={1} max={100} className={input} value={fleet.usage_threshold}

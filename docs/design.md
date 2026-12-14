@@ -708,7 +708,7 @@ The caps that exist:
 - There is no host-wide cap. `fleet.max_running_agents` (vap-emhw.1) was
   retired in vap-4vqk.3; a settings file that still sets it is accepted and
   the value ignored.
-- `agents[].max_concurrent` in `fleet-settings.json` gives each contact its
+- `agents[].max_concurrent` in `settings.json` gives each contact its
   own limit for direct jobs, team attempts and publication reviews and repairs,
   and for the scanner's ticket workers, reviews and repairs of that agent. Each
   scan counts every agent's running jobs (the view registry's live workers and
@@ -825,7 +825,7 @@ measures them. Before claiming, the scanner reads each provider's windows from
 the broker (`provider_usage()` in `agent-fleet-scan.py`):
 
 - a provider is usable while its seven-day window is under
-  the usage threshold (default 70%), which comes from `fleet-settings.json`
+  the usage threshold (default 70%), which comes from `settings.json`
   (`fleet.usage_threshold`, editable on the settings page; the
   `FLEET_USAGE_THRESHOLD` env var is only a test fallback);
 - Claude also needs its five-hour window under the threshold;
@@ -1198,8 +1198,8 @@ Trusted, as logins compared without case:
   human labeler** unless `fleet.org_owners` names one login as its owner
   (then that login counts as the owner, with no lookup, for labels and owner
   decisions alike); otherwise only users listed below can start work there;
-- `fleet.trusted_labelers` in `fleet-settings.json`, for every repository;
-- `fleet.repo_trusted_labelers` in `fleet-settings.json`, an object keyed
+- `fleet.trusted_labelers` in `settings.json`, for every repository;
+- `fleet.repo_trusted_labelers` in `settings.json`, an object keyed
   `"owner/repo"` (matched without case) whose value is a list of logins
   trusted on that repository only. Both lists can only add users; nothing
   removes the owner or the bot. Each list is validated like the other: at most
@@ -1210,7 +1210,7 @@ Both lists live only in the host's settings file. A repository's `.fleet.json` c
 labelers: anyone who can push to its default branch could otherwise add
 themselves and start workers. A `.fleet.json` that still sets
 `trusted_labelers` is ignored; the scan logs
-`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in ... fleet-settings.json instead`
+`<repo>: .fleet.json trusted_labelers is ignored; set it as fleet.repo_trusted_labelers in ... settings.json instead`
 once per run for that repository and carries on.
 
 An untrusted issue is skipped before it is projected into Beads, so it is never

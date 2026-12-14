@@ -435,3 +435,18 @@ func TestAReviewerOutOfUsageEverywhereFallsBackToLocal(t *testing.T) {
 		t.Fatalf("review runs on %s", got)
 	}
 }
+
+// The posted verdict names the provider the review ran on beside the
+// reviewer agent, so a review on a frontier agent's local fallback reads as
+// local (vap-mglj).
+func TestReviewCommentNamesProvider(t *testing.T) {
+	v := &reviewVerdict{Verdict: "approve", Summary: "fine"}
+	got := reviewComment(&reviewState{SHA: "0123456789abcdef", Reviewer: "frontier", Provider: "local", Verdict: v})
+	if !strings.Contains(got, "(reviewer: frontier on local, commit 0123456789ab)") {
+		t.Fatalf("comment = %q", got)
+	}
+	got = reviewComment(&reviewState{SHA: "0123456789abcdef", Reviewer: "local", Verdict: v})
+	if !strings.Contains(got, "(reviewer: local, commit 0123456789ab)") {
+		t.Fatalf("comment without provider = %q", got)
+	}
+}

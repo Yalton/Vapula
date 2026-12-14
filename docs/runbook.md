@@ -85,7 +85,7 @@ restart. `--force`, `--first-install`, or a stopped service always redeploys.
 | `~/agent-fleet/search/` | `controller/search/` (`compose.yml`) |
 | `~/.config/systemd/user/*.service`, `*.timer` | `controller/systemd/` |
 | `~/.config/agent-fleet/install.env` | rendered from your install configuration by `deploy.sh` |
-| `~/.config/agent-fleet/fleet-settings.json` | fleet settings, edited on Vapula's settings page or by hand |
+| vapulad's `$VAPULA_STATE_DIR/settings.json` | fleet settings, edited on Vapula's settings page or by hand |
 | `~/agent-fleet/beads/` | the scanner's queue (`fleet/`), per-repository memory, Vapula's mirror (`messenger/`) |
 | `~/vapula/projects/` | worker checkouts (`FLEET_WORKSPACE_ROOT`). On an older host the first deploy after the rename moves `~/openhands/projects` here and leaves a symlink at the old path (`controller/scripts/workspace-migrate.sh`) |
 
@@ -441,7 +441,7 @@ The `local-small` tier is retired. `tier:local-small` labels stay on the
 repositories that have them, but the scanner no longer creates the label, and
 an issue carrying it gets a `tier:local` bead, with a line in the scan log. A
 bead, discovery or `.fleet.json` tier or ladder that names `local-small` runs
-on `local`. A `fleet-settings.json` that still has
+on `local`. A `settings.json` that still has
 `fleet.local_small_endpoint` or a local-small agent loads with both removed
 and a warning; Vapula saves the result as the next version (and its
 `.last-good` copy) the first time it reads it.
@@ -953,7 +953,7 @@ alerts once and carries on.
 
 ### Moving a repository to another owner
 
-A Gitea transfer (for example `example-owner/watchtower` to `example-org/watchtower`) keeps the bot as a collaborator, so the scanner keeps seeing the repository under its new name. Vapula follows the API's redirect from the old name to the new one, so a stored or typed old name still resolves. What still carries the old name is state the fleet and Vapula keep themselves: Vapula's database rows, the fleet queue's finished beads, the Beads memory workspace, scanner state files and `fleet-settings.json` entries. Move it after the transfer, on the controller host, with Vapula stopped:
+A Gitea transfer (for example `example-owner/watchtower` to `example-org/watchtower`) keeps the bot as a collaborator, so the scanner keeps seeing the repository under its new name. Vapula follows the API's redirect from the old name to the new one, so a stored or typed old name still resolves. What still carries the old name is state the fleet and Vapula keep themselves: Vapula's database rows, the fleet queue's finished beads, the Beads memory workspace, scanner state files and `settings.json` entries. Move it after the transfer, on the controller host, with Vapula stopped:
 
 ```
 cd ~/agent-fleet/controller
@@ -1247,14 +1247,22 @@ the repository's `git_authority.merge` says.
   claim), it is requeued (phase `no_frontier`). After four such starts, or
   four refusals in a row, it goes to the owner.
 - **A drill shows the held path on purpose (vap-htif).** Set
-  `fleet.drill_frontier_out` in the fleet settings file to a list of providers
+  `fleet.drill_frontier_out` in vapulad's settings file to a list of providers
   (`["claude", "antigravity"]`) or to `["*"]` for every frontier provider.
+  That file is `settings.json` in `VAPULA_STATE_DIR`; `vapula config show`
+  prints its path as `settings_file`. A host that ran the retired Python
+  controller may still have an older `fleet-settings.json` elsewhere, which
+  nothing reads: a drill set there does nothing (vap-mglj). Before
+  submitting a drill job, run `vapula config show` and check that
+  `drill_frontier_out` says `on:` with the providers, and that the
+  frontier agents' `runtime` lines show the local model.
   vapulad then treats them as out of usage, as in a real outage: Nova runs
   on its local fallback, an agent pinned to a drilled provider holds its
   queued jobs (even with `past_usage_gate`) and reviews on its local
   fallback, unsafe jobs wait, and no agent counts as a held-PR reviewer. A
   local job's PR is therefore reviewed on the local model and held with the
-  label. The broker's own report is ignored for drilled providers, and the
+  label; the review comment names the reviewer agent and the provider it ran
+  on (`reviewer: frontier on local`). The broker's own report is ignored for drilled providers, and the
   drill holds while the broker cannot be read. To end the drill, remove the
   key or set it to `[]`. The file is read on each check, so the change
   takes effect at once, with no restart; on the next owner-PR pass the held PRs get
@@ -1382,7 +1390,7 @@ on the agent that runs it. Set the **Concurrent job limit** for each contact in
 agents. When an older file has `fleet.max_direct_workers`, the upgrade copies
 that value to agents without an explicit limit and removes the legacy key. If
 you roll back to an earlier Vapula build after this upgrade, restore the
-last-good copy of `fleet-settings.json` before starting the older build, since
+last-good copy of `settings.json` before starting the older build, since
 previous releases reject the per-agent `max_concurrent` schema.
 
 ### The team
