@@ -135,8 +135,8 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
   const names = Object.keys(repos).sort((a, b) => a.localeCompare(b));
   const current = repos[selected];
   const repoUrl = giteaUrl && selected ? `${giteaUrl}/${selected}` : "";
-  return <div className="col-span-2 flex min-h-0 min-w-0 bg-(--surface-main) max-sm:flex-col">
-    <section className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:h-60 max-sm:w-full max-sm:border-b" aria-label="Maintained repositories">
+  return <div className="col-span-2 flex min-h-0 min-w-0 bg-(--surface-main) max-sm:col-span-1 max-sm:flex-col">
+    <section className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:max-h-[55dvh] max-sm:w-full max-sm:border-b" aria-label="Maintained repositories">
       <header className="flex items-center justify-between gap-3 border-b border-white/8 px-5 py-5">
         <div><div className="text-[11px] font-semibold uppercase tracking-[.16em] text-violet-300">Repositories</div>
           <h1 className="mt-1 text-xl font-semibold text-white">Maintained repos</h1>
@@ -144,7 +144,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
         {ENROLLMENT_OPEN && <button type="button" onClick={() => { setAdding(true); setError(""); }} aria-label="Add repository" title="Add repository"
           className="rounded-xl bg-violet-400/15 p-2.5 text-violet-200 hover:bg-violet-400/25"><Plus size={20} /></button>}
       </header>
-      <div className="flex-1 overflow-y-auto px-3 py-3">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {loading && names.length === 0 && <p className="px-2 py-4 text-sm text-slate-400">Loading repositories…</p>}
         {!loading && names.length === 0 && <div className="px-3 py-7 text-sm leading-6 text-slate-400">
           <ShieldCheck className="mb-4 text-violet-300" size={28} />
@@ -162,7 +162,7 @@ export function MaintainedRepos({ onAuthLost }: { onAuthLost: () => void }) {
             repos[repo].status === "unenrolled" ? "Unenrolled" : "Maintained"}</span>
         </button>)}
       </div>
-      <button type="button" onClick={refresh} className="flex items-center gap-2 border-t border-white/8 px-5 py-3 text-xs text-slate-400 hover:text-white">
+      <button type="button" onClick={refresh} className="flex items-center gap-2 border-t border-white/8 px-5 py-3 text-xs text-slate-400 hover:text-white max-sm:mx-3 max-sm:mb-3 max-sm:justify-center max-sm:rounded-lg max-sm:border max-sm:border-white/12 max-sm:bg-white/5 max-sm:py-2 max-sm:text-sm max-sm:text-slate-200">
         <RefreshCw size={14} /> Refresh
       </button>
     </section>
