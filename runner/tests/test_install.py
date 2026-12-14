@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from vapula_runner import bundle
 from vapula_runner import server as srv
 
 RUNNER = Path(__file__).resolve().parent.parent
@@ -295,6 +296,8 @@ def test_build_images_builds_the_local_ones_from_their_directories(host):
                                           f"docker build -t run-dotnet8:local {RUNNER}/images/run-dotnet8"]
     assert "not built: registry.example/fleet/other:latest" in done.stdout
     assert host.calls("systemctl") == ["systemctl --user daemon-reload"]
+    # What was built is recorded, so the controller can tell when a host's images are older.
+    assert (host.code / "images.sha256").read_text().strip() == bundle.images_hash(RUNNER)
 
 
 def test_a_second_install_without_secrets_keeps_the_configuration(host):

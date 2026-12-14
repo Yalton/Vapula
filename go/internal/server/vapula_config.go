@@ -115,6 +115,9 @@ type VapulaComputeConfig struct {
 	Images          []string              `json:"images"`
 	ExclusiveLabels []string              `json:"exclusive_labels"`
 	Runners         []VapulaComputeRunner `json:"runners"`
+	// RunnerBundleDir is where controller/deploy.sh puts the runner bundle
+	// and its hashes; empty means ~/agent-fleet/runner-bundle (vap-mqap).
+	RunnerBundleDir string `json:"runner_bundle_dir,omitempty"`
 }
 
 // VapulaComputeRunner describes one compute pool host runner.

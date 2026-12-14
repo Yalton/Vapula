@@ -25,7 +25,7 @@ import pytest
 
 from test_execute import FAKE_DOCKER
 from test_server import SECRET, SMALL, attach, config, docker, make_port, member, port, snapshot, write_config  # noqa: F401
-from vapula_runner import __version__, control
+from vapula_runner import __version__, bundle, control
 from vapula_runner import server as srv
 
 TOKEN = "vaprun_" + "t0ken-never-shown-" * 2
@@ -236,7 +236,9 @@ def test_it_registers_then_heartbeats_every_interval(tmp_path):
     (path, sent, _), (beat_path, beat, _) = script.calls
     assert path == "/hosts/register" and beat_path == "/hosts/heartbeat"
     assert sent == {"labels": ["linux", "python"], "cores": 6, "memory_mb": control.memory_mb(),
-                    "version": __version__, "data_url": "http://127.0.0.1:8787",
+                    "version": __version__, "runner_version": __version__,
+                    "code_hash": bundle.code_hash(control.CODE_DIR), "images_hash": bundle.built_images_hash(control.CODE_DIR),
+                    "data_url": "http://127.0.0.1:8787",
                     "max_runs": 2, "max_run_cpus": 6, "max_run_memory_bytes": 8 << 30, "warm_slots": True,
                     "busy": False, "busy_reason": ""}
     assert beat == {"pressure": 2.5, "running_runs": [], "disk": {"warm_bytes": 0, "cache_bytes": 0}, "slots": [],
@@ -1225,7 +1227,8 @@ def test_an_older_controller_refusing_max_runs_registers_without_limits(tmp_path
     with caplog.at_level(logging.WARNING, logger="vapula_runner"):
         assert loop.step() == 5
     last = script.of("/hosts/register")[-1]
-    assert set(last) == {"labels", "cores", "memory_mb", "version", "data_url"}
+    assert set(last) == {"labels", "cores", "memory_mb", "version", "runner_version", "code_hash", "images_hash",
+                         "data_url"}
     assert any("older" in msg for msg in caplog.messages)
     assert len(script.of("/hosts/heartbeat")) == 1
     assert not {"slots", "busy", "host_cores", "cores_in_use_elsewhere"} & set(script.of("/hosts/heartbeat")[0])
