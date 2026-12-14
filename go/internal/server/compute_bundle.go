@@ -65,11 +65,19 @@ func staleness(have, want string) string {
 }
 
 // serveRunnerBundle sends the deployed runner.tar.gz to a runner that updates
-// itself; the runner checks the unpacked code against runner.sha256.
+// itself. A runner names the code_hash it was told to fetch; when a deploy has
+// replaced it since, the answer is 409, and the runner tries again later. The
+// runner checks the unpacked code against the hash in any case.
 func serveRunnerBundle(w http.ResponseWriter, r *http.Request, dir string) {
 	if dir == "" {
 		writeError(w, r, http.StatusNotFound, "no runner bundle is deployed", "", nil)
 		return
+	}
+	if asked := r.URL.Query().Get("code_hash"); asked != "" {
+		if code, _ := wantedRunner(dir); code != asked {
+			writeError(w, r, http.StatusConflict, "the deployed runner bundle is another one now", "", nil)
+			return
+		}
 	}
 	f, err := os.Open(filepath.Join(dir, runnerBundleFile))
 	if err != nil {

@@ -154,6 +154,12 @@ func TestRunnersGetTheBundleAndTheWantedHashesFromTheController(t *testing.T) {
 	if code, out := call(http.MethodGet, "/api/v1/compute/runner/bundle", "a-tok", ""); code != http.StatusOK || string(out) != "tarball" {
 		t.Fatalf("bundle: %d %q", code, out)
 	}
+	if code, out := call(http.MethodGet, "/api/v1/compute/runner/bundle?code_hash=new", "a-tok", ""); code != http.StatusOK || string(out) != "tarball" {
+		t.Fatalf("bundle for the deployed hash: %d %q", code, out)
+	}
+	if code, _ := call(http.MethodGet, "/api/v1/compute/runner/bundle?code_hash=older", "a-tok", ""); code != http.StatusConflict {
+		t.Fatalf("bundle for a hash no longer deployed: %d; want 409", code)
+	}
 	for _, tok := range []string{"ops-tok", "wrong"} {
 		if code, _ := call(http.MethodGet, "/api/v1/compute/runner/bundle", tok, ""); code != http.StatusUnauthorized {
 			t.Fatalf("bundle with %s: %d; want 401 (runner tokens only)", tok, code)

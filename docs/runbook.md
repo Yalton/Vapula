@@ -1692,8 +1692,8 @@ whose code or run images differ waits until it has no run, takes no new
 one, downloads it, checks it, runs its `install.sh install` (with
 `--build-images` when the images differ) and restarts. `vapula pool list`
 shows each host's `RUNNER` as `current`, `stale`, `images stale` or
-`unknown`, and a failed update in `NOTE`; the runner logs why and does not
-try the same update again until it is restarted.
+`unknown`, and a failed update in `NOTE`; the runner logs why and tries the
+same update again after ten minutes.
 
 To turn it on for a host installed without it, once, on the host as the
 runner's account, from a copy of `runner/` of the deployed commit:

@@ -1129,8 +1129,8 @@ class Service:
                 raise Refused(409, "this run id has already been used on this runner")
             if found.run_id in self._sweeping:
                 raise Refused(409, "what an earlier run of this id left is being removed from this runner")
-            if self._stopping:
-                raise Refused(503, "the runner is stopping")
+            if self._stopping or self.updating:     # checked under the lock: Control._consider_update
+                raise Refused(503, self.updating or "the runner is stopping", reason=BUSY_REASON if self.updating else "")
             if self._active >= self.config.max_runs:
                 raise Refused(503, f"the runner is at its limit of {self.config.max_runs} runs")
             record = Record(found.run_id, found.client, request)

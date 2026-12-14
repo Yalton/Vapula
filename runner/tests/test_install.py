@@ -330,7 +330,7 @@ def test_a_self_update_installs_the_deployed_bundle_with_this_script(host, tmp_p
            "STUB_DIR": str(host.dir), "LC_ALL": "C"}
     work = tmp_path / "work"
     work.mkdir()
-    update.apply(lambda path, limit: data, want, True, work_root=str(work), fence=True,
+    update.apply(lambda path, limit: data, want, bundle.images_hash(RUNNER), True, work_root=str(work), fence=True,
                  run=lambda command, **options: subprocess.run(command, env=env, **options))
     assert bundle.code_hash(host.code) == want
     assert host.config.read_bytes() == before

@@ -689,33 +689,36 @@ class Control:
         return max(0.0, due - self._clock())
 
     def _consider_update(self) -> None:
-        """Start updating the runner if the controller has a newer one and no run is going. A run
-        that arrives meanwhile is refused as busy (Service.updating), so the restart that follows
-        an update cancels nothing."""
+        """Start updating the runner if the controller has a newer one and no run is going. From the
+        moment Service.updating is set no run is reserved (Service.reserve), and a run reserved
+        before it is seen here, so the restart that follows an update cancels nothing."""
         if not self.updates.due() or self.on_updated is None or self.running_runs():
             return
         self.service.updating = "the runner is updating itself"
-        if self.running_runs():         # a run was admitted just before: try again when it is over
+        if self.running_runs():         # a run was reserved just before: try again when it is over
             self.service.updating = ""
             return
         self.updates.running = True
-        threading.Thread(target=self._update, name="vapula-update", daemon=True).start()
+        target = self.updates.target()
+        threading.Thread(target=self._update, args=(target, self.updates.build_images()),
+                         name="vapula-update", daemon=True).start()
 
-    def _update(self) -> None:
-        u = self.updates
+    def _update(self, target: tuple, build_images: bool) -> None:
+        u, (code, images) = self.updates, target
         try:
-            update.apply(self.controller.fetch, u.want_code, u.build_images(),
+            update.apply(self.controller.fetch, code, images, build_images,
                          work_root=self.config.work_root, fence=self.config.docker_network == "vapula-run")
         except Exception as error:      # UpdateError says why; anything else is a bug, logged whole
             if not isinstance(error, update.UpdateError):
                 log.exception("the runner update failed")
-            log.warning("runner %s not installed: %s; runs are taken again", u.want_code[:12], error)
-            u.failed(str(error))
+            why = self._shown(error)
+            log.warning("runner %s not installed: %s; runs are taken again", code[:12], why)
+            u.failed(target, why)
             u.running = False
             self.service.updating = ""
             self._wake.set()
             return
-        log.info("runner %s installed; stopping so that systemd starts it", u.want_code[:12])
+        log.info("runner %s installed; stopping so that systemd starts it", code[:12])
         self.on_updated()
 
     def flush(self, seconds: float = SHUTDOWN_REPORT_SECONDS) -> List[str]:

@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 from test_control import Clock, Runs, Script, TOKEN, URL
-from test_server import config
+from test_server import config, docker, make_port  # noqa: F401 (fixtures)
+from vapula_runner import server as srv
 from vapula_runner import bundle, control, update
 
 # A stand-in install.sh: it records its arguments, so the test sees what the update ran.
@@ -53,8 +54,9 @@ def test_a_checked_bundle_is_installed_with_its_own_install_script(tmp_path, rec
         asked.append((path, limit))
         return data
 
-    update.apply(fetch, want, True, work_root=str(work), fence=False, python="/usr/bin/python3")
-    assert asked == [("/runner/bundle", update.MAX_BUNDLE_BYTES)]
+    (work / "update-left").mkdir()         # an update cut short by a crash
+    update.apply(fetch, want, "", True, work_root=str(work), fence=False, python="/usr/bin/python3")
+    assert asked == [(f"/runner/bundle?code_hash={want}", update.MAX_BUNDLE_BYTES)]
     assert record.read_text().split() == ["install", "--python", "/usr/bin/python3", "--no-start",
                                           "--build-images", "--no-fence"]
     assert list(work.iterdir()) == []       # the staging directory is gone
@@ -63,7 +65,23 @@ def test_a_checked_bundle_is_installed_with_its_own_install_script(tmp_path, rec
 def test_a_bundle_whose_hash_is_not_the_one_named_is_not_installed(tmp_path, record):
     _, data = packed(tmp_path)
     with pytest.raises(update.UpdateError, match="not installed"):
-        update.apply(lambda p, n: data, "f" * 64, False, work_root=str(tmp_path), fence=True)
+        update.apply(lambda p, n: data, "f" * 64, "", False, work_root=str(tmp_path), fence=True)
+    assert not record.exists()
+
+
+def test_a_bundle_with_other_images_than_named_is_not_installed(tmp_path, record):
+    # Else the runner would restart with images still not the wanted ones, and update again.
+    want, data = packed(tmp_path)
+    with pytest.raises(update.UpdateError, match="images"):
+        update.apply(lambda p, n: data, want, "e" * 64, True, work_root=str(tmp_path), fence=True)
+    assert not record.exists()
+
+
+def test_a_bundle_that_unpacks_too_big_is_refused(tmp_path, record, monkeypatch):
+    want, data = packed(tmp_path)
+    monkeypatch.setattr(update, "MAX_UNPACKED_BYTES", 10)
+    with pytest.raises(update.UpdateError, match="more than"):
+        update.apply(lambda p, n: data, want, "", False, work_root=str(tmp_path), fence=True)
     assert not record.exists()
 
 
@@ -74,7 +92,7 @@ def test_a_bundle_that_climbs_out_is_refused(tmp_path, record):
         info.size = 1
         tar.addfile(info, io.BytesIO(b"x"))
     with pytest.raises(update.UpdateError, match="unpacked"):
-        update.apply(lambda p, n: buf.getvalue(), "a" * 64, False, work_root=str(tmp_path), fence=True)
+        update.apply(lambda p, n: buf.getvalue(), "a" * 64, "", False, work_root=str(tmp_path), fence=True)
     assert not (tmp_path.parent / "escaped").exists() and not record.exists()
 
 
@@ -82,15 +100,16 @@ def test_a_failed_download_or_install_says_why(tmp_path, record, monkeypatch):
     def down(path, limit):
         raise control.ControllerError("the controller answered 404")
     with pytest.raises(update.UpdateError, match="could not be downloaded: the controller answered 404"):
-        update.apply(down, "a" * 64, False, work_root=str(tmp_path), fence=True)
+        update.apply(down, "a" * 64, "", False, work_root=str(tmp_path), fence=True)
     want, data = packed(tmp_path)
     monkeypatch.setenv("FAIL", "1")
     with pytest.raises(update.UpdateError, match="status 3: the fence is not in place"):
-        update.apply(lambda p, n: data, want, False, work_root=str(tmp_path), fence=True)
+        update.apply(lambda p, n: data, want, "", False, work_root=str(tmp_path), fence=True)
 
 
-def test_an_update_is_due_only_for_other_hashes_and_not_again_after_it_failed():
-    u = update.Updates(True, "old", "img")
+def test_an_update_is_due_only_for_other_hashes_and_not_soon_again_after_it_failed():
+    now = [0.0]
+    u = update.Updates(True, "old", "img", clock=lambda: now[0])
     assert not u.due()                      # the controller has named nothing yet
     u.wanted({"code_hash": "old", "images_hash": "img"})
     assert not u.due()
@@ -98,9 +117,14 @@ def test_an_update_is_due_only_for_other_hashes_and_not_again_after_it_failed():
     assert u.due() and u.build_images()
     u.wanted({"code_hash": "new", "images_hash": "img"})
     assert u.due() and not u.build_images()
-    u.failed("install.sh failed")
+    u.failed(u.target(), "install.sh failed")
     assert not u.due() and u.error == "install.sh failed"
+    now[0] = update.RETRY_SECONDS           # a deploy half done or a network fault passes
+    assert u.due()
+    now[0] = 0.0
     u.wanted({"code_hash": "newer", "images_hash": "img"})
+    assert u.due()
+    u.failed(("new", "img"), "failed")      # an update that began before "newer" was named
     assert u.due()
     off = update.Updates(False, "old", "img")
     off.wanted({"code_hash": "new"})
@@ -120,7 +144,7 @@ def made(tmp_path, *, self_update=True):
 
 def test_an_idle_runner_updates_and_stops_and_a_busy_one_waits(tmp_path, monkeypatch):
     applied, stopped = [], threading.Event()
-    monkeypatch.setattr(update, "apply", lambda fetch, want, build, **kw: applied.append((want, build, kw["fence"])))
+    monkeypatch.setattr(update, "apply", lambda fetch, want, images, build, **kw: applied.append((want, build, kw["fence"])))
     loop, script, runs = made(tmp_path)
     loop.on_updated = stopped.set
     runs.live = ["r1"]
@@ -135,12 +159,12 @@ def test_an_idle_runner_updates_and_stops_and_a_busy_one_waits(tmp_path, monkeyp
     assert runs.updating                # no run is taken from here until the restart
 
 
-def test_a_failed_update_takes_runs_again_reports_why_and_is_not_retried(tmp_path, monkeypatch):
+def test_a_failed_update_takes_runs_again_reports_why_and_is_not_retried_at_once(tmp_path, monkeypatch):
     calls = []
 
-    def failing(fetch, want, build, **kw):
+    def failing(fetch, want, images, build, **kw):
         calls.append(want)
-        raise update.UpdateError("install.sh failed with status 3: no fence")
+        raise update.UpdateError(f"install.sh failed with status 3: {TOKEN} no fence")
     monkeypatch.setattr(update, "apply", failing)
     loop, script, runs = made(tmp_path)
     loop.on_updated = lambda: pytest.fail("a failed update must not stop the runner")
@@ -152,7 +176,7 @@ def test_a_failed_update_takes_runs_again_reports_why_and_is_not_retried(tmp_pat
     assert runs.updating == "" and loop.updates.error.endswith("no fence")
     loop._next_beat = 0
     loop.step()
-    assert script.of("/hosts/heartbeat")[-1]["update_error"] == "install.sh failed with status 3: no fence"
+    assert script.of("/hosts/heartbeat")[-1]["update_error"] == "install.sh failed with status 3: [token] no fence"
     assert calls == ["c" * 64]
 
 
@@ -164,3 +188,19 @@ def test_without_self_update_the_runner_never_updates(tmp_path, monkeypatch):
     loop._next_beat = 0
     loop.step()
     assert runs.updating == ""
+
+
+def test_no_run_is_reserved_while_the_runner_updates(make_port):
+    # The control loop sets Service.updating, then looks for runs: a run that passed the busy
+    # check before is either reserved by then (and seen) or refused here, under the same lock.
+    port = make_port()
+    ticket = port.service.ticket(port.ticket("r1"), "r1")
+    request = srv.check_request(port.config, {"command": ["true"]})
+    port.service.updating = "the runner is updating itself"
+    with pytest.raises(srv.Refused) as refused:
+        port.service.reserve(ticket, request)
+    assert refused.value.status == 503 and refused.value.reason == srv.BUSY_REASON
+    port.service.updating = ""
+    record = port.service.reserve(ticket, request)
+    assert port.service.live_run_ids() == ["r1"]
+    port.service.abandon(record)
