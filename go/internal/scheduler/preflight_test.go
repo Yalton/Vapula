@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -46,6 +47,10 @@ func TestNamedAccessReadsWhatTheTextNames(t *testing.T) {
 		{"user@host after ssh", "ssh deploy@10.0.0.5 and restart the service", []string{"ssh deploy@10.0.0.5"}},
 		{"options between ssh and target", "run ssh -i key.pem ops@box.example.com now", []string{"ssh ops@box.example.com"}},
 		{"explicit port", "ssh deploy@box.example.com:2222 then check", []string{"ssh deploy@box.example.com:2222"}},
+		{"single-label alias after ssh", "ssh deploy@mediabox and restart the service", []string{"ssh deploy@mediabox"}},
+		{"single-label alias with port", "ssh ops@nas-box:2222 then check", []string{"ssh ops@nas-box:2222"}},
+		{"scp to a single-label alias", "scp backup@mediabox:/srv/backups .", []string{"ssh backup@mediabox"}},
+		{"a bare number is no host", "ssh deploy@8 and restart", nil},
 		{"scp target", "scp backup@nas.example.org:/srv/backups .", []string{"ssh backup@nas.example.org"}},
 		{"bare host after ssh", "ssh host.example.com -v", []string{"ssh host.example.com"}},
 		{"prepositions are not hosts", "ssh into the nas and check", nil},
@@ -56,6 +61,8 @@ func TestNamedAccessReadsWhatTheTextNames(t *testing.T) {
 		{"deduplicated", "ssh ops@box.example.com\nagain: ssh ops@box.example.com", []string{"ssh ops@box.example.com"}},
 		{"jenkins URL", "see https://ci.example.com/jenkins/job/x for the build", []string{"jenkins https://ci.example.com/jenkins/job/x"}},
 		{"jenkins hostname", "the jenkins.example.net queue is stuck", []string{"jenkins http://jenkins.example.net"}},
+		{"jenkins named beside its URL", "trigger Jenkins at https://ci.example.com now", []string{"jenkins https://ci.example.com"}},
+		{"jenkins named beside a host", "the release builds on ci.internal.example.net through Jenkins; trigger it after the fix", []string{"jenkins http://ci.internal.example.net"}},
 		{"bare Jenkins names no endpoint", "the Jenkins queue is stuck, ask #ci", nil},
 		{"cloudflare word", "update the Cloudflare DNS record for api.example.com", []string{"cloudflare Cloudflare API"}},
 	}
@@ -219,13 +226,39 @@ func TestPreflightNamedAccessRefusesUnreachableJenkins(t *testing.T) {
 	}
 }
 
-// A Jenkins the worker CAN reach passes the check: a real curl probe against
-// a live server whose URL names Jenkins.
+// jenkinsCredential is what a worker container with Jenkins access carries;
+// the probe sends it as the basic-auth credential of its API call.
+const (
+	jenkinsCredentialUser  = "vapula-worker"
+	jenkinsCredentialToken = "11abcdef2345678901abcdef23456789"
+)
+
+func jenkinsBasicAuth() string {
+	return "Basic " + base64.StdEncoding.EncodeToString([]byte(jenkinsCredentialUser+":"+jenkinsCredentialToken))
+}
+
+// A Jenkins the worker CAN use passes the check: the probe reaches its API
+// with the worker's own credential and the API answers JSON — an
+// authenticated principal, which is what access means here.
 func TestPreflightNamedAccessPassesAReachableJenkins(t *testing.T) {
-	var hits int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	t.Setenv("JENKINS_USER", jenkinsCredentialUser)
+	t.Setenv("JENKINS_TOKEN", jenkinsCredentialToken)
+	var hits, authedHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
-		w.WriteHeader(http.StatusOK)
+		if !strings.HasSuffix(r.URL.Path, "/api/json") {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Authorization") != jenkinsBasicAuth() {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		authedHits++
+		w.Header().Set("Content-Type", "application/json;charset=utf8")
+		_, _ = w.Write([]byte(`{"mode":"NORMAL","nodeUsageMode":"NORMAL"}`))
 	}))
 	defer srv.Close()
 	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
@@ -237,8 +270,91 @@ func TestPreflightNamedAccessPassesAReachableJenkins(t *testing.T) {
 	if denied {
 		t.Fatalf("a reachable Jenkins was refused: %q", detail)
 	}
+	if hits == 0 || authedHits == 0 {
+		t.Fatalf("the probe never reached the Jenkins API as the worker's principal (hits=%d authed=%d)", hits, authedHits)
+	}
+}
+
+// The finding this check exists for: a protected Jenkins answers an
+// unauthenticated GET with a 200 login page. A worker without a Jenkins
+// credential must be refused on that answer, not pass it.
+func TestPreflightNamedAccessRefusesAJenkinsLoginWithoutACredential(t *testing.T) {
+	t.Setenv("JENKINS_USER", "")
+	t.Setenv("JENKINS_TOKEN", "")
+	t.Setenv("JENKINS_API_TOKEN", "")
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK) // the login page of a protected Jenkins
+		_, _ = w.Write([]byte("<html><form method=\"post\"><input name=\"j_username\"></form></html>"))
+	}))
+	defer srv.Close()
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Trigger the build","description":"Trigger it at ` + srv.URL + `/jenkins/job/release after the fix."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if !denied {
+		t.Fatalf("a credential-less worker passed a Jenkins that answered its login page")
+	}
+	for _, want := range []string{"no Jenkins credential", "JENKINS_USER/JENKINS_TOKEN"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("refusal does not say what is missing (%q): %q", want, detail)
+		}
+	}
 	if hits == 0 {
 		t.Fatal("the probe never reached the Jenkins server")
+	}
+}
+
+// A worker that carries a credential Jenkins does not accept is refused too:
+// its answer is not an authenticated principal either.
+func TestPreflightNamedAccessRefusesARejectedJenkinsCredential(t *testing.T) {
+	t.Setenv("JENKINS_USER", jenkinsCredentialUser)
+	t.Setenv("JENKINS_TOKEN", "wrong-token")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Trigger the build","description":"Trigger it at ` + srv.URL + `/jenkins/job/release after the fix."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if !denied {
+		t.Fatalf("a Jenkins that rejected the worker's credential was not refused")
+	}
+	if !strings.Contains(detail, "rejected the worker's Jenkins credential") || !strings.Contains(detail, "HTTP 403") {
+		t.Fatalf("refusal does not name the rejected credential: %q", detail)
+	}
+}
+
+// A job naming a single-label SSH alias its worker cannot resolve is refused
+// with the alias named: an /etc/hosts or ssh-config target is a named system
+// like any dotted one. (The name here resolves nowhere even with search
+// domains, so the refusal is deterministic.)
+func TestPreflightNamedAccessRefusesSingleLabelSSHHost(t *testing.T) {
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Restart the service","description":"ssh deploy@zz-no-such-host-9x7y and restart the service, then verify."}`,
+	}
+	start := time.Now()
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if !denied {
+		t.Fatalf("a job naming an unreachable single-label SSH host was not refused")
+	}
+	if elapsed := time.Since(start); elapsed > 25*time.Second {
+		t.Fatalf("the refusal took %v; probes must be short", elapsed)
+	}
+	for _, want := range []string{"SSH to deploy@zz-no-such-host-9x7y", "cannot reach"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("refusal %q does not say %q", detail, want)
+		}
 	}
 }
 

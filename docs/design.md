@@ -1054,10 +1054,15 @@ text names:
 - the push every publishing job exists to make: a dry-run push of the fresh
   checkout to a probe ref under the job's own branch, with the credentials the
   job will publish with (bench and walk jobs never push and skip it);
-- each SSH or SCP target on a line that names `ssh`/`scp`, each Jenkins
-  endpoint (URL or hostname), and Cloudflare when the word appears — probed
-  inside the job's own worker container, the network and credential-less
-  environment the work would run in.
+- each SSH or SCP target on a line that names `ssh`/`scp` — a dotted name, an
+  address or a single-label alias such as `deploy@mediabox` — each Jenkins
+  endpoint (a URL naming Jenkins, a hostname naming Jenkins, or the URL/host
+  a line names beside its mention of Jenkins), and Cloudflare when the word
+  appears: probed inside the job's own worker container, the network and
+  credential-less environment the work would run in. A Jenkins check probes
+  its API with the worker's own `JENKINS_USER`/`JENKINS_TOKEN` credential and
+  only an authenticated JSON answer passes; a login page or an anonymous
+  answer is the missing credential it reports, not access.
 
 Systems the text does not name are never probed: a job that would succeed by
 another route is not refused for a system it never mentioned. A check that
