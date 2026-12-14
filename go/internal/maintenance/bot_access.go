@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"vapula.dev/vapula/internal/adapters"
@@ -24,7 +25,43 @@ const (
 	botGrantPageSize  = 50
 	botGrantMaxPages  = 20
 	botGrantMaxPerRun = 10
+	// maxCollaborators caps settings fleet.extra_collaborators.
+	maxCollaborators = 50
 )
+
+// Collaborator is an account given access on the owner's new repositories
+// besides the bot (settings fleet.extra_collaborators), such as an agent
+// runtime's own account (write) or a read-only service account (read).
+type Collaborator struct {
+	Login      string `json:"login"`
+	Permission string `json:"permission"`
+}
+
+// giteaLogin is Gitea's user name syntax.
+var giteaLogin = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,38})$`)
+
+// ValidateCollaborators refuses more than maxCollaborators entries, a login
+// that is not a Gitea user name, a login listed twice, and any permission
+// but read or write: admin is never granted.
+func ValidateCollaborators(list []Collaborator) error {
+	if len(list) > maxCollaborators {
+		return fmt.Errorf("fleet.extra_collaborators: at most %d accounts, got %d", maxCollaborators, len(list))
+	}
+	seen := map[string]bool{}
+	for _, c := range list {
+		if !giteaLogin.MatchString(c.Login) {
+			return fmt.Errorf("fleet.extra_collaborators: %q is not a valid login", c.Login)
+		}
+		if seen[strings.ToLower(c.Login)] {
+			return fmt.Errorf("fleet.extra_collaborators: %q is listed twice", c.Login)
+		}
+		seen[strings.ToLower(c.Login)] = true
+		if c.Permission != "read" && c.Permission != "write" {
+			return fmt.Errorf("fleet.extra_collaborators: permission for %q must be read or write, got %q", c.Login, c.Permission)
+		}
+	}
+	return nil
+}
 
 // DefaultBotGrantSkip are repositories the bot is never added to:
 // Vapula's own repository, where the fleet must not develop itself.
@@ -40,16 +77,26 @@ var ErrOwnerTokenRefused = errors.New("the owner forge token was refused; it nee
 // those of the organisations orgOwners names it the owner of. A repository
 // where the bot already has any permission is left as it is (one the owner
 // gave it read on stays read), as are archived, empty and skipped ones.
+// Each account in Extra is granted its permission on the same repositories
+// by the same rule: only where it has no access, never changing access it
+// has.
 type BotAccess struct {
 	Owner OwnerForge
 	Bot   string
 	Skip  []string
+	Extra []Collaborator
+}
+
+// Grant is one collaborator added on one repository.
+type Grant struct {
+	Repo, Login, Permission string
 }
 
 // BotGrantReport is one pass's result.
 type BotGrantReport struct {
-	Granted []string
-	// Failed holds the repositories whose grant failed, with the reason.
+	Granted []Grant
+	// Failed holds the grants that failed, keyed "login on repo", with the
+	// reason.
 	Failed map[string]string
 	// More is set when the pass stopped at its limit with repositories left.
 	More bool
@@ -61,6 +108,15 @@ func (b BotAccess) Grant(ctx context.Context, orgOwners map[string]string) (BotG
 	rep := BotGrantReport{Failed: map[string]string{}}
 	if strings.TrimSpace(b.Bot) == "" {
 		return rep, errors.New("no bot login")
+	}
+	if err := ValidateCollaborators(b.Extra); err != nil {
+		return rep, err
+	}
+	grantees := []Collaborator{{Login: b.Bot, Permission: "write"}}
+	for _, c := range b.Extra {
+		if !strings.EqualFold(c.Login, b.Bot) {
+			grantees = append(grantees, c)
+		}
 	}
 	owner, err := b.Owner.CurrentLogin(ctx)
 	if err != nil {
@@ -93,32 +149,35 @@ func (b BotAccess) Grant(ctx context.Context, orgOwners map[string]string) (BotG
 		}
 	}
 	for _, repo := range candidates {
-		if ctx.Err() != nil {
-			return rep, ctx.Err()
-		}
-		has, err := b.Owner.HasCollaborator(ctx, repo, b.Bot)
-		if err != nil {
-			if refused(err) {
-				return rep, ErrOwnerTokenRefused
+		for _, who := range grantees {
+			if ctx.Err() != nil {
+				return rep, ctx.Err()
 			}
-			rep.Failed[repo] = err.Error()
-			continue
-		}
-		if has {
-			continue
-		}
-		if len(rep.Granted) >= botGrantMaxPerRun {
-			rep.More = true
-			break
-		}
-		if err := b.Owner.AddCollaborator(ctx, repo, b.Bot, "write"); err != nil {
-			if refused(err) {
-				return rep, ErrOwnerTokenRefused
+			key := who.Login + " on " + repo
+			has, err := b.Owner.HasCollaborator(ctx, repo, who.Login)
+			if err != nil {
+				if refused(err) {
+					return rep, ErrOwnerTokenRefused
+				}
+				rep.Failed[key] = err.Error()
+				continue
 			}
-			rep.Failed[repo] = err.Error()
-			continue
+			if has {
+				continue
+			}
+			if len(rep.Granted) >= botGrantMaxPerRun {
+				rep.More = true
+				return rep, nil
+			}
+			if err := b.Owner.AddCollaborator(ctx, repo, who.Login, who.Permission); err != nil {
+				if refused(err) {
+					return rep, ErrOwnerTokenRefused
+				}
+				rep.Failed[key] = err.Error()
+				continue
+			}
+			rep.Granted = append(rep.Granted, Grant{Repo: repo, Login: who.Login, Permission: who.Permission})
 		}
-		rep.Granted = append(rep.Granted, repo)
 	}
 	return rep, nil
 }

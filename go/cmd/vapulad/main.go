@@ -350,7 +350,7 @@ func (f fixedImageExecutor) Execute(ctx context.Context, spec runner.ExecSpec, s
 // on start and every 10 minutes, so a job on a repository made since the
 // last pass can push its branch (vap-ygek.24). It reads the owner token each
 // pass, so a replaced token needs no restart.
-func runBotAccess(ctx context.Context, cfg config.Config, botToken string, settings func() (map[string]string, []string)) {
+func runBotAccess(ctx context.Context, cfg config.Config, botToken string, settings func() server.BotGrantConfig) {
 	if cfg.ForgeURL == "" || botToken == "" || cfg.OwnerForgeTokenFile == "" {
 		return
 	}
@@ -372,20 +372,20 @@ func runBotAccess(ctx context.Context, cfg config.Config, botToken string, setti
 			report("bot login not read: " + err.Error())
 			return
 		}
-		orgOwners, skip := settings()
-		if skip == nil {
-			skip = maintenance.DefaultBotGrantSkip
+		set := settings()
+		if set.Skip == nil {
+			set.Skip = maintenance.DefaultBotGrantSkip
 		}
 		grant := maintenance.BotAccess{
 			Owner: adapters.NewForgejoClient(cfg.ForgeURL, strings.TrimSpace(string(raw)), 30*time.Second),
-			Bot:   bot, Skip: skip,
+			Bot:   bot, Skip: set.Skip, Extra: set.Extra,
 		}
-		rep, err := grant.Grant(ctx, orgOwners)
-		for _, repo := range rep.Granted {
-			fmt.Printf("bot access: gave %s write on %s\n", bot, repo)
+		rep, err := grant.Grant(ctx, set.OrgOwners)
+		for _, g := range rep.Granted {
+			fmt.Printf("bot access: gave %s %s on %s\n", g.Login, g.Permission, g.Repo)
 		}
-		for repo, why := range rep.Failed {
-			fmt.Fprintf(os.Stderr, "bot access: %s not granted: %s\n", repo, why)
+		for what, why := range rep.Failed {
+			fmt.Fprintf(os.Stderr, "bot access: %s not granted: %s\n", what, why)
 		}
 		if err != nil {
 			report(err.Error())

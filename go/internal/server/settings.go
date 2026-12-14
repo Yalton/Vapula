@@ -15,6 +15,7 @@ import (
 	"vapula.dev/vapula/internal/store"
 
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/maintenance"
 )
 
 // EngineSettings mirrors controller/vapula-ui/src/api.ts EngineSettings.
@@ -53,6 +54,9 @@ type FleetLimits struct {
 	// none. A pointer, so an empty list survives a save: a bare slice with
 	// omitempty dropped [] and fell back to the defaults.
 	BotGrantSkip *[]string `json:"bot_grant_skip,omitempty"`
+	// ExtraCollaborators are accounts given read or write on the owner's
+	// new repositories alongside the bot, by the same rule (vap-vq55).
+	ExtraCollaborators []maintenance.Collaborator `json:"extra_collaborators,omitempty"`
 	// ReviewAgents names, per author agent ID, the agent that reviews the
 	// PRs that agent's jobs open; "*" is the default for every other author.
 	// An author with no entry, or one naming an unknown or archived agent,
@@ -304,6 +308,11 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	prepared, bad := prepareAgents(body.Settings, current)
 	if bad == nil {
 		bad = validateAgents(prepared)
+	}
+	if bad == nil {
+		if err := maintenance.ValidateCollaborators(prepared.Fleet.ExtraCollaborators); err != nil {
+			bad = &settingsError{message: err.Error(), field: "fleet.extra_collaborators"}
+		}
 	}
 	if bad != nil {
 		writeError(w, r, http.StatusBadRequest, bad.message, bad.field, nil)
@@ -708,15 +717,26 @@ func (s *Server) AgentSlots() map[string]int {
 	return slots
 }
 
-// BotGrantSettings is settings fleet.org_owners (each organisation's owner
-// login) and fleet.bot_grant_skip, nil when unset.
-func (s *Server) BotGrantSettings() (map[string]string, []string) {
+// BotGrantConfig is what the bot-access pass reads from settings.
+type BotGrantConfig struct {
+	// OrgOwners is fleet.org_owners, each organisation's owner login.
+	OrgOwners map[string]string
+	// Skip is fleet.bot_grant_skip, nil when unset.
+	Skip []string
+	// Extra is fleet.extra_collaborators.
+	Extra []maintenance.Collaborator
+}
+
+// BotGrantSettings reads the bot-access pass's settings; all fields are
+// empty when the settings cannot be read.
+func (s *Server) BotGrantSettings() BotGrantConfig {
 	cfg, err := s.settings.Load()
 	if err != nil {
-		return nil, nil
+		return BotGrantConfig{}
 	}
-	if cfg.Fleet.BotGrantSkip == nil {
-		return cfg.Fleet.OrgOwners, nil
+	out := BotGrantConfig{OrgOwners: cfg.Fleet.OrgOwners, Extra: append([]maintenance.Collaborator{}, cfg.Fleet.ExtraCollaborators...)}
+	if cfg.Fleet.BotGrantSkip != nil {
+		out.Skip = append([]string{}, *cfg.Fleet.BotGrantSkip...)
 	}
-	return cfg.Fleet.OrgOwners, append([]string{}, *cfg.Fleet.BotGrantSkip...)
+	return out
 }

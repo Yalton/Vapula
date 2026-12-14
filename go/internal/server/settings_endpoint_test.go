@@ -81,7 +81,7 @@ func TestAnEmptyBotGrantSkipListIsKept(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
-	if _, skip := srv.BotGrantSettings(); skip != nil {
+	if skip := srv.BotGrantSettings().Skip; skip != nil {
 		t.Fatalf("unset skip = %v; want nil (the default)", skip)
 	}
 	put := func(fleet string) {
@@ -107,7 +107,7 @@ func TestAnEmptyBotGrantSkipListIsKept(t *testing.T) {
 		}
 	}
 	put(`{"usage_threshold":80,"local_endpoint":"","bot_grant_skip":[]}`)
-	if _, skip := srv.BotGrantSettings(); skip == nil || len(skip) != 0 {
+	if skip := srv.BotGrantSettings().Skip; skip == nil || len(skip) != 0 {
 		t.Fatalf("saved empty skip = %#v; want an empty, non-nil list", skip)
 	}
 	resp, _ := http.Get(ts.URL + "/api/settings")
@@ -118,11 +118,57 @@ func TestAnEmptyBotGrantSkipListIsKept(t *testing.T) {
 		t.Fatalf("settings read back without the empty list: %s", raw)
 	}
 	put(`{"usage_threshold":80,"local_endpoint":"","bot_grant_skip":["agents/x"]}`)
-	if _, skip := srv.BotGrantSettings(); len(skip) != 1 || skip[0] != "agents/x" {
+	if skip := srv.BotGrantSettings().Skip; len(skip) != 1 || skip[0] != "agents/x" {
 		t.Fatalf("saved skip = %v", skip)
 	}
 	put(`{"usage_threshold":80,"local_endpoint":""}`)
-	if _, skip := srv.BotGrantSettings(); skip != nil {
+	if skip := srv.BotGrantSettings().Skip; skip != nil {
 		t.Fatalf("cleared skip = %v; want nil", skip)
+	}
+}
+
+// fleet.extra_collaborators is checked on save: an admin permission is
+// refused with the field named, and a valid list reaches the bot-access pass.
+func TestExtraCollaboratorsAreValidatedOnSave(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "vapula.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	srv := New(config.Config{StateDir: tmp, DBPath: filepath.Join(tmp, "vapula.db"), UIDir: tmp}, st)
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	put := func(extra string) (int, map[string]any) {
+		resp, err := http.Get(ts.URL + "/api/settings")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cur struct {
+			Version int `json:"version"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&cur)
+		resp.Body.Close()
+		v := strconv.Itoa(cur.Version)
+		body := `{"version":` + v + `,"settings":{"version":` + v + `,"agents":[],"fleet":{"usage_threshold":80,"local_endpoint":"","extra_collaborators":` + extra + `}}}`
+		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/settings", strings.NewReader(body))
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		out := map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&out)
+		return r.StatusCode, out
+	}
+	if code, out := put(`[{"login":"agent-a","permission":"admin"}]`); code != http.StatusBadRequest || out["field"] != "fleet.extra_collaborators" {
+		t.Fatalf("admin permission saved: %d %v; want 400 on fleet.extra_collaborators", code, out)
+	}
+	if code, out := put(`[{"login":"agent-a","permission":"write"},{"login":"reader","permission":"read"}]`); code != http.StatusOK {
+		t.Fatalf("valid list: %d %v", code, out)
+	}
+	got := srv.BotGrantSettings().Extra
+	if len(got) != 2 || got[0].Login != "agent-a" || got[1].Permission != "read" {
+		t.Fatalf("saved extra = %v", got)
 	}
 }
