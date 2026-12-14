@@ -581,9 +581,21 @@ controller host, with the same two hashes in `runner.sha256` and
 `images.sha256`, in `compute.runner_bundle_dir` (default
 `~/agent-fleet/runner-bundle`). The pool listing compares them: the `RUNNER`
 column of `vapula pool list` says `current`, `stale`, `images stale`, or
-`unknown` for a runner from before the hashes. Updating a stale host is still
-a hand step (`runner/README.md`, install); vap-mqap.2 makes runners update
-themselves from the bundle when idle.
+`unknown` for a runner from before the hashes.
+
+A runner with `self_update` on updates itself (`runner/vapula_runner/update.py`,
+vap-mqap.2). The controller puts the deployed hashes in every heartbeat
+answer (`"runner": {"code_hash", "images_hash"}`) and serves the bundle at
+`GET /api/v1/compute/runner/bundle` to runner tokens only. A runner whose
+hashes differ waits until it has no run, refuses new ones, downloads the
+bundle, unpacks it under its work root (tarfile's `data` filter), checks
+that the unpacked code has the wanted hash, runs that bundle's
+`install.sh install --no-start` (adding `--build-images` when the images
+differ, and `--no-fence` on a host without the fence), and exits with
+status 75 so systemd starts the new code. Its configuration is kept. A
+failed update is logged, sent in the heartbeats as `update_error` (shown in
+`vapula pool list`), and not tried again for the same hashes until the
+runner restarts. Turning it on: `docs/runbook.md`, "Updating the runners".
 
 ### Warm build directories
 

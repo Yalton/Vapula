@@ -47,6 +47,8 @@ def pool_list(args, get):
         cores = f"{host.get('free_cores', 0)}/{host.get('cores', 0)}"
         labels = ",".join(host.get("labels") or []) or "-"
         note = host.get("disabled_reason") or ""
+        if host.get("update_error"):
+            note = "; ".join(filter(None, (note, f"update failed: {host['update_error']}")))
         running = host.get("active_runs", host.get("running", 0))
         rows.append((host["name"], state, cores, str(running), runner_state(host), labels, note))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]) - 1)]

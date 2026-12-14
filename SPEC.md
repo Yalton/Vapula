@@ -86,7 +86,8 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `POST /api/threads/{id}/messages` — steer a live ACP session mid-run or queue a follow-up turn.
 - `POST /api/threads/{id}/agent-messages` — steer a team job agent by address.
 - `POST /api/v1/compute/hosts/register` — register a compute pool host runner with bearer token.
-- `POST /api/v1/compute/hosts/heartbeat` — report live runner load and active run counts.
+- `POST /api/v1/compute/hosts/heartbeat` — report live runner load, active run counts and a failed self-update; the answer names runs to stop and the deployed runner's hashes.
+- `GET /api/v1/compute/runner/bundle` — the deployed runner bundle (`runner.tar.gz`), for a runner that updates itself (runner token only).
 - `GET /api/v1/compute/pool` — list configured and online compute pool hosts.
 - `POST /api/v1/compute/hosts/{name}/disable` — take a pool host out of scheduling, with a reason, across restarts (owner or `may_manage_compute`).
 - `POST /api/v1/compute/hosts/{name}/enable` — put a disabled pool host back into scheduling (owner or `may_manage_compute`).

@@ -164,6 +164,7 @@ class Config:
     # Other work on this host (busy.py): lock files that work takes with flock. While another
     # process holds one, no new run is taken here and the controller is told the host is busy.
     busy_locks: Sequence[str] = ()          # absolute paths; a file that is missing is not busy
+    self_update: bool = False               # take a newer runner from the controller when idle (update.py)
 
     def __post_init__(self):
         def need(condition: bool, message: str) -> None:
@@ -227,8 +228,8 @@ class Config:
             need(isinstance(getattr(self, name), str) and bool(_SIZE.fullmatch(getattr(self, name))),
                  f"{name} must be a size such as 8g")
         need(_size(self.default_memory) <= _size(self.max_memory), "default_memory is above max_memory")
-        need(isinstance(self.controller_url, str) and isinstance(self.runner_token, str),
-             "controller_url and runner_token must be strings")
+        need(isinstance(self.controller_url, str) and isinstance(self.runner_token, str)
+             and isinstance(self.self_update, bool), "controller_url and runner_token must be strings, self_update a bool")
         need(bool(self.controller_url) == bool(self.runner_token),
              "controller_url and runner_token go together: set both, or neither to run without a controller")
         if self.controller_url:
@@ -1055,9 +1056,9 @@ class Service:
         # Called, at the start of a run, when the work root's disk is short (prune.py asks for a
         # pruning pass). Must not block: the run does not wait for it.
         self.disk_short: Optional[Callable[[], None]] = None
-        # Called when a run is refused because the host is busy elsewhere (control.py then tells
-        # the controller at once, and not at the next heartbeat). Must not block.
+        # On a run refused as busy: control.py tells the controller at once. Must not block.
         self.busy_noticed: Optional[Callable[[], None]] = None
+        self.updating = ""          # why no run is taken while the runner updates itself (update.py)
         self._load_journal()
         self._clear_outputs()       # no record survives a restart, so nothing can fetch these
         self._stop = threading.Event()
@@ -1101,10 +1102,9 @@ class Service:
     # - other work on this host
 
     def busy_elsewhere(self) -> str:
-        """Why this host takes no new run now because of work the runner did not start (a lock
-        file of `busy_locks` is held by another process), or "". Asked afresh each time: before
-        every heartbeat and when a run arrives. It holds no lock when it returns."""
-        return busy.reason(self.config.busy_locks) if self.config.busy_locks else ""
+        """Why no new run is taken now: the runner updating itself, or a lock file of `busy_locks` held
+        by another process; else "". Asked before every heartbeat and run; holds no lock on return."""
+        return self.updating or (busy.reason(self.config.busy_locks) if self.config.busy_locks else "")
 
     def refuse_if_busy(self) -> None:
         """Refuse a new run (503, reason BUSY_REASON) while the host is busy elsewhere."""

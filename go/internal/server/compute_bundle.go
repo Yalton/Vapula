@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 const (
 	runnerBundleCodeFile   = "runner.sha256"
 	runnerBundleImagesFile = "images.sha256"
+	runnerBundleFile       = "runner.tar.gz"
 )
 
 // Runner and image states in the pool listing.
@@ -60,4 +62,26 @@ func staleness(have, want string) string {
 	default:
 		return runnerStale
 	}
+}
+
+// serveRunnerBundle sends the deployed runner.tar.gz to a runner that updates
+// itself; the runner checks the unpacked code against runner.sha256.
+func serveRunnerBundle(w http.ResponseWriter, r *http.Request, dir string) {
+	if dir == "" {
+		writeError(w, r, http.StatusNotFound, "no runner bundle is deployed", "", nil)
+		return
+	}
+	f, err := os.Open(filepath.Join(dir, runnerBundleFile))
+	if err != nil {
+		writeError(w, r, http.StatusNotFound, "no runner bundle is deployed", "", nil)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		writeError(w, r, http.StatusNotFound, "no runner bundle is deployed", "", nil)
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	http.ServeContent(w, r, runnerBundleFile, info.ModTime(), f)
 }

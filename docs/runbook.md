@@ -1642,7 +1642,7 @@ the install finds it. Copy `runner/` to the host, then, in it:
     --image run-python:local --image run-dotnet8:local --default-image run-python:local \
     --label linux --label python --label dotnet8 \
     --controller-url http://<THE CONTROLLER'S LAN ADDRESS>:8800 \
-    --set max_runs=1 --set max_cpus=4 --set pool_cpus=4 \
+    --set max_runs=1 --set max_cpus=4 --set pool_cpus=4 --set self_update=true \
     --secrets-file ~/runner-secrets && rm ~/runner-secrets
 
 # on the host, as root (the only steps that need it)
@@ -1681,6 +1681,31 @@ network (the controller will do):
 vapula run --host NAME -- python3 -c "import urllib.request as u; u.urlopen('http://ADDRESS:8800/', timeout=5)"                     # must fail
 vapula run --host NAME -- python3 -c "import urllib.request as u; print(u.urlopen('https://pypi.org/simple/', timeout=20).status)"   # 200
 ```
+
+### Updating the runners
+
+A runner with `self_update` in its configuration (`--set self_update=true`
+at install, as above) keeps itself at the runner of the last controller
+deploy: `controller/deploy.sh` leaves that runner on the controller host,
+the controller names its hashes in every heartbeat answer, and a runner
+whose code or run images differ waits until it has no run, takes no new
+one, downloads it, checks it, runs its `install.sh install` (with
+`--build-images` when the images differ) and restarts. `vapula pool list`
+shows each host's `RUNNER` as `current`, `stale`, `images stale` or
+`unknown`, and a failed update in `NOTE`; the runner logs why and does not
+try the same update again until it is restarted.
+
+To turn it on for a host installed without it, once, on the host as the
+runner's account, from a copy of `runner/` of the deployed commit:
+
+```sh
+./install.sh install --secrets-from-config --host <THE HOST'S LAN ADDRESS> \
+    --image run-python:local --image run-dotnet8:local --set self_update=true   # the host's own images and settings
+```
+
+`--secrets-from-config` writes the configuration again from the options
+given, so give every option the host was installed with. A host without
+`self_update` is updated by hand the same way, without the `--set`.
 
 ### Keeping runs off a host
 

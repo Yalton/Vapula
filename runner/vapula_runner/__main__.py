@@ -27,6 +27,7 @@ from .server import ConfigError, DataServer, load_config
 from .sweep import Sweeper
 
 log = logging.getLogger("vapula_runner")
+UPDATED = 75    # exit status after a self-update: not 0, so systemd's Restart=on-failure starts the new code
 
 
 def main(argv=None) -> int:
@@ -45,6 +46,7 @@ def main(argv=None) -> int:
         # shutdown() waits for serve_forever(), which runs in this thread.
         threading.Thread(target=server.shutdown, daemon=True).start()
 
+    updated = threading.Event()
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     host, port = server.server_address[:2]
@@ -54,6 +56,8 @@ def main(argv=None) -> int:
     if config.controller_url:
         # The address is logged, the token never: it is not on the command line either.
         control = Control(config, server.service, data_url(server.server_address))
+        # A newer runner installed (update.py): stop as on SIGTERM, with a status systemd restarts.
+        control.on_updated = lambda: (updated.set(), stop(None, None))
         control.start()
         log.info("controller %s: registering as a pool host with data port %s", config.controller_url,
                  control.address)
@@ -80,7 +84,7 @@ def main(argv=None) -> int:
         if control is not None:
             control.close()     # ... and reported, if the controller answers in time
         log.info("stopped")
-    return 0
+    return UPDATED if updated.is_set() else 0
 
 
 if __name__ == "__main__":
