@@ -63,11 +63,14 @@ var (
 	// carries at least one letter. The match only runs on a line that names
 	// ssh or scp, so an email address in other prose is not an SSH need.
 	sshTargetRE = regexp.MustCompile(`([A-Za-z0-9._%+-]+)@(` + sshHostALT + `)(?::(\d{1,5}))?`)
-	// jenkinsURLRE matches an http(s) URL whose text names Jenkins. A jenkins
-	// need is only ever one this pattern or jenkinsHostRE below matched: the
-	// endpoint's own host or path must identify Jenkins, so the worker's
-	// credential is sent only to a host that verifiably is the named Jenkins.
-	jenkinsURLRE = regexp.MustCompile(`(?i)https?://[^\s<>"'` + "`" + `|()\[\]]*jenkins[^\s<>"'` + "`" + `|()\[\]]*`)
+	// urlRE matches an http(s) URL in prose. Only a URL that jenkinsURL
+	// accepts becomes a jenkins need: the endpoint's own host or path must
+	// identify Jenkins, so the worker's credential is sent only to a host that
+	// verifiably is the named Jenkins.
+	urlRE = regexp.MustCompile(`(?i)https?://[^\s<>"'` + "`" + `|()\[\]]+`)
+	// jenkinsLabelRE is a host label that names Jenkins: "jenkins" itself or
+	// "jenkins-<suffix>" (jenkins-ci), the same labels jenkinsHostRE accepts.
+	jenkinsLabelRE = regexp.MustCompile(`(?i)^jenkins(?:-[a-z0-9-]+)?$`)
 	// jenkinsHostRE matches a bare hostname containing "jenkins" (jenkins.example.net,
 	// ci.jenkins.homelab), not one inside a longer word or an email.
 	jenkinsHostRE = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9._@-])((?:[A-Za-z0-9-]+\.)*jenkins(?:-[A-Za-z0-9-]+)?\.(?:[A-Za-z0-9-]+\.)*[A-Za-z]{2,})(?:$|[^A-Za-z0-9._-])`)
@@ -155,16 +158,70 @@ func namedAccess(text string) []accessNeed {
 			add(accessNeed{Kind: "ssh", Target: h})
 		}
 	}
-	for _, m := range jenkinsURLRE.FindAllString(text, -1) {
-		add(accessNeed{Kind: "jenkins", Target: strings.TrimRight(m, ".,;:!?/")})
+	urls := urlRE.FindAllStringIndex(text, -1)
+	for _, m := range urls {
+		if u, ok := jenkinsURL(text[m[0]:m[1]]); ok {
+			add(accessNeed{Kind: "jenkins", Target: u})
+		}
 	}
-	for _, m := range jenkinsHostRE.FindAllStringSubmatch(text, -1) {
-		add(accessNeed{Kind: "jenkins", Target: "http://" + m[1]})
+	for _, m := range jenkinsHostRE.FindAllStringSubmatchIndex(text, -1) {
+		// A host inside a URL is that URL's business: a Jenkins URL is
+		// already a need with its own scheme, and any other URL is not one.
+		if insideAny(urls, m[2]) {
+			continue
+		}
+		add(accessNeed{Kind: "jenkins", Target: "http://" + text[m[2]:m[3]]})
 	}
 	if cloudflareRE.MatchString(text) {
 		add(accessNeed{Kind: "cloudflare", Target: "Cloudflare API"})
 	}
 	return needs
+}
+
+// jenkinsURL reports whether a URL's own endpoint identifies Jenkins and
+// returns the URL to probe. Only the part before the first ? or # counts, and
+// Jenkins must be a whole host label (jenkins.example.net, ci.jenkins.example.org) or
+// a whole path segment (ci.example.com/jenkins/job/x): a query
+// (?view=jenkins), a fragment (#jenkins-setup) or a longer path word
+// (/org/jenkins-cli/) on another host names no Jenkins. The query and
+// fragment are dropped from the target, since the probe appends /api/json.
+func jenkinsURL(raw string) (string, bool) {
+	u := strings.TrimRight(raw, ".,;:!?/")
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		u = u[:i]
+	}
+	u = strings.TrimRight(u, ".,;:!?/")
+	rest := u[strings.Index(u, "://")+3:]
+	hostport, path, _ := strings.Cut(rest, "/")
+	host := hostport
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
+	}
+	if h, _, ok := strings.Cut(host, ":"); ok {
+		host = h
+	}
+	for _, label := range strings.Split(host, ".") {
+		if jenkinsLabelRE.MatchString(label) {
+			return u, true
+		}
+	}
+	for _, seg := range strings.Split(path, "/") {
+		if strings.EqualFold(seg, "jenkins") {
+			return u, true
+		}
+	}
+	return "", false
+}
+
+// insideAny reports whether offset i falls within one of the [start, end)
+// spans.
+func insideAny(spans [][]int, i int) bool {
+	for _, sp := range spans {
+		if i >= sp[0] && i < sp[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // namesSSHLine reports whether a line of text runs an ssh or scp command (or
@@ -480,7 +537,18 @@ pf_jenkins() {
 	pf_meta=$(pf_jcurl "$pf_url")
 	pf_rc=$?
 	pf_shown=$pf_target
-	if [ $pf_rc -ne 0 ]; then
+	# A transport failure or a redirect (an HTTPS-enforcing proxy answering
+	# plain HTTP with 301) is retried once on the other scheme of the same
+	# host; only the final answer is judged.
+	pf_redirect=false
+	if [ $pf_rc -eq 0 ]; then
+		case ${pf_meta%%[!0-9]*} in
+		301|302|303|307|308) pf_redirect=true ;;
+		esac
+	fi
+	if [ $pf_rc -ne 0 ] || [ "$pf_redirect" = true ]; then
+		pf_first_meta=$pf_meta
+		pf_first_rc=$pf_rc
 		pf_alt=
 		case $pf_target in
 		https://*) pf_alt=http://${pf_target#https://} ;;
@@ -494,7 +562,13 @@ pf_jenkins() {
 			esac
 			pf_meta=$(pf_jcurl "$pf_url")
 			pf_rc=$?
-			[ $pf_rc -eq 0 ] && pf_shown=$pf_alt
+			if [ $pf_rc -eq 0 ]; then
+				pf_shown=$pf_alt
+			elif [ $pf_first_rc -eq 0 ]; then
+				# The other scheme is unreachable: judge the redirect itself.
+				pf_meta=$pf_first_meta
+				pf_rc=0
+			fi
 		fi
 	fi
 	if [ $pf_rc -ne 0 ]; then

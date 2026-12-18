@@ -1,8 +1,11 @@
 package scheduler
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/pem"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -68,6 +71,16 @@ func TestNamedAccessReadsWhatTheTextNames(t *testing.T) {
 		{"a URL beside Jenkins that is not Jenkins is not probed", "trigger Jenkins at https://ci.example.com now", nil},
 		{"a host beside Jenkins that is not Jenkins is not probed", "the release builds on ci.internal.example.net through Jenkins; trigger it after the fix", nil},
 		{"a co-mentioned non-Jenkins URL is never a need", "trigger Jenkins after the merge; discussion at https://github.com/org/repo/issues/5", nil},
+		// Jenkins must be the endpoint's own host label or path segment; a
+		// query, a fragment or a longer path word on another host is not.
+		{"jenkins in a query names no Jenkins", "see https://grafana.corp.example.net/d/x?view=jenkins for the panel", nil},
+		{"jenkins in a fragment names no Jenkins", "read https://docs.example.org/setup#jenkins-setup first", nil},
+		{"a jenkins-cli path word names no Jenkins", "clone https://github.com/org/jenkins-cli/tree/main and build", nil},
+		{"jenkins URL drops its query", "open https://ci.example.com/jenkins/job/x?delay=0#top now", []string{"jenkins https://ci.example.com/jenkins/job/x"}},
+		{"jenkins-named host label", "see https://jenkins-ci.example.net/job/x", []string{"jenkins https://jenkins-ci.example.net/job/x"}},
+		// The host inside a Jenkins URL is not a second, plain-HTTP need.
+		{"the host of a Jenkins URL is one need", "trigger Jenkins at https://jenkins.example.net/job/x", []string{"jenkins https://jenkins.example.net/job/x"}},
+		{"a jenkins host inside another URL's query is no need", "see https://grafana.example.net/d?src=jenkins.example.net", nil},
 		{"bare Jenkins names no endpoint", "the Jenkins queue is stuck, ask #ci", nil},
 		{"cloudflare word", "update the Cloudflare DNS record for api.example.com", []string{"cloudflare Cloudflare API"}},
 	}
@@ -405,6 +418,116 @@ func TestPreflightProbesTheVerifiedJenkinsButNeverTheCoMentionedHost(t *testing.
 	}
 	if n := atomic.LoadInt64(&otherHits); n != 0 {
 		t.Fatalf("the co-mentioned non-Jenkins host was contacted %d time(s)", n)
+	}
+}
+
+// splitSchemeListener serves plain HTTP and HTTPS on one port, the way a
+// TLS-enforcing proxy in front of Jenkins does: a connection that opens with
+// a TLS handshake goes to tlsLn, every other one to plainLn.
+type splitSchemeListener struct {
+	net.Listener
+	plain chan net.Conn
+	tls   chan net.Conn
+}
+
+type peekedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c peekedConn) Read(b []byte) (int, error) { return c.r.Read(b) }
+
+type chanListener struct {
+	net.Listener
+	ch chan net.Conn
+}
+
+func (l chanListener) Accept() (net.Conn, error) {
+	c, ok := <-l.ch
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return c, nil
+}
+
+func (l *splitSchemeListener) run() {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			close(l.plain)
+			close(l.tls)
+			return
+		}
+		go func() {
+			r := bufio.NewReader(c)
+			first, err := r.Peek(1)
+			if err != nil {
+				_ = c.Close()
+				return
+			}
+			pc := peekedConn{Conn: c, r: r}
+			if first[0] == 0x16 {
+				l.tls <- pc
+			} else {
+				l.plain <- pc
+			}
+		}()
+	}
+}
+
+// An HTTPS-enforcing Jenkins answers plain HTTP with a 301 to HTTPS. A task
+// that names it as http:// must not be refused: the probe retries the other
+// scheme on a redirect and judges the HTTPS answer, made with the worker's
+// credential.
+func TestPreflightFollowsAJenkinsThatRedirectsToHTTPS(t *testing.T) {
+	t.Setenv("JENKINS_USER", jenkinsCredentialUser)
+	t.Setenv("JENKINS_TOKEN", jenkinsCredentialToken)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	split := &splitSchemeListener{Listener: ln, plain: make(chan net.Conn), tls: make(chan net.Conn)}
+	go split.run()
+	defer ln.Close()
+	addr := ln.Addr().String()
+	var plainHits, authedHits int64
+	plain := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&plainHits, 1)
+		http.Redirect(w, r, "https://"+addr+r.URL.Path, http.StatusMovedPermanently)
+	})}
+	secure := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/api/json") || r.Header.Get("Authorization") != jenkinsBasicAuth() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		atomic.AddInt64(&authedHits, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"mode":"NORMAL"}`))
+	}))
+	secure.Listener = chanListener{Listener: ln, ch: split.tls}
+	secure.StartTLS()
+	defer secure.Close()
+	go func() { _ = plain.Serve(chanListener{Listener: ln, ch: split.plain}) }()
+	defer plain.Close()
+	// curl in the probe trusts the test server's certificate through
+	// CURL_CA_BUNDLE, as a worker trusts its Jenkins's CA.
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: secure.Certificate().Raw})
+	if err := os.WriteFile(ca, certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CURL_CA_BUNDLE", ca)
+	g := GitPipelineExecutor{Containers: startedHostContainers(t)}
+	item := &store.WorkItem{
+		ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+		PayloadJSON: `{"title":"Trigger the build","description":"Trigger it at http://` + addr + `/jenkins/job/release after the fix."}`,
+	}
+	detail, denied := g.preflightNamedAccess(context.Background(), item, "w-1")
+	if denied {
+		t.Fatalf("a Jenkins that redirects plain HTTP to HTTPS was refused: %q", detail)
+	}
+	if atomic.LoadInt64(&plainHits) == 0 || atomic.LoadInt64(&authedHits) == 0 {
+		t.Fatalf("the probe did not go plain HTTP then HTTPS (plain=%d authed=%d)", plainHits, authedHits)
 	}
 }
 
