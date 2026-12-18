@@ -106,6 +106,7 @@ func main() {
 		ResolveAgent:    srv.ResolveAgent,
 		ReviewAgent:     srv.ReviewAgent,
 		HeldReviewLabel: srv.HeldReviewLabel,
+		FileFollowUp:    srv.FileFollowUp,
 		Driver:          driver,
 		SmokeExecutor:   smokeExec,
 		Forge:           forge,

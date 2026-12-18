@@ -59,6 +59,9 @@ type GitPipelineExecutor struct {
 	// HeldReviewLabel is the label a PR held for review gets (local_hold.go);
 	// nil means DefaultHeldReviewLabel, "" no label.
 	HeldReviewLabel func() string
+	// FileFollowUp files a bead for a reviewer's follow-up (vap-bc0j); nil
+	// files none, and the review comment says so.
+	FileFollowUp FollowUpFiler
 	// ReviewBroker gives a reviewer on another provider its broker grant;
 	// nil means the broker's admin socket.
 	ReviewBroker reviewGrants

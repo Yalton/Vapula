@@ -90,6 +90,10 @@ type reviewState struct {
 	Result  *harnesses.RunResult `json:"result,omitempty"`
 	Verdict *reviewVerdict       `json:"verdict,omitempty"`
 	Posted  bool                 `json:"posted,omitempty"`
+	// FollowUps maps each follow-up title the reviewers named to the bead
+	// filed for it, or to why none was (review_followups.go). It is kept
+	// across the job's reviews, so a follow-up is filed once.
+	FollowUps map[string]string `json:"follow_ups,omitempty"`
 	// Approved is the commit the reviewer approved.
 	Approved string `json:"approved,omitempty"`
 }
@@ -106,6 +110,9 @@ type reviewVerdict struct {
 	Verdict  string          `json:"verdict"` // "approve" or "request_changes"
 	Summary  string          `json:"summary"`
 	Findings []reviewFinding `json:"findings,omitempty"`
+	// FollowUps is work the task asks for that the worker cannot do from
+	// its checkout; each becomes a bead, not a repair (review_followups.go).
+	FollowUps []reviewFollowUp `json:"follow_ups,omitempty"`
 }
 
 // lineNum is a line number written as a number or a string ("12").
@@ -160,6 +167,7 @@ func judgeReview(raw, nonce string) (v reviewVerdict, problem string) {
 		return v, fmt.Sprintf("verdict %q is neither approve nor request_changes", v.Verdict)
 	}
 	v.Summary = strings.TrimSpace(v.Summary)
+	v.FollowUps = cleanFollowUps(v.FollowUps)
 	return v, ""
 }
 
@@ -174,7 +182,12 @@ func reviewPrompt(task, baseBranch, sha, nonce string, pr adapters.PullRequest) 
 		" at the root of the checkout, as JSON:\n\n")
 	fmt.Fprintf(&b, "{\"nonce\": %q, \"verdict\": \"approve\" or \"request_changes\", \"summary\": \"one or two sentences\", "+
 		"\"findings\": [{\"file\": \"path\", \"line\": 12, \"problem\": \"what is wrong\", \"fix\": \"what to change\"}]}\n\n", nonce)
-	b.WriteString("Approve when nothing would hurt in use; findings are for request_changes only, one per defect, each specific enough to fix without asking.")
+	b.WriteString("Approve when nothing would hurt in use; findings are for request_changes only, one per defect, each specific enough to fix without asking.\n\n")
+	b.WriteString("The author works in this checkout only: it cannot reach hosts, use credentials it was not given, change another repository, or file beads. " +
+		"When the task asks for such work (a change on a host, a credential, another repository, or a new bead for later work), it is not a finding: " +
+		"list it under \"follow_ups\" instead, as [{\"title\": \"short title of the work\", \"description\": \"what to do and why\", \"hands_on\": true}] " +
+		"(hands_on true when it needs a host, a credential or another repository the worker cannot reach). Vapula files each as its own bead, " +
+		"and the PR is judged on the rest: approve when what the checkout can hold is right.")
 	return b.String()
 }
 
@@ -229,7 +242,11 @@ func reviewComment(rs *reviewState) string {
 	if p := strings.TrimSpace(rs.Provider); p != "" {
 		reviewer += " on " + p
 	}
-	return fmt.Sprintf("%s (reviewer: %s, commit %s)\n\n%s", head, reviewer, short, reviewFindingsText(*v))
+	text := fmt.Sprintf("%s (reviewer: %s, commit %s)\n\n%s", head, reviewer, short, reviewFindingsText(*v))
+	if f := followUpsText(*v, rs.FollowUps); f != "" {
+		text += "\n\n" + f
+	}
+	return text
 }
 
 // reviewGate is called by publishAndMergePR once CI is green on headSHA. It
@@ -339,6 +356,7 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 		vs.setStage(stageReview)
 	}
 	if !rs.Posted {
+		g.fileFollowUps(ctx, run, rs)
 		g.postReview(ctx, run, rs)
 		rs.Posted = true
 		vs.setStage(stageReview)
