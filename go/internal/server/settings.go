@@ -70,6 +70,14 @@ type FleetLimits struct {
 	// waits for a frontier or owner review; unset means
 	// scheduler.DefaultHeldReviewLabel, "-" none.
 	HeldReviewLabel string `json:"held_review_label,omitempty"`
+	// FollowUpLabels are the labels of a bead Vapula files for a PR
+	// reviewer's follow-up (vap-bc0j); unset means DefaultFollowUpLabels,
+	// ["-"] none.
+	FollowUpLabels []string `json:"follow_up_labels,omitempty"`
+	// HandsOnLabel is added to a follow-up that needs a host, a credential
+	// or another repository, so the agent with that access takes it, not
+	// the fleet; unset means DefaultHandsOnLabel, "-" none.
+	HandsOnLabel string `json:"hands_on_label,omitempty"`
 	// HeldReviewAgent is the agent that reviews held local PRs once its
 	// provider has usage; unset means the first active frontier agent in
 	// FallbackOrder whose provider has usage.

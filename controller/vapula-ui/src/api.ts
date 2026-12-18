@@ -330,6 +330,10 @@ export type FleetLimits = {
   held_review_label?: string;
   /** Agent that reviews held local PRs once its provider has usage; unset: the first frontier agent of fallback_order with usage. */
   held_review_agent?: string;
+  /** Labels of a bead filed for a PR reviewer's follow-up; unset: fleet:follow-up, ["-"]: none (vap-bc0j). Edited in the file, kept by a UI save. */
+  follow_up_labels?: string[];
+  /** Label added to a follow-up that needs a host, a credential or another repository; unset: agent:hands-on, "-": none. Edited in the file, kept by a UI save. */
+  hands_on_label?: string;
   /** Frontier providers treated as out of usage for a drill, "*": every one; unset: no drill (vap-htif). Edited in the file, kept by a UI save. */
   drill_frontier_out?: string[];
   /** Organisation name to the login that counts as the owner of its repositories. */

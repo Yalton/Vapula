@@ -1172,6 +1172,22 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   (round K)`, CI runs again, and the new head is reviewed again. After
   `max_review_repairs` rounds (2) the PR goes to the owner, open, as
   `review_changes_requested`.
+- **Follow-ups, not repairs (vap-bc0j).** The author works in its checkout
+  only: it cannot reach hosts, use credentials it was not given, change
+  another repository or file beads. When the task asks for such work, the
+  reviewer lists it under `follow_ups` (title, description, `hands_on` when
+  it needs a host, a credential or another repository) instead of asking for
+  changes, and judges the PR on the rest. vapulad files each follow-up as a
+  bead in the job repository's beads, at most 5 per review and each title
+  once per job, and lists the bead ids in the review comment. Labels come from
+  `fleet.follow_up_labels` (default `["fleet:follow-up"]`; `["-"]` for
+  none) plus `fleet.hands_on_label` on a hands-on one (default
+  `agent:hands-on`, which the orchestrator's picker holds back from the
+  fleet; `"-"` for none). A follow-up that could not be filed (no beads
+  enrolled, bd failed) is named in the comment as `not filed` and tried again
+  by the next review. Before this, such a request sent the author into repair
+  rounds it could never pass, and the leg stalled as a `Stalled:` bead for
+  the owner (homelab-xqmw).
 - **No verdict is not approval.** A verdict that cannot be used (no file,
   wrong nonce, not approve or request_changes) gets one more turn to fix it.
   A reviewer that does not finish, or still leaves no valid verdict, sends

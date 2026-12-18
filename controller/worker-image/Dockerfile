@@ -57,8 +57,8 @@ RUN curl -fsSL -o /tmp/rustup-init \
 # Go in the offline verifier; build and module caches live under $HOME.
 ENV PATH=/usr/local/go/bin:$PATH \
     GOTOOLCHAIN=local
-RUN curl -fsSL -o /tmp/go.tgz https://go.dev/dl/go1.26.9.linux-amd64.tar.gz \
-    && echo "42d158b4d8f7b61ac0a830567c940a86098fb7aac52e467a5ebec03ef5cc2f8d  /tmp/go.tgz" \
+RUN curl -fsSL -o /tmp/go.tgz https://go.dev/dl/go1.27.5.linux-amd64.tar.gz \
+    && echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  /tmp/go.tgz" \
         | sha256sum -c - \
     && tar -C /usr/local -xzf /tmp/go.tgz \
     && rm /tmp/go.tgz
