@@ -1071,10 +1071,13 @@ Systems the text does not name are never probed: a job that would succeed by
 another route is not refused for a system it never mentioned. A check that
 fails refuses the job before its worker starts: the job ends `blocked` with
 phase `preflight_access`, the thread carries the reason, the bead it stands
-for is labelled `needs:owner` and gets the missing access as a note. A forge
-that is down requeues the job like any other step; only a refusal that
-actually answers is refused. The owner grants the missing access (or rescopes
-the task) and retries the thread.
+for gets the hands-on label (settings `fleet.hands_on_label`, default
+`agent:hands-on`; `-` for none) and the missing access as a note. Missing
+access is work for an agent with hands on the host, not an owner decision, so
+the bead is not labelled `needs:owner`; the picker holds `agent:hands-on`
+beads back from the fleet. A forge that is down requeues the job like any
+other step; only a refusal that actually answers is refused. Whoever grants
+the missing access (or rescopes the task) retries the thread.
 
 ### Bug reports: reproduce first (vap-ec0r.11)
 

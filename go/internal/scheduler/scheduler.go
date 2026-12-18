@@ -53,7 +53,11 @@ type Scheduler struct {
 	ResolveSlots func() map[string]int
 	// UsageHolds are the agents whose jobs wait for their provider's usage
 	// (Server.UsageHolds, vap-dqju.1), read once per tick; nil holds none.
-	UsageHolds        func() store.UsageHolds
+	UsageHolds func() store.UsageHolds
+	// PreflightLabel is the label the bead of a job the pre-flight access
+	// check refused gets (Server.HandsOnLabel); nil means
+	// DefaultPreflightLabel, "" no label.
+	PreflightLabel    func() string
 	LeaseTTL          time.Duration
 	MaxLaunchFailures int
 	Now               func() time.Time
@@ -337,8 +341,8 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	}
 	if outcome.Phase == PhasePreflightDenied {
 		// The job was refused before its worker started: the bead it stands
-		// for is labelled needs:owner and carries the missing access.
-		s.markPreflightOwner(ctx, item, outcome, nowFn())
+		// for is labelled for the hands-on route and carries the missing access.
+		s.markPreflightRefused(ctx, item, outcome, nowFn())
 	}
 	s.recordBeadOutcome(ctx, item, outcome, nowFn)
 

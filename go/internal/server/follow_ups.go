@@ -23,19 +23,32 @@ var DefaultFollowUpLabels = []string{"fleet:follow-up"}
 // the fleet (yalt/orchestrator picker exclude.labels).
 const DefaultHandsOnLabel = "agent:hands-on"
 
+// HandsOnLabel is the label of work that needs hands on a host, a credential
+// or another repository: settings fleet.hands_on_label, else
+// DefaultHandsOnLabel; "-" is none (""). Follow-up beads that need a host and
+// the beads of jobs the pre-flight access check refused carry it.
+func (s *Server) HandsOnLabel() string {
+	hands := ""
+	if cfg, err := s.settings.Load(); err == nil {
+		hands = strings.TrimSpace(cfg.Fleet.HandsOnLabel)
+	}
+	switch hands {
+	case "":
+		return DefaultHandsOnLabel
+	case "-":
+		return ""
+	}
+	return hands
+}
+
 // followUpLabels are the labels of a follow-up bead under the settings.
 func (s *Server) followUpLabels(handsOn bool) []string {
 	var labels []string
-	var hands string
-	cfg, err := s.settings.Load()
-	if err == nil {
-		labels, hands = cfg.Fleet.FollowUpLabels, strings.TrimSpace(cfg.Fleet.HandsOnLabel)
+	if cfg, err := s.settings.Load(); err == nil {
+		labels = cfg.Fleet.FollowUpLabels
 	}
 	if len(labels) == 0 {
 		labels = DefaultFollowUpLabels
-	}
-	if hands == "" {
-		hands = DefaultHandsOnLabel
 	}
 	var out []string
 	for _, l := range labels {
@@ -43,7 +56,7 @@ func (s *Server) followUpLabels(handsOn bool) []string {
 			out = append(out, l)
 		}
 	}
-	if handsOn && hands != "-" {
+	if hands := s.HandsOnLabel(); handsOn && hands != "" {
 		out = append(out, hands)
 	}
 	return out

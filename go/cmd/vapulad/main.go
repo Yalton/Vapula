@@ -129,6 +129,7 @@ func main() {
 		AgentSlots:      map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
 		ResolveSlots:    srv.AgentSlots,
 		UsageHolds:      srv.UsageHolds,
+		PreflightLabel:  srv.HandsOnLabel,
 		NextAgent:       srv.FallbackAgent,
 		HeldReviewAgent: srv.HeldReviewAgent,
 		ProviderRefused: srv.ProviderRefused,

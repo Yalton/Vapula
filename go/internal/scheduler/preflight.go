@@ -18,7 +18,8 @@ import (
 // Cloudflare — either works from there or it does not. Before any agent work,
 // Vapula probes exactly the systems the job's text names and refuses the job
 // while the reason is still short: the job ends blocked, its bead is labelled
-// needs:owner, and the owner is told which access is missing (the thread
+// for an agent with that access (PreflightLabel, by default agent:hands-on),
+// and the thread says which access is missing (the thread
 // carries the reason, as every ended job's does). Systems the text does not
 // name are never probed: a job that would succeed by another route is not
 // refused for a system it never mentioned.
@@ -27,9 +28,11 @@ import (
 // started because an access the job's text names does not work from it.
 const PhasePreflightDenied = "preflight_access"
 
-// preflightOwnerLabel is the label a refused job's bead gets, so the owner
-// sees in Beads what the thread and the job record say.
-const preflightOwnerLabel = "needs:owner"
+// DefaultPreflightLabel is the label a refused job's bead gets when
+// Scheduler.PreflightLabel is nil: missing access is work for an agent with
+// hands on the host (the picker holds such beads back from the fleet), not an
+// owner decision.
+const DefaultPreflightLabel = "agent:hands-on"
 
 // preflightProbeTimeout bounds one round of in-container probes: every probe
 // carries its own shorter timeout (ssh ConnectTimeout, curl --max-time), so
@@ -414,23 +417,29 @@ func parsePreflightVerdicts(out string) []preflightVerdict {
 	return vs
 }
 
-// markPreflightOwner labels the bead a refused job stands for needs:owner and
+// markPreflightRefused labels the bead a refused job stands for with the
+// hands-on route (preflightLabel) and
 // puts the missing access on the bead itself, so the reason is where the work
 // is tracked and not only in vapulad's state. A bead job keeps its claim (the
 // job is blocked, not released); a direct job's named bead was already
 // released by releaseNamedBead and only gets the label and this note.
-func (s *Scheduler) markPreflightOwner(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome, now time.Time) {
+func (s *Scheduler) markPreflightRefused(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome, now time.Time) {
 	if s.Beads == nil {
 		return
 	}
-	note := fmt.Sprintf("%s Vapula refused this job before its worker started and labelled the bead %s: %s",
-		now.UTC().Format("2006-01-02 15:04 UTC"), preflightOwnerLabel, outcome.ErrorDetail)
+	tag := s.preflightLabel()
+	note := fmt.Sprintf("%s Vapula refused this job before its worker started: %s",
+		now.UTC().Format("2006-01-02 15:04 UTC"), outcome.ErrorDetail)
+	if tag != "" {
+		note = fmt.Sprintf("%s Vapula refused this job before its worker started and labelled the bead %s: %s",
+			now.UTC().Format("2006-01-02 15:04 UTC"), tag, outcome.ErrorDetail)
+	}
 	label := func(db, bead string) {
 		if db == "" || bead == "" {
 			return
 		}
-		if lab, ok := s.Beads.(adapters.BeadLabeler); ok {
-			if err := lab.AddLabel(ctx, db, bead, preflightOwnerLabel); err != nil {
+		if lab, ok := s.Beads.(adapters.BeadLabeler); ok && tag != "" {
+			if err := lab.AddLabel(ctx, db, bead, tag); err != nil {
 				fmt.Printf("vapulad preflight label failed bead=%s db=%s err=%v\n", bead, db, err)
 			}
 		}
@@ -447,6 +456,15 @@ func (s *Scheduler) markPreflightOwner(ctx context.Context, item *store.WorkItem
 	if bead, db := s.namedBeadDB(item); bead != "" {
 		label(db, bead)
 	}
+}
+
+// preflightLabel is the label of a refused job's bead: PreflightLabel's
+// answer, DefaultPreflightLabel when it is nil, none when it answers "".
+func (s *Scheduler) preflightLabel() string {
+	if s.PreflightLabel == nil {
+		return DefaultPreflightLabel
+	}
+	return strings.TrimSpace(s.PreflightLabel())
 }
 
 // preflightScript probes the needs given as "kind target" argument pairs

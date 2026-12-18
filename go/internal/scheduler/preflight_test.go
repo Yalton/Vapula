@@ -585,7 +585,7 @@ func TestParsePreflightVerdicts(t *testing.T) {
 	}
 }
 
-func TestMarkPreflightOwnerLabelsTheBeadsJobStandsFor(t *testing.T) {
+func TestMarkPreflightRefusedLabelsTheBeadsJobStandsFor(t *testing.T) {
 	ctx := context.Background()
 	outcome := ExecutionOutcome{FinalState: store.WorkStateBlocked, Phase: PhasePreflightDenied, ErrorKind: "access_denied",
 		ErrorDetail: "SSH to deploy@10.0.0.5 is missing"}
@@ -595,8 +595,8 @@ func TestMarkPreflightOwnerLabelsTheBeadsJobStandsFor(t *testing.T) {
 		s := &Scheduler{Beads: beads}
 		item := &store.WorkItem{ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
 			PayloadJSON: `{"database":"vap"}`}
-		s.markPreflightOwner(ctx, item, outcome, time.Now())
-		if got := beads.labels["z-9"]; len(got) != 1 || got[0] != "needs:owner" {
+		s.markPreflightRefused(ctx, item, outcome, time.Now())
+		if got := beads.labels["z-9"]; len(got) != 1 || got[0] != "agent:hands-on" {
 			t.Fatalf("labels on the bead = %v", got)
 		}
 		notes := beads.notes["z-9"]
@@ -610,9 +610,34 @@ func TestMarkPreflightOwnerLabelsTheBeadsJobStandsFor(t *testing.T) {
 		s := &Scheduler{Beads: beads, BeadsDirFor: func(string) string { return "vap" }}
 		item := &store.WorkItem{ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
 			PayloadJSON: `{"instruction":"Do the work.\nbead: vap-77\n"}`}
-		s.markPreflightOwner(ctx, item, outcome, time.Now())
-		if got := beads.labels["vap-77"]; len(got) != 1 || got[0] != "needs:owner" {
+		s.markPreflightRefused(ctx, item, outcome, time.Now())
+		if got := beads.labels["vap-77"]; len(got) != 1 || got[0] != "agent:hands-on" {
 			t.Fatalf("labels on the named bead = %v", got)
+		}
+	})
+
+	t.Run("configured label, never needs:owner", func(t *testing.T) {
+		beads := &notingBeads{}
+		s := &Scheduler{Beads: beads, PreflightLabel: func() string { return "ops:host" }}
+		item := &store.WorkItem{ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+			PayloadJSON: `{"database":"vap"}`}
+		s.markPreflightRefused(ctx, item, outcome, time.Now())
+		if got := beads.labels["z-9"]; len(got) != 1 || got[0] != "ops:host" {
+			t.Fatalf("labels on the bead = %v, want [ops:host]", got)
+		}
+	})
+
+	t.Run("no label configured still notes the bead", func(t *testing.T) {
+		beads := &notingBeads{}
+		s := &Scheduler{Beads: beads, PreflightLabel: func() string { return "" }}
+		item := &store.WorkItem{ID: "bead:vap:z-9", SourceKind: "bead", ExternalID: "z-9", Repo: "org/r",
+			PayloadJSON: `{"database":"vap"}`}
+		s.markPreflightRefused(ctx, item, outcome, time.Now())
+		if len(beads.labels["z-9"]) != 0 {
+			t.Fatalf("labels on the bead = %v, want none", beads.labels["z-9"])
+		}
+		if notes := beads.notes["z-9"]; len(notes) != 1 || strings.Contains(notes[0], "labelled") {
+			t.Fatalf("notes on the bead = %v", notes)
 		}
 	})
 
@@ -621,7 +646,7 @@ func TestMarkPreflightOwnerLabelsTheBeadsJobStandsFor(t *testing.T) {
 		s := &Scheduler{Beads: beads}
 		item := &store.WorkItem{ID: "direct:d-1", SourceKind: "direct", ExternalID: "d-1", Repo: "org/r",
 			PayloadJSON: `{"instruction":"Do the work."}`}
-		s.markPreflightOwner(ctx, item, outcome, time.Now())
+		s.markPreflightRefused(ctx, item, outcome, time.Now())
 		if len(beads.labels) != 0 {
 			t.Fatalf("a job naming no bead was labelled: %v", beads.labels)
 		}
@@ -630,7 +655,7 @@ func TestMarkPreflightOwnerLabelsTheBeadsJobStandsFor(t *testing.T) {
 
 // TestSchedulerRefusesBeadJobNamingUnreachableHost is the bead's own test: a
 // job for a bead naming a host its worker cannot reach is refused in under a
-// minute with the reason, and the bead is labelled needs:owner. It runs the
+// minute with the reason, and the bead is labelled agent:hands-on. It runs the
 // real pipeline — claim, clone, push pre-check, container probe, refusal,
 // bead label — against a local forge; only the worker container stands in for
 // docker (commands run on the host, as in every scheduler test here).
@@ -678,8 +703,8 @@ func TestSchedulerRefusesBeadJobNamingUnreachableHost(t *testing.T) {
 	}
 
 	// The bead carries the label and the reason.
-	if labels := beads.labels["z-9"]; len(labels) != 1 || labels[0] != "needs:owner" {
-		t.Fatalf("labels on the bead = %v, want [needs:owner]", labels)
+	if labels := beads.labels["z-9"]; len(labels) != 1 || labels[0] != "agent:hands-on" {
+		t.Fatalf("labels on the bead = %v, want [agent:hands-on]", labels)
 	}
 	notes := beads.notes["z-9"]
 	if len(notes) == 0 || !strings.Contains(notes[0], "deploy@127.0.0.1:1") {
