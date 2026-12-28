@@ -400,7 +400,10 @@ exclusive, and a runner standing alone has no such rule.
 A run gets no GPU unless it asks for one and its runner offers one. The
 runner's `gpus` setting (`"all"`, a count such as `1`, or
 `device=0[,1...]`) names what it gives; it is empty by default, and then a
-request asking for a GPU is refused with 403. A request asks with
+request asking for a GPU is refused with 403. Give it at install with
+`runner/install.sh ... --set gpus=all`: the installer writes the whole
+configuration from its arguments, so a key added to the file by hand is
+lost when the runner is installed again. A request asks with
 `"gpus": true` (`vapula run --gpus`, or `gpus = true` in the repository
 file); the runner adds `--gpus <its setting>` to the container and nothing
 else. The request never names devices. Routing to a GPU host is the label's
