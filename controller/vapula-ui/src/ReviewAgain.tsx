@@ -21,6 +21,6 @@ export function ReviewAgain({ thread, onDone, onError, onAuthLost }: {
   };
   return <button onClick={run} disabled={busy} aria-label="Review again"
     title="Review the pull request again as it stands, without running the job again"
-    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5">
-    <ScanSearch size={14} /><span className="max-sm:hidden">{busy ? "Working…" : "Review again"}</span></button>;
+    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50">
+    <ScanSearch size={14} /><span>{busy ? "Working…" : "Review again"}</span></button>;
 }

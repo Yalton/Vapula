@@ -622,7 +622,8 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           className={`mr-1 rounded-lg p-2 text-slate-400 hover:bg-white/5 ${thread.kind === "team" ? "" : "hidden max-sm:block"}`}><ArrowLeft size={19} /></button>
         {/* A team job has no one agent to picture. */}
         {thread.kind !== "team" && <AgentAvatar contact={agent} size={42} />}
-        <div className="min-w-0 flex-1 basis-44">
+        {/* On a phone the title keeps most of its row, so the actions wrap below it. */}
+        <div className="min-w-0 flex-1 basis-44 max-sm:basis-[55%]">
           <div className="flex items-center gap-2">{thread.kind === "team"
             // A team job has no one agent; its request names it.
             ? <h1 className="truncate text-sm font-semibold text-white">{(thread.instruction ?? "").split("\n")[0]}</h1>
