@@ -23,8 +23,10 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 		pr    int
 		phase string
 	}{{"d-review", 7, "review_failed"}, {"d-nopr", 0, "review_failed"}, {"d-redwip", 8, "verify_failed_pr_open"}} {
+		// A job that ends with its PR open says "pr" on its thread, whatever
+		// its work item says (GitPipelineExecutor.finish).
 		if err := st.CreateThread(ctx, store.Thread{ID: c.id, Kind: "direct", Contact: "local", Repo: "yalt/x",
-			State: store.WorkStateNeedsOwner, PRNumber: c.pr}); err != nil {
+			State: "pr", PRNumber: c.pr}); err != nil {
 			t.Fatal(err)
 		}
 		item := store.WorkItem{ID: "direct:" + c.id, SourceKind: "direct", Repo: "yalt/x", ExternalID: c.id,
@@ -111,5 +113,14 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 	}
 	if w := item("d-review"); w.State != store.WorkStateQueued || strings.Contains(w.PayloadJSON, "review_only") {
 		t.Fatalf("after retry: state %s payload %s", w.State, w.PayloadJSON)
+	}
+}
+
+// A scoped client may ask for Review again on its own job: it reaches the
+// handler (here 409, the job has no PR), not a scope refusal.
+func TestAScopedClientMayAskReviewAgainOnItsOwnJob(t *testing.T) {
+	_, url, _ := scopeFixture(t)
+	if code := doReq(t, "POST", url+"/api/threads/d-own/review-again", "tok-pc", "{}"); code != http.StatusConflict {
+		t.Fatalf("paperclip review again on its own job = %d, want 409", code)
 	}
 }

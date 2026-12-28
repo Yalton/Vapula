@@ -8,11 +8,11 @@ test("a job whose review failed offers Review again", async ({ page }) => {
   await page.getByLabel("Password").fill("pw");
   await page.getByRole("button", { name: "Sign in" }).click();
 
+  // Seeded as the live jobs of PRs 115 and 116 are: the thread says "pr",
+  // the work item waits for the owner with review_failed.
   await page.getByRole("button", { name: /Seeded review task/ }).click();
-  await expect(page.getByTestId("state")).toHaveText("needs you");
   await expect(page.getByTestId("thread-reason")).toContainText("The reviewer did not finish");
   await expect(page.getByRole("link", { name: /PR #7/ })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Retry" })).toBeVisible();
 
   // The real request would queue the job, and the test server's scheduler
   // would then start it; the server side is tested in Go (review_again_test.go).

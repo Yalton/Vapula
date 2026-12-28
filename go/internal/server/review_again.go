@@ -48,10 +48,12 @@ func (s *Server) handleThreadReviewAgain(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": "queued"})
 }
 
-// reviewAgainOffered says the job page offers Review again: the job waits
-// for the owner with a review that did not finish on a PR still open.
+// reviewAgainOffered says the job page offers Review again: the job's work
+// item waits for the owner with a review that did not finish. The thread's
+// own state says "pr" for such a job (GitPipelineExecutor.finish), so only
+// the work item decides.
 func (s *Server) reviewAgainOffered(ctx context.Context, th store.Thread) bool {
-	if th.PRNumber <= 0 || th.State != store.WorkStateNeedsOwner {
+	if th.PRNumber <= 0 {
 		return false
 	}
 	ok, err := s.store.ReviewAgainAvailable(ctx, th.ID, th.Repo, threadExternalID(th))

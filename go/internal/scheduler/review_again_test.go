@@ -92,6 +92,16 @@ func TestReviewAgainSkipsTheWriterNotTheFreshAuthor(t *testing.T) {
 			t.Errorf("writer %q: reviewer runs on %s, want %s", c.writerProv, got, c.want)
 		}
 	}
+	// After a repair turn of this run, neither the writer nor the repairer reviews.
+	run := &jobRun{item: &store.WorkItem{AgentID: "nova"}, vs: &verifySession{}, dir: t.TempDir(),
+		js: &jobState{Engine: nova, Provider: "codex", Model: "gpt-x", WriterProvider: "claude", WriterModel: "opus", CIRounds: 1}}
+	rs := &reviewState{Reviewer: "nova"}
+	if _, _, err := g.reviewerSpec(run, rs); err != nil {
+		t.Fatal(err)
+	}
+	if got := rs.Provider + "/" + rs.Model; got != "local/deep" {
+		t.Errorf("after a repair: reviewer runs on %s, want local/deep", got)
+	}
 	// A local writer's PR stays held although this run resolved a frontier.
 	if localHoldReason(&jobState{Provider: "codex", WriterProvider: "local"}) == "" {
 		t.Fatal("a local writer's PR is not held")
@@ -123,4 +133,32 @@ func (f *restartFixture) publishedHead(t *testing.T) string {
 		t.Fatalf("rev-parse: %s", out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// A job whose PR waits for the owner says so on its page; a finished one
+// with its PR says "pr" (shown as done).
+func TestAPRWaitingForTheOwnerSaysSo(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	g := GitPipelineExecutor{Store: st}
+	for _, c := range []struct {
+		out  ExecutionOutcome
+		want string
+	}{
+		{ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: PhaseReviewFailed, PRNumber: 7}, store.WorkStateNeedsOwner},
+		{ExecutionOutcome{FinalState: store.WorkStateDone, Phase: store.PhasePROpened, PRNumber: 7}, "pr"},
+	} {
+		if err := st.CreateThread(ctx, store.Thread{ID: "d-1", Kind: "direct", Contact: "nova", Repo: "org/r", State: "running"}); err != nil {
+			t.Fatal(err)
+		}
+		g.finish(ctx, &store.WorkItem{ID: "w-1", SourceKind: "direct", PayloadJSON: `{"thread_id":"d-1"}`}, c.out)
+		if th, _ := st.GetThread(ctx, "d-1"); th == nil || th.State != c.want || th.PRNumber != 7 {
+			t.Fatalf("%s/%s: thread %+v, want state %s", c.out.FinalState, c.out.Phase, th, c.want)
+		}
+		_ = st.DeleteThread(ctx, "d-1")
+	}
 }

@@ -191,7 +191,7 @@ func seedReviewFailedJob(ctx context.Context, st *store.Store) error {
 	const reason = "The reviewer did not finish, so the pull request is not merged unreviewed."
 	const prURL = "https://forge.invalid/acme/agent-integration-lab/pulls/7"
 	if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "local", Repo: repo,
-		Title: "Seeded review task", Instruction: "Seeded review task", State: store.WorkStateNeedsOwner, Reason: reason,
+		Title: "Seeded review task", Instruction: "Seeded review task", State: "pr", Reason: reason,
 		PRNumber: 7, PRURL: prURL, CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)}); err != nil {
 		return err
 	}
