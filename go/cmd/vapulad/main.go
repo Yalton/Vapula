@@ -85,7 +85,8 @@ func main() {
 			ModelAPIKey:  cfg.ModelAPIKey,
 			Registry:     sessions,
 			// The scheduler's limits are set below and by executorWithLimits.
-			ModelRetryWindow: lim.ModelRetryWindow,
+			ModelRetryWindow:    lim.ModelRetryWindow,
+			FrontierRetryWindow: lim.FrontierRetryWindow,
 		},
 	}
 	var smokeExec runner.Executor = runner.DockerExecutor{}
@@ -124,17 +125,19 @@ func main() {
 		Beads:   adapters.CLIBeadsClient{},
 		// The bead a direct job's task names is claimed when the job runs and
 		// closed when its PR merges.
-		BeadsDirFor:     srv.BeadsDirFor,
-		Executor:        executorWithLimits(pipeline, lim),
-		AgentSlots:      map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
-		ResolveSlots:    srv.AgentSlots,
-		UsageHolds:      srv.UsageHolds,
-		PreflightLabel:  srv.HandsOnLabel,
-		NextAgent:       srv.FallbackAgent,
-		HeldReviewAgent: srv.HeldReviewAgent,
-		ProviderRefused: srv.ProviderRefused,
-		LeaseTTL:        lim.LeaseTTL,
-		Signals:         startSignals(ctx, srv.SignalsConfig(), st),
+		BeadsDirFor:       srv.BeadsDirFor,
+		Executor:          executorWithLimits(pipeline, lim),
+		AgentSlots:        map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
+		ResolveSlots:      srv.AgentSlots,
+		UsageHolds:        srv.UsageHolds,
+		PreflightLabel:    srv.HandsOnLabel,
+		NextAgent:         srv.FallbackAgent,
+		HeldReviewAgent:   srv.HeldReviewAgent,
+		ProviderRefused:   srv.ProviderRefused,
+		LeaseTTL:          lim.LeaseTTL,
+		ProviderSignedOut: srv.ProviderSignedOut, // vap-m8ue
+		WaitsForSignIn:    srv.WaitsForSignIn,
+		Signals:           startSignals(ctx, srv.SignalsConfig(), st),
 	}
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	if prs, ok := forge.(adapters.PRReader); ok {
