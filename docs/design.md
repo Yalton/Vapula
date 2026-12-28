@@ -1042,6 +1042,43 @@ good.
   [Resuming a stuck bead](runbook.md#resuming-a-stuck-bead) says which holds a
   person can release by removing the label.
 
+### Pre-flight access check (CIT-227)
+
+A job's worker starts in a container with no credentials of its own, so work
+that needs a system outside the checkout — a push to the job's repository, an
+SSH host, a Jenkins, a Cloudflare — either works from there or it does not;
+finding out after hours of agent work wastes the run and ends it as done.
+Before any agent work, Vapula therefore checks exactly the systems the job's
+text names:
+
+- the push every publishing job exists to make: a dry-run push of the fresh
+  checkout to a probe ref under the job's own branch, with the credentials the
+  job will publish with (bench and walk jobs never push and skip it);
+- each SSH or SCP target on a line that names `ssh`/`scp` — a dotted name, an
+  address or a single-label alias such as `deploy@mediabox` — each Jenkins
+  endpoint whose own URL or hostname identifies Jenkins, and Cloudflare when
+  the word appears: probed inside the job's own worker container, the network
+  and credential-less environment the work would run in. A Jenkins check
+  probes its API with the worker's own `JENKINS_USER`/`JENKINS_TOKEN`
+  credential and only an authenticated JSON answer passes; a login page or an
+  anonymous answer is the missing credential it reports, not access. The
+  credential goes only to such an endpoint: a URL or host merely sitting
+  beside a mention of Jenkins ("discussion at https://github.com/…") is no
+  more verified as the named Jenkins than any other address task text can
+  name, so it is never probed with the credential and never refuses the job.
+
+Systems the text does not name are never probed: a job that would succeed by
+another route is not refused for a system it never mentioned. A check that
+fails refuses the job before its worker starts: the job ends `blocked` with
+phase `preflight_access`, the thread carries the reason, the bead it stands
+for gets the hands-on label (settings `fleet.hands_on_label`, default
+`agent:hands-on`; `-` for none) and the missing access as a note. Missing
+access is work for an agent with hands on the host, not an owner decision, so
+the bead is not labelled `needs:owner`; the picker holds `agent:hands-on`
+beads back from the fleet. A forge that is down requeues the job like any
+other step; only a refusal that actually answers is refused. Whoever grants
+the missing access (or rescopes the task) retries the thread.
+
 ### Bug reports: reproduce first (vap-ec0r.11)
 
 Work labelled `bug` (a Gitea issue's live label, a repo bead's label, or a
