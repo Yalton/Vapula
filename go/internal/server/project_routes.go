@@ -40,6 +40,7 @@ type projectRecord struct {
 	PlanningThread  string                 `json:"planning_thread,omitempty"`
 	Planning        *projects.PlanningChat `json:"planning,omitempty"`
 	PlanBeads       map[string]string      `json:"plan_beads,omitempty"`
+	PlanKept        []projects.PlanKept    `json:"plan_kept,omitempty"`
 	PlanPending     bool                   `json:"plan_pending,omitempty"`
 	Approved        bool                   `json:"approved,omitempty"`
 	BeadPins        map[string]string      `json:"bead_pins,omitempty"`
