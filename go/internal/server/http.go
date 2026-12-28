@@ -64,6 +64,9 @@ type Server struct {
 	// refusals are the providers that refused a job for its usage limit
 	// lately (provider_refusals.go).
 	refusals providerRefusals
+	// agyCredits keeps Antigravity out unless the account's AI credit
+	// balance reads 0 (agy_credits_gate.go); nil gates nothing.
+	agyCredits *agyCreditsGate
 	// projectStates drops stopped projects from intake (project_states.go).
 	projectStates *projectStatesCache
 	// now is the clock the orchestrator budget's day is read from.
@@ -89,6 +92,8 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 		loginGuesses: newLoginLimiter(),
 	}
 	s.projectStates = newProjectStatesCache(vcfg.ProjectStates)
+	s.agyCredits = newAgyCreditsGate(cfg.StateDir, cfg.WorkerImage)
+	s.agyCredits.fault = s.fileAgyCreditsFault
 	for _, opt := range opts {
 		opt(s)
 	}

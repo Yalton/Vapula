@@ -527,12 +527,14 @@ interactive SSH session (`ssh -t`):
 The script runs `agy` interactively in the worker image with
 `~/agent-fleet/antigravity` (mode 0700) as its home. Sign in with the Google
 account whose plan the fleet should use, then leave `agy` (`/quit`). The script
-then sets `useG1Credits: false` in that home's `settings.json`, and each
-worker starts `agy` with the same setting from a read-only file. That guards
+then sets `useG1Credits: false` in that home's `settings.json`, and vapulad
+starts every `agy` with `--settings {"useG1Credits":false}`. That guards
 against an accident only: a worker holds the token, so an agent could start its
 own `agy` without the setting. **Also turn off AI-credit overage on the Google
 account and keep no AI-credit balance there.** Only the account setting stops
-paid spend. Then check what the fleet will gate on:
+paid spend. vapulad reads the balance every 10 minutes and gives Antigravity no
+job unless it reads 0 (docs/design.md, "Never paid credits"). Then check what
+the fleet will gate on:
 
 ```bash
 ~/agent-fleet/controller/scripts/antigravity-login.sh check
@@ -581,6 +583,14 @@ beads for repositories you enroll one by one. To set it up:
    [docs/beads.md](../docs/beads.md#step-6-owner-enroll-a-repo-for-fleet-intake).
 
 ### Upgrade, backup, and restore
+
+On the owner's install, a Jenkins job (`vapula-deploy`, run from the Homelab
+repository's `Jenkins/scripts/vapula-deploy.sh`) runs `controller/deploy.sh` on
+the host for every push to the default branch, so merging a pull request
+deploys it, usually within two minutes, and posts a `deploy/<host>` commit
+status. Running jobs keep running across the vapulad restart and are
+reattached. Another install wires its own CD to the same script, or runs it by
+hand as below.
 
 Keep the install configuration under operator control and use a clean checkout
 of the new revision for each upgrade. From its root, run

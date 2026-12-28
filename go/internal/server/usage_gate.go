@@ -48,7 +48,13 @@ func (s *Server) UsageHolds() store.UsageHolds {
 			prov = drillPinnedProvider(a.Engine)
 		}
 		picks := picksProvider(a.Engine)
-		if a.Archived || (prov == "" && !picks) || (!picks && !gated && !drilling) {
+		// An agent pinned to Antigravity is held while its credits gate is shut,
+		// whatever the threshold (agy_credits_gate.go).
+		credits := !picks && s.agyCredits != nil && pinnedToAntigravity(a.Engine)
+		if credits {
+			prov = "antigravity"
+		}
+		if a.Archived || (prov == "" && !picks) || (!picks && !gated && !drilling && !credits) {
 			continue
 		}
 		if !read {
@@ -61,6 +67,11 @@ func (s *Server) UsageHolds() store.UsageHolds {
 			if hold, ok := frontierOutHold(a, statuses, cfg.Fleet.UsageThreshold); ok {
 				holds[a.ID] = hold
 			}
+			continue
+		}
+		if st := statuses[prov]; st.State == creditsState {
+			holds[a.ID] = store.UsageHold{AtLimit: true, Reason: "Antigravity is out: " + st.Detail +
+				". The job waits, or moves to the next agent on the fallback order"}
 			continue
 		}
 		if statuses[prov].State == drillState {
@@ -119,6 +130,12 @@ func pinnedFrontierProvider(e EngineSettings) string {
 		return prov
 	}
 	return ""
+}
+
+// pinnedToAntigravity reports whether an agent always runs on Antigravity.
+func pinnedToAntigravity(e EngineSettings) bool {
+	rt, prov := strings.TrimSpace(e.Runtime), strings.TrimSpace(e.Provider)
+	return rt == "antigravity" || (prov == "antigravity" && rt != "" && rt != "auto")
 }
 
 // usageHold is the hold for a provider whose most-used window is at or over

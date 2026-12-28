@@ -210,6 +210,8 @@ var usageLimitMarkers = []string{
 	"rate_limit_error",
 	"resource_exhausted",
 	"quota exceeded",
+	"individual quota reached",   // Antigravity's plan quota
+	"credits balance is too low", // Antigravity with no credits to fall back on
 }
 
 // IsUsageLimit reports whether an agent's failure is its provider's usage
