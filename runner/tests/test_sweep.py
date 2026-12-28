@@ -468,7 +468,7 @@ def test_a_run_whose_own_clean_up_failed_is_taken_once_it_is_over(make_port, doc
     found = sweeper(port)
     found.sweep()
     with monkeypatch.context() as patched:
-        patched.setattr(ex.shutil, "rmtree", lambda *args, **options: None)     # the clean-up removes nothing
+        patched.setattr(shutil, "rmtree", lambda *args, **options: None)     # the clean-up removes nothing
         status, _ = port.run("r1")
     assert status == 200 and port.record("r1").clean is False and "vrun-r1" in left(port)
     assert found.sweep().directories == []                          # seen now
@@ -563,7 +563,7 @@ def held_back(monkeypatch):
         if not any(Path(path).rglob("held")):
             real(path, *args, **options)
 
-    monkeypatch.setattr(ex.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
 
 
 def test_files_of_the_run_user_are_deleted_by_the_same_helper_as_at_the_end_of_a_run(make_port, docker, monkeypatch):
@@ -786,7 +786,7 @@ def test_a_run_an_earlier_process_held_is_noted_as_lost_once_and_a_run_of_this_p
     assert lost == [("r1", sweep.LOST_REASON)]
     # A run of this process whose clean-up failed has reported its own result.
     with monkeypatch.context() as patched:
-        patched.setattr(ex.shutil, "rmtree", lambda *args, **options: None)
+        patched.setattr(shutil, "rmtree", lambda *args, **options: None)
         assert port.run("r4")[0] == 200
     marker = port.work_root / "vrun-r4" / ex.RUN_DIR_MARKER
     marker.write_text(json.dumps({**json.loads(marker.read_text()), "created": 1}))

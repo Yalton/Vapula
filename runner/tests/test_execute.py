@@ -203,6 +203,21 @@ def test_create_argv_is_the_whole_boundary(fake):
     ]
 
 
+def test_create_argv_gives_a_gpu_only_when_the_spec_names_one(fake):
+    # vap-xm42: --gpus comes right before the working directory; nothing else changes.
+    plain = ex.create_argv(fake.spec())
+    with_gpu = ex.create_argv(fake.spec(gpus="all"))
+    at = with_gpu.index("--gpus")
+    assert with_gpu[at:at + 2] == ["--gpus", "all"] and with_gpu[at + 2] == "--workdir"
+    assert with_gpu[:at] + with_gpu[at + 2:] == plain and "--gpus" not in plain
+
+
+def test_a_gpus_value_that_is_not_a_device_list_is_refused(fake):
+    for value in ("all --privileged", "device=0;rm", "--device=/dev/mem"):
+        with pytest.raises(ex.SpecError, match="gpus"):
+            ex.validate(fake.spec(gpus=value))
+
+
 def test_create_argv_marks_the_unpacked_git_worktree_safe_for_the_container_user(fake):
     (fake.workspace / ".git").mkdir()
     argv = ex.create_argv(fake.spec())
