@@ -39,7 +39,13 @@ func main() {
 	creds := broker.NewCredentialStore(filepath.Join(cfg.BrokerHome, "credentials"), 2*time.Minute)
 
 	sockPath := filepath.Join(cfg.BrokerHome, "admin.sock")
-	if _, err := broker.ServeAdmin(ctx, sockPath, grants, creds, cfg.BrokerUpstream); err != nil {
+	// Sign-ins from the page (vap-c4f8): first remove what an attempt
+	// interrupted by a restart left behind.
+	signIns := broker.NewSignIns(cfg.BrokerHome, filepath.Join(cfg.BrokerHome, "credentials"), cfg.WorkerImage)
+	signIns.Installed = creds.ForgetUsage
+	signIns.Sweep(broker.SignInContainers())
+	admin := broker.Admin{Grants: grants, Creds: creds, SignIns: signIns, Upstream: cfg.BrokerUpstream}
+	if _, err := admin.ServeAdmin(ctx, sockPath); err != nil {
 		fmt.Fprintf(os.Stderr, "vapula-broker admin socket error: %v\n", err)
 		os.Exit(1)
 	}

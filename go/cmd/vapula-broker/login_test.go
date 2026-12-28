@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"vapula.dev/vapula/internal/broker"
 	"vapula.dev/vapula/internal/config"
 )
 
@@ -36,7 +37,7 @@ func TestLoginStoresTheVendorLoginInTheBroker(t *testing.T) {
 	if code := runLogin([]string{"codex"}, cfg, fakeVendorLogin(t, ".codex/auth.json", login, &argv)); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
-	if !slices.Contains(argv, "fleet-worker:test") || !slices.Contains(argv, codexLoginCLI) || !slices.Contains(argv, "--device-auth") {
+	if !slices.Contains(argv, "fleet-worker:test") || !slices.Contains(argv, broker.CodexLoginCLI) || !slices.Contains(argv, "--device-auth") {
 		t.Fatalf("docker command = %q", argv)
 	}
 	target := filepath.Join(home, "credentials", "codex", "auth.json")

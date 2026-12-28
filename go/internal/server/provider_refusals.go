@@ -52,6 +52,14 @@ func (r *providerRefusals) noteFor(provider string, now time.Time, signIn bool) 
 	r.signIn[provider] = signIn
 }
 
+// clear forgets provider's refusal: it was signed in again.
+func (r *providerRefusals) clear(provider string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.until, provider)
+	delete(r.signIn, provider)
+}
+
 // apply is statuses with each provider still in its cooldown at now marked
 // out. When the broker could not be read (err), the refusals alone are
 // returned with no error if there are any, so a refused provider stays out
