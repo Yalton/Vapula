@@ -241,6 +241,12 @@ else
 fi
 rm -rf "$runner_stage" "$runner_stage.tar.gz"
 
+# 2c. Retire the old Python controller's fleet-settings.json once vapulad has
+# its own settings.json (vap-mozx). Renamed, never deleted; a later deploy
+# finds nothing to do. A failure only warns.
+ssh "$HOST" "bash -s" < "$SRC/scripts/retire-legacy-settings.sh" \
+  || echo "warning: could not retire the legacy settings file on ${HOST}" >&2
+
 write_deployed_json() {
   local status="$1" pending_json="$2"
   local full_sha branch dirty now_utc payload
