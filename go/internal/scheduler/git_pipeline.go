@@ -157,7 +157,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	vs.ctlDir = filepath.Join(dir, "ctl")
 	if js.Stage != "" {
 		vs.restore(js.Verify)
-	} else {
+	} else if !reviewOnlyStart(item, js, vs) {
 		js.Stage = stageAgent
 	}
 	g.startAttempt(ctx, item, js, dir)

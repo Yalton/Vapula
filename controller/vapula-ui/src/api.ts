@@ -482,6 +482,8 @@ export const api = {
   agentMessage: (id: string, to: string, text: string, urgent: boolean) =>
     call<AgentMessageResult>(`/api/threads/${id}/agent-messages`, { method: "POST", body: JSON.stringify({ to, text, urgent }) }),
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
+  // Reruns only the review of the job's open PR, as it stands (vap-iu4c).
+  reviewAgain: (id: string) => call(`/api/threads/${id}/review-again`, { method: "POST", body: "{}" }),
   stop: (id: string) => call<Thread>(`/api/threads/${id}/stop`, { method: "POST", body: "{}" }),
   release: (id: string) => call<Thread>(`/api/threads/${id}/release`, { method: "POST", body: "{}" }),
   handoff: (id: string, contact: string) =>

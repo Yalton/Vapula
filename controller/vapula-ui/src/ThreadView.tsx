@@ -3,6 +3,7 @@ import { EventMessage, shouldRenderEvent } from "#/components/conversation-event
 import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, Clock, ExternalLink, Gauge, GitBranch, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2, UserRoundCog, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { ReviewAgain } from "./ReviewAgain";
 import { Activity, api, ApiError, CachedEvent, Contact, Goal, isAuthLost, LiveUsage, OwnerMessage, PastGate, stream, Thread } from "./api";
 import { PastGateSelect } from "./NewTask";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
@@ -660,6 +661,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5">
           <GitBranch size={14} /><span className="max-sm:hidden">{chatAction === "release" ? "Releasing…" : "Release"}</span></button>}
         {!thread.released_branch && (thread.state === "stalled" || (thread.kind !== "team" && thread.state === "failed") || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you" || thread.state === "blocked" || (thread.kind === "direct" && thread.state === "usage-wait")) && <button onClick={retry} disabled={retrying} aria-label={thread.state === "usage-wait" ? "Resume now" : "Retry"} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{thread.state === "usage-wait" ? "Resume now" : retrying ? "Retrying…" : "Retry"}</span></button>}
+        <ReviewAgain thread={thread} onDone={(t) => setThread((prev) => ({ ...prev, ...t }))} onError={setRetryError} onAuthLost={onAuthLost} />
         {thread.kind === "direct" && !["done", "merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
         {thread.kind === "team" && !["done", "merged", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null}
           aria-label={thread.state === "stopping" ? "Retry Stop job" : "Stop job"}

@@ -149,6 +149,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 
 	s.mux.Handle("POST /api/threads/{id}/release", s.requireAuth(http.HandlerFunc(s.handleThreadRelease)))
 	s.mux.Handle("POST /api/threads/{id}/retry", s.requireAuth(http.HandlerFunc(s.handleThreadRetry)))
+	s.mux.Handle("POST /api/threads/{id}/review-again", s.requireAuth(http.HandlerFunc(s.handleThreadReviewAgain)))
 	s.mux.Handle("POST /api/threads/{id}/handoff", s.requireAuth(http.HandlerFunc(s.handleThreadHandoff)))
 
 	s.mux.Handle("POST /api/threads/{id}/messages", s.requireAuth(http.HandlerFunc(s.handleThreadMessage)))
