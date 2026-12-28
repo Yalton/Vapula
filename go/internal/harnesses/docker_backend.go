@@ -443,11 +443,18 @@ func parseStreamJSONLine(line string, seq *int) []Event {
 	return out
 }
 
+// removeClientTimeout bounds one docker rm -f client; removeWait bounds how
+// long a worker start waits for a leftover container's name to come free.
+var (
+	removeClientTimeout = 5 * time.Second
+	removeWait          = 60 * time.Second
+)
+
 func forceRemoveContainer(dockerBin, name string) {
 	if name == "" {
 		return
 	}
-	rmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rmCtx, cancel := context.WithTimeout(context.Background(), removeClientTimeout)
 	defer cancel()
 	_ = exec.CommandContext(rmCtx, dockerBin, "rm", "-f", name).Run()
 }
