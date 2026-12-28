@@ -185,6 +185,43 @@ func beadText(field, v string, required bool) string {
 	return ""
 }
 
+// fleetMarkLabel reports whether a label hands a bead to the fleet at intake
+// (intake/marks.go beadMarks): the plain fleet mark, an agent:<id> pin, or
+// the older tier:local / fleet:intake marks that name an agent. The fleet's
+// hold labels (fleet:held, fleet:failed, needs-owner) are not marks: they
+// keep the fleet off a bead.
+func fleetMarkLabel(label string) bool {
+	l := strings.ToLower(strings.TrimSpace(label))
+	if after, ok := strings.CutPrefix(l, "agent:"); ok && strings.TrimSpace(after) != "" {
+		return true
+	}
+	return l == "fleet" || l == "tier:local" || l == "fleet:intake"
+}
+
+// firstFleetMark returns the first fleet mark in labels, or "". Each entry is
+// also split on commas because bd create takes --labels=a,b and splits on
+// commas, so a value like "order:1,fleet" would otherwise smuggle a fleet mark
+// past the check.
+func firstFleetMark(labels ...string) string {
+	for _, raw := range labels {
+		for _, part := range strings.Split(raw, ",") {
+			if fleetMarkLabel(part) {
+				return strings.TrimSpace(part)
+			}
+		}
+	}
+	return ""
+}
+
+// fleetMarkRefusal is why a token that may not submit jobs may not put label
+// on a bead (vap-fhkk): marked work is fleet work, and such a token cannot
+// start any. Marked beads are how a client hands the fleet work it cannot
+// submit itself, whether by naming the mark or, through bd --parent, by
+// inheriting it from a labelled bead.
+func fleetMarkRefusal(label string) string {
+	return "this token may not submit jobs, so it may not put the fleet mark " + strings.TrimSpace(label) + " on a bead"
+}
+
 // createBeadRequest is the body of POST /api/v1/beads.
 type createBeadRequest struct {
 	Repo        string   `json:"repo"`
@@ -200,7 +237,10 @@ type createBeadRequest struct {
 var beadIssueTypes = map[string]bool{"": true, "bug": true, "feature": true, "task": true, "epic": true,
 	"chore": true, "decision": true, "spike": true, "story": true, "milestone": true}
 
-// handleCreateBead files a bead in a repository's enrolled database.
+// handleCreateBead files a bead in a repository's enrolled database. A token
+// that may not submit jobs gets no fleet marks on it (vap-fhkk): the labels
+// it names are checked up front, and whatever the new bead inherits from its
+// parent through bd --parent is taken back off after creation.
 func (s *Server) handleCreateBead(w http.ResponseWriter, r *http.Request) {
 	var req createBeadRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
@@ -231,21 +271,65 @@ func (s *Server) handleCreateBead(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, refusal, field, nil)
 		return
 	}
+	maySubmit := requestClient(r).maySubmitJobs()
+	if !maySubmit {
+		if mark := firstFleetMark(req.Labels...); mark != "" {
+			writeError(w, r, http.StatusForbidden, fleetMarkRefusal(mark), "labels", nil)
+			return
+		}
+	}
 	db, ok := s.beadsDatabaseOf(w, r, req.Repo)
 	if !ok {
 		return
 	}
+	parent := strings.TrimSpace(req.Parent)
 	bd := adapters.CLIBeadsClient{}
 	id, err := bd.Create(r.Context(), db, adapters.NewBead{Title: strings.TrimSpace(req.Title), Description: req.Description,
-		IssueType: req.IssueType, Priority: req.Priority, Labels: req.Labels, Parent: strings.TrimSpace(req.Parent)})
+		IssueType: req.IssueType, Priority: req.Priority, Labels: req.Labels, Parent: parent})
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, err.Error(), "", nil)
 		return
 	}
 	b, err := bd.Get(r.Context(), db, id)
 	if err != nil {
+		if !maySubmit && parent != "" {
+			writeError(w, r, http.StatusBadGateway, "bead "+id+" was created under "+parent+" but its inherited labels could not be checked: "+err.Error()+"; check and remove any fleet marks before the fleet can pick the bead up", "labels", nil)
+			return
+		}
 		writeJSON(w, http.StatusCreated, map[string]any{"id": id})
 		return
+	}
+	// bd --parent gives the child its parent's labels, the fleet's marks among
+	// them: a token that may not submit jobs must not receive the fleet through
+	// a parent it picked, so any fleet mark on the new bead comes back off
+	// before the bead is returned (vap-fhkk).
+	if !maySubmit {
+		stripped := false
+		var failed []string
+		var firstErr error
+		for _, l := range b.Labels {
+			if !fleetMarkLabel(l) {
+				continue
+			}
+			if err := bd.RemoveLabel(r.Context(), db, id, l); err != nil {
+				failed = append(failed, l)
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			stripped = true
+		}
+		if len(failed) > 0 {
+			writeError(w, r, http.StatusBadGateway, "bead "+id+" was created but the inherited label "+strings.Join(failed, ", ")+" could not be taken off it: "+firstErr.Error()+"; take it off before the fleet can pick the bead up", "labels", nil)
+			return
+		}
+		if stripped {
+			if b, err = bd.Get(r.Context(), db, id); err != nil {
+				writeJSON(w, http.StatusCreated, map[string]any{"id": id})
+				return
+			}
+		}
 	}
 	writeJSON(w, http.StatusCreated, b)
 }
@@ -263,6 +347,14 @@ func (s *Server) handleAddBeadLabel(w http.ResponseWriter, r *http.Request) {
 	if refusal := beadText("label", req.Label, true); refusal != "" {
 		writeError(w, r, http.StatusBadRequest, refusal, "label", nil)
 		return
+	}
+	// The same rule as create_bead (vap-fhkk): a token that may not submit
+	// jobs may not hand work to the fleet by labelling a bead for it.
+	if c := requestClient(r); !c.maySubmitJobs() {
+		if mark := firstFleetMark(req.Label); mark != "" {
+			writeError(w, r, http.StatusForbidden, fleetMarkRefusal(mark), "label", nil)
+			return
+		}
 	}
 	db, ok := s.beadsDatabaseOf(w, r, req.Repo)
 	if !ok {
