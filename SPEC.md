@@ -117,8 +117,10 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `POST /api/projects/plan` — start a spec or concept planning project (auto-creates new repo + beads workspace when needed).
 - `GET /api/repositories/resolve` — match existing repositories or propose a new repository slug.
 - `POST /api/projects/{id}/messages` — send a follow-up planning message to refine a project breakdown.
-- `POST /api/projects/{id}/create-beads` — materialize a planned project's epics and child tasks into Beads.
-- `POST /api/projects/{id}/approve` — approve materialized project beads and activate fleet execution.
+- `POST /api/projects/{id}/create-beads` — materialize a planned project's epics and child tasks into Beads. Only while the project is planning and the planner is idle (409 otherwise). Running it again after a revise updates the beads the plan already wrote (found by recorded id or the `vapula-project:<id>:<key>` external ref), and closes the ones the new plan dropped unless the fleet touched them (`plan_kept`).
+- `POST /api/projects/{id}/approve` — approve materialized project beads and activate fleet execution. 409 unless the plan is awaiting approval.
+- `POST /api/projects/{id}/revise` — send a plan awaiting approval back to planning, posting the optional `text` to the planning chat; 409 in any other state.
+- `POST /api/projects/{id}/labels` — the Projects page's label retry. vapulad routes project work from the project record, not epic labels, so this only answers the project (409 while its plan is not approved).
 - `POST /api/projects/{id}/release` — release a project from active fleet ownership.
 - `POST /api/projects/{id}/handoff` — hand off a project to another agent.
 - `PUT /api/projects/{id}/usage-gate` — update a project's usage gate setting.

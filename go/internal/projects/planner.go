@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os/exec"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -195,60 +194,6 @@ func PlanBreakdown(
 	return ParseBreakdownJSON(out.Choices[0].Message.Content)
 }
 
-// MaterializeBreakdown creates real Dolt beads for each epic and child task in
-// beadsDir via `bd create` and wires depends_on edges via `bd dep add`.
-func MaterializeBreakdown(ctx context.Context, beadsDir string, bd *Breakdown, needsApproval bool) ([]string, map[string]string, error) {
-	if beadsDir == "" || bd == nil || len(bd.Epics) == 0 {
-		return nil, nil, fmt.Errorf("beads directory and non-empty breakdown are required")
-	}
-	epicIDs := make([]string, 0, len(bd.Epics))
-	keyToID := make(map[string]string)
-
-	for _, ep := range bd.Epics {
-		args := []string{"create", ep.Title, "-t", "epic", "-d", ep.Description, "--json"}
-		epID, err := runBDCreate(ctx, beadsDir, args...)
-		if err != nil {
-			return epicIDs, keyToID, fmt.Errorf("create epic %q: %w", ep.Title, err)
-		}
-		epicIDs = append(epicIDs, epID)
-		keyToID[ep.Key] = epID
-
-		for _, ch := range ep.Children {
-			desc := strings.TrimSpace(ch.Description)
-			if acc := strings.TrimSpace(ch.Acceptance); acc != "" {
-				desc = desc + "\n\nAcceptance: " + acc
-			}
-			prio := ch.Priority
-			if prio < 0 || prio > 4 {
-				prio = 2
-			}
-			cArgs := []string{"create", ch.Title, "-t", "task", "-p", strconv.Itoa(prio), "--parent", epID, "-d", desc, "--json"}
-			if needsApproval {
-				cArgs = append(cArgs, "-l", "plan:pending")
-			}
-			chID, err := runBDCreate(ctx, beadsDir, cArgs...)
-			if err != nil {
-				return epicIDs, keyToID, fmt.Errorf("create task %q: %w", ch.Title, err)
-			}
-			keyToID[ch.Key] = chID
-		}
-	}
-
-	for _, ep := range bd.Epics {
-		for _, ch := range ep.Children {
-			childID := keyToID[ch.Key]
-			for _, depKey := range ch.DependsOn {
-				if depID := keyToID[depKey]; childID != "" && depID != "" && depID != childID {
-					cmd := exec.CommandContext(ctx, adapters.ResolveBDBinary(), "dep", "add", childID, depID)
-					cmd.Dir = beadsDir
-					_ = cmd.Run()
-				}
-			}
-		}
-	}
-	return epicIDs, keyToID, nil
-}
-
 // ApproveBeads removes the plan:pending label from materialized project beads.
 func ApproveBeads(ctx context.Context, beadsDir string, beadIDs []string) error {
 	if beadsDir == "" {
@@ -263,23 +208,4 @@ func ApproveBeads(ctx context.Context, beadsDir string, beadIDs []string) error 
 		_ = cmd.Run()
 	}
 	return nil
-}
-
-func runBDCreate(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, adapters.ResolveBDBinary(), args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
-	}
-	var parsed struct {
-		ID string `json:"id"`
-	}
-	trimmed := strings.TrimSpace(string(out))
-	if idx := strings.Index(trimmed, "{"); idx >= 0 {
-		if json.Unmarshal([]byte(trimmed[idx:]), &parsed) == nil && parsed.ID != "" {
-			return parsed.ID, nil
-		}
-	}
-	return "", fmt.Errorf("unexpected bd create output: %s", trimmed)
 }
