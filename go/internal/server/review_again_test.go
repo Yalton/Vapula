@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -18,9 +19,10 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
 	for _, c := range []struct {
-		id string
-		pr int
-	}{{"d-review", 7}, {"d-nopr", 0}} {
+		id    string
+		pr    int
+		phase string
+	}{{"d-review", 7, "review_failed"}, {"d-nopr", 0, "review_failed"}, {"d-redwip", 8, "verify_failed_pr_open"}} {
 		if err := st.CreateThread(ctx, store.Thread{ID: c.id, Kind: "direct", Contact: "local", Repo: "yalt/x",
 			State: store.WorkStateNeedsOwner, PRNumber: c.pr}); err != nil {
 			t.Fatal(err)
@@ -35,7 +37,7 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := st.TransitionWorkItem(ctx, item.ID, store.WorkStateNeedsOwner, "review_failed", "review_failed", "the reviewer did not finish", now); err != nil {
+		if err := st.TransitionWorkItem(ctx, item.ID, store.WorkStateNeedsOwner, c.phase, c.phase, "stopped for the owner", now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,6 +64,28 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 	}
 	if w := item("d-nopr"); w.State != store.WorkStateNeedsOwner {
 		t.Fatalf("job with no PR was queued: %s", w.State)
+	}
+
+	// A PR left open with failing checks must not skip them.
+	if code := post("d-redwip", "review-again"); code != http.StatusConflict {
+		t.Fatalf("review again on a verify-failed PR = %d, want 409", code)
+	}
+	if w := item("d-redwip"); w.State != store.WorkStateNeedsOwner {
+		t.Fatalf("verify-failed PR job was queued: %s", w.State)
+	}
+	offered := func(id string) bool {
+		resp, err := http.Get(ts.URL + "/api/threads/" + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		on, _ := out["review_again"].(bool)
+		return on
+	}
+	if !offered("d-review") || offered("d-redwip") || offered("d-nopr") {
+		t.Fatalf("offered: review %v, verify-failed %v, no PR %v", offered("d-review"), offered("d-redwip"), offered("d-nopr"))
 	}
 
 	if code := post("d-review", "review-again"); code != http.StatusOK {

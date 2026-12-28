@@ -1,14 +1,18 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"time"
+
+	"vapula.dev/vapula/internal/store"
 )
 
 // handleThreadReviewAgain reruns only the review of the job's open pull
 // request, as it stands (vap-iu4c, store/review_again.go). Retry reruns the
-// whole job; this one never runs the agent unless the review asks for
-// changes. A job with no PR, or one still running, is refused.
+// whole job; this one runs the agent only if CI is red or the review asks
+// for changes. Only a job whose review did not finish is taken; any other
+// job is refused.
 func (s *Server) handleThreadReviewAgain(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	th, err := s.store.GetThread(r.Context(), id)
@@ -33,7 +37,7 @@ func (s *Server) handleThreadReviewAgain(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if !queued {
-		writeError(w, r, http.StatusConflict, "this job is still running or has no stopped work item with a pull request; try again when it stops", "id", nil)
+		writeError(w, r, http.StatusConflict, "Review again is only for a job whose review did not finish; use Retry to run this job again", "id", nil)
 		return
 	}
 	_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "Reviewing the pull request again", th.PRNumber, th.PRURL)
@@ -42,4 +46,14 @@ func (s *Server) handleThreadReviewAgain(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "state": "queued"})
+}
+
+// reviewAgainOffered says the job page offers Review again: the job waits
+// for the owner with a review that did not finish on a PR still open.
+func (s *Server) reviewAgainOffered(ctx context.Context, th store.Thread) bool {
+	if th.PRNumber <= 0 || th.State != store.WorkStateNeedsOwner {
+		return false
+	}
+	ok, err := s.store.ReviewAgainAvailable(ctx, th.ID, th.Repo, threadExternalID(th))
+	return err == nil && ok
 }

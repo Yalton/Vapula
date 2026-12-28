@@ -99,6 +99,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		}
 		if th.PRNumber > 0 {
 			out["pr_state"] = s.prState(r.Context(), *th)
+			out["review_again"] = s.reviewAgainOffered(r.Context(), *th) // vap-iu4c
 		}
 		if u := s.liveUsage(r.Context(), *th); u != nil {
 			out["live_usage"] = u

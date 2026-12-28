@@ -616,12 +616,13 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     ? `${thread.repo_url}/src/branch/${thread.released_branch.split("/").map(encodeURIComponent).join("/")}` : null;
   return (
     <main className="flex h-full min-h-0 flex-col bg-(--surface-main)">
-      <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5">
+      {/* The actions wrap under the title when they do not fit beside it. */}
+      <header className="flex min-h-20 flex-wrap items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5 py-3">
         <button onClick={onBack} aria-label={thread.kind === "team" ? "Back to team jobs" : "Back to conversations"}
           className={`mr-1 rounded-lg p-2 text-slate-400 hover:bg-white/5 ${thread.kind === "team" ? "" : "hidden max-sm:block"}`}><ArrowLeft size={19} /></button>
         {/* A team job has no one agent to picture. */}
         {thread.kind !== "team" && <AgentAvatar contact={agent} size={42} />}
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-44">
           <div className="flex items-center gap-2">{thread.kind === "team"
             // A team job has no one agent; its request names it.
             ? <h1 className="truncate text-sm font-semibold text-white">{(thread.instruction ?? "").split("\n")[0]}</h1>

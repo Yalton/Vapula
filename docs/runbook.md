@@ -1189,13 +1189,15 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   by the next review. Before this, such a request sent the author into repair
   rounds it could never pass, and the leg stalled as a `Stalled:` bead for
   the owner (homelab-xqmw).
-- **Review again.** A job whose pull request is open but which stopped for
-  the owner (a review that did not finish, for example) shows **Review
-  again** on its page beside **Retry** (`POST /api/threads/{id}/review-again`).
-  It reruns only the review of the PR as it stands: the job starts from a
-  fresh checkout of the PR's branch, skips the agent, and goes through CI,
-  the review and the merge. Requested changes then go to the author as
-  usual. **Retry** still reruns the whole job (vap-iu4c).
+- **Review again.** A job whose PR passed its checks but whose review did
+  not finish (`review_failed`) shows **Review again** on its page beside
+  **Retry** (`POST /api/threads/{id}/review-again`). It reruns only the
+  review of the PR as it stands: the job starts from a fresh checkout of the
+  PR's branch, skips the agent, and goes through CI, the review and the
+  merge. The review still skips the model that wrote the PR, read from the
+  job's last run. Red CI or requested changes go to the author as usual.
+  **Retry** still reruns the whole job, and a message or a hand-off after a
+  Review again runs the agent (vap-iu4c).
 - **No verdict is not approval.** A verdict that cannot be used (no file,
   wrong nonce, not approve or request_changes) gets one more turn to fix it.
   A reviewer that does not finish, or still leaves no valid verdict, sends

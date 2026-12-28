@@ -40,6 +40,7 @@ func TestReviewAgainRunsOnlyTheReview(t *testing.T) {
 		t.Fatalf("claimed item is not review only: %s", item.PayloadJSON)
 	}
 	f.g.ResolveAgent = frontierAuthor
+	f.g.Store = f.st // as vapulad runs it: attempts and the flag are recorded
 	before := len(d.runs)
 	out := f.g.ExecuteWorkItem(ctx, item)
 	if out.Cleanup != nil {
@@ -59,6 +60,41 @@ func TestReviewAgainRunsOnlyTheReview(t *testing.T) {
 	}
 	if len(rf.comments) == 0 || !strings.Contains(rf.comments[len(rf.comments)-1], "approved") {
 		t.Fatalf("comments = %q", rf.comments)
+	}
+	// The flag is spent: a message or a hand-off now runs the agent.
+	if w, _, _ := f.st.WorkItemByID(ctx, f.item.ID); strings.Contains(w.PayloadJSON, store.ReviewOnlyKey) {
+		t.Fatalf("payload still review only: %s", w.PayloadJSON)
+	}
+}
+
+// A Review again run resolves a runtime of its own (for a repair turn), but
+// the review goes by the PR's writer, taken from the job's last run: with
+// Claude signed out the fresh resolution lands on Codex, and Codex must
+// still review the work Claude wrote (vap-iu4c with vap-m8ue).
+func TestReviewAgainSkipsTheWriterNotTheFreshAuthor(t *testing.T) {
+	nova := harnesses.AgentEngine{AgentID: "nova", Name: "Nova", Runtime: "auto", Provider: "frontier",
+		Models: map[string]string{"claude": "opus", "codex": "gpt-x"}, FallbackModel: "deep"}
+	g := GitPipelineExecutor{ReviewBroker: &fakeGrants{}, DefaultModel: "deep",
+		ResolveAgent: func(string) harnesses.AgentEngine { return nova }}
+	for _, c := range []struct {
+		writerProv, writerModel, want string
+	}{
+		{"claude", "opus", "codex/gpt-x"},
+		{"", "", "claude/opus"}, // no writer recorded: this run's codex wrote it
+	} {
+		run := &jobRun{item: &store.WorkItem{AgentID: "nova"}, vs: &verifySession{}, dir: t.TempDir(),
+			js: &jobState{Engine: nova, Provider: "codex", Model: "gpt-x", WriterProvider: c.writerProv, WriterModel: c.writerModel}}
+		rs := &reviewState{Reviewer: "nova"}
+		if _, _, err := g.reviewerSpec(run, rs); err != nil {
+			t.Fatal(err)
+		}
+		if got := rs.Provider + "/" + rs.Model; got != c.want {
+			t.Errorf("writer %q: reviewer runs on %s, want %s", c.writerProv, got, c.want)
+		}
+	}
+	// A local writer's PR stays held although this run resolved a frontier.
+	if localHoldReason(&jobState{Provider: "codex", WriterProvider: "local"}) == "" {
+		t.Fatal("a local writer's PR is not held")
 	}
 }
 

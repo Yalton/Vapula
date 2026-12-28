@@ -3,12 +3,13 @@ import { useState } from "react";
 import { api, isAuthLost, type Thread } from "./api";
 
 // ReviewAgain reruns only the review of the job's open PR, as it stands
-// (vap-iu4c); Retry beside it reruns the whole job.
+// (vap-iu4c); Retry beside it reruns the whole job. The job page offers it
+// only for a job whose review did not finish (thread.review_again).
 export function ReviewAgain({ thread, onDone, onError, onAuthLost }: {
   thread: Thread; onDone: (t: Thread) => void; onError: (message: string) => void; onAuthLost: () => void;
 }) {
   const [busy, setBusy] = useState(false);
-  if (thread.released_branch || !thread.pr_number || !["needs-you", "failed", "blocked", "stalled"].includes(thread.state)) return null;
+  if (thread.released_branch || !thread.review_again) return null;
   const run = () => {
     setBusy(true);
     onError("");
