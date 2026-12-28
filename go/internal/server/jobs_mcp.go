@@ -111,7 +111,8 @@ func jobsMCPTools() []map[string]any {
 			"title": "File a bead",
 			"description": "File a bead (work item) in a repository enrolled with Vapula and return it. A client token " +
 				"needs may_write_beads and may write only in its own repositories. The fleet works fleet-marked beads " +
-				"(labels agent:<id> and fleet) on its own.",
+				"(labels agent:<id> and fleet) on its own, so a token that may not submit jobs gets no fleet marks: " +
+				"the ones it names are refused, and any the new bead inherits from its parent are taken off.",
 			"inputSchema": obj(map[string]any{
 				"repo":        str("owner/name"),
 				"title":       str("One-line title"),
@@ -125,7 +126,7 @@ func jobsMCPTools() []map[string]any {
 		{
 			"name":        "add_label",
 			"title":       "Label a bead",
-			"description": "Add one label to a bead and return the bead. A client token needs may_write_beads and may label only in its own repositories.",
+			"description": "Add one label to a bead and return the bead. A client token needs may_write_beads and may label only in its own repositories; a token that may not submit jobs may not add a fleet mark (fleet, agent:<id>).",
 			"inputSchema": obj(map[string]any{"repo": str("owner/name"), "id": str("The bead id"), "label": str("The label")}, "repo", "id", "label"),
 		},
 		{
