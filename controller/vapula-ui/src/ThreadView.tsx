@@ -3,6 +3,7 @@ import { EventMessage, shouldRenderEvent } from "#/components/conversation-event
 import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, Clock, ExternalLink, Gauge, GitBranch, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2, UserRoundCog, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { ReviewAgain } from "./ReviewAgain";
 import { Activity, api, ApiError, CachedEvent, Contact, Goal, isAuthLost, LiveUsage, OwnerMessage, PastGate, stream, Thread } from "./api";
 import { PastGateSelect } from "./NewTask";
 import { AgentAvatar, agentIdentity } from "./AgentIdentity";
@@ -615,12 +616,14 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
     ? `${thread.repo_url}/src/branch/${thread.released_branch.split("/").map(encodeURIComponent).join("/")}` : null;
   return (
     <main className="flex h-full min-h-0 flex-col bg-(--surface-main)">
-      <header className="flex min-h-20 items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5">
+      {/* The actions wrap under the title when they do not fit beside it. */}
+      <header className="flex min-h-20 flex-wrap items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5 py-3">
         <button onClick={onBack} aria-label={thread.kind === "team" ? "Back to team jobs" : "Back to conversations"}
           className={`mr-1 rounded-lg p-2 text-slate-400 hover:bg-white/5 ${thread.kind === "team" ? "" : "hidden max-sm:block"}`}><ArrowLeft size={19} /></button>
         {/* A team job has no one agent to picture. */}
         {thread.kind !== "team" && <AgentAvatar contact={agent} size={42} />}
-        <div className="min-w-0 flex-1">
+        {/* On a phone the title keeps most of its row, so the actions wrap below it. */}
+        <div className="min-w-0 flex-1 basis-44 max-sm:basis-[55%]">
           <div className="flex items-center gap-2">{thread.kind === "team"
             // A team job has no one agent; its request names it.
             ? <h1 className="truncate text-sm font-semibold text-white">{(thread.instruction ?? "").split("\n")[0]}</h1>
@@ -660,6 +663,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
           className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5">
           <GitBranch size={14} /><span className="max-sm:hidden">{chatAction === "release" ? "Releasing…" : "Release"}</span></button>}
         {!thread.released_branch && (thread.state === "stalled" || (thread.kind !== "team" && thread.state === "failed") || (thread.kind === "direct" && thread.state === "stopped") || thread.state === "needs-you" || thread.state === "blocked" || (thread.kind === "direct" && thread.state === "usage-wait")) && <button onClick={retry} disabled={retrying} aria-label={thread.state === "usage-wait" ? "Resume now" : "Retry"} className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50 max-sm:px-2.5"><RotateCcw size={14} /><span className="max-sm:hidden">{thread.state === "usage-wait" ? "Resume now" : retrying ? "Retrying…" : "Retry"}</span></button>}
+        <ReviewAgain thread={thread} onDone={(t) => setThread((prev) => ({ ...prev, ...t }))} onError={setRetryError} onAuthLost={onAuthLost} />
         {thread.kind === "direct" && !["done", "merged", "stalled", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null} aria-label="Stop chat" className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50"><Square size={13} />Stop</button>}
         {thread.kind === "team" && !["done", "merged", "failed", "stopped"].includes(thread.state) && <button onClick={stop} disabled={chatAction !== null}
           aria-label={thread.state === "stopping" ? "Retry Stop job" : "Stop job"}

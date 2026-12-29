@@ -186,8 +186,16 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeOOM, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrModelDegenerate):
 		return RunResult{Outcome: OutcomeModelDegenerate, ErrorDetail: err.Error()}
+	case errors.Is(err, ErrModelRefused):
+		return RunResult{Outcome: OutcomeModelRefused, ErrorDetail: err.Error()}
+	case errors.Is(err, ErrSignInFailed):
+		return RunResult{Outcome: OutcomeSignInFailed, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrModelUnavailable):
 		return RunResult{Outcome: OutcomeModelUnavailable, ErrorDetail: err.Error()}
+	case IsSignInFailure(err.Error()):
+		// Before the broker's refusals: its "needs login" is the
+		// provider's sign-in, not a stale grant.
+		return RunResult{Outcome: OutcomeSignInFailed, ErrorDetail: err.Error()}
 	case brokerRefusal(err.Error()) == OutcomeBrokerPolicy:
 		return RunResult{Outcome: OutcomeBrokerPolicy, ErrorDetail: err.Error()}
 	case brokerRefusal(err.Error()) == OutcomeBrokerRefused:
@@ -195,6 +203,8 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeBrokerRefused, ErrorDetail: err.Error()}
 	case IsUsageLimit(err.Error()):
 		return RunResult{Outcome: OutcomeUsageLimit, ErrorDetail: err.Error()}
+	case IsModelRefusal(err.Error()):
+		return RunResult{Outcome: OutcomeModelRefused, ErrorDetail: err.Error()}
 	default:
 		return RunResult{Outcome: OutcomeFailed, ErrorDetail: err.Error()}
 	}

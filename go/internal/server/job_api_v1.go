@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -200,8 +199,8 @@ func (s *Server) apiJob(ctx context.Context, th store.Thread, prState string) ma
 		job["last_activity_at"], job["last_activity"] = s.lastActivity(ctx, th.ID)
 		job["checkin"] = s.latestCheckin(ctx, th.ID)
 	}
-	if s.cfg.PublicURL != "" {
-		job["url"] = strings.TrimRight(s.cfg.PublicURL, "/") + "/?contact=" + url.QueryEscape(th.Contact) + "&thread=" + url.QueryEscape(th.ID)
+	if link := s.threadURL(th); link != "" {
+		job["url"] = link
 	}
 	return job
 }

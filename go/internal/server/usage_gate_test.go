@@ -31,7 +31,8 @@ func withUsage(srv *Server, statuses map[string]harnesses.BrokerProviderStatus, 
 // or over fleet.usage_threshold holds its jobs. Nova moves between providers
 // and to local instead (the owner's decision); with every provider out it
 // holds only the jobs not safe for local (vap-vvgh). Local agents never
-// wait, and an unreadable broker or a provider without usage holds nothing.
+// wait, and an unreadable broker or a provider without a usage window holds
+// nothing.
 func TestUsageHoldsOnlyAPinnedAgentOverTheGate(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(usageGateSettings), 0o600); err != nil {
@@ -57,7 +58,6 @@ func TestUsageHoldsOnlyAPinnedAgentOverTheGate(t *testing.T) {
 
 	for name, st := range map[string]map[string]harnesses.BrokerProviderStatus{
 		"under the gate": {"claude": {State: "ok", Window: map[string]any{"five_hour": 69.0, "seven_day": 57.0}}},
-		"needs login":    {"claude": {State: "needs-login"}},
 		"no window":      {"claude": {State: "ok"}},
 	} {
 		withUsage(srv, st, nil)
@@ -68,6 +68,28 @@ func TestUsageHoldsOnlyAPinnedAgentOverTheGate(t *testing.T) {
 	withUsage(srv, nil, errors.New("broker down"))
 	if h := srv.UsageHolds(); len(h) != 0 {
 		t.Errorf("broker unreadable: holds = %+v, want none", h)
+	}
+}
+
+// vap-i6ch: a pinned agent whose provider needs the owner to sign in again,
+// or refused a job for its usage, holds its jobs whatever the threshold:
+// they wait and start by themselves instead of starting only to be refused.
+func TestAPinnedAgentWaitsForItsSignInOrUsageWithNoThreshold(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	settings := strings.Replace(usageGateSettings, `"fleet":{"usage_threshold":70}`, `"fleet":{}`, 1)
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withUsage(srv, map[string]harnesses.BrokerProviderStatus{"claude": {State: "needs-login"}, "codex": {State: "ok"}}, nil)
+	h := srv.UsageHolds()
+	if c := h["claude"]; len(h) != 1 || !c.AtLimit || !strings.Contains(c.Reason, "sign in again") {
+		t.Fatalf("holds = %+v, want claude's only, waiting for the sign-in", h)
+	}
+	withUsage(srv, map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok"}, "codex": {State: "ok"}}, nil)
+	srv.ProviderRefused("codex")
+	h = srv.UsageHolds()
+	if x := h["codex"]; len(h) != 1 || !x.AtLimit || !strings.Contains(x.Reason, "usage limit") {
+		t.Fatalf("holds = %+v, want codex's only, waiting for usage", h)
 	}
 }
 

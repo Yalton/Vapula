@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Say whether a fault bead is waiting for an agent (vap-i6ch).
+
+    vapula-faults-waiting [--repo DIR] [--db NAME]
+
+Prints the id of every open fault bead nobody has picked up, one per line,
+and exits 0 when there is at least one. Exits 1 when there is none, and 2 on
+any error (bd missing or failing, output it cannot read), so a caller never
+mistakes an error for "nothing waiting".
+
+A fault bead carries the label `agent-fault` or `canary-fault`. It waits
+when it is not closed or deferred and nobody has claimed it (no assignee,
+not in_progress). A claimed bead counts as waiting again once it has had no
+update for 12 hours, the same rule vapulad's waiting-fault page uses.
+
+Read-only: it runs `bd list` and nothing else. By default bd runs in the
+Vapula checkout this script belongs to, which reads Vapula's fault database
+(config.json `canary.fault_database`); --repo runs it in another beads
+workspace, and --db names a database bd should open instead. Standard
+library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+LABELS = ("agent-fault", "canary-fault")
+STALE_CLAIM = timedelta(hours=12)
+
+
+def parse_time(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def waits(bead: dict, now: datetime) -> bool:
+    """Whether *bead* is a fault bead nobody has picked up."""
+    if bead.get("status") in ("closed", "deferred", "tombstone"):
+        return False
+    labels = bead.get("labels") or []
+    if not any(label in LABELS for label in labels):
+        return False
+    claimed = bool(str(bead.get("assignee") or "").strip()) or bead.get("status") == "in_progress"
+    if not claimed:
+        return True
+    updated = parse_time(str(bead.get("updated_at") or ""))
+    return updated is not None and now - updated >= STALE_CLAIM
+
+
+def waiting(beads: list[dict], now: datetime) -> list[str]:
+    return sorted({b["id"] for b in beads if waits(b, now)})
+
+
+def list_faults(repo: Path, db: str) -> list[dict]:
+    args = ["bd", "list", "--json", "--limit", "0", "--status", "open,in_progress,blocked",
+            "--label-any", ",".join(LABELS)]
+    if db:
+        args += ["--db", db]
+    out = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=120, check=False)
+    if out.returncode != 0:
+        raise RuntimeError(f"bd list failed (exit {out.returncode}): {out.stderr.strip()[:300]}")
+    text = out.stdout.strip()
+    beads = json.loads(text) if text else []
+    if not isinstance(beads, list):
+        raise RuntimeError("bd list did not return a list")
+    return beads
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="beads workspace to run bd in (default: this Vapula checkout)")
+    parser.add_argument("--db", default="", help="database for bd --db (default: the workspace's own)")
+    opts = parser.parse_args(argv)
+    try:
+        ids = waiting(list_faults(opts.repo, opts.db), datetime.now(timezone.utc))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as err:
+        print(f"vapula-faults-waiting: {err}", file=sys.stderr)
+        return 2
+    for bead_id in ids:
+        print(bead_id)
+    return 0 if ids else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
