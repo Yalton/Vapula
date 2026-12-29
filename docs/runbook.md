@@ -1334,8 +1334,11 @@ the repository's `git_authority.merge` says.
   when it starts (the broker went down, or a provider went out since the
   claim), it is requeued (phase `no_frontier`). After four such starts, or
   four refusals in a row, it goes to the owner.
-- **A drill shows the held path on purpose (vap-htif).** Set
-  `fleet.drill_frontier_out` in vapulad's settings file to a list of providers
+- **A drill shows the held path on purpose (vap-htif).** Tick the providers
+  under Usage drill on the Settings page's Fleet tab and save (vap-f4r8); the
+  Other configuration tab then lists the drill under Needs your attention.
+  The same setting, on the host, is
+  `fleet.drill_frontier_out` in vapulad's settings file: a list of providers
   (`["claude", "antigravity"]`) or to `["*"]` for every frontier provider.
   That file is `settings.json` in `VAPULA_STATE_DIR`; `vapula config show`
   prints its path as `settings_file`. A host that ran the retired Python
