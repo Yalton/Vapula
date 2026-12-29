@@ -10,6 +10,9 @@ Environment=VAPULA_STATE_DIR=%h/agent-fleet/go-state
 Environment=VAPULA_UI_DIR=%h/agent-fleet/vapula-ui
 Environment=VAPULA_BROKER_LISTEN=127.0.0.1:8790
 Environment=VAPULA_REQUIRE_AUTH=1
+# The workers' forge catalog (vap-y6sk): its address and owners, written by
+# deploy.sh. vapulad-go.env, read after it, can override them.
+EnvironmentFile=-%h/.config/agent-fleet/vapulad-catalog.env
 EnvironmentFile=-%h/.config/agent-fleet/vapulad-go.env
 # The firewall comes first: without it a fleet worker could reach port 8800.
 ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/vapula-firewall

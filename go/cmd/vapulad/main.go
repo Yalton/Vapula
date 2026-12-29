@@ -95,6 +95,7 @@ func main() {
 		DefaultModel:    cfg.ModelID,
 		CoordURL:        workerCoordURL(cfg.ListenAddr),
 		BrokerURL:       cfg.BrokerListen,
+		CatalogURL:      startCatalog(ctx, cfg), // vap-y6sk
 		ResolveAgent:    srv.ResolveAgent,
 		ReviewAgent:     srv.ReviewAgent,
 		HeldReviewLabel: srv.HeldReviewLabel,
