@@ -472,7 +472,11 @@ class Control:
         # controller from before a key refuses it (400); it is then told what it knows, and the
         # heartbeats leave the rest out.
         said = {**facts, "warm_slots": True, "busy": bool(busy), "busy_reason": busy}
-        forms = ((FULL, {**said, **self._in_use}), (NOT_CORES, said),
+        # Which repositories may keep a larger slot here, so that a run asking for one is sent
+        # to a host that gives it.
+        larger = dict(self.config.warm_repository_max_bytes)
+        full = {**said, **self._in_use, **({"warm_repository_max_bytes": larger} if larger else {})}
+        forms = ((FULL, full), (NOT_CORES, said),
                  (NOT_BUSY, {**facts, "warm_slots": True}), (BARE, facts), (PRE_LIMITS, base))
         first = ""
         for knows, body in self._each(forms):

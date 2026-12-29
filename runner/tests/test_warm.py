@@ -1250,7 +1250,7 @@ def test_a_warm_run_is_cold_while_the_disk_docker_keeps_its_volumes_on_is_short(
         assert port.service.find_docker_root() == root and port.service.docker_root == root
         assert [call for call in docker.calls() if call[0] == "info"] == [["info", "--format", "{{.DockerRootDir}}"]]
         free = {str(root): 1 << 50, str(port.service.work_root): 1 << 50}
-        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: SimpleNamespace(free=free[str(path)]))
+        monkeypatch.setattr(srv.disk.shutil, "disk_usage", lambda path: SimpleNamespace(free=free[str(path)]))
         asked = []
         port.service.disk_short = lambda: asked.append(1)
         assert final_frame(port.run("r1", {"warm": WARM})[1])["warm"]["state"] == "new" and asked == []
@@ -1285,7 +1285,7 @@ def test_without_a_local_directory_from_docker_the_work_roots_disk_decides(tmp_p
     try:
         assert port.service.find_docker_root() is None and port.service.docker_root is None
         monkeypatch.setenv("FAKE_DOCKER_MODE", "exit:0")
-        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+        monkeypatch.setattr(srv.disk.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
         final = final_frame(port.run("r1", {"warm": WARM})[1])
         assert final["warm"]["state"] == "cold" and "short of disk space" in final["warm"]["reason"]
     finally:
@@ -1295,7 +1295,7 @@ def test_without_a_local_directory_from_docker_the_work_roots_disk_decides(tmp_p
 def test_a_disk_that_cannot_be_read_never_costs_a_run_its_slot(tmp_path, docker, monkeypatch):
     port = Port(tmp_path, docker.argv, prune_min_free_bytes=1 << 40)
     try:
-        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError(5, "I/O")))
+        monkeypatch.setattr(srv.disk.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError(5, "I/O")))
         assert final_frame(port.run("r1", {"warm": WARM})[1])["warm"]["state"] == "new"
     finally:
         port.stop()

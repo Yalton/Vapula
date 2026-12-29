@@ -13,6 +13,9 @@ the data port.
 | `vapula_runner/control.py` | the control loop: registers with the controller, heartbeats, stops runs on its word, reports results |
 | `vapula_runner/cores.py` | how many of the host's cores other work is using, from `/proc/stat` less what the runner's own runs used; sent with every heartbeat ("Other work on the host") |
 | `vapula_runner/warm.py` | warm slots: build directories kept between runs of one tree, and their bounds |
+| `vapula_runner/warm_request.py` | the `warm` object of a run request, checked |
+| `vapula_runner/disk.py` | where Docker keeps its volumes, and what is free there |
+| `vapula_runner/warm_limits.py` | how large one slot may get: the host's limit, and more for a repository the host names |
 | `vapula_runner/sweep.py` | the crash sweeper: removes containers and run directories that no live run owns |
 | `vapula_runner/prune.py` | the pruner: deletes warm slots unused for two weeks, on a timer |
 | `vapula_runner/__main__.py` | the daemon |
@@ -308,6 +311,8 @@ are open to change once step 1 has been measured.
 | `warm_max_slots` | 3 (spec, not measured) | Warm slots kept per repository on this runner; the least recently used free one is evicted for a new tree. 0 switches warm slots off: every run is cold. |
 | `warm_max_slot_bytes` | 5368709120 (spec, not measured) | Most bytes one slot may hold after a run. A slot found larger is deleted and the run's result says so. |
 | `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; over it, the least recently used free slots are deleted. Cache volumes are not counted yet. |
+| `warm_repository_max_bytes` | none | Repositories that may keep a larger slot on this host when their run file asks for it (`[warm] max_size`): an object of at most 64 full names, as in the `origin` remote, to bytes, each at most `warm_budget_bytes`, such as `{"example-owner/example-app": 15032385536}`. A run that asks for more than it may keep here is cold. |
+| `warm_large_min_free_bytes` | 42949672960 (chosen, not measured) | What must stay free on the disk slots are kept on once a slot above `warm_max_slot_bytes`, and every slot in use, grew to its limit. With less the run is cold. |
 | `warm_max_total_slots` | 64 (mine, not measured) | Most warm slots this runner keeps over all repositories together, at least 1. A new tree evicts the least recently used free one; if runs hold them all, the run is cold. |
 | `busy_locks` | none | Lock files of other work on this host: a list of at most 16 absolute paths (no `~`). While another process holds one of them with an exclusive `flock`, the runner takes no new run and tells the controller the host is busy. See "Other work on the host". |
 | `prune_interval` | 3600 (spec: hourly) | Seconds between two passes of the pruner, at least 1. The first pass runs when the daemon starts. |
@@ -702,7 +707,7 @@ The run request. Only `command` is required; any other key is refused.
 | `network` | `"default"` or `"none"` | `"default"` is the runner's `docker_network`. A request cannot name a network. |
 | `caches` | object | Name to path, as `[cache]` in `.vapula/run.toml`: `{"nuget": "/home/worker/.nuget/packages"}`. The name (a lower-case letter or digit, then up to 40 of `a-z 0-9 _ . -`) becomes the volume `vrun-cache-<scope>-<name>` (scoped to the ticket's `repo` via `ticket.cache_scope`, or `vrun-cache-<name>` when unscoped); the path must be below `/home/worker`. |
 | `outputs` | list of strings | Paths to pack after the run (see "Outputs"). |
-| `warm` | object | Build directories to keep for the next run of the same tree (see "Warm slots"): `{"paths": ["obj", "tests/Core.Tests/obj"], "repo": "example-owner/example-app", "tree": "9f2c...", "clean": false}`. `paths`, `repo` and `tree` are required. |
+| `warm` | object | Build directories to keep for the next run of the same tree (see "Warm slots"): `{"paths": ["obj", "tests/Core.Tests/obj"], "repo": "example-owner/example-app", "tree": "9f2c...", "clean": false, "max_bytes": 15032385536}`. `paths`, `repo` and `tree` are required; `max_bytes` asks for a slot above the host's usual limit. |
 | `gpus` | boolean | Give the run the runner's `gpus`. Refused with 403 when the runner offers none. A request cannot name devices. |
 | `detach` | boolean | Keep running when this connection closes. |
 
@@ -1001,7 +1006,11 @@ new run is cold. `warm_max_total_slots` (64) over all repositories of the
 runner, in the same way: a repository's name is the client's text, so the
 bound per repository alone bounds nothing. `warm_max_slot_bytes` (5 GB):
 measured after every run, once the run's container is gone; over it the
-slot is deleted and the result says so. `warm_budget_bytes` (40 GB) over
+slot is deleted and the result says so. A repository named in
+`warm_repository_max_bytes` may ask for more, up to the size given there,
+while the disk keeps `warm_large_min_free_bytes` free (`warm_limits.py`);
+a run that asks for more than it may have is cold, never given a smaller
+slot that would cut it off. `warm_budget_bytes` (40 GB) over
 all slots: least recently used first. A slot that cannot be removed is
 passed over for the next least recently used one, and at most 16 removals
 are tried to make room for one run. The first three are the design's
@@ -1010,7 +1019,7 @@ starting guesses and have not been measured against any real build.
 **Bounding a slot while a run writes to it.** While a run holds a warm
 slot, a watchdog thread measures the slot every 15 seconds with the same
 read-only `du` helper (`Slots.watch`). If the slot passes
-`warm_max_slot_bytes`, the watchdog cancels the run, the run fails with
+its limit, the watchdog cancels the run, the run fails with
 the limit in `error`, and `release` deletes the oversized slot.
 (Hosts using `ext4` for Docker's data root, so
 filesystem project quotas are not used.)

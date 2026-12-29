@@ -29,7 +29,8 @@ instead of trusted otherwise: after a run that was killed (time limit, cancel, a
 died), when the image changed, when its records are missing, when it cannot be measured.
 
 Bounds: `warm_max_slots` slots per repository (the least recently used free one is evicted),
-`warm_max_slot_bytes` per slot (measured after each run; over it the slot is deleted),
+`warm_max_slot_bytes` per slot, or more for a repository the host names (warm_limits.py;
+measured after each run; over it the slot is deleted),
 `warm_budget_bytes` for all of them together. One run holds a slot at a time; a second run for
 the same tree runs cold and does not wait.
 
@@ -57,15 +58,13 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import execute as ex
 from . import ticket
+from .warm_limits import SlotLimits
+from .warm_request import MAX_BYTES, WarmRequest, check as check
 
 log = logging.getLogger("vapula_runner")
 
-MAX_PATHS = 128
 MIN_DOCKER = 26                         # the first with `volume-subpath`
 STAMP_STEP = 0.001                      # seconds a changed file is stamped after the earlier run's end, at least
-MAX_PATH_BYTES = 255
-MAX_PATH_DEPTH = 16
-MAX_REPO = 200
 
 REPO_LABEL = "vapula.runner.warm.repo"
 KEY_LABEL = "vapula.runner.warm.key"
@@ -89,60 +88,12 @@ _KEY = re.compile(r"[0-9a-f]{%d}" % KEY_LENGTH)
 CANCELLED = "the run was cancelled while its slot was prepared"
 CLOCK_BEHIND_RESET = 86400.0      # steady monotonic time before a future-dated last_used is clamped to now
 CLOCK_BEHIND = "this host's clock is earlier than the latest use of a slot"
-MAX_BYTES = 1 << 62                 # the most the heartbeat may report (the controller's limit)
 
-_TREE = re.compile(r"[A-Za-z0-9._-]{1,64}")
-_KEYS = {"paths", "repo", "tree", "clean"}
 _NO_VOLUME = "no such volume"
 
 
 class WarmError(ValueError):
     """The request's warm paths cannot be used with this snapshot; the run is refused."""
-
-
-@dataclass(frozen=True)
-class WarmRequest:
-    """The `warm` object of a run request, checked."""
-    paths: Tuple[str, ...]
-    repo: str
-    tree: str
-    clean: bool = False
-
-
-def check(raw: object) -> WarmRequest:
-    """The request's `warm` object as a WarmRequest, or ValueError with what is wrong.
-
-    A warm path is as strict as a declared output and stricter: relative to the tree's top,
-    names of letters, digits, `.`, `_` and `-` only, no `.` or `..`, no `.git`, no wildcard
-    (the path is a mount point, which must be known before the command runs), and no path
-    inside another.
-    """
-    if not isinstance(raw, dict) or set(raw) - _KEYS:
-        raise ValueError("warm must be an object with paths, repo, tree and clean")
-    paths = raw.get("paths")
-    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_PATHS:
-        raise ValueError(f"warm.paths must be a list of 1 to {MAX_PATHS} paths")
-    seen: List[List[str]] = []
-    for path in paths:
-        if not isinstance(path, str) or not ex._WARM_TARGET.fullmatch(path) or len(path) > MAX_PATH_BYTES:
-            raise ValueError("a warm path must be a relative path of plain names (letters, digits, . _ -), "
-                             f"at most {MAX_PATH_BYTES} characters, without wildcards")
-        parts = path.split("/")
-        if len(parts) > MAX_PATH_DEPTH or any(part in (".", "..") or part.lower() == ".git" for part in parts):
-            raise ValueError(f"warm path {path!r} must stay inside the tree, outside .git, and be at most "
-                             f"{MAX_PATH_DEPTH} directories deep")
-        for other in seen:
-            if parts[:len(other)] == other or other[:len(parts)] == parts:
-                raise ValueError(f"warm path {path!r} is declared twice or lies inside another warm path")
-        seen.append(parts)
-    repo, tree, clean = raw.get("repo"), raw.get("tree"), raw.get("clean", False)
-    if not isinstance(repo, str) or not 0 < len(repo) <= MAX_REPO or not repo.isprintable():
-        raise ValueError(f"warm.repo must be a printable name of at most {MAX_REPO} characters")
-    if not isinstance(tree, str) or not _TREE.fullmatch(tree):
-        raise ValueError("warm.tree must be 1 to 64 letters, digits, dots, dashes or underscores")
-    if not isinstance(clean, bool):
-        raise ValueError("warm.clean must be true or false")
-    return WarmRequest(tuple(paths), repo, tree, clean)
 
 
 def repo_slug(repo: str) -> str:
@@ -242,6 +193,7 @@ class Lease:
     why: str = ""                       # why an earlier slot of the tree was replaced, if one was
     image_id: str = ""                  # the image's ID as Docker gave it before the run; "" when it gave none
     stamped: float = 0                  # the time this run's changed files were given
+    max_bytes: int = 0                  # the most the slot may hold, for this run
 
 
 @dataclass
@@ -289,11 +241,12 @@ class Slots:
                  call: Optional[Callable[[Sequence[str], float], subprocess.CompletedProcess]] = None,
                  remove_container: Optional[Callable[[str], str]] = None,
                  watch_interval: float = WATCHDOG_INTERVAL,
-                 other_bytes: Callable[[], int] = lambda: 0):
+                 other_bytes: Callable[[], int] = lambda: 0, limits: Optional[SlotLimits] = None):
         self.work_root = Path(work_root)
         self.instance = ex.instance_id(self.work_root)
         self.docker = list(docker)
-        self.max_slots, self.max_slot_bytes, self.budget_bytes = max_slots, max_slot_bytes, budget_bytes
+        self.max_slots, self.budget_bytes = max_slots, budget_bytes
+        self.limits = limits or SlotLimits(max_slot_bytes)
         self.max_total_slots = max_total_slots      # of all repositories together: a repository's name is the client's text
         self.watch_interval = watch_interval
         self._other_bytes = other_bytes
@@ -315,6 +268,7 @@ class Slots:
         self._dir = self.work_root / STATE_DIR
         self._lock = threading.Lock()       # the table below, and every decision that reads it and then acts
         self._held: Dict[str, str] = {}     # volume -> the run that holds it
+        self._growth: Dict[str, int] = {}   # volume -> bytes its run may add; counts only while held
         self._state: Optional[dict] = None  # volume -> what is known of it; on disk in state.json
         self._mounts_one_directory = False  # Docker here is known to take volume-subpath
 
@@ -344,9 +298,12 @@ class Slots:
     def _sum(self) -> int:
         """The bytes all recorded slots hold, as measured after their last runs. What a damaged
         record says (a negative size, a size that is no whole number) counts as nothing."""
-        return min(MAX_BYTES, sum(entry["bytes"] for entry in self._slots().values()
-                                  if isinstance(entry.get("bytes"), int) and not isinstance(entry["bytes"], bool)
-                                  and 0 <= entry["bytes"] <= MAX_BYTES))
+        return min(MAX_BYTES, sum(self._bytes(entry) for entry in self._slots().values()))
+
+    @staticmethod
+    def _bytes(entry: dict) -> int:
+        size = entry.get("bytes")
+        return size if isinstance(size, int) and not isinstance(size, bool) and 0 <= size <= MAX_BYTES else 0
 
     def total_bytes(self) -> int:
         """The bytes this runner's slots hold, for the heartbeat. Never waits and never asks
@@ -535,15 +492,15 @@ class Slots:
 
     def watch(self, lease: Lease, stop: threading.Event, on_exceeded: Callable[[int], None]) -> None:
         """Poll a held slot's size while its run writes; call *on_exceeded(bytes)* once over cap."""
-        if self.watch_interval <= 0 or self.max_slot_bytes <= 0:
+        if self.watch_interval <= 0 or lease.max_bytes <= 0:
             return
         while not stop.wait(self.watch_interval):
             size = self.measure(lease.volume, lease.run_id, lease.image, suffix="watch", cancelled=stop)
             if stop.is_set():
                 return
-            if size is not None and size > self.max_slot_bytes:
+            if size is not None and size > lease.max_bytes:
                 log.warning("run %s: warm slot %s exceeded %d bytes (%d bytes); stopping run",
-                            lease.run_id, lease.volume, self.max_slot_bytes, size)
+                            lease.run_id, lease.volume, lease.max_bytes, size)
                 on_exceeded(size)
                 return
 
@@ -564,6 +521,9 @@ class Slots:
 
         if self.max_slots < 1:
             return cold("warm slots are off on this runner")
+        limit, refused = self.limits.allow(wanted.repo, wanted.max_bytes)
+        if refused:
+            return cold(refused)
         repo = repo_slug(wanted.repo)
         key = slot_key(client, wanted.repo, wanted.tree)
         volume = volume_name(wanted.repo, key)
@@ -594,6 +554,8 @@ class Slots:
                     why = "the run image changed"
                 elif self._previous(volume) is None:
                     why = "its list of files is missing"
+                elif self._bytes(entry) > limit:
+                    why = f"it holds more than the {limit} bytes this run may keep"
                 if why:
                     log.info("run %s: slot %s is replaced: %s", run_id, volume, why)
                     if not self._remove(volume):
@@ -602,6 +564,10 @@ class Slots:
             elif entry is not None:
                 self._forget(volume)        # the volume was removed by someone else
             fresh = not labels
+            growth = max(0, limit - (0 if fresh else self._bytes(entry)))
+            reason = self.limits.short(limit, limit - growth, sum(self._growth.get(name, 0) for name in self._held))
+            if reason:
+                return cold(reason)
             if fresh:
                 reason = self._make_room(repo)
                 if reason:
@@ -617,7 +583,7 @@ class Slots:
             entry["busy"] = run_id      # until release(): a runner that dies in between leaves it set
             previous = None if fresh else self._previous(volume)
             floor = entry.get("last_end", 0)
-            self._held[volume] = run_id
+            self._held[volume], self._growth[volume] = run_id, growth
             self._save()
         try:
             had = entry.get("dirs")
@@ -656,7 +622,7 @@ class Slots:
             log.exception("warm: slot %s could not be prepared", volume)
             return cold("the slot could not be prepared")
         mounts = tuple(ex.WarmMount(volume, name, path) for name, path in zip(wanted_dirs, wanted.paths))
-        return (Lease(volume, run_id, image, mounts, kept, fresh, why, image_id, now),
+        return (Lease(volume, run_id, image, mounts, kept, fresh, why, image_id, now, limit),
                 {"state": "new" if fresh else "warm", "kept": False, "bytes": None, "reason": why})
 
     def _previous(self, volume: str) -> Optional[dict]:
@@ -717,9 +683,9 @@ class Slots:
                 entry = self._slots().get(volume)
                 if keep and size is None:
                     keep, info["reason"] = False, "the slot's size could not be measured"
-                elif keep and size > self.max_slot_bytes:
+                elif keep and size > lease.max_bytes:
                     keep, info["reason"] = False, (f"the slot holds {size} bytes, more than this runner's "
-                                                   f"limit of {self.max_slot_bytes}")
+                                                   f"limit of {lease.max_bytes}")
                 elif keep and (entry is None or not image_id):
                     keep, info["reason"] = False, "the slot's records could not be kept"
                 info["bytes"] = size

@@ -663,7 +663,7 @@ def test_a_run_that_finds_the_disk_short_asks_for_a_pass_and_is_never_held_up_or
     port = Port(tmp_path, docker.argv, prune_min_free_bytes=1 << 40)
     try:
         free = [1 << 50]
-        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: SimpleNamespace(free=free[0]))
+        monkeypatch.setattr(srv.disk.shutil, "disk_usage", lambda path: SimpleNamespace(free=free[0]))
         asked = []
         port.service.disk_short = lambda: asked.append(1)
         assert port.run("r1")[0] == 200 and asked == []         # enough room: nobody is asked
@@ -676,12 +676,12 @@ def test_a_run_that_finds_the_disk_short_asks_for_a_pass_and_is_never_held_up_or
 
         port.service.disk_short = breaks
         assert port.run("r3")[0] == 200 and port.wait("r3").state == "finished"
-        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError(5, "I/O")))
+        monkeypatch.setattr(srv.disk.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(OSError(5, "I/O")))
         assert port.run("r4")[0] == 200 and port.wait("r4").state == "finished"
         # With a real pruner whose pass hangs in Docker, the run still starts and ends at once.
         passes = Passes()
         passes.block.clear()
-        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
+        monkeypatch.setattr(srv.disk.shutil, "disk_usage", lambda path: SimpleNamespace(free=0))
         found = pruner(passes)
         port.service.disk_short = found.ask
         found.start()
@@ -701,7 +701,7 @@ def test_a_run_that_finds_the_disk_short_asks_for_a_pass_and_is_never_held_up_or
 def test_with_prune_min_free_bytes_zero_a_run_never_asks(tmp_path, docker, monkeypatch):
     port = Port(tmp_path, docker.argv, prune_min_free_bytes=0)
     try:
-        monkeypatch.setattr(srv.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(AssertionError("asked")))
+        monkeypatch.setattr(srv.disk.shutil, "disk_usage", lambda path: (_ for _ in ()).throw(AssertionError("asked")))
         port.service.disk_short = lambda: (_ for _ in ()).throw(AssertionError("asked"))
         assert port.run("r1")[0] == 200
     finally:

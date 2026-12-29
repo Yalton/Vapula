@@ -92,11 +92,11 @@ func (z runSize) room(h *computeHostState, l hostLoad) string {
 
 // lease chooses the host for a run and, unless dryRun, records the run there as leased, both
 // under one lock, so that two requests cannot be given the last place on a host.
-func (cp *computePoolState) lease(id, pin string, requires []string, size runSize, command []string, dryRun bool) (best *computeHostState, secret, refusal, reason string) {
+func (cp *computePoolState) lease(id, pin string, requires []string, size runSize, slot slotWant, command []string, dryRun bool) (best *computeHostState, secret, refusal, reason string) {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	now := time.Now()
-	best, refusal, reason = cp.choose(pin, requires, size, now)
+	best, refusal, reason = cp.choose(pin, requires, size, slot, now)
 	if best == nil {
 		return nil, "", refusal, reason
 	}
@@ -107,17 +107,18 @@ func (cp *computePoolState) lease(id, pin string, requires []string, size runSiz
 	return best, cp.secrets[best.Name], "", ""
 }
 
-// choose picks the online host with the most free cores that has the labels, matches the pin,
-// allows a run of this size and has room for one more now. With none, it says whether waiting
+// choose picks, of the online hosts that have the labels, match the pin, allow a run of this
+// size and have room for one more now, the one that ranks first for the run's kept build
+// directory (slotWant.rank), and of equals the one with the most free cores. With none, it says whether waiting
 // can help: "no host free" when a configured host that could take the run is full, busy with
 // other work, offline or has not registered yet (as right after a vapulad restart), so
 // `vapula run --wait` asks again (vap-4x5r); "no host can take the run" when no configured host
 // could, so a wrong --requires or --host fails at once instead of waiting out --wait. The
 // caller holds cp.mu.
-func (cp *computePoolState) choose(pin string, requires []string, size runSize, now time.Time) (best *computeHostState, refusal, reason string) {
+func (cp *computePoolState) choose(pin string, requires []string, size runSize, slot slotWant, now time.Time) (best *computeHostState, refusal, reason string) {
 	loads := cp.loads(now)
 	tooSmall, later := 0, false
-	bestFree := 0.0
+	bestFree, bestRank := 0.0, 0
 	for name := range cp.secrets {
 		if pin != "" && name != pin {
 			continue
@@ -143,8 +144,9 @@ func (cp *computePoolState) choose(pin string, requires []string, size runSize, 
 			later = true
 			continue
 		}
-		if free := float64(h.Cores) - l.cores; best == nil || free > bestFree {
-			best, bestFree = h, free
+		free, rank := float64(h.Cores)-l.cores, slot.rank(h)
+		if best == nil || rank > bestRank || (rank == bestRank && free > bestFree) {
+			best, bestFree, bestRank = h, free, rank
 		}
 	}
 	switch {
