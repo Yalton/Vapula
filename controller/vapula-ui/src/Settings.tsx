@@ -115,20 +115,30 @@ type ModelProvider = string;
 const OTHER = "__other__";
 
 /** A model select over one provider's list, ending in "Other…" for a typed id. */
-/** What Vapula runs in place of a named model that does not work; the owner's setting is kept. */
-function SubstituteNote({ id, sub }: { id: string; sub: ModelSubstitute }) {
-  const day = new Date(sub.since).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  const why = sub.reason === "missing" ? `the provider no longer offers ${sub.named}` : `the provider refused ${sub.named} on ${day}`;
-  return <p id={id} data-testid="model-substitute" className="mt-1 rounded-lg border border-sky-300/25 bg-sky-300/8 px-2 py-1.5 text-xs text-sky-100">
-    {sub.use
-      ? `Vapula uses ${sub.use} for now, because ${why}. Your choice stays saved; pick another model here to change it.`
-      : `This agent uses its next provider for now, because ${why} and there is no medium model to use instead. Pick another model here to change it.`}
-  </p>;
+/** What Vapula runs in place of a named model that does not work; the owner's setting is kept.
+ * nameOf gives a model's name as the picker shows it, without its "(now …)" part. */
+/** others names the agent's other providers that have a model set, which run its jobs meanwhile. */
+function SubstituteNote({ id, sub, provider, pinned, others, nameOf }: { id: string; sub: ModelSubstitute; provider: string; pinned: boolean; others: string[]; nameOf: (id: string) => string }) {
+  // A non-breaking space keeps "Dec 28" on one line on a narrow screen.
+  const dayOf = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" }).replace(" ", "\u00a0");
+  const since = new Date(sub.since).getTime();
+  const named = nameOf(sub.named);
+  const headline = sub.use
+    ? <>Runs for now: <code className="font-mono">{nameOf(sub.use)}</code>, a similar {provider} model.</>
+    : pinned ? <>No similar model is known, so this agent keeps trying {named}.</>
+      : others.length > 0 ? <>{others.join(" and ")} {others.length > 1 ? "run" : "runs"} this agent's jobs for now.</>
+        : <>No other provider is set for this agent. Pick another model above.</>;
+  return <div id={id} data-testid="model-substitute" className="mt-1 space-y-0.5 rounded-lg border border-sky-300/20 bg-sky-300/5 px-2 py-1.5 text-xs text-slate-300">
+    <p className="text-sm font-semibold text-sky-100">{headline}</p>
+    <p>{sub.reason === "missing" ? `${provider} no longer lists ${named}. Vapula checks for ${named} again every few hours.`
+      : `${provider} refused ${named} on ${dayOf(since)}. Vapula tries it again on ${dayOf(since + 86_400_000)}.`}</p>
+    <p>Your choice is still saved.</p>
+  </div>;
 }
 
-function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false, substitute }: {
+function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false, substitute, providerLabel = "The provider", pinned = false, others = [] }: {
   id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
-  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean; substitute?: ModelSubstitute }) {
+  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean; substitute?: ModelSubstitute; providerLabel?: string; pinned?: boolean; others?: string[] }) {
   const known = listing?.models ?? [];
   // With no list (loading, failed, empty) the select holds just the current value.
   const usable = known.length > 0;
@@ -157,7 +167,8 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
     </select>
     {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)} />}
     {listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>}
-    {substitute && substitute.named === value && <SubstituteNote id={`${id}-substitute`} sub={substitute} />}
+    {substitute && substitute.named === value && <SubstituteNote id={`${id}-substitute`} sub={substitute} provider={providerLabel} pinned={pinned} others={others}
+      nameOf={(m) => (known.find((k) => k.id === m)?.name ?? m).replace(/ \(now [^)]*\)$/, "")} />}
     {error}
   </div>;
 }
@@ -469,7 +480,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <ModelField key={`${draft.id}:${provider.id}`} id={`agent-model-${provider.id}`}
             title={provider.required ? `${provider.label} model` : `${provider.label} model (optional)`}
             textLabel={`Custom model ID (${provider.id})`} value={draft.engine.models?.[provider.id] ?? ""} listing={models[provider.id]}
-            optional={!provider.required} substitute={substituteFor(provider.id, draft.engine.models?.[provider.id])}
+            optional={!provider.required} substitute={substituteFor(provider.id, draft.engine.models?.[provider.id])} providerLabel={provider.label}
+            others={frontierProviders.filter((p) => p.id !== provider.id && (p.required || draft.engine.models?.[p.id])).map((p) => p.label)}
             error={<FieldMessage error={error} field={at(`engine.models.${provider.id}`)} name={`model-${provider.id}`} />}
             onChange={(value) => {
               const next: Record<string, string> = {
@@ -491,7 +503,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             onChange={(value) => update({ engine: { ...draft.engine, fallback_model: value } })} />}
         </>
         : <ModelField key={`${draft.id}:${draft.engine.provider}`} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
-            listing={models[draft.engine.provider as ModelProvider]} substitute={substituteFor(draft.engine.provider, draft.engine.model)}
+            listing={models[draft.engine.provider as ModelProvider]} substitute={substituteFor(draft.engine.provider, draft.engine.model)} pinned
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
         <div>

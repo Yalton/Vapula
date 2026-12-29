@@ -16,11 +16,11 @@ test("a refused model shows the medium-tier model that runs instead", async ({ p
   await agents.getByRole("button", { name: /Nova/ }).first().click();
   const note = page.getByTestId("model-substitute");
   await expect(note).toHaveCount(1);
-  await expect(note).toHaveText("Vapula uses gpt-6.2-sol for now, because the provider refused gpt-5.6-terra on Dec 28. Your choice stays saved; pick another model here to change it.");
+  await expect(note).toHaveText(/^Runs for now: gpt-6\.2-sol, a similar Codex model\.Codex refused GPT-5\.6-Terra on Dec\s28\. Vapula tries it again on Dec\s29\.Your choice is still saved\.$/);
   await expect(page.locator("#agent-model-codex")).toHaveValue("gpt-5.6-terra");
 
   await agents.getByRole("button", { name: /Vector/ }).first().click();
-  await expect(page.getByTestId("model-substitute")).toContainText("Vapula uses gpt-6.2-sol for now");
+  await expect(page.getByTestId("model-substitute")).toContainText("Runs for now: gpt-6.2-sol");
 
   await agents.getByRole("button", { name: /Clio/ }).first().click();
   await expect(page.getByTestId("model-substitute")).toHaveCount(0);
