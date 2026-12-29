@@ -255,6 +255,8 @@ concepts:
       - "controller/*.txt"
       - "controller/install.env.example"
       - "scripts/*"
+    env:
+      - VAPULA_KEEP_RELEASES  # how many release directories controller/deploy.sh keeps on the host, newest first; the live one is always kept; unset, 5
 
 # Import restrictions: files matching from may not depend on files matching deny.
 #   - id: writes-through-actions
