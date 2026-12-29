@@ -24,25 +24,34 @@ const PhaseReviewAgain = "review_again"
 // not finish, so it waits for the owner (scheduler.PhaseReviewFailed).
 const PhaseReviewFailed = "review_failed"
 
+// PhaseReviewRepairFailed is a job whose review asked for changes and whose
+// repair round did not finish (scheduler stage_ci.go: "review" +
+// "_repair_failed"), for example because its agent process was killed.
+// Nothing of the repair was pushed, so the PR is still the one that passed
+// its checks; Review again reviews it once more, and the changes it asks for
+// go to a new repair round (vap-tc5d).
+const PhaseReviewRepairFailed = "review_repair_failed"
+
 // RequeueWorkItemForReview queues the work item matching threadID or (repo,
 // externalID), as RequeueWorkItemForThread matches it, to review its open
 // pull request again. Only an item whose PR passed its checks and then
-// waited for the owner because its review did not finish (review_failed) is
-// queued: a PR left open with failing checks must not skip them. It returns
-// false when none is.
+// waited for the owner because its review, or the repair round of the
+// review, did not finish (review_failed, review_repair_failed) is queued: a
+// PR left open with failing checks must not skip them. It returns false
+// when none is.
 func (s *Store) RequeueWorkItemForReview(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE work_items
 		SET state = ?, phase = ?, error_kind = '', error_detail = '',
 		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?,
 		    payload_json = json_set(CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, '$.`+ReviewOnlyKey+`', json('true'))
-		WHERE pr_number > 0 AND state = ? AND phase = ?
+		WHERE pr_number > 0 AND state = ? AND phase IN (?, ?)
 		  AND (
 		    external_id = ?
 		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
 		    OR payload_json LIKE ?
 		  )
-	`, WorkStateQueued, PhaseReviewAgain, now.Unix(), WorkStateNeedsOwner, PhaseReviewFailed,
+	`, WorkStateQueued, PhaseReviewAgain, now.Unix(), WorkStateNeedsOwner, PhaseReviewFailed, PhaseReviewRepairFailed,
 		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
 	if err != nil {
 		return false, err
@@ -66,13 +75,13 @@ func (s *Store) ReviewAgainAvailable(ctx context.Context, threadID, repo, extern
 	var one int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT 1 FROM work_items
-		WHERE pr_number > 0 AND state = ? AND phase = ?
+		WHERE pr_number > 0 AND state = ? AND phase IN (?, ?)
 		  AND (
 		    external_id = ?
 		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
 		    OR payload_json LIKE ?
 		  )
-		LIMIT 1`, WorkStateNeedsOwner, PhaseReviewFailed,
+		LIMIT 1`, WorkStateNeedsOwner, PhaseReviewFailed, PhaseReviewRepairFailed,
 		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
