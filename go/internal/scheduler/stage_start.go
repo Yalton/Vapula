@@ -92,7 +92,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
 	branch := BranchName(item.ExternalID)
-	continued, out, err := checkoutJobBranch(ctx, repoDir, askpass, branch, itemBench(item) != nil || item.PRNumber <= 0)
+	continued, out, err := checkoutItemBranch(ctx, item, repoDir, askpass, branch, baseBranch)
 	if err != nil {
 		return envBlocked("git checkout of " + branch + " failed: " + out)
 	}
