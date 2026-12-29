@@ -56,6 +56,8 @@ func failureReason(outcome ExecutionOutcome) string {
 		return "refused the sign-in"
 	case harnesses.OutcomeModelUnavailable:
 		return "kept failing"
+	case harnesses.OutcomeUsageHandover:
+		return "passed the usage gate while the job ran (" + outcome.ErrorDetail + ")"
 	}
 	return "is out of usage"
 }

@@ -220,6 +220,10 @@ func providerFailureOutcome(hRes harnesses.RunResult, provider, model string) Ex
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
 	case harnesses.OutcomeOOM:
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_oom", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
+	case harnesses.OutcomeUsageHandover:
+		// Vapula stopped the agent at the usage threshold: the job's work is
+		// saved and it moves to the next provider (usage_handover.go).
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseUsageHandover, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail, Provider: provider, Model: model}
 	case harnesses.OutcomeUsageLimit:
 		// The provider is out of usage, not the job: the scheduler moves it
 		// to the next provider's agent.
@@ -259,7 +263,7 @@ func (g GitPipelineExecutor) agentStage(ctx context.Context, run *jobRun) Execut
 		}
 	}
 	g.recordPromptEvent(ctx, js.ThreadID, js.RunTag, 0, js.Prompt+js.TryIt)
-	hRes := g.runAgent(ctx, js.ThreadID, js.RunTag, runSpec)
+	hRes := g.runAgentUntilHandover(ctx, run.item, js, runSpec)
 	js.AgentResult = &hRes
 	vs.setStage(stageAgentDone)
 	return g.checkStage(ctx, run)
