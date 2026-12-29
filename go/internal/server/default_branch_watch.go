@@ -19,11 +19,12 @@ import (
 // the fault database (canary.fault_database) with the failing checks, the
 // head SHA and their run links. The bead pages only through the waiting-fault
 // page (fault_watch.go). A new red head adds a note to the open bead; a head
-// that is green again gets "green again at <sha>" on it, and the bead stays
-// open for whoever fixed the branch to close. Pending checks are ignored, as
-// are contexts listed in signals.not_required_contexts (for example
-// "deploy/*"). Nothing is watched unless signals.watch_default_branch names
-// the repository.
+// where every required check has run and none fails gets "green again at <sha>"
+// on it, and the bead stays open for whoever fixed the branch to close. A head
+// with a required check still pending is neither red nor green: nothing happens
+// for it. Contexts listed in signals.not_required_contexts (for example
+// "deploy/*") never make a branch red. Nothing is watched unless
+// signals.watch_default_branch names the repository.
 
 // defaultBranchCheckEvery is how often the watched heads are read.
 const defaultBranchCheckEvery = 10 * time.Minute
@@ -33,12 +34,17 @@ const defaultBranchPhase = "default_branch_red"
 
 // defaultBranchWatch remembers what was already reported, so one red head is
 // filed once and repeated passes stay quiet: red holds, per repository, the
-// head SHA last filed or noted for; problem is the last failure logged, and
-// is logged again only when it changes. A restart forgets it, like the fault
-// watch's paging does.
+// head SHA last filed or noted for; green holds the head SHA whose "green
+// again" note was already handled (or found no open bead to note on); problem
+// is the last failure logged, and is logged again only when it changes. A
+// restart forgets all of it, and the fault database then keeps duplicates down
+// by itself: a still-red head goes through FileAgentFault's title dedup for
+// one repeat note, and a green head whose bead is open still gets its "green
+// again" note.
 type defaultBranchWatch struct {
 	mu      sync.Mutex
 	red     map[string]string
+	green   map[string]string
 	problem string
 }
 
@@ -107,7 +113,7 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 		s.noteBranchProblem(fmt.Sprintf("%s: the checks at %s were not read: %v", ref, shortSHA(sha), err))
 		return true
 	}
-	var failures, passes []adapters.CommitStatus
+	var failures, passes, pendings []adapters.CommitStatus
 	for _, st := range statuses {
 		if contextNotRequired(notRequired, st.Context) {
 			continue // listed as not required: its state never makes the branch red
@@ -117,6 +123,8 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 			failures = append(failures, st)
 		case "success":
 			passes = append(passes, st)
+		default: // "pending", or any state not decided yet: neither red nor green
+			pendings = append(pendings, st)
 		}
 	}
 	w := &s.defaultBranch
@@ -135,25 +143,39 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 			s.noteBranchProblem(fmt.Sprintf("%s: the bead was not filed: %v", ref, err))
 			return true // not remembered, so the next pass files it again
 		}
+		// A head that is still red after a restart goes through FileAgentFault's
+		// title dedup: one repeat note on the bead already open for this repo,
+		// never a second bead, and the sha below holds further passes back.
 		w.mu.Lock()
 		if w.red == nil {
 			w.red = map[string]string{}
 		}
 		w.red[ref] = sha
+		delete(w.green, ref) // this head's last green memory is stale now
 		w.mu.Unlock()
-	case len(passes) > 0:
+	case len(pendings) == 0 && len(passes) > 0:
+		// Green: every required check has run and none failed. A head with a
+		// required check still pending is not green (the case above did not
+		// match): nothing happens for it, and what was reported stays reported.
 		w.mu.Lock()
-		red := w.red[ref]
+		green := w.green[ref]
 		w.mu.Unlock()
-		if red == "" {
-			return false // no red head was reported for this branch before this one
+		if green == sha {
+			return false // this green head was already handled; a repeat is quiet
 		}
+		// Whether this branch was red here is not asked: a restart forgets it,
+		// and noteDefaultBranchGreen does nothing when no bead of this title
+		// is open. So a green head notes on the bead filed before the restart.
 		if err := s.noteDefaultBranchGreen(ctx, repo, sha); err != nil {
 			s.noteBranchProblem(fmt.Sprintf("%s: the note was not added: %v", ref, err))
-			return true
+			return true // not remembered, so the next pass tries again
 		}
 		w.mu.Lock()
 		delete(w.red, ref)
+		if w.green == nil {
+			w.green = map[string]string{}
+		}
+		w.green[ref] = sha
 		w.mu.Unlock()
 	}
 	return false

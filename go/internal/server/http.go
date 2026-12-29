@@ -52,8 +52,8 @@ type Server struct {
 	// faultWatch remembers which waiting fault beads were paged
 	// (fault_watch.go).
 	faultWatch faultWatch
-	// defaultBranch remembers the red default-branch heads already reported,
-	// per watched repository (default_branch_watch.go).
+	// defaultBranch remembers, per watched repository, the head already
+	// handled there — filed or noted red, or green noted (default_branch_watch.go).
 	defaultBranch defaultBranchWatch
 	forgeToken    string
 	githubToken   string

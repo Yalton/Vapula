@@ -188,6 +188,15 @@ func TestTheDefaultBranchWatchFilesNotesGreens(t *testing.T) {
 		t.Fatalf("a repeat pass filed %d beads and %d notes, want 1 and 0", len(fb.created), len(fb.allNotes()))
 	}
 
+	// A head where one required check passed and another is still pending is
+	// not green: it adds no note and holds onto what was reported, so when this
+	// head then fails (below) it still gets its repeat note.
+	ff.set("bbb222", "pending", status("ci/lint", "success", ""), status("ci/go-unit", "pending", ""))
+	srv.checkDefaultBranches(ctx)
+	if len(fb.created) != 1 || len(fb.allNotes()) != 0 {
+		t.Fatalf("a head with a required check pending changed things: %d beads, %q", len(fb.created), fb.allNotes())
+	}
+
 	// A new red head adds a note to the open bead (both failure and error).
 	ff.set("bbb222", "failure", status("ci/go-unit", "failure", ""), status("ci/lint", "error", ""))
 	srv.checkDefaultBranches(ctx)
@@ -232,6 +241,69 @@ func TestTheDefaultBranchWatchFilesNotesGreens(t *testing.T) {
 	srv.checkDefaultBranches(ctx)
 	if len(fb.created) != 1 || len(fb.allNotes()) != 4 {
 		t.Fatalf("a pending head changed things: %d beads, %q", len(fb.created), fb.allNotes())
+	}
+}
+
+// A restart wipes what the watch remembers, and vapulad deploys right when
+// master's checks go green, so the first pass after a restart must still note
+// on the bead filed before it. A red head nothing remembers goes through the
+// title dedup for one repeat note, never a second bead.
+func TestTheDefaultBranchWatchAfterARestart(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	ff := &fakeBranchForge{}
+	ts := httptest.NewServer(ff.handler())
+	t.Cleanup(ts.Close)
+	srv.forge = adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second)
+	fb := &watchBeads{}
+	srv.faultBeads = fb
+	db := t.TempDir()
+	srv.vapulaCfg.Canary.FaultDatabase = db
+	srv.vapulaCfg.Signals.WatchDefaultBranch = []string{"agents/Vapula"}
+	ctx := context.Background()
+
+	// The bead was filed before the restart; this fresh watch does not remember it.
+	if _, err := fb.Create(ctx, db, adapters.NewBead{
+		Title:       defaultBranchRedTitle("Vapula"),
+		Description: "filed before the restart",
+		Labels:      []string{"bug", "agent-fault", "agent-fault:" + defaultBranchPhase},
+	}); err != nil {
+		t.Fatalf("seed the open bead: %v", err)
+	}
+
+	// A green head adds the "green again" note to that open bead.
+	ff.set("fff666", "success", status("ci/go-unit", "success", ""))
+	srv.checkDefaultBranches(ctx)
+	notes := fb.allNotes()
+	if len(notes) != 1 || notes[0] != "green again at fff666" {
+		t.Fatalf("notes = %q, want the green note after a restart", notes)
+	}
+	if len(fb.created) != 1 {
+		t.Fatalf("created %d beads; the open one must not be duplicated", len(fb.created))
+	}
+
+	// Later passes at the same green head stay quiet.
+	srv.checkDefaultBranches(ctx)
+	if notes := fb.allNotes(); len(notes) != 1 {
+		t.Fatalf("notes = %q after a repeat pass, want the one note", notes)
+	}
+
+	// Nothing is remembered for this head now, as after a restart: a red head
+	// goes through the title dedup — one repeat note on the open bead, not a
+	// second bead.
+	ff.set("fff666", "failure", status("ci/go-unit", "failure", ""))
+	srv.checkDefaultBranches(ctx)
+	notes = fb.allNotes()
+	if len(notes) != 2 || !strings.HasPrefix(notes[1], "Again:") || !strings.Contains(notes[1], "fff666") {
+		t.Fatalf("notes = %q, want one repeat note for the red head", notes)
+	}
+	if len(fb.created) != 1 {
+		t.Fatalf("created %d beads; the dedup should have noted on the open one", len(fb.created))
+	}
+
+	// The same red head again stays quiet.
+	srv.checkDefaultBranches(ctx)
+	if notes := fb.allNotes(); len(notes) != 2 {
+		t.Fatalf("notes = %q after a repeat pass, want the two notes", notes)
 	}
 }
 
