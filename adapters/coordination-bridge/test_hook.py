@@ -1224,5 +1224,62 @@ class AntigravityIdleLeaseTests(unittest.TestCase):
         self.assertFalse(agy.exists())
 
 
+class AgyCapturePacerTest(unittest.TestCase):
+    """vap-aphv: a session whose credentials never show up stops scanning /proc 4 times a second."""
+
+    def test_a_new_turn_is_tried_every_loop_then_every_slow_interval(self):
+        now = [0.0]
+        pace = hook.agy_capture.AgyCapturePacer(clock=lambda: now[0])
+        self.assertTrue(pace.due("working", 1))
+        now[0] = 1.0
+        self.assertTrue(pace.due("working", 1) and pace.fast())
+        now[0] = hook.agy_capture.CAPTURE_FAST_SECONDS + 1
+        self.assertTrue(pace.due("working", 1))
+        self.assertFalse(pace.fast())
+        now[0] += 1
+        self.assertFalse(pace.due("working", 1))
+        now[0] += hook.agy_capture.CAPTURE_SLOW_SECONDS
+        self.assertTrue(pace.due("working", 1))
+
+    def test_a_status_change_restarts_the_fast_pace(self):
+        now = [0.0]
+        pace = hook.agy_capture.AgyCapturePacer(clock=lambda: now[0])
+        pace.due("working", 1)
+        now[0] = hook.agy_capture.CAPTURE_FAST_SECONDS * 3
+        pace.due("working", 1)
+        now[0] += 1
+        self.assertFalse(pace.due("working", 1))
+        self.assertTrue(pace.due("working", 2))  # The status file was written again: a new turn.
+        self.assertTrue(pace.fast())
+
+    def test_an_idle_session_is_tried_at_the_slow_pace(self):
+        now = [0.0]
+        pace = hook.agy_capture.AgyCapturePacer(clock=lambda: now[0])
+        self.assertTrue(pace.due("idle", 1))
+        self.assertFalse(pace.fast())
+        now[0] = 1.0
+        self.assertFalse(pace.due("idle", 1))
+        now[0] = hook.agy_capture.CAPTURE_SLOW_SECONDS + 1
+        self.assertTrue(pace.due("idle", 1))
+
+    def test_recapture_asks_for_the_fast_loop_only_while_the_fast_pace_lasts(self):
+        now = [0.0]
+        pace = hook.agy_capture.AgyCapturePacer(clock=lambda: now[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.json"
+            calls = []
+            def api(owner, conv, agy_path):
+                calls.append(conv)
+                return False
+            read = lambda p: {"antigravityConversation": "c1"}
+            state = {"ownerPid": 1}
+            self.assertTrue(hook.agy_capture.recapture(state, path, "working", pace, read, api, None))
+            now[0] = hook.agy_capture.CAPTURE_FAST_SECONDS + 1
+            self.assertFalse(hook.agy_capture.recapture(state, path, "working", pace, read, api, None))
+            now[0] += 1
+            self.assertFalse(hook.agy_capture.recapture(state, path, "working", pace, read, api, None))
+            self.assertEqual(calls, ["c1", "c1"])  # The third loop was not due: no /proc scan.
+
+
 if __name__ == "__main__":
     unittest.main()

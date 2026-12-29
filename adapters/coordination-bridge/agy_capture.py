@@ -330,3 +330,59 @@ def live_owner(probe, pid, read_json, process_record):
         if record is not None and record[1] == birth:
             return owner, birth
     return None
+
+
+# Recapturing Antigravity's language-server credentials scans /proc. Right after a turn starts it
+# runs every 0.25 s, to catch the short-lived shell child that carries them (vap-hoos); after
+# CAPTURE_FAST_SECONDS without success it runs every CAPTURE_SLOW_SECONDS,
+# so a session that never exposes them (agy acp, or a status left at working) costs about what an
+# idle Claude watcher does (vap-aphv).
+CAPTURE_FAST_SECONDS = 120
+CAPTURE_SLOW_SECONDS = 15
+
+
+class AgyCapturePacer:
+    """When the watcher loop may try to recapture Antigravity credentials (vap-aphv)."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.turn_mark = None
+        self.turn_started = clock()
+        self.last_try = None
+
+    def due(self, status, status_mark):
+        """Whether to try now, given the status and its file's mtime (a new turn resets the pace)."""
+        now = self.clock()
+        if (status, status_mark) != self.turn_mark:
+            self.turn_mark, self.turn_started, self.last_try = (status, status_mark), now, None
+        if self.fast(now) or self.last_try is None or now - self.last_try >= CAPTURE_SLOW_SECONDS:
+            self.last_try = now
+            return True
+        return False
+
+    def fast(self, now=None):
+        """Whether the turn is young enough for the 0.25 s pace."""
+        now = self.clock() if now is None else now
+        return self.turn_mark is not None and self.turn_mark[0] == "working" \
+            and now - self.turn_started < CAPTURE_FAST_SECONDS
+
+
+def status_mark(status_path):
+    try:
+        return status_path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def recapture(state, path, status, pace, read_json, capture_api, capture_sibling):
+    """Try to recapture missing language-server credentials when *pace* allows; returns whether
+    the watcher should loop at the fast pace while it still lacks them (vap-hoos, vap-aphv)."""
+    agy_path = path.with_suffix(".agy")
+    status_path = path.with_suffix(".status")
+    if agy_path.exists() or not pace.due(status, status_mark(status_path)):
+        return False
+    if status != "working":
+        capture_sibling(state["ownerPid"], agy_path)
+        return False
+    conv = read_json(path.with_suffix(".push")).get("antigravityConversation")
+    return bool(conv) and not capture_api(state["ownerPid"], conv, agy_path) and pace.fast()
