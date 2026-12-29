@@ -94,6 +94,13 @@ var missingThings = []struct {
 	{regexp.MustCompile(`(?i)unreachable|out of reach|can'?t reach|cannot reach|could not resolve|does(n'?t| not) resolve|\b403\b|private repo|\bssh\b|port \d+|host`), "access to a host or repository"},
 }
 
+// alreadyDone matches a report that the work was already done before the
+// agent began.
+var alreadyDone = regexp.MustCompile(`(?i)already (fixed|done|merged|complete|in place|on (the )?main)`)
+
+// onMain matches a report that the fix is already on the main branch.
+var onMain = regexp.MustCompile("(?i)already (fixed |merged )?on (the )?\x60?main|already merged")
+
 // missing names what the report says the job lacked, "" when it names none.
 func missing(detail string) string {
 	var names []string
@@ -115,12 +122,18 @@ func missing(detail string) string {
 func happened(f Facts, kind string) string {
 	switch kind {
 	case KindNoChange:
-		return "changed nothing: the agent says no change is needed"
+		return "changed nothing and the agent says no change is needed, so Vapula stopped it for you to check"
 	case KindBlocked:
-		if m := missing(f.Detail); m != "" {
-			return "changed nothing, because it is missing " + m
+		lead := "changed nothing"
+		if onMain.MatchString(f.Detail) {
+			lead = "found the fix already on the main branch but could not confirm it"
+		} else if alreadyDone.MatchString(f.Detail) {
+			lead = "found the work already done but could not confirm it"
 		}
-		return "changed nothing, because the agent was blocked"
+		if m := missing(f.Detail); m != "" {
+			return lead + ", because it is missing " + m
+		}
+		return lead + ", because the agent was blocked"
 	case KindNoAccess:
 		if m := missing(f.Detail); m != "" {
 			return "was not started, because its worker is missing " + m
@@ -152,7 +165,7 @@ func happened(f Facts, kind string) string {
 // action is what the fixed sentence asks the owner to do, in the words of
 // the job page's own controls: Retry, Stop, Delete and the reply box.
 var action = map[string]string{
-	KindNoChange:      "Check its answer under Details; if it is right, delete the job, otherwise reply with what to change.",
+	KindNoChange:      "Read its answer under Details; delete the job if it is right, or reply with what to change.",
 	KindBlocked:       "Details says what it needs; provide that, then press Retry.",
 	KindNoAccess:      "Grant that access and press Retry, or reply with a narrower task.",
 	KindConflict:      "Press Retry to redo it, or delete the job if the work is no longer wanted.",

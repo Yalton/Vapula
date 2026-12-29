@@ -54,7 +54,7 @@ func TestTheFallbackAlwaysPassesTheCheck(t *testing.T) {
 		}
 	}
 	got := Fallback(Facts{Repo: "agents/Vapula", Title: "CIT-609 leg 1: Review again reruns only the review", State: "blocked", Detail: "No change made: it is already there"})
-	want := "The job “Review again reruns only the review” in Vapula changed nothing: the agent says no change is needed. Check its answer under Details; if it is right, delete the job, otherwise reply with what to change."
+	want := "The job “Review again reruns only the review” in Vapula changed nothing and the agent says no change is needed, so Vapula stopped it for you to check. Read its answer under Details; delete the job if it is right, or reply with what to change."
 	if got != want {
 		t.Fatalf("fallback = %q, want %q", got, want)
 	}
@@ -66,12 +66,12 @@ func TestABlockedJobSaysWhatItIsMissing(t *testing.T) {
 	for _, c := range []struct{ detail, want string }{
 		{"No change made: I stopped — two hard blockers. I can't verify approval; the API returns 401; the private repo gives 403.",
 			"This job changed nothing, because it is missing an approval, a token or login and access to a host or repository. Details says what it needs; provide that, then press Retry."},
-		{"No change made: the bug is already fixed. The live service needs a bearer token and this sandbox has none (unauthenticated, 401).",
-			"This job changed nothing, because it is missing a token or login. Details says what it needs; provide that, then press Retry."},
+		{"No change made: the bug is already fixed on \x60main\x60. The live service needs a bearer token and this sandbox has none (unauthenticated, 401).",
+			"This job found the fix already on the main branch but could not confirm it, because it is missing a token or login. Details says what it needs; provide that, then press Retry."},
 		{"Vapula did not start this job: the worker cannot reach deploycheck@x port 22 (ssh: Could not resolve hostname x).",
 			"This job was not started, because its worker is missing access to a host or repository. Grant that access and press Retry, or reply with a narrower task."},
 		{"No change made: all four commands finished, the feature is already merged and works.",
-			"This job changed nothing: the agent says no change is needed. Check its answer under Details; if it is right, delete the job, otherwise reply with what to change."},
+			"This job changed nothing and the agent says no change is needed, so Vapula stopped it for you to check. Read its answer under Details; delete the job if it is right, or reply with what to change."},
 	} {
 		if got := Fallback(Facts{State: "blocked", Phase: "no_change_needed", Detail: c.detail}); got != c.want {
 			t.Errorf("fallback for %q\n got %q\nwant %q", c.detail, got, c.want)
@@ -93,6 +93,10 @@ func TestEveryStopTheOwnerMustActOnNamesTheAction(t *testing.T) {
 	}
 	if CheckFor(Facts{State: "blocked"}, "The agent finished every check. Nothing for you to do.") == nil {
 		t.Fatal("a draft telling the owner of a blocked job there is nothing to do passed")
+	}
+	noChange := Facts{State: "blocked", Phase: "no_change_needed", Detail: "No change made: the work is already complete."}
+	if CheckFor(noChange, "The agent changed nothing; the work is already complete. Delete the job if that is right.") == nil {
+		t.Fatal("a draft for a job held for the owner that reads as finished passed")
 	}
 }
 
@@ -131,7 +135,7 @@ func TestASummaryIsDraftedOnceInTheBackground(t *testing.T) {
 	s := NewSummaries(writerFunc(func(context.Context, Facts) (string, error) {
 		calls.Add(1)
 		<-release
-		return "\"The agent found its work already merged and changed nothing. Delete the job if that is right.\"", nil
+		return "\"The agent changed nothing and found its work already merged, so Vapula stopped it for you to check. Delete the job if that is right.\"", nil
 	}), nil)
 	f := Facts{Repo: "a/b", Title: "Add a button", State: "blocked", Detail: "No change made: already merged"}
 	key := Key("d-1", f)
@@ -140,7 +144,7 @@ func TestASummaryIsDraftedOnceInTheBackground(t *testing.T) {
 	}
 	s.Summary(key, f)
 	close(release)
-	want := "The agent found its work already merged and changed nothing. Delete the job if that is right."
+	want := "The agent changed nothing and found its work already merged, so Vapula stopped it for you to check. Delete the job if that is right."
 	waitFor(t, func() bool { return s.Summary(key, f) == want })
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("model asked %d times, want 1", n)

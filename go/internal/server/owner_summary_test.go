@@ -39,7 +39,7 @@ func TestAnInboxEntryLeadsWithAPlainSummary(t *testing.T) {
 		if down {
 			return "", errors.New("model server down")
 		}
-		return "The job to run the smoke test found nothing to change. Read its answer and dismiss it.", nil
+		return "The agent found nothing to change in the smoke test, so Vapula stopped it for you to check. Delete the job if that is right.", nil
 	})))
 	ctx := context.Background()
 	const reason = "No change made: pid 11790 finished, `go test` passed."
@@ -51,7 +51,7 @@ func TestAnInboxEntryLeadsWithAPlainSummary(t *testing.T) {
 	if item == nil {
 		t.Fatal("the blocked job is not in the Inbox")
 	}
-	want := "The job “Run the smoke test” in a changed nothing: the agent says no change is needed. Check its answer under Details; if it is right, delete the job, otherwise reply with what to change."
+	want := "The job “Run the smoke test” in a changed nothing and the agent says no change is needed, so Vapula stopped it for you to check. Read its answer under Details; delete the job if it is right, or reply with what to change."
 	if item["summary"] != want || item["why"] != reason || item["cue"] != "Needs you" {
 		t.Fatalf("with the model down: summary %q why %q, want the fixed sentence and the full report", item["summary"], item["why"])
 	}
@@ -83,7 +83,7 @@ func TestAJobThatNeedsNothingFromTheOwnerStaysOutOfTheInbox(t *testing.T) {
 
 // The model's draft replaces the fixed sentence once it is written.
 func TestTheModelsDraftReplacesTheFixedSentence(t *testing.T) {
-	const draft = "The job to run the smoke test found nothing to change. Read its answer and dismiss it."
+	const draft = "The agent found nothing to change in the smoke test, so Vapula stopped it for you to check. Delete the job if that is right."
 	_, ts, st := newTestServer(t, WithSummaryWriter(summaryWriter(func(context.Context, ownertext.Facts) (string, error) { return draft, nil })))
 	if err := st.CreateThread(context.Background(), store.Thread{ID: "d-1", Kind: "direct", Contact: "local", Repo: "org/a",
 		State: store.WorkStateBlocked, Reason: "No change made."}); err != nil {

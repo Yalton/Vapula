@@ -107,6 +107,10 @@ func Check(text string) error {
 // saysNothingToDo matches a draft telling the owner there is nothing to do.
 var saysNothingToDo = regexp.MustCompile(`(?i)nothing (more |else )?(for you )?to do|nothing (you need|needed from you|is needed from you)|no (further )?action (is )?(needed|required)|no need (for you )?to`)
 
+// heldForOwner matches a draft saying the job was stopped for the owner to
+// check, which a job that changed nothing must say: else it reads as done.
+var heldForOwner = regexp.MustCompile(`(?i)for you to (check|review|confirm|decide)`)
+
 // CheckFor is Check for a summary of f: a stop the owner must act on may
 // not tell them there is nothing to do.
 func CheckFor(f Facts, text string) error {
@@ -115,6 +119,9 @@ func CheckFor(f Facts, text string) error {
 	}
 	if !NothingForOwner(f) && saysNothingToDo.MatchString(text) {
 		return errors.New("says there is nothing to do, but the owner must act")
+	}
+	if Kind(f) == KindNoChange && !heldForOwner.MatchString(text) {
+		return errors.New("does not say why the job is held for the owner")
 	}
 	return nil
 }

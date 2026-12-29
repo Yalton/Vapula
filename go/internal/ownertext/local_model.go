@@ -31,6 +31,9 @@ first what happened, then what the owner should do.
 Use only facts the report states. Do not repeat what the job was asked to do, and do not add plans, causes or steps the report does not name.
 The owner's controls are: Retry, Stop, Delete, and a reply box to answer or say what to change. Name only those.
 The job needs the owner, so never say there is nothing to do. Vapula's own reading is given; do not contradict it.
+Call the worker that did the job "the agent"; Vapula is only the system that stopped it.
+Keep the report's main finding in its own terms, such as a fix that is already on the main branch.
+If the agent changed nothing and says no change is needed, say Vapula stopped the job for you to check, so it does not read as finished.
 Never write ids, ticket or bead names, hashes, commit or pull request numbers, process numbers, commands, file names, paths, links, code or markdown.
 Do not start with a label such as "Needs you". Reply with the sentences only.`
 
