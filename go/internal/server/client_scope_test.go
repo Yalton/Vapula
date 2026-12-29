@@ -112,6 +112,8 @@ func TestScopedClientCannotUseOwnerRoutes(t *testing.T) {
 		{"GET", "/api/maintenance/repos"}, {"POST", "/api/maintenance/repos"},
 		{"POST", "/api/v1/compute/runs"}, {"GET", "/api/v1/compute/pool"},
 		{"POST", "/mail-mcp"}, {"GET", "/api/operator-credentials"}, {"POST", "/api/coordination/sessions"},
+		{"GET", "/api/provider-sign-ins"}, {"POST", "/api/provider-sign-ins/claude"}, {"GET", "/api/sign-ins/x"},
+		{"POST", "/api/sign-ins/x/code"}, {"POST", "/api/sign-ins/x/cancel"},
 	} {
 		if code := doReq(t, rt.method, url+rt.path, "tok-pc", `{}`); code != http.StatusForbidden {
 			t.Errorf("paperclip %s %s = %d, want 403", rt.method, rt.path, code)
@@ -127,6 +129,10 @@ func TestScopedClientCannotUseOwnerRoutes(t *testing.T) {
 	}
 	if code := doReq(t, "GET", url+"/api/settings", "tok-owner", ""); code != http.StatusOK {
 		t.Errorf("owner token GET settings = %d", code)
+	}
+	// A sign-in is the owner's web session's alone, not even an owner token's.
+	if code := doReq(t, "POST", url+"/api/provider-sign-ins/claude", "tok-owner", "{}"); code != http.StatusForbidden {
+		t.Errorf("owner token starts a sign-in: %d", code)
 	}
 }
 

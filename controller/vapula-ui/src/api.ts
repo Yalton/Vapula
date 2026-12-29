@@ -394,6 +394,19 @@ export class ApiError extends Error {
   }
 }
 
+/** A provider's sign-in state and the agents it affects (vap-c4f8). */
+export type ProviderSignIn = {
+  provider: string; label: string; state: string; signed_out: boolean; can_sign_in: boolean; steps?: string; agents: string[];
+  /** While signed out: agents whose jobs wait for the sign-in, and agents that use another provider meanwhile. */
+  waiting?: string[]; switching?: string[];
+};
+
+/** A sign-in from the page: the vendor's own sign-in page, any one-time code it shows, and a plain message. */
+export type SignIn = {
+  id: string; provider: string; state: "starting" | "waiting" | "checking" | "done" | "failed" | "expired" | "cancelled";
+  link?: string; device_code?: string; needs_code: boolean; message: string; expires_at: string;
+};
+
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: "same-origin", headers: { "Content-Type": "application/json" }, ...init });
   if (res.status === 401) throw new Error("login");
@@ -496,6 +509,12 @@ export const api = {
   operatorConfig: () => call<OperatorConfigReply>("/api/operator-config"),
   effectiveConfig: () => call<EffectiveConfig>("/api/v1/config/effective"),
   credentialStatus: () => call<CredentialStatus>("/api/operator-credentials"),
+  providerSignIns: () => call<{ providers: ProviderSignIn[] }>("/api/provider-sign-ins"),
+  signInStart: (provider: string) => call<SignIn>(`/api/provider-sign-ins/${encodeURIComponent(provider)}`, { method: "POST", body: "{}" }),
+  signInStatus: (id: string) => call<SignIn>(`/api/sign-ins/${encodeURIComponent(id)}`),
+  signInCode: (id: string, code: string) => call<SignIn>(`/api/sign-ins/${encodeURIComponent(id)}/code`,
+    { method: "POST", body: JSON.stringify({ code }) }),
+  signInCancel: (id: string) => call<SignIn>(`/api/sign-ins/${encodeURIComponent(id)}/cancel`, { method: "POST", body: "{}" }),
   credentialChange: (change: CredentialChange) =>
     call<CredentialChangeReply>("/api/operator-credentials", { method: "POST", body: JSON.stringify(change) }),
   // warnings: models the credential broker would refuse; the save went through regardless.

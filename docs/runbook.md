@@ -97,7 +97,7 @@ systemctl --user list-timers agent-fleet-scan.timer agent-fleet-watchdog.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
 systemctl --user status vapula vapula-broker fleet-catalog
 docker ps --filter name=fleet-worker-                # running workers
-~/agent-fleet/current/bin/vapula-broker login claude   # or codex; needs ssh -t
+~/agent-fleet/current/bin/vapula-broker login claude   # or codex; needs ssh -t (or Settings -> Providers -> Sign in again)
 
 # a dry-run scan by hand
 cd ~/agent-fleet/controller
@@ -1215,6 +1215,16 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   when every provider has failed the job goes to the owner with what each
   one said. When every provider the agent may use needs a fresh sign-in, the
   job waits and starts by itself after the sign-in.
+- **A sign-in expired.** Settings → Providers lists each provider's sign-in
+  state and the agents it affects; an agent on a signed-out provider says so
+  where its model list would be. **Sign in again** runs the provider's own
+  sign-in tool through the broker with no terminal: open the sign-in page it
+  links, sign in, then paste the code that page shows (Claude) or enter the
+  code the button shows (Codex). The old login stays until the new one
+  works, an unfinished attempt stops after 15 minutes, and jobs waiting for
+  the sign-in start by themselves once it works (vap-c4f8). Gemini has no
+  button yet: agy has no login command it can run without a terminal
+  (vap-mcxm).
 - A rebase onto the base after a merge conflict is not reviewed again; it
   brings in only the base's commits, and at most a commit regenerating arc's
   architecture blocks.
