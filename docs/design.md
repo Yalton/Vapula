@@ -107,6 +107,13 @@ commands of a CLI. It records the steps and what happened in
 `.fleet-evidence/tried-it.md`, which starts with `## Tried it`. A change with
 nothing reachable gets one line instead: `Not user-reachable: <why>`.
 
+A direct job's worker that finds its work already on the default branch and
+changes nothing writes `.fleet-evidence/already-done.md` instead, starting
+`Already done: <commit>` (vap-9jlf). Vapula checks that the commit is on the
+default branch and ends the job done, so the order that asked for it closes. A
+commit it cannot find there leaves the job blocked for the owner, as any other
+direct job that changes nothing is, with what could not be found.
+
 A repository may set `try_command` in `.fleet.json` to say how its program
 starts, for example `"python -m tally summary examples/sample.csv"` or
 `"npm run dev"`. Without it the worker works this out from README.md, AGENTS.md

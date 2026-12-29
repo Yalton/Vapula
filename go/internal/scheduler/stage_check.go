@@ -39,6 +39,11 @@ func (g GitPipelineExecutor) checkStage(ctx context.Context, run *jobRun) Execut
 		if stoppedByLimit {
 			return providerFailureOutcome(hRes, js.Provider, js.Model)
 		}
+		if item.SourceKind == "direct" {
+			if out, ok := checkAlreadyDone(ctx, repoDir, askpass, js.BaseBranch, clipAnswer(hRes.FinalMessage)); ok {
+				return out
+			}
+		}
 		return noChangesOutcome(item, repoDir, js.Prompt, hRes.FinalMessage)
 	}
 	if stoppedByLimit || vs.state == verifyNotRun {
@@ -105,10 +110,7 @@ const PhaseNoChangeNeeded = "no_change_needed"
 // it fails, quoting the agent; when none of the files the bead names exist, it
 // says the bead may be in the wrong repository.
 func noChangesOutcome(item *store.WorkItem, repoDir, prompt, answer string) ExecutionOutcome {
-	answer = strings.TrimSpace(answer)
-	if len(answer) > 1500 {
-		answer = answer[:1500] + "…"
-	}
+	answer = clipAnswer(answer)
 	if item.SourceKind == "direct" {
 		detail := "No change made."
 		if answer != "" {
@@ -130,6 +132,15 @@ func noChangesOutcome(item *store.WorkItem, repoDir, prompt, answer string) Exec
 	}
 	return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "files_missing",
 		ErrorDetail: fmt.Sprintf("no changes: the bead names %s, which %s not exist in %s; it may belong to another repository", strings.Join(missing, ", "), verb, item.Repo)}
+}
+
+// clipAnswer is the agent's final answer, trimmed and cut to 1500 bytes.
+func clipAnswer(answer string) string {
+	answer = strings.TrimSpace(answer)
+	if len(answer) > 1500 {
+		answer = strings.ToValidUTF8(answer[:1500], "") + "…"
+	}
+	return answer
 }
 
 // missingNamedFiles returns the files a bead names that are absent from the
