@@ -587,7 +587,11 @@ For each run it:
 3. Starts one container with the same hardening the fleet uses today
    (`controller/fleet/isolation.py`, `_hardening_args`): unprivileged user,
    all capabilities dropped, `no-new-privileges`, a process limit, a memory
-   limit, `--cpus` set to the request, a tmpfs home, `--rm`. The workspace
+   limit, `--cpus` set to the request, a tmpfs home, `--rm`. `/dev/shm` is
+   as large as the memory limit rather than Docker's 64 MB: .NET backs
+   anonymous memory-mapped files with it, and `dotnet format` of a large
+   solution filled 64 MB and crashed (vap-9vwy). Its pages count against the
+   memory limit, so this adds no memory. The workspace
    is the only host path mounted. Declared caches are named Docker volumes.
 4. Streams the container's output to the client.
 5. On exit, packs the declared outputs for the client, reports the result

@@ -198,6 +198,23 @@ func TranslateOpenCodeLine(line, fallbackID string, ts time.Time) (map[string]an
 // provider is the one the agent ran on; a usage-limit outcome carries it so
 // the scheduler can mark that provider out (ProviderRefused).
 func workerFailureOutcome(hRes harnesses.RunResult, provider string) ExecutionOutcome {
+	return providerFailureOutcome(hRes, provider, "")
+}
+
+// providerFailureOutcome is workerFailureOutcome for a run on provider and
+// model. Any failure of a frontier provider (a refused model or sign-in, a
+// usage limit, an outage) is the provider's, not the job's: the job is
+// requeued and moves to the next provider (vap-m8ue).
+func providerFailureOutcome(hRes harnesses.RunResult, provider, model string) ExecutionOutcome {
+	frontier := provider != "" && provider != "local"
+	switch hRes.Outcome {
+	case harnesses.OutcomeModelRefused, harnesses.OutcomeSignInFailed, harnesses.OutcomeModelUnavailable:
+		if !frontier {
+			break // the local model server: as before
+		}
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseProviderFailed, ErrorKind: string(hRes.Outcome),
+			ErrorDetail: hRes.ErrorDetail, Provider: provider, Model: model}
+	}
 	switch hRes.Outcome {
 	case harnesses.OutcomeStartupEnvError:
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_failed", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
@@ -206,7 +223,7 @@ func workerFailureOutcome(hRes harnesses.RunResult, provider string) ExecutionOu
 	case harnesses.OutcomeUsageLimit:
 		// The provider is out of usage, not the job: the scheduler moves it
 		// to the next provider's agent.
-		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseUsageLimit, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail, Provider: provider}
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseUsageLimit, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail, Provider: provider, Model: model}
 	case harnesses.OutcomeBrokerRefused:
 		// Vapula's own broker, not the job: run again with a fresh grant.
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseBrokerRefused, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}

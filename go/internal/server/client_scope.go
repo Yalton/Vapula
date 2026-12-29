@@ -77,6 +77,25 @@ func (s *Server) openJobs(r *http.Request, c *VapulaAPIClient) (open, limit int,
 	return open, limit, err
 }
 
+// maySubmitJobs reports whether c may submit a job: the owner (a nil client)
+// and owner tokens always may; a scoped client only when its entry does not
+// set may_submit_jobs false and grants at least one contact to submit to
+// (without contacts, submitRefusal refuses every submission; vap-fhkk).
+func (c *VapulaAPIClient) maySubmitJobs() bool {
+	if !c.scoped() {
+		return true
+	}
+	if c.MaySubmitJobs != nil && !*c.MaySubmitJobs {
+		return false
+	}
+	for _, contact := range c.Contacts {
+		if strings.TrimSpace(contact) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // submitRefusal is why c may not submit a job to contact in repo ("" when
 // it may). newRepo is a job that creates its repository.
 func (c *VapulaAPIClient) submitRefusal(contact, repo string, newRepo bool) string {

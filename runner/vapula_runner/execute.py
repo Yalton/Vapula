@@ -491,8 +491,8 @@ def create_argv(spec: RunSpec) -> list[str]:
     """`docker create` arguments for the run's container: the whole boundary, kept explicit.
 
     Copied from `_hardening_args` in controller/fleet/isolation.py. The
-    differences are the ones the run asks for (network, memory, cpus, caches)
-    and the runner's labels.
+    differences are the ones the run asks for (network, memory, cpus, caches),
+    the runner's labels, and a /dev/shm the size of the memory limit (vap-9vwy).
     """
     git_dir = Path(spec.workspace) / ".git"
     git_env = []
@@ -516,9 +516,9 @@ def create_argv(spec: RunSpec) -> list[str]:
         *git_env,
         *run_env,
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--pids-limit", str(spec.pids_limit), "--memory", spec.memory, "--cpus", f"{spec.cpus:g}",
-        # No core dumps: a crashing process would otherwise write a large core
-        # file into the workspace.
+        "--pids-limit", str(spec.pids_limit), "--memory", spec.memory, "--shm-size", spec.memory,
+        "--cpus", f"{spec.cpus:g}",
+        # No core dumps: a crash would otherwise write a large core file into the workspace.
         "--ulimit", "core=0",
         # The output is read from the attached stream. Docker's own copy of it
         # would be a log file of unbounded size on the host; nothing reads it.

@@ -30,7 +30,7 @@ func TestModelsAreListedAndTrimmedToWhatTheProxyAllows(t *testing.T) {
 		return 200, []byte(`{"models":[{"slug":"gpt-5.5","display_name":"GPT-5.5","visibility":"list"},{"slug":"gpt-hidden","visibility":"hide"},{"slug":"o9","visibility":"list"}]}`), nil
 	})
 
-	got := HandleAdmin(nil, AdminRequest{Op: "models", Provider: "claude"}, nil, s, "http://upstream:8787/")
+	got := Admin{Creds: s, Upstream: "http://upstream:8787/"}.HandleAdmin(nil, AdminRequest{Op: "models", Provider: "claude"})
 	models, _ := got["models"].([]Model)
 	if got["ok"] != true || len(models) != 2 || models[0] != (Model{"claude-opus-5-5", "Claude Opus 5.5"}) || models[1] != (Model{"claude-haiku-5-5", "claude-haiku-5-5"}) {
 		t.Fatalf("claude models %+v", got)
@@ -38,12 +38,12 @@ func TestModelsAreListedAndTrimmedToWhatTheProxyAllows(t *testing.T) {
 	if urls[0] != "http://upstream:8787/v1/models?limit=100" || refresher.calls.Load() != 1 {
 		t.Fatalf("claude list went to %v after %d refreshes", urls, refresher.calls.Load())
 	}
-	got = HandleAdmin(nil, AdminRequest{Op: "models", Provider: "codex"}, nil, s, "")
+	got = Admin{Creds: s}.HandleAdmin(nil, AdminRequest{Op: "models", Provider: "codex"})
 	models, _ = got["models"].([]Model)
 	if got["ok"] != true || len(models) != 1 || models[0] != (Model{"gpt-5.5", "GPT-5.5"}) {
 		t.Fatalf("codex models %+v", got)
 	}
-	if got := HandleAdmin(nil, AdminRequest{Op: "models", Provider: "waygate"}, nil, s, ""); got["ok"] != false {
+	if got := (Admin{Creds: s}).HandleAdmin(nil, AdminRequest{Op: "models", Provider: "waygate"}); got["ok"] != false {
 		t.Fatalf("waygate models %+v", got)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 	"unicode"
 )
@@ -40,18 +39,6 @@ func newACPRPCError(obj any) *acpRPCError {
 }
 
 func (e *acpRPCError) Error() string { return fmt.Sprintf("acp error: %v", e.raw) }
-
-// permanent reports errors that a retry cannot fix: the configured model or
-// its credentials are wrong.
-func (e *acpRPCError) permanent() bool {
-	msg := strings.ToLower(e.Message)
-	for _, s := range []string{"unknown model", "model not found", "no such model", "invalid api key", "unauthorized", "forbidden", "method not found"} {
-		if strings.Contains(msg, s) {
-			return true
-		}
-	}
-	return e.Code == -32601 || e.Code == -32602
-}
 
 // defaultLoopLimit is how many identical stream chunks in a row mark a model
 // stuck repeating itself. On 2026-12-11 a local model streamed the thought

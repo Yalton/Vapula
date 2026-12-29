@@ -56,26 +56,27 @@ func needsOwner(id, phase string) JobEnd {
 		Priority: 2, FinalState: store.WorkStateNeedsOwner, Phase: phase, ErrorDetail: "verify failed token=abc123 at https://forge.example/x"}
 }
 
-func TestNeedsOwnerPagesAndPostsOnce(t *testing.T) {
+// vap-i6ch: no job end pages. A job handed to the owner posts once, keeps
+// credentials and endpoints out of the post, and goes to an agent.
+func TestAJobForTheOwnerPostsOnceAndDoesNotPage(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	e := needsOwner("r-1", "verify_failed")
+	e := needsOwner("r-1", "review_changes_requested")
 	r.sig.JobEnded(ctx, e)
 	r.signals().JobEnded(ctx, e) // a restarted vapulad sees the same end again
-	if len(r.pager.pages) != 1 || len(r.feed.posts) != 1 {
-		t.Fatalf("pages=%d posts=%d, want 1 and 1", len(r.pager.pages), len(r.feed.posts))
+	if len(r.pager.pages) != 0 || len(r.feed.posts) != 1 {
+		t.Fatalf("pages=%d posts=%d, want 0 and 1", len(r.pager.pages), len(r.feed.posts))
 	}
-	p := r.pager.pages[0]
-	if !strings.Contains(p.Title, "needs you") || !strings.Contains(p.Message, "r-1 Fix the thing") {
-		t.Fatalf("page = %+v", p)
-	}
-	for _, text := range []string{p.Message, r.feed.posts[0].Summary, r.feed.posts[0].Body} {
+	for _, text := range []string{r.feed.posts[0].Summary, r.feed.posts[0].Body} {
 		if strings.Contains(text, "abc123") || strings.Contains(text, "forge.example") {
 			t.Fatalf("a credential or endpoint left the box: %q", text)
 		}
 	}
 	if post := r.feed.posts[0]; post.Tag != "job" || !strings.HasPrefix(post.Headline, "Needs the owner: org/r r-1") {
 		t.Fatalf("post = %+v", post)
+	}
+	if !r.sig.ForAgent(e) || FaultTitle(e) != "In r, the reviewer still asks for changes on “Fix the thing” after every repair round" {
+		t.Fatalf("for an agent %v, title %q", r.sig.ForAgent(e), FaultTitle(e))
 	}
 }
 
@@ -87,7 +88,9 @@ func TestOperatorStopIsQuiet(t *testing.T) {
 	}
 }
 
-func TestOnlyPriorityOneFailuresPage(t *testing.T) {
+// vap-i6ch: a failed job never pages, a priority-1 bead included: an agent
+// can look into why, so a failed priority-1 bead goes to an agent instead.
+func TestFailuresDoNotPageAndAPriorityOneBeadGoesToAnAgent(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
 	p2 := JobEnd{ItemID: "bead:org/r:a", SourceKind: "bead", Repo: "org/r", ExternalID: "a", Priority: 2, FinalState: store.WorkStateFailed, Phase: "no_changes"}
@@ -98,11 +101,17 @@ func TestOnlyPriorityOneFailuresPage(t *testing.T) {
 	for _, e := range []JobEnd{p2, p1, direct} {
 		r.sig.JobEnded(ctx, e)
 	}
-	if len(r.pager.pages) != 1 || !strings.Contains(r.pager.pages[0].Title, "P1 job failed") {
-		t.Fatalf("pages = %+v, want one for the P1 bead", r.pager.pages)
+	if len(r.pager.pages) != 0 {
+		t.Fatalf("pages = %+v, want none", r.pager.pages)
 	}
 	if len(r.feed.posts) != 3 {
 		t.Fatalf("posts = %d, want a post for every failure", len(r.feed.posts))
+	}
+	if r.sig.ForAgent(p2) || !r.sig.ForAgent(p1) || r.sig.ForAgent(direct) {
+		t.Fatalf("for an agent: p2=%v p1=%v direct=%v, want only the priority-1 bead", r.sig.ForAgent(p2), r.sig.ForAgent(p1), r.sig.ForAgent(direct))
+	}
+	if got := FaultTitle(p1); got != "In r, the priority-1 job a job failed" {
+		t.Fatalf("title = %q", got)
 	}
 }
 
@@ -110,37 +119,36 @@ func TestHourlyLimitHoldsBackAndCounts(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
 	for i := 0; i < 8; i++ {
-		r.sig.JobEnded(ctx, needsOwner("n-"+string(rune('a'+i)), "verify_failed"))
+		r.sig.OwnerAlert(ctx, "n-"+string(rune('a'+i)), "Vapula: test", "Something needs you.", "")
 		r.now = r.now.Add(time.Minute)
 	}
 	if len(r.pager.pages) != 6 {
 		t.Fatalf("pages in the hour = %d, want 6", len(r.pager.pages))
 	}
 	r.now = r.now.Add(time.Hour)
-	r.sig.JobEnded(ctx, needsOwner("n-z", "verify_failed"))
+	r.sig.OwnerAlert(ctx, "n-z", "Vapula: test", "Something needs you.", "")
 	if len(r.pager.pages) != 7 || !strings.Contains(r.pager.pages[6].Message, "2 more page(s) were held back") {
 		t.Fatalf("page after the hour = %+v", r.pager.pages[len(r.pager.pages)-1])
 	}
-	if len(r.feed.posts) != 9 {
-		t.Fatalf("posts = %d, want 9: the feed has no hourly limit", len(r.feed.posts))
-	}
 }
 
-func TestSystemicCausePagesOnce(t *testing.T) {
+// A cause outside the jobs, such as the forge being down, pages no one: the
+// jobs it stops share one agent bead, whatever their repository.
+func TestASystemicCauseSharesOneAgentBead(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	r.sig.JobEnded(ctx, needsOwner("s-1", "forge_unavailable_exhausted"))
-	r.sig.JobEnded(ctx, needsOwner("s-2", "forge_unavailable_exhausted"))
-	if len(r.pager.pages) != 1 {
-		t.Fatalf("pages = %d, want 1 for one forge outage", len(r.pager.pages))
+	a, b := needsOwner("s-1", "forge_unavailable_exhausted"), needsOwner("s-2", "forge_unavailable_exhausted")
+	b.Repo, b.Title = "org/other", "Another job"
+	r.sig.JobEnded(ctx, a)
+	r.sig.JobEnded(ctx, b)
+	if len(r.pager.pages) != 0 {
+		t.Fatalf("pages = %+v, want none", r.pager.pages)
+	}
+	if !r.sig.ForAgent(a) || FaultTitle(a) != FaultTitle(b) || strings.Contains(FaultTitle(a), "other") || strings.Contains(FaultTitle(a), "In r") {
+		t.Fatalf("titles %q and %q, want one shared title naming no repository", FaultTitle(a), FaultTitle(b))
 	}
 	if r.feed.posts[0].Tag != "broken" {
 		t.Fatalf("tag = %q, want broken", r.feed.posts[0].Tag)
-	}
-	r.now = r.now.Add(13 * time.Hour)
-	r.sig.JobEnded(ctx, needsOwner("s-3", "forge_unavailable_exhausted"))
-	if len(r.pager.pages) != 2 {
-		t.Fatalf("pages = %d, want a new page after the dedup window", len(r.pager.pages))
 	}
 }
 
@@ -177,7 +185,7 @@ func TestAlertPagesOncePerWindow(t *testing.T) {
 	// The disk watch's text carries numbers that move every check; the key
 	// names the condition, so it still pages once.
 	for i, pct := range []int{92, 93, 95} {
-		r.sig.Alert(ctx, "disk:/state", fmt.Sprintf("Disk usage at /state is %d%% (%d GiB free)", pct, 9-i))
+		r.sig.OwnerAlert(ctx, "disk:/state", "Vapula: its disk is almost full", fmt.Sprintf("The disk is %d %% full, with %d GB left.", pct, 9-i), "")
 		r.now = r.now.Add(5 * time.Minute)
 	}
 	if len(r.pager.pages) != 1 || len(r.feed.posts) != 0 {
@@ -193,12 +201,15 @@ func TestTestSendsOnceADay(t *testing.T) {
 	if len(r.pager.pages) != 1 || len(r.feed.posts) != 1 || r.feed.posts[0].Tag != "test" {
 		t.Fatalf("pages=%d posts=%+v", len(r.pager.pages), r.feed.posts)
 	}
+	if m := r.pager.pages[0].Message; m != "This is a test page from Vapula. Nothing needs doing." {
+		t.Fatalf("test page = %q", m)
+	}
 }
 
 func TestNilSignalsSendNothing(t *testing.T) {
 	var s *Signals
 	s.JobEnded(context.Background(), needsOwner("x", "verify_failed"))
-	s.Alert(context.Background(), "k", "x")
+	s.OwnerAlert(context.Background(), "k", "t", "x", "")
 	s.Test(context.Background())
 }
 
@@ -212,5 +223,52 @@ func TestNewIsOffWithoutURLs(t *testing.T) {
 	}
 	if _, err := New(Config{Feed: FeedConfig{URL: "https://x", TokenFile: filepath.Join(t.TempDir(), "missing")}}, nil); err == nil {
 		t.Fatal("a missing token file was accepted")
+	}
+}
+
+// vap-i6ch: everything an agent can look into goes to an agent, not the
+// owner's phone.
+func TestOnlyWhatOnlyTheOwnerCanDoPages(t *testing.T) {
+	agentWork := []string{"forge_unavailable_exhausted", "model_unavailable_exhausted",
+		"broker_refused_exhausted", "usage_limit_exhausted", "no_frontier_exhausted", "provider_failed_exhausted",
+		"launch_failed_exhausted", "credential_check", "env_blocked", "integration_branch", "worker_oom", "tamper_check",
+		"smoke_failed", "verify_failed_pr_open", "ci_failed", "ci_wait_failed", "ci_repair_failed", "merge_failed",
+		"rebase_conflict", "ci_repair_push", "pr_check", "worker_failed", "idle_timeout", "verify_failed", "review_failed",
+		"review_changes_requested", "something_new"}
+	r := newRig(t)
+	for _, phase := range agentWork {
+		e := needsOwner("x-"+phase, phase)
+		r.sig.JobEnded(context.Background(), e)
+		if !r.sig.ForAgent(e) {
+			t.Fatalf("%s does not go to an agent", phase)
+		}
+		if title := FaultTitle(e); strings.Contains(title, "x-") || strings.Contains(title, "abc123") {
+			t.Fatalf("%s: bead title %q carries an id or the raw error", phase, title)
+		}
+	}
+	if len(r.pager.pages) != 0 {
+		t.Fatalf("pages = %+v, want none", r.pager.pages)
+	}
+	for _, phase := range []string{"stopped", "pr_closed"} {
+		if r.sig.ForAgent(needsOwner("q", phase)) {
+			t.Fatalf("%s goes to an agent", phase)
+		}
+	}
+	var nilSignals *Signals
+	if nilSignals.ForAgent(needsOwner("q", "stopped")) || !nilSignals.ForAgent(needsOwner("q", "verify_failed")) {
+		t.Fatal("nil signals: the operator's stop must stay quiet and a failing test still go to an agent")
+	}
+}
+
+func TestAnOwnerAlertKeepsItsTitleTextAndLink(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	r.sig.OwnerAlert(ctx, "signin:claude", "Vapula: sign in to Claude again", "Claude is signed out.", "https://vapula.example/settings?tab=providers")
+	r.sig.OwnerAlert(ctx, "signin:claude", "Vapula: sign in to Claude again", "Claude is signed out.", "https://vapula.example/settings?tab=providers")
+	if len(r.pager.pages) != 1 {
+		t.Fatalf("pages = %d, want 1", len(r.pager.pages))
+	}
+	if p := r.pager.pages[0]; p.Title != "Vapula: sign in to Claude again" || p.Link != "https://vapula.example/settings?tab=providers" {
+		t.Fatalf("page = %+v", p)
 	}
 }

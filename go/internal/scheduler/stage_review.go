@@ -54,7 +54,7 @@ const maxReviewSwitches = 3
 
 // Phases of a job the review stopped.
 const (
-	PhaseReviewFailed           = "review_failed"
+	PhaseReviewFailed           = store.PhaseReviewFailed
 	PhaseReviewChangesRequested = "review_changes_requested"
 )
 
@@ -82,9 +82,11 @@ type reviewState struct {
 	Runtime  string `json:"runtime,omitempty"`
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
-	// Refused are the providers that stopped this review with a usage
-	// limit; the reviewer is chosen again without them (vap-plz7).
-	Refused []string `json:"refused,omitempty"`
+	// Refused are the providers that failed this review (a usage limit,
+	// vap-plz7, or any other provider failure, vap-m8ue); the reviewer is
+	// chosen again without them. Failures says what each one said.
+	Refused  []string                    `json:"refused,omitempty"`
+	Failures []harnesses.ProviderFailure `json:"failures,omitempty"`
 	// Result is how the reviewer run ended, Verdict what it decided; Posted
 	// records that the verdict is on the PR.
 	Result  *harnesses.RunResult `json:"result,omitempty"`
@@ -267,7 +269,7 @@ func (g GitPipelineExecutor) reviewGate(ctx context.Context, run *jobRun, headSH
 	if rs.SHA != headSHA {
 		rs.Reviews++
 		rs.SHA, rs.Nonce, rs.Reviewer = headSHA, newRunID(), g.ReviewAgent(run.item.AgentID)
-		rs.Runtime, rs.Provider, rs.Model, rs.Refused = "", "", "", nil
+		rs.Runtime, rs.Provider, rs.Model, rs.Refused, rs.Failures = "", "", "", nil, nil
 		rs.Result, rs.Verdict, rs.Posted = nil, nil, false
 	}
 	run.vs.setStage(stageReview) // saves the review before the reviewer starts
@@ -327,14 +329,7 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 				return stoppedOutcome(pr) // the grant stays for the reattached reviewer
 			}
 			revoke()
-			if hRes.Outcome == harnesses.OutcomeUsageLimit && rs.Provider != "local" && len(rs.Refused) < maxReviewSwitches {
-				// Its provider is out of usage: review again on another one,
-				// or on local when none is left (vap-plz7).
-				g.recordPromptEvent(ctx, js.ThreadID, tag, 1, fmt.Sprintf("The reviewer's provider %s hit its usage limit (%s); the review moves to another provider.",
-					cmpOr(rs.Provider, "(the job's)"), tailText(hRes.ErrorDetail, 300)))
-				rs.Refused = append(rs.Refused, rs.Provider)
-				rs.Runtime, rs.Provider, rs.Model = "", "", ""
-				vs.setStage(stageReview)
+			if g.reviewerProviderFailed(ctx, run, rs, tag, hRes) {
 				continue
 			}
 			rs.Result = &hRes
@@ -345,6 +340,10 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 			return toOwner(PhaseReviewFailed, "after the review the checkout could not be put back: "+detail)
 		}
 		if o := rs.Result.Outcome; o != harnesses.OutcomeCompleted && o != harnesses.OutcomeIdleTimeout {
+			if len(rs.Failures) > 0 {
+				return toOwner(PhaseReviewFailed, fmt.Sprintf("no provider the reviewer %s may use could review PR #%d, so it is not merged unreviewed: %s; last: %s",
+					rs.Reviewer, pr.PRNumber, harnesses.FailuresSummary(rs.Failures), tailText(rs.Result.ErrorDetail, 300)))
+			}
 			return toOwner(PhaseReviewFailed, fmt.Sprintf("the reviewer %s did not finish (%s): %s; PR #%d is not merged unreviewed",
 				rs.Reviewer, o, tailText(rs.Result.ErrorDetail, 1000), pr.PRNumber))
 		}
@@ -391,7 +390,9 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 	js := run.js
 	spec := js.runSpec(run.dir)
 	spec.Env = maps.Clone(js.Env)
-	if rs.Reviewer == "" || (rs.Reviewer == run.item.AgentID && len(rs.Refused) == 0) {
+	// An author that picks its provider is not reviewed by the model that
+	// wrote the work: it reviews on another of its providers (vap-m8ue).
+	if rs.Reviewer == "" || (rs.Reviewer == run.item.AgentID && len(rs.Refused) == 0 && !js.Engine.Picks()) {
 		rs.Provider = js.Provider
 		return spec, func() {}, nil
 	}
@@ -404,10 +405,19 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 			eng = resolved
 		}
 	}
-	if len(rs.Refused) > 0 && len(eng.Models) > 0 {
+	if len(eng.Models) > 0 {
 		eng.Models = maps.Clone(eng.Models)
 		for _, p := range rs.Refused {
 			delete(eng.Models, p)
+		}
+		// The model that wrote the work does not review it.
+		if wp, wm := js.writer(); eng.Picks() && wp != "" && strings.TrimSpace(eng.Models[wp]) == wm {
+			delete(eng.Models, wp)
+		}
+		// In a Review again run a repair turn writes on this run's runtime:
+		// once one has, that model does not review its own fix either.
+		if js.WriterProvider != "" && js.CIRounds > 0 && eng.Picks() && strings.TrimSpace(eng.Models[js.Provider]) == js.Model {
+			delete(eng.Models, js.Provider)
 		}
 	}
 	broker := g.reviewBroker()
@@ -517,4 +527,25 @@ func (g GitPipelineExecutor) postReview(ctx context.Context, run *jobRun, rs *re
 	if g.OnPublish != nil && seq > 0 {
 		g.OnPublish(run.js.ThreadID, map[string]any{"type": "event", "seq": seq, "series": 0, "bead_seq": 0, "piece_id": "", "role": "", "event": payload})
 	}
+}
+
+// reviewerProviderFailed handles a reviewer run its provider failed (a
+// refused model or sign-in, a usage limit, an outage): the review moves to
+// the reviewer's next provider, or local when none is left, up to
+// maxReviewSwitches times. It reports whether the review runs again.
+func (g GitPipelineExecutor) reviewerProviderFailed(ctx context.Context, run *jobRun, rs *reviewState, tag string, hRes harnesses.RunResult) bool {
+	if !harnesses.IsProviderFailure(hRes.Outcome) || rs.Provider == "" || rs.Provider == "local" {
+		return false
+	}
+	rs.Failures = append(rs.Failures, harnesses.ProviderFailure{Provider: rs.Provider, Model: rs.Model, Outcome: hRes.Outcome,
+		Detail: tailText(hRes.ErrorDetail, 500), At: time.Now().UTC()})
+	if len(rs.Refused) >= maxReviewSwitches {
+		return false
+	}
+	g.recordPromptEvent(ctx, run.js.ThreadID, tag, 1, fmt.Sprintf("The reviewer's provider %s failed (%s: %s); the review moves to another provider.",
+		rs.Provider, hRes.Outcome, tailText(hRes.ErrorDetail, 300)))
+	rs.Refused = append(rs.Refused, rs.Provider)
+	rs.Runtime, rs.Provider, rs.Model = "", "", ""
+	run.vs.setStage(stageReview)
+	return true
 }

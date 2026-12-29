@@ -193,7 +193,7 @@ def test_create_argv_is_the_whole_boundary(fake):
         "--network", "none",
         "--user", "10001:1000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--pids-limit", "1024", "--memory", "12g", "--cpus", "8",
+        "--pids-limit", "1024", "--memory", "12g", "--shm-size", "12g", "--cpus", "8",
         "--ulimit", "core=0",
         "--log-driver", "none",
         "--tmpfs", f"/home/worker:{HOME_TMPFS}",
@@ -437,10 +437,17 @@ def test_a_cancel_from_another_thread_kills_the_container_and_cleans_up(fake, mo
     monkeypatch.setenv("FAKE_DOCKER_MODE", "hang")
     began = time.monotonic()
     with ex.Run(fake.spec(timeout=60), docker=fake.docker) as run:
-        timer = threading.Timer(0.3, run.cancel)
-        timer.start()
+        def cancel_once_started():
+            # The container must be running when the cancel comes: on a loaded host a fixed
+            # delay could land between create and start, where no kill is needed.
+            deadline = time.monotonic() + 5
+            while "start" not in fake.verbs() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            run.cancel()
+        canceller = threading.Thread(target=cancel_once_started)
+        canceller.start()
         list(run.output())
-        timer.join()
+        canceller.join()
         assert (run.exit_status, run.outcome) == (137, ex.CANCELLED)
     assert time.monotonic() - began < 8
     calls = fake.calls()

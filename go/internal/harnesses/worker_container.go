@@ -81,7 +81,9 @@ func WorkerContainerArgs(spec RunSpec) []string {
 // would mount a deleted workspace) and starts a fresh one.
 func StartWorkerContainer(ctx context.Context, dockerBin string, spec RunSpec) error {
 	dockerBin = dockerOrDefault(dockerBin)
-	forceRemoveContainer(dockerBin, spec.WorkerName)
+	if err := removeLeftoverWorker(ctx, dockerBin, spec.WorkerName); err != nil {
+		return err
+	}
 	if spec.ControlDir != "" {
 		if err := PrepareControlDir(spec.ControlDir); err != nil {
 			return err
@@ -92,6 +94,39 @@ func StartWorkerContainer(ctx context.Context, dockerBin string, spec RunSpec) e
 		return fmt.Errorf("%w: docker run: %v: %s", ErrStartupEnv, err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// removeLeftoverWorker removes the container under name and waits until the
+// name is free. A retry reuses its first attempt's worker name, and the
+// daemon may still be removing that container when the docker rm client
+// gives up, so a run straight after it failed with "the container name is
+// already in use" (vap-4xtt).
+func removeLeftoverWorker(ctx context.Context, dockerBin, name string) error {
+	if name == "" || !containerExists(ctx, dockerBin, name) {
+		return nil
+	}
+	deadline := time.Now().Add(removeWait)
+	for {
+		forceRemoveContainer(dockerBin, name)
+		if !containerExists(ctx, dockerBin, name) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w: the leftover container %s from an earlier attempt could not be removed within %s", ErrStartupEnv, name, removeWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+// containerExists reports whether docker knows a container called name.
+func containerExists(ctx context.Context, dockerBin, name string) bool {
+	ictx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return exec.CommandContext(ictx, dockerBin, "inspect", "--type", "container", "--format", "{{.Id}}", name).Run() == nil
 }
 
 // EnsureWorkerContainer starts the job's container unless it is already

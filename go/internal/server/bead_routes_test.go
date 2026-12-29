@@ -169,6 +169,270 @@ func TestBeadToolsWriteARepositorysBeads(t *testing.T) {
 	}
 }
 
+// fakeInheritingBeads puts a bd on PATH that emulates bd --parent's label
+// inheritance for one enrolled repository: a child of p-1 (labels fleet,
+// agent:x and order:PC-7) is created with the parent's labels plus any the
+// request names, in $HOME/child_labels one per line; show r-c reads that file
+// back, so label remove takes its lines out.
+func fakeInheritingBeads(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, "agent-fleet", "beads", "server-r", ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := `#!/bin/sh
+echo "$*" >> "$HOME/bd.log"
+lf="$HOME/child_labels"
+case "$*" in
+  "show p-1 --json")
+    echo '[{"id":"p-1","title":"Fleet epic","status":"open","issue_type":"epic","labels":["fleet","agent:x","order:PC-7"]}]' ;;
+  "create --silent --title="*)
+    : > "$lf"
+    parent="" explicit=""
+    for a in "$@"; do
+      case "$a" in
+        --parent=*) parent=${a#--parent=} ;;
+        --labels=*) explicit=${a#--labels=} ;;
+      esac
+    done
+    if [ -n "$parent" ] && [ "$parent" != "p-1" ]; then echo "no such bead: $parent" >&2; exit 1; fi
+    if [ "$parent" = "p-1" ]; then
+      printf '%s\n' fleet agent:x order:PC-7 >> "$lf"
+    fi
+    if [ -n "$explicit" ]; then
+      oifs=$IFS IFS=','
+      for l in $explicit; do [ -n "$l" ] && printf '%s\n' "$l" >> "$lf"; done
+      IFS=$oifs
+    fi
+    awk '!seen[$0]++' "$lf" > "$lf.tmp" && mv "$lf.tmp" "$lf"
+    echo r-c ;;
+  "label add -- r-c "*)
+    printf '%s\n' "$5" >> "$lf"
+    awk '!seen[$0]++' "$lf" > "$lf.tmp" && mv "$lf.tmp" "$lf" ;;
+  "label remove -- r-c "*)
+    awk -v drop="$5" '$0 != drop' "$lf" > "$lf.tmp" && mv "$lf.tmp" "$lf" ;;
+  "show r-c --json")
+    labels=""
+    if [ -f "$lf" ]; then labels=$(awk '{printf "%s\"%s\"", (NR>1 ? "," : ""), $0}' "$lf"); fi
+    echo "[{\"id\":\"r-c\",\"title\":\"Child one\",\"status\":\"open\",\"issue_type\":\"task\",\"parent\":\"p-1\",\"labels\":[$labels]}]" ;;
+  *) echo "no such bead" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+}
+
+// Fleet marks may not come from a token that may not submit jobs (vap-fhkk,
+// Paperclip CIT-544): create_bead refuses them among the labels it names and
+// takes off whatever the child inherits from its parent through bd --parent;
+// add_label refuses them. A token that may submit jobs, and the owner, keep
+// today's behaviour.
+func TestFleetMarksNeedSubmitPermission(t *testing.T) {
+	fakeInheritingBeads(t)
+	srv, url, _ := scopeFixture(t)
+	bdLog := func() string {
+		raw, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), "bd.log"))
+		return string(raw)
+	}
+	no := false
+	for i := range srv.vapulaCfg.APIClients {
+		switch srv.vapulaCfg.APIClients[i].Name {
+		case "paperclip": // writes beads, may not submit jobs
+			srv.vapulaCfg.APIClients[i].MayWriteBeads = true
+			srv.vapulaCfg.APIClients[i].MaySubmitJobs = &no
+		case "other": // writes beads, submits (may_submit_jobs absent)
+			srv.vapulaCfg.APIClients[i].MayWriteBeads = true
+		}
+	}
+	labelsOf := func(out map[string]any) []string {
+		raw, _ := out["labels"].([]any)
+		var got []string
+		for _, l := range raw {
+			got = append(got, l.(string))
+		}
+		return got
+	}
+	has := func(labels []string, want string) bool {
+		for _, l := range labels {
+			if l == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// A token that may submit jobs: the child keeps the fleet marks it
+	// inherits from its parent, and nothing is taken off.
+	sub := &mcpClient{t: t, url: url + "/mcp", token: "tok-other"}
+	out, text, isErr := sub.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "Child one",
+		"parent": "p-1", "labels": []any{"order:9"}})
+	if isErr || out["id"] != "r-c" {
+		t.Fatalf("creating client create_bead = %v %s, want r-c", out, text)
+	}
+	for _, want := range []string{"fleet", "agent:x", "order:PC-7", "order:9"} {
+		if !has(labelsOf(out), want) {
+			t.Errorf("creating client's child labels = %v, want %q kept", labelsOf(out), want)
+		}
+	}
+	if strings.Contains(bdLog(), "label remove") {
+		t.Errorf("a token that may submit jobs had marks taken off: %q", bdLog())
+	}
+
+	// A token that may not: the child comes back without the fleet marks it
+	// inherited, and without them on file; the labels it named that are not
+	// marks (fleet:held holds the fleet off) stay.
+	pcn := &mcpClient{t: t, url: url + "/mcp", token: "tok-pc"}
+	out, text, isErr = pcn.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "Child one",
+		"parent": "p-1", "labels": []any{"order:9", "fleet:held"}})
+	if isErr || out["id"] != "r-c" {
+		t.Fatalf("restricted create_bead = %v %s, want r-c", out, text)
+	}
+	got := labelsOf(out)
+	for _, want := range []string{"order:9", "order:PC-7", "fleet:held"} {
+		if !has(got, want) {
+			t.Errorf("restricted child labels = %v, want %q kept", got, want)
+		}
+	}
+	for _, unwanted := range []string{"fleet", "agent:x"} {
+		if has(got, unwanted) {
+			t.Errorf("restricted child labels = %v, want the inherited %q taken off", got, unwanted)
+		}
+	}
+	for _, l := range []string{"label remove -- r-c fleet\n", "label remove -- r-c agent:x\n"} {
+		if !strings.Contains(bdLog(), l) {
+			t.Errorf("bd calls = %q, want %q", bdLog(), l)
+		}
+	}
+
+	// The marks it names are refused before bd runs, over MCP and REST, in
+	// create_bead and add_label; case variants, older agent marks, and
+	// comma-smuggled marks count too.
+	before := bdLog()
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "labels": []any{"order:1", "agent:y"}}, "fleet mark agent:y"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "labels": []any{"AGENT:y"}}, "fleet mark AGENT:y"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "labels": []any{"order:1,fleet"}}, "fleet mark fleet"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "labels": []any{"order:1, agent:y"}}, "fleet mark agent:y"},
+		{"create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "parent": "p-1", "labels": []any{"tier:local"}}, "fleet mark tier:local"},
+		{"add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-c", "label": "fleet"}, "fleet mark fleet"},
+		{"add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-c", "label": "FLEET"}, "fleet mark FLEET"},
+		{"add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-c", "label": "Agent:local"}, "fleet mark Agent:local"},
+		{"add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-c", "label": "order:1,fleet"}, "fleet mark fleet"},
+	} {
+		if _, text, isErr := pcn.call(c.tool, c.args); !isErr || !strings.Contains(text, "may not submit jobs") || !strings.Contains(text, c.want) {
+			t.Errorf("%s %v = %q (error %v), want a refusal naming the mark", c.tool, c.args, text, isErr)
+		}
+	}
+	if status := doReq(t, http.MethodPost, url+"/api/v1/beads", "tok-pc", `{"repo":"vapula-bot/r","title":"x","parent":"p-1","labels":["fleet"]}`); status != http.StatusForbidden {
+		t.Errorf("REST create_bead with a fleet mark = %d, want 403", status)
+	}
+	if status := doReq(t, http.MethodPost, url+"/api/v1/beads", "tok-pc", `{"repo":"vapula-bot/r","title":"x","labels":["order:1,fleet"]}`); status != http.StatusForbidden {
+		t.Errorf("REST create_bead with a comma-smuggled fleet mark = %d, want 403", status)
+	}
+	if bdLog() != before {
+		t.Errorf("a refused label ran bd: %q", strings.TrimPrefix(bdLog(), before))
+	}
+
+	// A scoped client with no contacts cannot submit jobs even when
+	// may_submit_jobs is absent, so it also gets no fleet marks.
+	srv.vapulaCfg.APIClients = append(srv.vapulaCfg.APIClients, VapulaAPIClient{
+		Name: "beads-only", TokenSHA256: tokenHash("tok-beads-only"),
+		Repos: []string{"vapula-bot/*"}, MayWriteBeads: true,
+	})
+	srv.auth.tokenHashes[tokenHash("tok-beads-only")] = "beads-only"
+	beadsOnly := &mcpClient{t: t, url: url + "/mcp", token: "tok-beads-only"}
+	out, text, isErr = beadsOnly.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "Child two", "parent": "p-1"})
+	if isErr || out["id"] != "r-c" {
+		t.Fatalf("beads-only create_bead = %v %s, want r-c", out, text)
+	}
+	if has(labelsOf(out), "fleet") || has(labelsOf(out), "agent:x") || !has(labelsOf(out), "order:PC-7") {
+		t.Errorf("beads-only child labels = %v, want fleet/agent:x stripped and order:PC-7 kept", labelsOf(out))
+	}
+	if _, text, isErr := beadsOnly.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "x", "labels": []any{"fleet"}}); !isErr || !strings.Contains(text, "may not submit jobs") {
+		t.Errorf("beads-only explicit fleet label = %q (error %v), want refusal", text, isErr)
+	}
+
+	// A token that may submit jobs still labels; the owner is untouched.
+	if out, text, isErr := sub.call("add_label", map[string]any{"repo": "vapula-bot/r", "id": "r-c", "label": "fleet"}); isErr || out["id"] != "r-c" {
+		t.Errorf("creating client add_label = %v %s", out, text)
+	}
+	owner := &mcpClient{t: t, url: url + "/mcp", token: "tok-owner"}
+	if out, text, isErr := owner.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "Child one", "parent": "p-1"}); isErr || !has(labelsOf(out), "fleet") {
+		t.Errorf("owner create_bead under a fleet parent = %v %s, want the marks inherited", out, text)
+	}
+}
+
+// When a restricted token creates a child under a parent and bd fails while
+// inspecting or stripping inherited fleet marks, create_bead must fail loudly
+// (502) rather than silently returning 201 with fleet marks left on the bead.
+func TestFleetMarkStripFailuresAreReported(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, "agent-fleet", "beads", "server-r", ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	script := `#!/bin/sh
+echo "$*" >> "$HOME/bd.log"
+case "$*" in
+  "create --silent --title="*)
+    if [ -f "$HOME/fail_show" ]; then echo r-noshow; else echo r-norem; fi ;;
+  "show r-noshow --json")
+    echo "dolt timeout" >&2; exit 1 ;;
+  "show r-norem --json")
+    echo '[{"id":"r-norem","title":"Child","status":"open","parent":"p-1","labels":["fleet","agent:x","order:PC-7"]}]' ;;
+  "label remove -- r-norem fleet")
+    echo "remove failed" >&2; exit 1 ;;
+  "label remove -- r-norem agent:x")
+    exit 0 ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+
+	srv, url, _ := scopeFixture(t)
+	no := false
+	for i := range srv.vapulaCfg.APIClients {
+		if srv.vapulaCfg.APIClients[i].Name == "paperclip" {
+			srv.vapulaCfg.APIClients[i].MayWriteBeads = true
+			srv.vapulaCfg.APIClients[i].MaySubmitJobs = &no
+		}
+	}
+	pcn := &mcpClient{t: t, url: url + "/mcp", token: "tok-pc"}
+
+	// 1. bd show fails right after create with parent -> must return error (not 201).
+	if err := os.WriteFile(filepath.Join(home, "fail_show"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, text, isErr := pcn.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "Child", "parent": "p-1"}); !isErr || !strings.Contains(text, "inherited labels could not be checked") {
+		t.Errorf("create_bead when post-create show fails = %q (error %v), want inherited-label error", text, isErr)
+	}
+	if status := doReq(t, http.MethodPost, url+"/api/v1/beads", "tok-pc", `{"repo":"vapula-bot/r","title":"Child","parent":"p-1"}`); status != http.StatusBadGateway {
+		t.Errorf("REST create_bead when post-create show fails = %d, want 502", status)
+	}
+
+	// 2. bd label remove fails for fleet -> still attempts to remove agent:x and returns 502.
+	_ = os.Remove(filepath.Join(home, "fail_show"))
+	if _, text, isErr := pcn.call("create_bead", map[string]any{"repo": "vapula-bot/r", "title": "Child", "parent": "p-1"}); !isErr || !strings.Contains(text, "inherited label fleet") {
+		t.Errorf("create_bead when remove fails = %q (error %v), want remove error naming fleet", text, isErr)
+	}
+	raw, _ := os.ReadFile(filepath.Join(home, "bd.log"))
+	if !strings.Contains(string(raw), "label remove -- r-norem agent:x\n") {
+		t.Errorf("bd.log = %q, want agent:x removal attempted even after fleet removal failed", string(raw))
+	}
+}
+
 // note_bead appends to a bead's notes under the same rules as add_label:
 // may_write_beads, the client's own repositories, an enrolled one, and a
 // clean, capped text (vap-ioyc).

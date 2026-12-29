@@ -66,17 +66,8 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	// A stop signal cancels everything with harnesses.ErrShutdown as the
-	// cause, so a job's verify run is left going for the next vapulad
-	// instead of being killed (vap-yvf0).
-	ctx, stop := context.WithCancelCause(context.Background())
+	ctx, stop := shutdownContext()
 	defer stop(nil)
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigs
-		stop(harnesses.ErrShutdown)
-	}()
 
 	driver := harnesses.CLIDriver{
 		Backend: harnesses.ACPBackend{
@@ -85,7 +76,8 @@ func main() {
 			ModelAPIKey:  cfg.ModelAPIKey,
 			Registry:     sessions,
 			// The scheduler's limits are set below and by executorWithLimits.
-			ModelRetryWindow: lim.ModelRetryWindow,
+			ModelRetryWindow:    lim.ModelRetryWindow,
+			FrontierRetryWindow: lim.FrontierRetryWindow,
 		},
 	}
 	var smokeExec runner.Executor = runner.DockerExecutor{}
@@ -124,22 +116,28 @@ func main() {
 		Beads:   adapters.CLIBeadsClient{},
 		// The bead a direct job's task names is claimed when the job runs and
 		// closed when its PR merges.
-		BeadsDirFor:     srv.BeadsDirFor,
-		Executor:        executorWithLimits(pipeline, lim),
-		AgentSlots:      map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
-		ResolveSlots:    srv.AgentSlots,
-		UsageHolds:      srv.UsageHolds,
-		PreflightLabel:  srv.HandsOnLabel,
-		NextAgent:       srv.FallbackAgent,
-		HeldReviewAgent: srv.HeldReviewAgent,
-		ProviderRefused: srv.ProviderRefused,
-		LeaseTTL:        lim.LeaseTTL,
-		Signals:         startSignals(ctx, srv.SignalsConfig(), st),
+		BeadsDirFor:       srv.BeadsDirFor,
+		Executor:          executorWithLimits(pipeline, lim),
+		AgentSlots:        map[string]int{"local": 1, "claude": 4, "codex": 4, "antigravity": 4, "*": 1},
+		ResolveSlots:      srv.AgentSlots,
+		UsageHolds:        srv.UsageHolds,
+		PreflightLabel:    srv.HandsOnLabel,
+		NextAgent:         srv.FallbackAgent,
+		HeldReviewAgent:   srv.HeldReviewAgent,
+		ProviderRefused:   srv.ProviderRefused,
+		LeaseTTL:          lim.LeaseTTL,
+		ProviderSignedOut: srv.ProviderSignedOut, // vap-m8ue
+		WaitsForSignIn:    srv.WaitsForSignIn,
+		WaitsForProviders: srv.WaitsForProviders,
+		JobLink:           srv.JobLink,        // vap-i6ch
+		FileAgentFault:    srv.FileAgentFault, // vap-i6ch
+		Signals:           startSignals(ctx, srv.SignalsConfig(), st),
 	}
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	if prs, ok := forge.(adapters.PRReader); ok {
 		sched.PRs = prs
 	}
+	srv.SetOwnerAlert(sched.Signals.OwnerAlert) // the page for a fault bead that cannot be filed; set before any job ends
 	// Jobs the previous vapulad was running carry on; their containers are
 	// spared from orphan cleanup, everything else is requeued.
 	resumed, err := sched.ReattachInterrupted(ctx)
@@ -256,10 +254,13 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // startMaintenance starts the background upkeep loops: approval sweeps, the
 // disk watch, the bot's repository access and the canary.
 func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
+	go srv.WatchFaults(ctx, signals.OwnerAlert)
 	go runApprovalSweep(ctx, st)
-	go runDiskWatch(ctx, st, cfg.StateDir, signals)
+	go runDiskWatch(ctx, &diskWatch{dir: cfg.StateDir, st: st, fault: srv.FileAgentFault, page: signals.OwnerAlert,
+		helper: srv.SignalsConfig().Helper()})
 	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
 	go runCanary(ctx, maintenance.Canary{Cfg: srv.CanaryConfig(), Beads: adapters.CLIBeadsClient{}, Items: st, Now: time.Now})
+	go srv.WatchSignIns(ctx, signals.OwnerAlert) // a nil signals still lists the alert on the page
 }
 
 func runApprovalSweep(ctx context.Context, st *store.Store) {
@@ -406,4 +407,18 @@ func runBotAccess(ctx context.Context, cfg config.Config, botToken string, setti
 			pass()
 		}
 	}
+}
+
+// shutdownContext is cancelled by a stop signal with harnesses.ErrShutdown as
+// the cause, so a job's verify run is left going for the next vapulad
+// instead of being killed (vap-yvf0).
+func shutdownContext() (context.Context, context.CancelCauseFunc) {
+	ctx, stop := context.WithCancelCause(context.Background())
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigs
+		stop(harnesses.ErrShutdown)
+	}()
+	return ctx, stop
 }

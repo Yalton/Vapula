@@ -106,6 +106,8 @@ func (s *CredentialStore) mark(provider, state string) {
 // markErr records what a failed refresh or read means for the provider.
 func (s *CredentialStore) markErr(provider string, err error) {
 	if errors.Is(err, ErrNeedsLogin) {
+		// Logged: the vendor's reason is otherwise lost (vap-i6ch).
+		fmt.Fprintf(os.Stderr, "vapula-broker: %s sign-in refused: %v\n", provider, err)
 		s.mark(provider, "needs-login")
 	} else {
 		s.mark(provider, "error")

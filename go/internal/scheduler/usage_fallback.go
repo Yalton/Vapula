@@ -37,21 +37,24 @@ func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome 
 		return
 	}
 	if next == "" {
+		if s.waitForProviders(ctx, item, now) {
+			return
+		}
 		outcome.FinalState = store.WorkStateNeedsOwner
-		outcome.Phase = PhaseUsageLimit + "_exhausted"
-		outcome.ErrorDetail = fmt.Sprintf("%s is out of usage and no other agent can take the job: %s", item.AgentID, outcome.ErrorDetail)
+		outcome.Phase = exhaustedPhase(*outcome)
+		outcome.ErrorDetail = fmt.Sprintf("%s's provider %s and no other agent can take the job: %s", item.AgentID, failureReason(*outcome), outcome.ErrorDetail)
 		s.usageNotice(ctx, threadID, item, now, outcome.ErrorDetail)
 		return
 	}
 	if err := s.Store.SetWorkItemAgent(ctx, item.ID, next, now); err != nil {
 		outcome.FinalState = store.WorkStateNeedsOwner
-		outcome.ErrorDetail = fmt.Sprintf("%s is out of usage; moving the job to %s failed: %v", item.AgentID, next, err)
+		outcome.ErrorDetail = fmt.Sprintf("%s's provider %s; moving the job to %s failed: %v", item.AgentID, failureReason(*outcome), next, err)
 		return
 	}
 	if threadID != "" {
 		_ = s.Store.ReassignThread(ctx, threadID, next, "queued", "")
 	}
-	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s is out of usage; the job moves to %s and starts again.", item.AgentID, next))
+	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s's provider %s; the job moves to %s and starts again.", item.AgentID, failureReason(*outcome), next))
 }
 
 // maxProviderSwitches bounds how often an agent that picks its provider
@@ -71,9 +74,12 @@ func (s *Scheduler) runAgainOnAnotherProvider(ctx context.Context, item *store.W
 			s.backToHeld(ctx, item, outcome, now)
 			return
 		}
+		if s.waitForProviders(ctx, item, now) {
+			return
+		}
 		outcome.FinalState = store.WorkStateNeedsOwner
-		outcome.Phase = PhaseUsageLimit + "_exhausted"
-		outcome.ErrorDetail = fmt.Sprintf("%s's providers refused the job for usage %d times: %s", item.AgentID, n, outcome.ErrorDetail)
+		outcome.Phase = exhaustedPhase(*outcome)
+		outcome.ErrorDetail = allProvidersFailedDetail(item.AgentID, item.PayloadJSON, outcome.ErrorDetail)
 		s.usageNotice(ctx, threadID, item, now, outcome.ErrorDetail)
 		return
 	}
@@ -81,7 +87,7 @@ func (s *Scheduler) runAgainOnAnotherProvider(ctx context.Context, item *store.W
 	if who == "" {
 		who = "its provider"
 	}
-	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s is out of usage; %s runs the job again on another provider.", who, item.AgentID))
+	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s %s; %s runs the job again on its next provider.", who, failureReason(*outcome), item.AgentID))
 }
 
 // waitForFrontier handles a job its agent would not run on the local model
@@ -92,13 +98,43 @@ func (s *Scheduler) waitForFrontier(ctx context.Context, item *store.WorkItem, o
 		s.backToHeld(ctx, item, outcome, now)
 		return
 	}
+	if s.waitForProviders(ctx, item, now) {
+		return
+	}
 	n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
 	if err == nil && n >= maxProviderSwitches {
 		outcome.FinalState = store.WorkStateNeedsOwner
 		outcome.Phase = PhaseNoFrontier + "_exhausted"
-		outcome.ErrorDetail = fmt.Sprintf("no frontier provider had usage across %d starts: %s", n, outcome.ErrorDetail)
+		outcome.ErrorDetail = allProvidersFailedDetail(item.AgentID, item.PayloadJSON, fmt.Sprintf("no frontier provider could take it across %d starts: %s", n, outcome.ErrorDetail))
 	}
 	s.usageNotice(ctx, itemThreadID(item), item, now, outcome.ErrorDetail)
+}
+
+// waitForProviders keeps a job queued, uncounted, when every provider its
+// agent may use is out of usage or signed out: it starts by itself once one
+// is back, and the usage hold keeps it from starting before (Server.
+// UsageHolds). The owner is paged only for a sign-in, by the sign-in alert,
+// never for the job (vap-i6ch). It reports whether the job waits.
+func (s *Scheduler) waitForProviders(ctx context.Context, item *store.WorkItem, now time.Time) bool {
+	signIn := s.WaitsForSignIn != nil && s.WaitsForSignIn(item.AgentID)
+	if !signIn && (s.WaitsForProviders == nil || !s.WaitsForProviders(item.AgentID)) {
+		return false
+	}
+	text := "Every provider this job may use is out of usage or signed out; the job waits and starts by itself when one is back."
+	if signIn {
+		text = "Every provider this job may use needs the owner to sign in again; the job waits and starts by itself afterwards."
+	}
+	s.usageNotice(ctx, itemThreadID(item), item, now, text)
+	return true
+}
+
+// exhaustedPhase is the phase of a job no provider could take: a usage
+// limit, or a provider failure such as a refused model.
+func exhaustedPhase(outcome ExecutionOutcome) string {
+	if outcome.Phase == PhaseProviderFailed {
+		return PhaseProviderFailed + "_exhausted"
+	}
+	return PhaseUsageLimit + "_exhausted"
 }
 
 // heldReviewOf reports whether item is a frontier review of a held PR
