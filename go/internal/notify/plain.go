@@ -44,12 +44,13 @@ func ForAgent(e JobEnd, quiet map[string]bool) bool {
 }
 
 // FaultTitle is the title of the agent bead for a job's end, written as a
-// plain sentence without its full stop, so a page can quote it (FaultLine).
-// A cause outside the job (systemic) names no job or repository, so every
-// job it stops shares one bead; any other names the project and the pull
-// request, or the job.
+// plain sentence without its full stop. A cause outside the job (systemic)
+// names no job or repository, so every job it stops shares one bead; any
+// other names the project and the pull request, or the job. The title is
+// for the agent's bead: it may carry a pull request number or quote the
+// job. The owner's phone gets FaultPhone instead, which carries neither.
 func FaultTitle(e JobEnd) string {
-	if e.FinalState == store.WorkStateNeedsOwner && systemic(e.Phase) {
+	if e.FinalState == store.WorkStateNeedsOwner && Systemic(e.Phase) {
 		return systemicFault(e.Phase)
 	}
 	what := quoted(e.Title)
@@ -127,13 +128,53 @@ func quoted(title string) string {
 	return "“" + t + "”"
 }
 
-// FaultLine is the plain sentence a page says about an open fault bead:
-// its title, for an agent fault, or what the canary's kind says.
-func FaultLine(title string, labels []string) string {
-	for _, l := range labels {
-		if kind, ok := strings.CutPrefix(l, "canary-fault:"); ok {
-			return "Vapula's daily test job failed: " + strings.ReplaceAll(kind, "_", " ") + "."
-		}
+// FaultPhone is the plain sentence an owner's page says about a fault: what
+// failed, and in which project when the fault names one (repo). It is
+// written from the project and the phase alone, never from the bead's title
+// or the job's words: a pull request number, a job id and raw job text stay
+// off the phone and in the job, where the agent's bead carries them
+// (vap-i6ch). A cause outside the job says what stopped, as its shared bead
+// title does; a phase with no plain form here says only that a job stopped.
+func FaultPhone(repo, phase string) string {
+	if Systemic(phase) {
+		return systemicFault(phase) + "."
 	}
-	return strings.TrimRight(title, ". ") + "."
+	if phase == "disk_full" {
+		return "Vapula's state disk is almost full."
+	}
+	if repo == "" {
+		return "A job stopped and needs a look."
+	}
+	var what string
+	switch {
+	case phase == "review_changes_requested":
+		what = "the reviewer still asks for changes after every repair round"
+	case phase == "review_failed":
+		what = "a review could not finish"
+	case phase == "verify_failed":
+		what = "the tests do not pass"
+	case phase == "smoke_failed" || phase == "verify_failed_pr_open" || phase == "ci_failed" ||
+		phase == "ci_wait_failed" || strings.HasSuffix(phase, "_repair_failed"):
+		what = "the checks do not pass"
+	case phase == "merge_failed" || phase == "rebase_conflict" || phase == "ci_repair_push" || phase == "pr_check":
+		what = "Vapula could not update or merge a change"
+	case phase == "credential_check":
+		what = "a change holds a credential, or could not be checked for one"
+	case phase == "tamper_check":
+		what = "the tests fake the standard library, or could not be checked"
+	case phase == "worker_oom":
+		what = "a job ran out of memory"
+	default:
+		what = "a job stopped and needs a look"
+	}
+	return "In " + shortRepo(repo) + ", " + what + "."
+}
+
+// Systemic reports a phase whose cause is outside the job: the forge, the
+// model server, the credential broker, worker launches or the providers
+// kept failing, or something Vapula needs to run jobs is missing. One agent
+// bead covers every job it stops (FaultTitle), and one owner alert covers
+// them all however their numbers differ.
+func Systemic(phase string) bool {
+	return phase == "env_blocked" || strings.HasSuffix(phase, "_exhausted")
 }

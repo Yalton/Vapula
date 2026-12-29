@@ -57,9 +57,11 @@ func TestNtfyPushDoesNotRetryARefusal(t *testing.T) {
 	}
 }
 
-// A page longer than the pager's limit is cut back to whole lines, never
-// mid-sentence and never inside a character, and says so with "…" (vap-i6ch:
-// an owner must never read a sentence cut off on the phone).
+// A page longer than the pager's limit is cut back to whole lines, or — with
+// no whole line to keep — to whole sentences, and never inside a character;
+// a first sentence too long for the page is replaced by a short complete
+// fallback rather than cut off (vap-i6ch: an owner must never read a
+// sentence cut off on the phone).
 func TestANtfyPageTooLongIsCutAtWholeLines(t *testing.T) {
 	push := func(t *testing.T, msg string) string {
 		t.Helper()
@@ -84,7 +86,7 @@ func TestANtfyPageTooLongIsCutAtWholeLines(t *testing.T) {
 			b.WriteString("\n")
 		}
 		got := push(t, b.String())
-		if len(got) > ntfyMessageMax || !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
+		if len(got) > NtfyMessageMax || !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
 			t.Fatalf("body %d bytes, valid %v, ends with the ellipsis %v", len(got), utf8.ValidString(got), strings.HasSuffix(got, "…"))
 		}
 		kept := strings.TrimSuffix(got, "…")
@@ -97,19 +99,30 @@ func TestANtfyPageTooLongIsCutAtWholeLines(t *testing.T) {
 			t.Fatalf("nothing was cut: kept %d of %d bytes", len(kept), b.Len())
 		}
 	})
-	t.Run("no line break", func(t *testing.T) {
-		got := push(t, strings.Repeat("word ", 900)+"end")
-		if len(got) > ntfyMessageMax || !strings.HasSuffix(got, "…") || strings.Contains(got, "wor…") {
-			t.Fatalf("body = %q… (%d bytes)", got[:min(len(got), 60)], len(got))
+	t.Run("no line break, whole sentences", func(t *testing.T) {
+		var b strings.Builder
+		for i := 0; b.Len() < 5000; i++ {
+			fmt.Fprintf(&b, "The review of pull request #%d could not finish. ", i)
 		}
-		if !strings.HasSuffix(strings.TrimSuffix(got, "…"), "word") {
-			t.Fatalf("not cut at a whole word: %q", got[max(0, len(got)-20):])
+		got := push(t, b.String())
+		if len(got) > NtfyMessageMax || !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
+			t.Fatalf("body %d bytes, valid %v: %q", len(got), utf8.ValidString(got), got)
+		}
+		kept := strings.TrimSuffix(got, "…")
+		if !strings.HasSuffix(kept, ".") || !strings.HasPrefix(kept, "The review of pull request #0 ") {
+			t.Fatalf("kept text does not end at a whole sentence: %q", kept[max(0, len(kept)-30):])
+		}
+	})
+	t.Run("one oversized sentence", func(t *testing.T) {
+		got := push(t, strings.Repeat("word ", 900)+"end")
+		if got != tooLongPage {
+			t.Fatalf("body = %q, want the short complete fallback", got)
 		}
 	})
 	t.Run("no break at all", func(t *testing.T) {
-		got := push(t, strings.Repeat("é", 3000)) // 6000 bytes, no space or line break
-		if len(got) > ntfyMessageMax || !utf8.ValidString(got) || !strings.HasSuffix(got, "…") {
-			t.Fatalf("body %d bytes, valid UTF-8 %v", len(got), utf8.ValidString(got))
+		got := push(t, strings.Repeat("é", 3000)) // 6000 bytes, no sentence end at all
+		if got != tooLongPage {
+			t.Fatalf("body = %q, want the short complete fallback", got)
 		}
 	})
 }

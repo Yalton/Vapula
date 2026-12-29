@@ -95,7 +95,7 @@ func (s *Server) checkFaults(ctx context.Context, alert OwnerAlerter, now time.T
 	w.lastPage = now
 	w.mu.Unlock()
 	text := waitingFaultText(due, s.waitAfter(), s.SignalsConfig().Helper())
-	alert(ctx, "faults-waiting:"+strings.Join(ids, ","), "Vapula: a problem is waiting", text, "")
+	alert(ctx, "faults-waiting:"+strings.Join(ids, ","), "Vapula: a problem is waiting", text, waitingFaultLink(due))
 	_ = s.store.RecordAlert(ctx, strings.ReplaceAll(text, "\n", " "), now)
 }
 
@@ -147,20 +147,82 @@ func faultWaits(b adapters.SourceBead, now time.Time, wait time.Duration) bool {
 	return !claimed || (!b.UpdatedAt.IsZero() && now.Sub(b.UpdatedAt) >= faultStaleClaim)
 }
 
-// waitingFaultText is the page: one plain line per bead, then that no
-// agent has picked it up, then what to do.
+// waitingFaultText is the page: one plain line per bead, then that no agent
+// has picked them up, then what to do — in that order, as whole sentences.
+// A batch too long for the pager lists as many faults as fit and sums the
+// rest in one sentence, so the last two always arrive (vap-i6ch).
 func waitingFaultText(due []adapters.SourceBead, wait time.Duration, helper string) string {
-	var lines []string
-	for _, b := range due {
-		lines = append(lines, notify.FaultLine(b.Title, b.Labels))
-	}
 	hours := waitHours(wait)
+	them := "them"
 	if len(due) == 1 {
-		lines = append(lines, "No agent has picked it up for "+hours+".", "Ask "+helper+" to look at it.")
-	} else {
-		lines = append(lines, "No agent has picked them up for "+hours+".", "Ask "+helper+" to look at them.")
+		them = "it"
 	}
-	return strings.Join(lines, "\n")
+	tail := []string{
+		"No agent has picked " + them + " up for " + hours + ".",
+		"Ask " + helper + " to look at " + them + ".",
+	}
+	// The tail always arrives: the fault lines share what is left of the
+	// pager's limit, reserving room for a summary of the faults that did
+	// not fit, at its longest and with the newline before it.
+	limit := adapters.NtfyMessageMax - len(tail[0]) - len(tail[1]) - 3 - len(moreWaitingText(len(due)))
+	var lines []string
+	used, omitted := 0, 0
+	for _, b := range due {
+		line := faultBeadLine(b)
+		n := len(line)
+		if len(lines) > 0 {
+			n++ // the newline before it
+		}
+		if used+n > limit {
+			omitted++
+			continue
+		}
+		used += n
+		lines = append(lines, line)
+	}
+	if omitted > 0 {
+		// Reserved above, so this and the tail fit whatever spilled.
+		lines = append(lines, moreWaitingText(omitted))
+	}
+	return strings.Join(append(lines, tail[0], tail[1]), "\n")
+}
+
+// moreWaitingText sums the faults that did not fit on the page in one
+// complete sentence (vap-i6ch).
+func moreWaitingText(n int) string {
+	if n == 1 {
+		return "One more problem is waiting too."
+	}
+	return strconv.Itoa(n) + " more problems are waiting too."
+}
+
+// waitingFaultLink is the link for a page about waiting beads: the pull
+// request one of them names when any does, and otherwise a job page one
+// names (agentFaultBody records both on the bead), "" when none does. A
+// page carries one link, and the pull request is where the work shows.
+func waitingFaultLink(due []adapters.SourceBead) string {
+	for _, label := range []string{faultPRLine, faultJobPageLine} {
+		for _, b := range due {
+			if u := beadField(b.Description, label); u != "" {
+				return u
+			}
+		}
+	}
+	return ""
+}
+
+// faultBeadLine is the page's plain line for one waiting bead: what failed,
+// and in which project when the bead names one. It is written from the
+// bead's kind, phase and project, never from its title: a title carries a
+// pull request number or the job's own words for the agent's sake, and
+// those stay off the phone (vap-i6ch).
+func faultBeadLine(b adapters.SourceBead) string {
+	for _, l := range b.Labels {
+		if kind, ok := strings.CutPrefix(l, "canary-fault:"); ok {
+			return "Vapula's daily test job failed: " + strings.ReplaceAll(kind, "_", " ") + "."
+		}
+	}
+	return notify.FaultPhone(faultBeadRepo(b.Description), faultBeadPhase(b.Labels))
 }
 
 // waitHours says the wait as "3 hours", or in minutes below an hour.

@@ -3,6 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
@@ -10,7 +14,9 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/scheduler"
+	"vapula.dev/vapula/internal/store"
 )
 
 // faultBeadsByLabel is a fault database whose beads carry labels.
@@ -44,23 +50,33 @@ func (f *faultBeadsByLabel) Note(context.Context, string, string, string) error 
 // vap-i6ch: a fault bead still open and unclaimed 3 hours after it was
 // filed pages once; beads due together share one page, at most one page an
 // hour; a claimed bead pages only once its claim has gone 12 hours without
-// an update; a closed one never.
+// an update; a closed one never. The page's plain lines carry no pull
+// request numbers or job text, and its link opens the pull request the
+// beads name, or a job page when none does.
 func TestFaultBeadsNoAgentPicksUpPageOnceAnHour(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
-	agent := func(id, title string, filed time.Duration) adapters.SourceBead {
-		return adapters.SourceBead{ID: id, Title: title, Status: "open", Labels: []string{"bug", "agent-fault", "agent-fault:verify_failed"},
-			CreatedAt: now.Add(-filed), UpdatedAt: now.Add(-filed)}
+	// filed is a bead as FileAgentFault files it: the real title and the
+	// real description, pull request and job page and all.
+	filed := func(id, title, phase, repo, prURL, jobURL string, age time.Duration) adapters.SourceBead {
+		return adapters.SourceBead{ID: id, Title: title, Status: "open",
+			Labels:      []string{"bug", "agent-fault", "agent-fault:" + phase},
+			Description: agentFaultBody(scheduler.AgentFault{Repo: repo, Phase: phase, PRURL: prURL, JobURL: jobURL}),
+			CreatedAt:   now.Add(-age), UpdatedAt: now.Add(-age)}
 	}
+	stale := filed("vap-stale", "In app, the review of pull request #7 could not finish", "review_failed", "org/app",
+		"https://forge.example/org/app/pulls/7", "https://vapula.example/?thread=app-7", 20*time.Hour)
+	stale.Status, stale.Assignee, stale.UpdatedAt = "in_progress", "claude", now.Add(-13*time.Hour)
 	fb := &faultBeadsByLabel{beads: []adapters.SourceBead{
-		agent("vap-a", "In tally, the tests for “Fix the login” do not pass", 4*time.Hour),
+		filed("vap-a", "In tally, the tests for “Fix the login” do not pass", "verify_failed", "org/tally",
+			"", "https://vapula.example/?thread=tally-a", 4*time.Hour),
 		{ID: "vap-b", Title: "Canary: the factory failed with forge_unavailable", Status: "open",
 			Labels: []string{"canary-fault", "canary-fault:forge_unavailable"}, CreatedAt: now.Add(-5 * time.Hour)},
-		agent("vap-new", "In tally, a job stopped and needs a look", time.Hour),
+		filed("vap-new", "In tally, a job stopped and needs a look", "idle_timeout", "org/tally",
+			"", "https://vapula.example/?thread=tally-new", time.Hour),
+		stale,
 		{ID: "vap-claimed", Title: "x", Status: "in_progress", Assignee: "claude", Labels: []string{"agent-fault"},
 			CreatedAt: now.Add(-6 * time.Hour), UpdatedAt: now.Add(-time.Hour)},
-		{ID: "vap-stale", Title: "In app, the review of pull request #7 could not finish", Status: "in_progress", Assignee: "claude",
-			Labels: []string{"agent-fault"}, CreatedAt: now.Add(-20 * time.Hour), UpdatedAt: now.Add(-13 * time.Hour)},
 		{ID: "vap-closed", Title: "y", Status: "closed", Labels: []string{"agent-fault"}, CreatedAt: now.Add(-9 * time.Hour)},
 	}}
 	srv.faultBeads = fb
@@ -74,19 +90,29 @@ func TestFaultBeadsNoAgentPicksUpPageOnceAnHour(t *testing.T) {
 	if len(sent) != 1 {
 		t.Fatalf("pages = %+v, want one", sent)
 	}
-	want := "In tally, the tests for “Fix the login” do not pass.\n" +
+	want := "In tally, the tests do not pass.\n" +
 		"Vapula's daily test job failed: forge unavailable.\n" +
-		"In app, the review of pull request #7 could not finish.\n" +
+		"In app, a review could not finish.\n" +
 		"No agent has picked them up for 3 hours.\n" +
 		"Ask your agent session to look at them."
 	if sent[0].title != "Vapula: a problem is waiting" || sent[0].text != want {
 		t.Fatalf("page = %+v\nwant text\n%s", sent[0], want)
 	}
+	if strings.Contains(sent[0].text, "#") {
+		t.Fatalf("page carries an id: %q", sent[0].text)
+	}
+	// The link is the pull request vap-stale names, ahead of the job page
+	// vap-a comes by: one page, one link, the pull request first.
+	if sent[0].link != "https://forge.example/org/app/pulls/7" {
+		t.Fatalf("page link = %q, want the pull request", sent[0].link)
+	}
 
 	// The new bead comes due 2 hours later; it pages alone, once the hour
-	// since the last page has passed.
+	// since the last page has passed, and links the job's page: it names no
+	// pull request.
 	srv.checkFaults(ctx, alert, now.Add(2*time.Hour+30*time.Minute))
-	if len(sent) != 2 || sent[1].text != "In tally, a job stopped and needs a look.\nNo agent has picked it up for 3 hours.\nAsk your agent session to look at it." {
+	if len(sent) != 2 || sent[1].text != "In tally, a job stopped and needs a look.\nNo agent has picked it up for 3 hours.\nAsk your agent session to look at it." ||
+		sent[1].link != "https://vapula.example/?thread=tally-new" {
 		t.Fatalf("second page = %+v", sent[len(sent)-1])
 	}
 	// The beads cannot be read: no page, rather than a guess.
@@ -98,8 +124,10 @@ func TestFaultBeadsNoAgentPicksUpPageOnceAnHour(t *testing.T) {
 }
 
 // When the bead cannot be filed, the owner is paged instead, in the plain
-// form, so the trouble is not lost. The page links the pull request, or the
-// job's page when there is no pull request (vap-i6ch).
+// form, so the trouble is not lost. The page's line names the project and
+// the trouble — never a pull request number or the job's words — and its
+// link opens the pull request, or the job's page when there is no pull
+// request (vap-i6ch).
 func TestAFaultBeadThatCannotBeFiledPagesTheOwner(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	srv.vapulaCfg.Canary.FaultDatabase = "vap"
@@ -121,15 +149,27 @@ func TestAFaultBeadThatCannotBeFiledPagesTheOwner(t *testing.T) {
 		return sent[len(sent)-1]
 	}
 	title := "In tally, the tests for “Fix the login” do not pass"
-	text := title + ".\n" +
+	text := "In tally, the tests do not pass.\n" +
 		"Vapula could not hand it to an agent, so no one is looking at it yet.\n" +
 		"Ask Helper Example to look at it."
 	got := page(scheduler.AgentFault{Title: title, Repo: "org/tally", Phase: "verify_failed",
 		PRURL: "https://forge.example/org/tally/pulls/5", JobURL: "https://vapula.example/?thread=t"})
-	want := sentAlert{key: "fault-unfiled:" + title, title: "Vapula: a problem needs a look", text: text,
+	want := sentAlert{key: "fault-unfiled:verify_failed@org/tally", title: "Vapula: a problem needs a look", text: text,
 		link: "https://forge.example/org/tally/pulls/5"}
 	if got != want {
 		t.Fatalf("page = %+v\nwant %+v", got, want)
+	}
+	// A review that could not finish pages in plain words about a real
+	// review fault's title: the project and the trouble, never the pull
+	// request's number, which stays in the job.
+	got = page(scheduler.AgentFault{Title: "In app, the review of pull request #7 could not finish",
+		Repo: "org/app", Phase: "review_failed", Detail: "the reviewer claude did not finish (refused)",
+		PRURL: "https://forge.example/org/app/pulls/7"})
+	if want := "In app, a review could not finish.\nVapula could not hand it to an agent, so no one is looking at it yet.\nAsk Helper Example to look at it."; got.text != want {
+		t.Fatalf("review page = %+v\nwant text\n%s", got, want)
+	}
+	if got.key != "fault-unfiled:review_failed@org/app" || strings.Contains(got.text, "#") {
+		t.Fatalf("review page key %q or text %q carries an id", got.key, got.text)
 	}
 	// A trouble with no pull request links the job's page; one with neither
 	// links nothing.
@@ -139,6 +179,108 @@ func TestAFaultBeadThatCannotBeFiledPagesTheOwner(t *testing.T) {
 	}
 	if got := page(scheduler.AgentFault{Title: title, Repo: "org/tally", Phase: "verify_failed"}); got.link != "" {
 		t.Fatalf("page link = %q, want none", got.link)
+	}
+}
+
+// recordingPager counts the pages a test lets through.
+type recordingPager struct{ pages []notify.Page }
+
+func (p *recordingPager) Page(_ context.Context, pg notify.Page) error {
+	p.pages = append(p.pages, pg)
+	return nil
+}
+
+// One reviewer refusal that stalls two pull requests of one project is one
+// trouble on the phone: while the beads cannot be filed, both faults go
+// through the notice ledger and page once. A different project's review is
+// a different condition, and a cause outside any job pages once whatever
+// the repository (vap-i6ch).
+func TestUnfiledFaultsPageOncePerCause(t *testing.T) {
+	srv, _, st := newTestServer(t)
+	srv.vapulaCfg.Canary.FaultDatabase = "vap"
+	srv.faultBeads = &faultBeadsByLabel{err: errors.New("beads server down")}
+	pager := &recordingPager{}
+	sig := &notify.Signals{Pager: pager, Ledger: st, PageRule: store.NoticeRule{Dedup: 12 * time.Hour}}
+	srv.SetOwnerAlert(sig.OwnerAlert)
+	ctx := context.Background()
+	refusal := "the reviewer claude did not finish (refused): the model refused the review"
+	unfiled := func(f scheduler.AgentFault) {
+		t.Helper()
+		if err := srv.FileAgentFault(ctx, f); err == nil {
+			t.Fatal("filing did not fail")
+		}
+	}
+	for _, n := range []int{7, 8} {
+		unfiled(scheduler.AgentFault{Title: fmt.Sprintf("In app, the review of pull request #%d could not finish", n),
+			Repo: "org/app", Phase: "review_failed", Detail: refusal,
+			PRURL: fmt.Sprintf("https://forge.example/org/app/pulls/%d", n)})
+	}
+	if len(pager.pages) != 1 {
+		t.Fatalf("pages = %+v, want one for the one refusal", pager.pages)
+	}
+	unfiled(scheduler.AgentFault{Title: "In tally, the review of pull request #3 could not finish",
+		Repo: "org/tally", Phase: "review_failed", Detail: refusal, PRURL: "https://forge.example/org/tally/pulls/3"})
+	if len(pager.pages) != 2 {
+		t.Fatalf("pages = %+v, want the other project's review to page too", pager.pages)
+	}
+	for _, repo := range []string{"org/app", "org/other"} {
+		unfiled(scheduler.AgentFault{Title: "Vapula could not reach the code forge, and jobs stopped",
+			Repo: repo, Phase: "forge_unavailable_exhausted", Detail: "the forge is down"})
+	}
+	if len(pager.pages) != 3 {
+		t.Fatalf("pages = %+v, want one shared page for the forge being down", pager.pages)
+	}
+	for _, p := range pager.pages {
+		if strings.Contains(p.Message, "#") || strings.Contains(p.Message, "refused") {
+			t.Fatalf("page text carries an id or the raw error: %q", p.Message)
+		}
+	}
+}
+
+// A batch too long for the pager still arrives whole on the phone: as many
+// faults as fit are listed, the rest are summed in one complete sentence,
+// and the impact and the action at the end always arrive (vap-i6ch).
+func TestAFaultBatchTooLongForThePagerStillEndsWhatItNeeds(t *testing.T) {
+	srv, _, st := newTestServer(t)
+	var body string
+	ntfy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body = string(raw)
+	}))
+	defer ntfy.Close()
+	sig, err := notify.New(notify.Config{Pager: notify.PagerConfig{URL: ntfy.URL + "/vapula"}}, st)
+	if err != nil || sig == nil {
+		t.Fatalf("notify.New = (%v, %v)", err, sig)
+	}
+	srv.SetOwnerAlert(sig.OwnerAlert)
+	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	var beads []adapters.SourceBead
+	for i := range 200 { // far more than the pager's limit holds
+		beads = append(beads, adapters.SourceBead{
+			ID: fmt.Sprintf("vap-%03d", i), Title: fmt.Sprintf("In app, the review of pull request #%d could not finish", i+1),
+			Status: "open", Labels: []string{"bug", "agent-fault", "agent-fault:review_failed"},
+			Description: agentFaultBody(scheduler.AgentFault{Repo: "org/app", Phase: "review_failed",
+				PRURL: fmt.Sprintf("https://forge.example/org/app/pulls/%d", i+1)}),
+			CreatedAt: now.Add(-4 * time.Hour), UpdatedAt: now.Add(-4 * time.Hour)})
+	}
+	srv.faultBeads = &faultBeadsByLabel{beads: beads}
+	srv.checkFaults(context.Background(), sig.OwnerAlert, now)
+	if body == "" {
+		t.Fatal("no page arrived")
+	}
+	if len(body) > adapters.NtfyMessageMax {
+		t.Fatalf("page = %d bytes, over the pager's limit", len(body))
+	}
+	if !strings.HasSuffix(body, "Ask your agent session to look at them.") {
+		t.Fatalf("page does not end with the action:\n%s", body)
+	}
+	if !strings.Contains(body, "No agent has picked them up for 3 hours.") || !strings.Contains(body, "more problems are waiting too.") {
+		t.Fatalf("page lacks the impact or the sum of the rest:\n%s", body)
+	}
+	for _, line := range strings.Split(body, "\n") {
+		if !strings.HasSuffix(line, ".") {
+			t.Fatalf("a line is not a whole sentence: %q", line)
+		}
 	}
 }
 
@@ -163,7 +305,8 @@ func TestARealFaultBeadNobodyClaimsPages(t *testing.T) {
 	srv.faultWatch.waitAfter = time.Second
 	ctx := context.Background()
 	if err := srv.FileAgentFault(ctx, scheduler.AgentFault{Title: "In tally, the tests for “Fix the login” do not pass",
-		Repo: "org/tally", Phase: "verify_failed", Detail: "1 test failed"}); err != nil {
+		Repo: "org/tally", Phase: "verify_failed", Detail: "1 test failed",
+		PRURL: "https://forge.example/org/tally/pulls/5"}); err != nil {
 		t.Fatal(err)
 	}
 	var sent []sentAlert
@@ -176,8 +319,11 @@ func TestARealFaultBeadNobodyClaimsPages(t *testing.T) {
 	}
 	time.Sleep(1100 * time.Millisecond)
 	srv.checkFaults(ctx, alert, time.Now())
-	if len(sent) != 1 || !strings.HasPrefix(sent[0].text, "In tally, the tests for “Fix the login” do not pass.\nNo agent has picked it up for 0 minutes.") {
+	if len(sent) != 1 || !strings.HasPrefix(sent[0].text, "In tally, the tests do not pass.\nNo agent has picked it up for 0 minutes.") {
 		t.Fatalf("pages = %+v, want one for the waiting bead", sent)
+	}
+	if sent[0].link != "https://forge.example/org/tally/pulls/5" {
+		t.Fatalf("page link = %q, want the pull request the bead names", sent[0].link)
 	}
 	waiting, err := srv.WaitingFaults(ctx, time.Now())
 	if err != nil || len(waiting) != 1 {
