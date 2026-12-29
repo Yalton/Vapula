@@ -295,7 +295,10 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	}()
 
 	jobCtx, untrack := s.Stops.track(ctx, itemThreadID(item))
-	outcome := s.Executor.ExecuteWorkItem(jobCtx, item)
+	outcome, held := s.handsOnHold(item)
+	if !held {
+		outcome = s.Executor.ExecuteWorkItem(jobCtx, item)
+	}
 	untrack()
 	hbCancel()
 	executorState := outcome.FinalState
@@ -382,7 +385,13 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if outcome.Phase == PhasePreflightDenied {
 		// The job was refused before its worker started: the bead it stands
 		// for is labelled for the hands-on route and carries the missing access.
-		s.markPreflightRefused(ctx, item, outcome, nowFn())
+		// A labelled bead is work for a session with that access, so the job
+		// is held and its bead released for that session, not left with the
+		// owner (vap-9m7t).
+		if s.markPreflightRefused(ctx, item, outcome, nowFn()) {
+			outcome.FinalState = store.WorkStateHeld
+			outcome.ErrorDetail += " The bead is labelled " + s.preflightLabel() + " for a session that has this access."
+		}
 	}
 	s.recordBeadOutcome(ctx, item, outcome, nowFn)
 

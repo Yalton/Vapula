@@ -150,7 +150,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapulad: reattach interrupted jobs: %v\n", err)
 	}
 	harnesses.CleanupOrphanWorkers("docker", pipeline.JobsDir, resumed...)
-	go runIntakeLoop(ctx, srv, intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now})
+	go runIntakeLoop(ctx, srv, intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now, HandsOnLabel: srv.HandsOnLabel})
 
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 

@@ -1225,8 +1225,8 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   once per job, and lists the bead ids in the review comment. Labels come from
   `fleet.follow_up_labels` (default `["fleet:follow-up"]`; `["-"]` for
   none) plus `fleet.hands_on_label` on a hands-on one (default
-  `agent:hands-on`, which the orchestrator's picker holds back from the
-  fleet; `"-"` for none). A follow-up that could not be filed (no beads
+  `agent:hands-on`, which intake leaves out of the
+  fleet, vap-9m7t; `"-"` for none). A follow-up that could not be filed (no beads
   enrolled, bd failed) is named in the comment as `not filed` and tried again
   by the next review. Before this, such a request sent the author into repair
   rounds it could never pass, and the leg stalled as a `Stalled:` bead for
