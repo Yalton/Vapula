@@ -331,11 +331,8 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 	// The PR reviewer runs in this container too, so the Antigravity login
 	// is mounted when the reviewer may run on Antigravity (vap-isog).
 	if rtName == "antigravity" || g.reviewerMayUseAntigravity(item.AgentID) {
-		if home, err := os.UserHomeDir(); err == nil {
-			agyAuth := filepath.Join(home, "agent-fleet", "antigravity", ".gemini")
-			if st, err := os.Stat(agyAuth); err == nil && st.IsDir() {
-				env["VAPULA_AGY_AUTH_DIR"] = agyAuth
-			}
+		if agyAuth := harnesses.AgyAuthDir(); agyAuth != "" {
+			env["VAPULA_AGY_AUTH_DIR"] = agyAuth
 		}
 	}
 	defaultIdle := config.DefaultLimits().IdleTimeout
