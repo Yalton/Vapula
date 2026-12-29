@@ -170,7 +170,9 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
     </select>
     {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)} />}
     {signedOut ?? (listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>)}
-    {substitute && substitute.named === value && <SubstituteNote id={`${id}-substitute`} sub={substitute} provider={providerLabel} pinned={pinned} others={others}
+    {/* A signed-out provider runs no model at all: the sign-in notice says so alone, and the
+        substitute note comes back once it is signed in. */}
+    {!signedOut && substitute && substitute.named === value && <SubstituteNote id={`${id}-substitute`} sub={substitute} provider={providerLabel} pinned={pinned} others={others}
       nameOf={(m) => (known.find((k) => k.id === m)?.name ?? m).replace(/ \(now [^)]*\)$/, "")} />}
     {error}
   </div>;
