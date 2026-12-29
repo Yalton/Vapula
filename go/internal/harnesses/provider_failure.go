@@ -29,6 +29,10 @@ var ErrModelRefused = errors.New("the provider refused the model")
 // ErrSignInFailed marks a run the provider refused for its sign-in.
 var ErrSignInFailed = errors.New("the provider refused the sign-in")
 
+// ErrUsageLimit marks a run the provider refused because its account is out
+// of usage: retrying in the same session cannot help until the limit resets.
+var ErrUsageLimit = errors.New("the provider's usage limit was reached")
+
 // IsProviderFailure reports whether a run that did not complete failed
 // because of its provider, so another provider may finish the job.
 func IsProviderFailure(o RunOutcome) bool {
@@ -201,6 +205,7 @@ const (
 	rpcTransient    rpcFailure = iota // retry the turn in the same session
 	rpcModelRefused                   // the provider refused the model
 	rpcSignIn                         // the provider refused the sign-in
+	rpcUsageLimit                     // the provider's account is out of usage
 	rpcPermanent                      // any other error a retry cannot fix
 )
 
@@ -213,6 +218,12 @@ func (e *acpRPCError) classify() rpcFailure {
 	switch {
 	case status == 401 || status == 403 || containsAny(msg, []string{"invalid api key", "unauthorized", "forbidden", "needs login", "authentication"}):
 		return rpcSignIn
+	case strings.Contains(name, "quota") || IsUsageLimit(msg):
+		// OpenCode's Codex returns {"status":429,"errorName":"provider.quota"}
+		// with "The usage limit has been reached" (d-55583a55bd25,
+		// 2026-12-28); retrying it for the whole window only ends the job.
+		// A bare 429 stays transient: it may be a short rate limit.
+		return rpcUsageLimit
 	case containsAny(msg, modelRefusalMarkers):
 		return rpcModelRefused
 	case (status == 400 || status == 404) && strings.Contains(name, "invalid-request") && strings.Contains(msg, "model"):
@@ -241,6 +252,8 @@ func (e *acpRPCError) failedTurnError(kind rpcFailure) error {
 		return fmt.Errorf("%w: %v", ErrModelRefused, e)
 	case rpcSignIn:
 		return fmt.Errorf("%w: %v", ErrSignInFailed, e)
+	case rpcUsageLimit:
+		return fmt.Errorf("%w: %v", ErrUsageLimit, e)
 	}
 	return e
 }

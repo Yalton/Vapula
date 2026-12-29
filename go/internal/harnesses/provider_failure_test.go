@@ -109,3 +109,39 @@ func TestFailuresSummarySaysWhatEachProviderSaid(t *testing.T) {
 		}
 	}
 }
+
+// codexOutOfUsage is the ACP error OpenCode returned when Nova's Codex
+// account ran out of usage on 2026-12-28 (d-55583a55bd25).
+var codexOutOfUsage = map[string]any{"code": -32603.0,
+	"data":    map[string]any{"errorName": "provider.quota", "service": "session", "status": 429.0},
+	"message": "Internal error: The usage limit has been reached"}
+
+// A provider out of usage ends the run at once as a usage limit, so the
+// job moves to another provider or waits for usage, instead of retrying for
+// the whole window and ending as a failed provider.
+func TestOutOfUsageFailsAtOnceAsUsageLimit(t *testing.T) {
+	f, _, err := runFakeSession(t, []map[string]any{codexOutOfUsage, nil}, time.Hour)
+	if !errors.Is(err, ErrUsageLimit) || len(f.prompts) != 1 {
+		t.Fatalf("err=%v prompts=%d, want ErrUsageLimit after one prompt", err, len(f.prompts))
+	}
+	if res := failedRunResult(err); res.Outcome != OutcomeUsageLimit {
+		t.Fatalf("result = %+v", res)
+	}
+}
+
+// The detail d-55583a55bd25 recorded, read back as text (as the scheduler
+// does for an earlier attempt), is a usage limit too.
+func TestRecordedCodexQuotaDetailIsAUsageLimit(t *testing.T) {
+	detail := "model server unavailable: model server kept failing for 3m0s: acp error: map[code:-32603 data:map[errorName:provider.quota service:session status:429] message:Internal error: The usage limit has been reached]"
+	if !IsUsageLimit(detail) {
+		t.Fatalf("not a usage limit: %s", detail)
+	}
+}
+
+// A bare 429 without a quota name is still retried in the same session.
+func TestPlainTooManyRequestsIsStillRetried(t *testing.T) {
+	busy := map[string]any{"code": -32603.0, "data": map[string]any{"status": 429.0}, "message": "Internal error: Too Many Requests"}
+	if _, _, err := runFakeSession(t, []map[string]any{busy, nil}, time.Minute); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+}
