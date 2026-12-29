@@ -81,6 +81,24 @@ RUN curl -fsSL -o /tmp/docker.tgz https://download.docker.com/linux/static/stabl
         | sha256sum -c - \
     && chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose \
     && docker compose version
+# Java and Groovy, so a repository whose tests run Groovy scripts (Jenkins
+# pipeline tests in homelab-ops, for example) can verify offline: those tests
+# fall back to `docker run groovy`, and a worker has no Docker daemon. The
+# Groovy archive comes from Maven Central, which keeps every release; its hash
+# matches the .sha256 Apache publishes for the same release. groovy finds Java
+# only through JAVA_HOME or javac, and the headless JRE has no javac.
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openjdk-21-jre-headless \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/groovy.zip \
+        https://repo1.maven.org/maven2/org/apache/groovy/groovy-binary/4.0.34/groovy-binary-4.0.34.zip \
+    && echo "38c7fd08165b8e9fd756ce6301813de1a99b06dff32086fb55a56eb72c7472fa  /tmp/groovy.zip" \
+        | sha256sum -c - \
+    && unzip -q /tmp/groovy.zip -d /opt \
+    && ln -s /opt/groovy-4.0.34/bin/groovy /usr/local/bin/groovy \
+    && rm /tmp/groovy.zip \
+    && groovy --version
 # OpenCode 2.x from the upstream release (anomalyco/opencode), checked by
 # SHA-256. `opencode acp` in 1.18.29 and 1.19.6 (the newest on npm) spins a
 # CPU and grows its heap from the moment it starts, with no input at all, and
