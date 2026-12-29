@@ -84,14 +84,54 @@ func Cue(f Facts) string {
 	return CueNeedsYou
 }
 
+// What a blocked job can be missing, each named as the fixed sentence says
+// it. Lacking returns them; notify.StopRoute decides from them who hears.
+const (
+	LackApproval = "an approval"
+	LackLogin    = "a token or login"
+	LackHost     = "access to a host or repository"
+)
+
 // What a blocked job can be missing, named from the words of its report.
 var missingThings = []struct {
 	re   *regexp.Regexp
 	name string
 }{
-	{regexp.MustCompile(`(?i)approv|says yes|go-ahead`), "an approval"},
-	{regexp.MustCompile(`(?i)\btokens?\b|credential|\b401\b|unauthori[sz]ed|login required|bearer|password`), "a token or login"},
-	{regexp.MustCompile(`(?i)unreachable|out of reach|can'?t reach|cannot reach|could not resolve|does(n'?t| not) resolve|\b403\b|private repo|\bssh\b|port \d+|host`), "access to a host or repository"},
+	{regexp.MustCompile(`(?i)approv|says yes|go-ahead`), LackApproval},
+	{regexp.MustCompile(`(?i)\btokens?\b|credential|\b401\b|unauthori[sz]ed|login required|bearer|password`), LackLogin},
+	{regexp.MustCompile(`(?i)unreachable|out of reach|can'?t reach|cannot reach|could not resolve|does(n'?t| not) resolve|\b403\b|private repo|\bssh\b|port \d+|host`), LackHost},
+}
+
+// Lacking is what f's report says the job lacked (LackApproval, LackLogin,
+// LackHost, in that order), for a stop of KindBlocked or KindNoAccess; nil
+// for any other kind, or when the report names nothing.
+func Lacking(f Facts) []string {
+	if k := Kind(f); k != KindBlocked && k != KindNoAccess {
+		return nil
+	}
+	return lacking(f.Detail)
+}
+
+func lacking(detail string) []string {
+	var names []string
+	for _, m := range missingThings {
+		if m.re.MatchString(detail) {
+			names = append(names, m.name)
+		}
+	}
+	return names
+}
+
+// JoinLacking names what a job lacked in one phrase: "a token or login and
+// access to a host or repository"; "" for none.
+func JoinLacking(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 }
 
 // alreadyDone matches a report that the work was already done before the
@@ -103,19 +143,7 @@ var onMain = regexp.MustCompile("(?i)already (fixed |merged )?on (the )?\x60?mai
 
 // missing names what the report says the job lacked, "" when it names none.
 func missing(detail string) string {
-	var names []string
-	for _, m := range missingThings {
-		if m.re.MatchString(detail) {
-			names = append(names, m.name)
-		}
-	}
-	switch len(names) {
-	case 0:
-		return ""
-	case 1:
-		return names[0]
-	}
-	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	return JoinLacking(lacking(detail))
 }
 
 // happened is what the fixed sentence says the job did, after its subject.
@@ -189,6 +217,17 @@ func Fallback(f Facts) string {
 		return text
 	}
 	return join("This job")
+}
+
+// Outcome is Fallback's first sentence alone: what happened, without what
+// the owner should do, for a stop an agent or the job's sender acts on
+// instead (vap-wulp). It always passes Check.
+func Outcome(f Facts) string {
+	what := happened(f, Kind(f)) + "."
+	if text := subject(f) + " " + what; Check(text) == nil {
+		return text
+	}
+	return "This job " + what
 }
 
 var (

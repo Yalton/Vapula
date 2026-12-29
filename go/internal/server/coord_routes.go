@@ -64,10 +64,14 @@ func (s *Server) registerCoordRoutes() {
 		}
 		if threads, err := s.store.ListThreadsByKind(r.Context(), ""); err == nil {
 			dismissed, _ := s.store.DismissedThreads(r.Context())
+			routes, _ := s.store.ThreadStopRoutes(r.Context())
 			items := make([]map[string]any, 0)
 			for _, th := range threads {
 				if store.DismissedNow(dismissed, th) {
 					continue // the owner dismissed it, and nothing has changed since (vap-dqju.4)
+				}
+				if r, ok := routes[th.ID]; ok && store.RoutedNow(&r, th) {
+					continue // an agent or the job's sender has it (vap-wulp)
 				}
 				if th.State == "needs_owner" || th.State == "needs-you" || th.State == "stalled" || th.State == "usage-wait" || th.State == "blocked" {
 					summary, cue := s.ownerSummary(r.Context(), th)

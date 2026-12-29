@@ -224,6 +224,14 @@ func agentFaultBody(f scheduler.AgentFault) string {
 			"fix the open review points on the pull request, or show on it why they are wrong. ")
 	case "disk_full":
 		body.WriteString("Free space on the disk that holds Vapula's state: old job checkouts, worker images and caches first. Delete nothing that has no backup. ")
+	case "no_change_needed", "preflight_access":
+		what := f.Lacking
+		if what == "" {
+			what = "access it needs"
+		}
+		body.WriteString("The job is blocked: it is missing " + what + ". Find out what exactly it needs from its report, and provide it where the job's worker " +
+			"can use it, such as a token in Vapula's credentials or access on the host or repository, then rerun the job. " +
+			"If no agent can grant it, it is the owner's: ask in the Vapula Inbox as below. ")
 	case "default_branch_red":
 		body.WriteString("Find out why these checks fail on the default branch's head commit and fix the cause there. Vapula adds a note when the branch is red at a new " +
 			"commit, and notes here when it is green again; whoever fixes it closes this bead. ")

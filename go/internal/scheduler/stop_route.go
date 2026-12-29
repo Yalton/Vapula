@@ -1,0 +1,66 @@
+package scheduler
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"vapula.dev/vapula/internal/notify"
+	"vapula.dev/vapula/internal/store"
+)
+
+// routeStop hands a blocked job's end to whoever can act on it before the
+// owner (vap-wulp; notify.StopRouteOf decides who): an agent gets a bead
+// naming what the job is missing, and an API client that sent the job is
+// told and reads it back. The thread records where it went only once that
+// worked, so the owner's Inbox skips it; any other end, or a hand-off that
+// failed, clears the record and leaves the job with the owner.
+func (s *Scheduler) routeStop(ctx context.Context, item *store.WorkItem, e *notify.JobEnd) {
+	threadID := itemThreadID(item)
+	if e.FinalState == store.WorkStateBlocked && s.SenderOf != nil && threadID != "" {
+		if th, err := s.Store.GetThread(ctx, threadID); err == nil && th != nil && th.Client != "" {
+			e.Sender = s.SenderOf(th.Client)
+		}
+	}
+	r := notify.StopRouteOf(*e)
+	routed := false
+	switch r.To {
+	case notify.RouteAgent:
+		routed = s.sendStopToAgent(ctx, item, *e, r)
+	case notify.RouteSender:
+		routed = true // the sender reads the job's state and reason through the API
+		if s.TellSender != nil {
+			if err := s.TellSender(ctx, e.Sender, *e); err != nil {
+				fmt.Printf("vapulad sender not told item=%s sender=%s err=%v\n", item.ID, e.Sender, err)
+			}
+		}
+	}
+	if threadID == "" {
+		return
+	}
+	var err error
+	if routed {
+		err = s.Store.SetThreadStopRoute(ctx, threadID, store.ThreadStopRoute{Route: r.To, Target: e.Sender, Lacking: r.Lacking,
+			State: store.WorkStateBlocked}, time.Now())
+	} else {
+		err = s.Store.ClearThreadStopRoute(ctx, threadID)
+	}
+	if err != nil {
+		fmt.Printf("vapulad stop route not recorded item=%s err=%v\n", item.ID, err)
+	}
+}
+
+// sendStopToAgent files the agent bead for a job blocked for missing
+// access, and reports whether it was filed.
+func (s *Scheduler) sendStopToAgent(ctx context.Context, item *store.WorkItem, e notify.JobEnd, r notify.StopRoute) bool {
+	if s.FileAgentFault == nil {
+		return false
+	}
+	f := AgentFault{Title: notify.FaultTitle(e), Repo: e.Repo, JobTitle: e.Title, Phase: e.Phase,
+		Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL, Lacking: r.Lacking}
+	if err := s.FileAgentFault(ctx, f); err != nil {
+		fmt.Printf("vapulad blocked job not sent to an agent item=%s err=%v\n", item.ID, err)
+		return false
+	}
+	return true
+}

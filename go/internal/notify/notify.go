@@ -102,6 +102,10 @@ type JobEnd struct {
 	// JobURL opens the job in Vapula's web page, for the agent bead about
 	// it. "" when vapulad has no public URL.
 	JobURL string
+	// Sender is the API client that sent the job through the API when it
+	// is a scoped client, not one acting as the owner; "" otherwise. A
+	// blocked job goes back to it (StopRouteOf, vap-wulp).
+	Sender string
 }
 
 // JobEnded sends what a job's end calls for: a feed post for an opened or merged

@@ -41,6 +41,7 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 		return
 	}
 	e := s.jobEnd(item, outcome)
+	s.routeStop(ctx, item, &e)
 	if s.FileAgentFault != nil && s.Signals.ForAgent(e) {
 		f := AgentFault{Title: notify.FaultTitle(e), Repo: e.Repo, JobTitle: e.Title, Phase: e.Phase,
 			Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL, Cause: outcome.Cause, Provider: outcome.Provider}
@@ -98,6 +99,9 @@ type AgentFault struct {
 	Title, Repo, JobTitle, Phase, Detail string
 	PRURL, JobURL                        string
 	Cause, Provider                      string
+	// Lacking is what a blocked job is missing ("a token or login"), for
+	// a job sent to an agent for missing access (vap-wulp).
+	Lacking string
 	// Failures are plain lines listing what failed, as they go on the bead
 	// (a red default branch files one per failing check, with its run link,
 	// vap-5d5n). They are kept as written; Detail is cleaned for a page.

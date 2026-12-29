@@ -9,6 +9,7 @@ import (
 
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/jobs"
+	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/store"
 	"vapula.dev/vapula/internal/teams"
@@ -446,7 +447,12 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"stage":           stage,
 		"verify_command":  verifyCommand,
 	}
-	if summary, cue := s.ownerSummary(context.Background(), th); summary != "" {
+	if route := s.stopRouteUI(context.Background(), th); route != nil {
+		// An agent or the job's sender has it, not the owner (vap-wulp): the
+		// page says what happened, and asks the owner to do nothing.
+		out["stop_route"] = route
+		out["summary"], out["summary_cue"] = ownertext.Outcome(s.threadFacts(context.Background(), th)), ownertext.CueFYI
+	} else if summary, cue := s.ownerSummary(context.Background(), th); summary != "" {
 		out["summary"], out["summary_cue"] = summary, cue
 	}
 	if th.Kind == "team" {

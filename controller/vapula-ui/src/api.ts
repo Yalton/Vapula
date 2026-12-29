@@ -197,6 +197,8 @@ export type Thread = {
   planner: string; bead_seq: number; beads: Bead[]; bead_plans?: BeadPlan[];
   /** The job API client that submitted this thread; null for the owner's own. */
   api_client?: string | null;
+  /** Thread detail: where a blocked job's stop went instead of the owner's Inbox (vap-wulp): an agent, or the API client that sent it. */
+  stop_route?: { route: "agent" | "sender"; to: string; line: string } | null;
   /** A direct job's usage gate override, and (thread detail) what its agent allows on "inherit". */
   past_usage_gate?: PastGate; agent_past_usage_gate?: boolean;
   /** Goal jobs only: the spec, "" or "met" / "not met: why" once the loop ended, and (detail) each iteration. */

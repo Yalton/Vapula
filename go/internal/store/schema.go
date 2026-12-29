@@ -151,6 +151,20 @@ CREATE TABLE IF NOT EXISTS vap_thread_dismissals (
 	dismissed_at TEXT NOT NULL
 );
 
+-- Where a blocked job's end went instead of the owner's Inbox (vap-wulp):
+-- route is agent (a bead was filed for an agent) or sender (the API client
+-- that sent the job reads it back); target names the sender; lacking is what
+-- the job was missing; state is the thread state it was routed at. The Inbox
+-- skips the thread while it is still in that state.
+CREATE TABLE IF NOT EXISTS vap_thread_stop_routes (
+	thread_id TEXT PRIMARY KEY,
+	route TEXT NOT NULL,
+	target TEXT NOT NULL DEFAULT '',
+	lacking TEXT NOT NULL DEFAULT '',
+	state TEXT NOT NULL,
+	routed_at TEXT NOT NULL
+);
+
 -- The API client that submitted each thread; a scoped client sees only its
 -- own (vap-g83q). Threads the owner or the fleet started have no row.
 CREATE TABLE IF NOT EXISTS vap_thread_clients (

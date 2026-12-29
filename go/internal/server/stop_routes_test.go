@@ -1,0 +1,175 @@
+package server
+
+import (
+	"context"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"vapula.dev/vapula/internal/notify"
+	"vapula.dev/vapula/internal/ownertext"
+	"vapula.dev/vapula/internal/scheduler"
+	"vapula.dev/vapula/internal/store"
+)
+
+// endsBlocked is an executor whose jobs end blocked with the report each
+// thread names, recording it on the thread as the real executor does.
+type endsBlocked struct {
+	st      *store.Store
+	reports map[string]string
+}
+
+func (e endsBlocked) ExecuteWorkItem(ctx context.Context, item *store.WorkItem) scheduler.ExecutionOutcome {
+	detail := e.reports[item.ExternalID]
+	_ = e.st.UpdateThreadResult(ctx, item.ExternalID, store.WorkStateBlocked, detail, 0, "")
+	return scheduler.ExecutionOutcome{FinalState: store.WorkStateBlocked, Phase: scheduler.PhaseNoChangeNeeded, ErrorDetail: detail}
+}
+
+// stopRouteServer is a server with a scoped API client cibot holding the
+// standing mailbox cibot-desk, an owner token ownerbot, and a fault
+// database whose beads land in fb.
+func stopRouteServer(t *testing.T) (*Server, *httptest.Server, *store.Store, *fakeFaultBeads) {
+	t.Helper()
+	srv, ts, st := newTestServer(t, WithAPIClients(
+		VapulaAPIClient{Name: "cibot", TokenSHA256: tokenHash("tok-ci"), Repos: []string{"acme/*"}, Mailboxes: []string{"cibot-desk"}},
+		VapulaAPIClient{Name: "ownerbot", TokenSHA256: tokenHash("tok-owner"), Owner: true},
+	))
+	fb := &fakeFaultBeads{}
+	srv.faultBeads = fb
+	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
+	return srv, ts, st, fb
+}
+
+// seedJob queues one direct job on thread id, sent by client ("" for the
+// owner).
+func seedJob(t *testing.T, st *store.Store, id, client string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "local", Repo: "acme/app", Title: "Job " + id,
+		Instruction: "Job " + id, State: "queued", Client: client}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:" + id, SourceKind: "direct", Repo: "acme/app", ExternalID: id,
+		AgentID: "local", PayloadJSON: `{"thread_id":"` + id + `","instruction":"Job ` + id + `"}`}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func inboxThreads(t *testing.T, url string) map[string]bool {
+	t.Helper()
+	var reply struct {
+		Items []struct {
+			Thread map[string]any `json:"thread"`
+		} `json:"items"`
+	}
+	getJSON(t, url+"/api/inbox", &reply)
+	out := map[string]bool{}
+	for _, it := range reply.Items {
+		out[it.Thread["id"].(string)] = true
+	}
+	return out
+}
+
+// End to end (vap-wulp): a job blocked on a missing token goes to an agent
+// as a bead, and a no-change job an API client sent goes back to it with a
+// mail to its standing mailbox; neither is in the owner's Inbox, and each
+// job page says where it went. A stop that needs the owner's yes, and a
+// missing token with no fault database to file in, stay in the Inbox.
+func TestBlockedStopsGoToAnAgentOrTheSenderNotTheInbox(t *testing.T) {
+	srv, ts, st, fb := stopRouteServer(t)
+	ctx := context.Background()
+	reports := map[string]string{
+		"d-token":    "No change made: blocked, no token for the package registry (401).",
+		"d-api":      "No change made: the leg is blocked on the next one; status report on the beads.",
+		"d-asowner":  "No change made: the leg is blocked on the next one; status report on the beads.",
+		"d-approval": "No change made: blocked until the owner says yes to the migration.",
+	}
+	seedJob(t, st, "d-token", "")
+	seedJob(t, st, "d-api", "cibot")
+	seedJob(t, st, "d-asowner", "ownerbot") // recorded as an owner token's job would not be; it still stays with the owner
+	seedJob(t, st, "d-approval", "cibot")
+	sched := &scheduler.Scheduler{OwnerID: "vapulad-1", Store: st, Executor: endsBlocked{st, reports}, AgentSlots: map[string]int{"local": 10},
+		LeaseTTL: time.Minute, FileAgentFault: srv.FileAgentFault, SenderOf: srv.StopSender, TellSender: srv.TellSender}
+	if _, err := sched.Tick(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	sched.Wait()
+
+	inbox := inboxThreads(t, ts.URL)
+	if inbox["d-token"] || inbox["d-api"] || !inbox["d-asowner"] || !inbox["d-approval"] {
+		t.Fatalf("inbox = %v, want d-asowner and d-approval only", inbox)
+	}
+	if len(fb.created) != 1 || fb.created[0].Title != "In app, “Job d-token” is missing a token or login" ||
+		!strings.Contains(fb.created[0].Description, "it is missing a token or login") {
+		t.Fatalf("beads = %+v, want one naming the missing token", fb.created)
+	}
+	mail, err := st.ListInboxMail(ctx, store.StandingMailboxKey("cibot-desk"), 0, time.Now())
+	if err != nil || len(mail) != 1 || !strings.Contains(mail[0].Body, "d-api") || mail[0].SenderPrincipal != stopMailSender {
+		t.Fatalf("cibot-desk mail = %+v (%v), want one about d-api", mail, err)
+	}
+
+	var th map[string]any
+	getJSON(t, ts.URL+"/api/threads/d-token", &th)
+	route, _ := th["stop_route"].(map[string]any)
+	if route["route"] != notify.RouteAgent || !strings.HasPrefix(route["line"].(string), "Sent to an agent: it is missing a token or login.") ||
+		th["summary_cue"] != ownertext.CueFYI {
+		t.Fatalf("d-token page route = %v cue %v", route, th["summary_cue"])
+	}
+	th = map[string]any{}
+	getJSON(t, ts.URL+"/api/threads/d-api", &th)
+	route, _ = th["stop_route"].(map[string]any)
+	if route["route"] != notify.RouteSender || !strings.HasPrefix(route["line"].(string), "Sent back to cibot, which sent this job.") {
+		t.Fatalf("d-api page route = %v", route)
+	}
+	th = map[string]any{}
+	getJSON(t, ts.URL+"/api/threads/d-approval", &th)
+	if _, ok := th["stop_route"]; ok {
+		t.Fatalf("d-approval page = %v, want no route", th["stop_route"])
+	}
+
+	// No fault database: the bead cannot be filed, so the job is the owner's.
+	srv.vapulaCfg.Canary.FaultDatabase = ""
+	seedJob(t, st, "d-token2", "")
+	reports["d-token2"] = reports["d-token"]
+	if _, err := sched.Tick(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	sched.Wait()
+	if !inboxThreads(t, ts.URL)["d-token2"] {
+		t.Fatal("d-token2 is not in the Inbox after its bead could not be filed")
+	}
+}
+
+// A routed thread that moved on, retried and stopped in another state, is
+// back in the Inbox; one still in the state it was routed at is not.
+func TestInboxSkipsOnlyThreadsStillInTheirRoutedState(t *testing.T) {
+	_, ts, st, _ := stopRouteServer(t)
+	ctx := context.Background()
+	for _, id := range []string{"d-routed", "d-moved"} {
+		if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "local", Repo: "acme/app", Title: "Job",
+			State: store.WorkStateBlocked, Reason: "No change made: blocked, no token."}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetThreadStopRoute(ctx, id, store.ThreadStopRoute{Route: notify.RouteAgent, Lacking: "a token or login",
+			State: store.WorkStateBlocked}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.UpdateThreadResult(ctx, "d-moved", "stalled", "stopped making progress", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	inbox := inboxThreads(t, ts.URL)
+	if inbox["d-routed"] || !inbox["d-moved"] {
+		t.Fatalf("inbox = %v, want d-moved only", inbox)
+	}
+}
+
+// StopSender names only a client that is scoped now: an owner token or a
+// client no longer configured is not a sender to hand a stop back to.
+func TestStopSenderIsOnlyAScopedClient(t *testing.T) {
+	srv, _, _, _ := stopRouteServer(t)
+	if srv.StopSender("cibot") != "cibot" || srv.StopSender("ownerbot") != "" || srv.StopSender("gone") != "" {
+		t.Fatalf("StopSender = %q, %q, %q", srv.StopSender("cibot"), srv.StopSender("ownerbot"), srv.StopSender("gone"))
+	}
+}

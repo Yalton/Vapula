@@ -261,6 +261,7 @@ func (s *Store) DeleteThread(ctx context.Context, id string) error {
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_releases WHERE thread_id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_created_repos WHERE thread_id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_dismissals WHERE thread_id = ?`, id)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_stop_routes WHERE thread_id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_attempts WHERE thread_id = ?`, id)
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM vap_thread_api WHERE thread_id = ?`, id)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_threads WHERE id = ?`, id)

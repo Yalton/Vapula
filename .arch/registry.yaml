@@ -193,6 +193,7 @@ concepts:
       - vap_attempts  # one row per agent run of a job: its agent, model, stage and outcome, for the job page (vap-dqju.11)
       - vap_fleet_pulls  # each pull request the fleet opened and how the owner treated it, for the track record (vap-dqju.10)
       - vap_thread_dismissals  # the state and reason an owner dismissed a thread from the Inbox at; a new state or reason brings it back (vap-dqju.4)
+      - vap_thread_stop_routes  # where a blocked job's end went instead of the owner's Inbox (an agent bead, or the API client that sent it), so the Inbox skips it while it stays in that state (vap-wulp)
       # vap_web_sessions: owner browser logins (cookie SHA-256 only), so a vapulad
       # restart does not sign the owner out and drop an Inbox answer (vap-9qjw).
       - vap_web_sessions
