@@ -276,7 +276,8 @@ test("the fleet tab shows the one local endpoint and refuses a different one", a
   await expect(page.getByLabel("Local endpoint", { exact: true })).toHaveValue("http://model-host.test:8080/v1");
   await expect(page.getByLabel("Small local endpoint")).toHaveCount(0);
   await page.getByLabel("Local endpoint", { exact: true }).fill("http://other-host.test:8080/v1");
-  await page.getByRole("button", { name: "Save fleet settings" }).click();
+  // The Reviews card has the same button; this is the one at the bottom of the page.
+  await page.getByRole("button", { name: "Save fleet settings" }).last().click();
   await expect(page.getByTestId("error-local_endpoint")).toContainText("VAPULA_MODEL_BASE_URL");
 });
 
@@ -287,11 +288,12 @@ test("settings explains which changes save now and which need a deploy or restar
   await expect(page.getByText("Later worker launches and capacity decisions", { exact: false })).toBeVisible();
   await page.getByRole("tab", { name: "Other configuration" }).click();
   const other = page.getByRole("region", { name: "Other configuration" });
-  await expect(other.getByText("Read from Vapula's environment file on the host", { exact: false })).toBeVisible();
-  await expect(other.getByText("config.json", { exact: false }).first()).toBeVisible();
+  await expect(other.getByText("How Vapula is set up on its host, in plain words.", { exact: false })).toBeVisible();
+  await expect(other.getByText("Not changed from this page yet", { exact: false }).first()).toBeVisible();
+  await other.getByText("Repository owners and bot access", { exact: true }).click();
   await expect(other.getByLabel("Organisation owners")).toBeVisible();
   await expect(other.getByLabel("Trusted labelers")).toHaveCount(0);
-  await expect(other.getByRole("button", { name: "Save scanner trust rules" })).toBeVisible();
+  await expect(other.getByRole("button", { name: "Save repository rules" })).toBeVisible();
 });
 
 // Host and owner settings are read-only (owner's decision 2026-12-13, vap-dqju.6): the page
@@ -300,11 +302,10 @@ test("host and owner settings are shown as Vapula read them, with no Save button
   await openSettings(page);
   await page.getByRole("tab", { name: "Other configuration" }).click();
   const other = page.getByRole("region", { name: "Other configuration" });
-  const host = other.getByRole("definition").filter({ hasText: /\(/ });
-  await expect(other.getByLabel("Host and service settings", { exact: true })).toContainText("forge_url");
-  await expect(other.getByLabel("Host and service settings", { exact: true })).toContainText("model_base_url");
-  await expect(host.first()).toBeVisible();
-  await expect(other.getByRole("heading", { name: "Owner access" })).toBeVisible();
+  await expect(other.getByRole("region", { name: "Connections" })).toContainText("Code forge");
+  await other.getByText("Technical details", { exact: true }).click();
+  await expect(other.getByLabel("Service values", { exact: true })).toContainText("forge_url");
+  await expect(other.getByLabel("Service values", { exact: true })).toContainText("model_base_url");
   await expect(other.getByRole("button", { name: /Save (host|owner) settings/ })).toHaveCount(0);
   await expect(other.getByRole("textbox", { name: /Repositories offered|API clients/ })).toHaveCount(0);
   const reply = await page.evaluate(async () => await (await fetch("/api/operator-config")).text());
@@ -313,13 +314,14 @@ test("host and owner settings are shown as Vapula read them, with no Save button
   expect(put).toBeGreaterThanOrEqual(400);
 });
 
-test("scanner trust rules save through the Settings API without replacing built-in exclusions", async ({ page }) => {
+test("repository owner and bot access rules save through the Settings API without replacing built-in exclusions", async ({ page }) => {
   await openSettings(page);
   const original = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
   await page.getByRole("tab", { name: "Other configuration" }).click();
+  await page.getByText("Repository owners and bot access", { exact: true }).click();
   await page.getByLabel("Organisation owners").fill("agents = repo-owner");
-  await page.getByRole("button", { name: "Save scanner trust rules" }).click();
-  await expect(page.getByRole("status")).toHaveText("Saved scanner trust rules");
+  await page.getByRole("button", { name: "Save repository rules" }).click();
+  await expect(page.getByRole("status")).toHaveText("Saved repository rules");
   const saved = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
   expect(saved.org_owners).toEqual({ agents: "repo-owner" });
   expect(saved.bot_grant_skip).toEqual(original.bot_grant_skip);
@@ -334,18 +336,19 @@ test("scanner trust rules save through the Settings API without replacing built-
 test("the owner creates an API client token in Settings, shown once, after typing the current password", async ({ page }) => {
   await openSettings(page);
   await page.getByRole("tab", { name: "Other configuration" }).click();
-  const creds = page.getByRole("region", { name: "Credentials" });
+  await page.getByText("Passwords and sign-ins", { exact: true }).click();
+  const creds = page.getByRole("region", { name: "Passwords and sign-ins" });
   await expect(creds.getByText("Owner password")).toBeVisible();
-  await creds.getByText("Add a client").click();
+  await creds.getByText("Add a program").click();
   await creds.getByLabel("Name").first().fill("e2e-desk");
   await creds.getByLabel("Repositories (owner/name, comma separated)").fill("acme/agent-integration-lab");
-  await creds.getByRole("button", { name: "Create client" }).click();
+  await creds.getByRole("button", { name: "Add program" }).click();
   await expect(creds.getByRole("alert")).toHaveText("Type your current password first.");
   await creds.getByLabel("Current password (needed for every change)").fill("not the password");
-  await creds.getByRole("button", { name: "Create client" }).click();
+  await creds.getByRole("button", { name: "Add program" }).click();
   await expect(creds.getByRole("alert")).toHaveText("the current password is wrong");
   await creds.getByLabel("Current password (needed for every change)").fill("pw");
-  await creds.getByRole("button", { name: "Create client" }).click();
+  await creds.getByRole("button", { name: "Add program" }).click();
   await expect(creds.getByRole("status")).toContainText("Created e2e-desk. Restart Vapula to apply.");
   const token = await creds.getByTestId("revealed-token").textContent();
   expect(token).toMatch(/^vap_[0-9a-f]{64}$/);
@@ -361,10 +364,11 @@ test("the owner creates an API client token in Settings, shown once, after typin
   await page.reload();
   await page.getByRole("tab", { name: "Other configuration" }).click();
   await expect(page.getByTestId("revealed-token")).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "Credentials" })).toContainText("e2e-desk");
-  await expect(page.getByRole("region", { name: "Credentials" })).toContainText("restart Vapula to apply them");
+  await page.getByText("Passwords and sign-ins", { exact: true }).click();
+  await expect(page.getByRole("region", { name: "Passwords and sign-ins" })).toContainText("e2e-desk");
+  await expect(page.getByRole("region", { name: "Passwords and sign-ins" })).toContainText("restart Vapula to apply them");
   // Replacing a token asks twice, and the new one differs.
-  const again = page.getByRole("region", { name: "Credentials" });
+  const again = page.getByRole("region", { name: "Passwords and sign-ins" });
   await again.getByLabel("Current password (needed for every change)").fill("pw");
   await again.getByRole("button", { name: "New token" }).click();
   await expect(again.getByTestId("revealed-token")).toHaveCount(0);

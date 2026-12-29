@@ -2,6 +2,7 @@ package harnesses
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -42,6 +43,15 @@ func TestResolveRuntimeAllFiveAgents(t *testing.T) {
 	}
 	if got := BuildRuntimeCommand("antigravity", "", "fix"); !reflect.DeepEqual(got, []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "--output-format", "stream-json", "--settings", AgyNoCreditsSettings, "-p", "fix"}) {
 		t.Fatalf("agy cmd mismatch: %#v", got)
+	}
+	// An id from `agy models` is passed on, as a review model or an agent's model is (vap-52rg).
+	for _, m := range []string{"gemini-4-neon-medium", "gemini-3.8-flash-medium"} {
+		if got := BuildRuntimeCommand("antigravity", m, "fix"); got[len(got)-2] != "--model" || got[len(got)-1] != m {
+			t.Fatalf("agy cmd for %s: %#v", m, got)
+		}
+	}
+	if got := BuildRuntimeCommand("antigravity", "not-gemini", "fix"); slices.Contains(got, "--model") {
+		t.Fatalf("agy cmd passed an unknown model: %#v", got)
 	}
 	if got := BuildRuntimeCommand("opencode", "", "fix"); !reflect.DeepEqual(got, []string{"opencode", "acp"}) {
 		t.Fatalf("opencode cmd mismatch: %#v", got)
@@ -87,5 +97,20 @@ func TestResolveRuntimeFollowsTheProviderOrder(t *testing.T) {
 		if rt != tc.runtime || prov != tc.prov {
 			t.Errorf("%s: %s/%s, want %s/%s", name, rt, prov, tc.runtime, tc.prov)
 		}
+	}
+}
+
+// A picking agent left with Antigravity runs its Gemini model as named:
+// the resolved model reaches agy's --model unchanged (vap-52rg).
+func TestAPickingAgentsGeminiModelReachesAgy(t *testing.T) {
+	nova := AgentEngine{AgentID: "nova", Runtime: "auto", Provider: "frontier",
+		Models: map[string]string{"antigravity": "gemini-4-neon-medium"}, FallbackModel: "deep"}
+	rt, prov, model := ResolveRuntime(nova, "deep", false)
+	if rt != "antigravity" || prov != "antigravity" || model != "gemini-4-neon-medium" {
+		t.Fatalf("resolved %s/%s/%s", rt, prov, model)
+	}
+	got := BuildRuntimeCommand(rt, model, "fix")
+	if got[len(got)-2] != "--model" || got[len(got)-1] != "gemini-4-neon-medium" {
+		t.Fatalf("agy cmd: %#v", got)
 	}
 }

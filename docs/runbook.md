@@ -26,7 +26,7 @@ start at boot without a login), plus Docker containers.
 | Broker | `vapula-broker` user unit (Go), `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; one container `fleet-worker-*` per job, which also runs the job's tests |
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
-| Gitea catalog | vapulad's own catalog listener, read-only Gitea search for workers on docker0 port 8794 (`VAPULA_CATALOG_LISTEN`); the old Python `fleet-catalog.service` on `172.17.0.1:8792` stays until a job has used the new one |
+| Gitea catalog | vapulad's own catalog listener, read-only Gitea search for workers on docker0 port 8794 (`VAPULA_CATALOG_LISTEN`) |
 | Shared Beads server | `beads-dolt.service` and `beads-backup.timer`; optional ([beads.md](beads.md#shared-server)) |
 | Compute pool | experimental and off by default: the runner on each pool host, user unit `vapula-runner` there ([Compute pool](#compute-pool-experimental)) |
 | Local model | your OpenAI-compatible server (`FLEET_OPENCODE_BASE_URL`), not installed by Vapula |
@@ -579,9 +579,9 @@ journalctl --user -u vapula | grep -E 'catalog (listening|off)'
 curl -s "http://$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1):8794/search?q=godot" | jq '.[].repo'
 ```
 
-The Python `fleet-catalog.service` (`172.17.0.1:8792`) is left running from
-the old checkout until a real job has used the new listener; it is then
-retired with its unit and docs (vap-y6sk). No job is given its address.
+The Python `fleet-catalog.service` it replaced (`172.17.0.1:8792`) was retired
+once a real job had used the new listener (vap-y6sk): `deploy.sh` stops and
+removes its unit on a host that still has one.
 
 ### GUI programs and games (Eyesol8)
 
@@ -1225,8 +1225,8 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   once per job, and lists the bead ids in the review comment. Labels come from
   `fleet.follow_up_labels` (default `["fleet:follow-up"]`; `["-"]` for
   none) plus `fleet.hands_on_label` on a hands-on one (default
-  `agent:hands-on`, which the orchestrator's picker holds back from the
-  fleet; `"-"` for none). A follow-up that could not be filed (no beads
+  `agent:hands-on`, which intake leaves out of the
+  fleet, vap-9m7t; `"-"` for none). A follow-up that could not be filed (no beads
   enrolled, bd failed) is named in the comment as `not filed` and tried again
   by the next review. Before this, such a request sent the author into repair
   rounds it could never pass, and the leg stalled as a `Stalled:` bead for
@@ -1334,8 +1334,11 @@ the repository's `git_authority.merge` says.
   when it starts (the broker went down, or a provider went out since the
   claim), it is requeued (phase `no_frontier`). After four such starts, or
   four refusals in a row, it goes to the owner.
-- **A drill shows the held path on purpose (vap-htif).** Set
-  `fleet.drill_frontier_out` in vapulad's settings file to a list of providers
+- **A drill shows the held path on purpose (vap-htif).** Tick the providers
+  under Usage drill on the Settings page's Fleet tab and save (vap-f4r8); the
+  Other configuration tab then lists the drill under Needs your attention.
+  The same setting, on the host, is
+  `fleet.drill_frontier_out` in vapulad's settings file: a list of providers
   (`["claude", "antigravity"]`) or to `["*"]` for every frontier provider.
   That file is `settings.json` in `VAPULA_STATE_DIR`; `vapula config show`
   prints its path as `settings_file`. A host that ran the retired Python

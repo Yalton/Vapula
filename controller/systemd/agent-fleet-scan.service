@@ -21,8 +21,6 @@ EnvironmentFile=-%h/.config/agent-fleet/install.env
 EnvironmentFile=-%h/.config/agent-fleet/worker-image.env
 # Written by deploy.sh once the web search stack answers (search/compose.yml).
 EnvironmentFile=-%h/.config/agent-fleet/search.env
-# Written by deploy.sh once the read-only Gitea catalog answers (fleet-catalog.service).
-EnvironmentFile=-%h/.config/agent-fleet/catalog.env
 EnvironmentFile=-%h/.config/agent-fleet/mcp.env
 EnvironmentFile=-%h/.config/agent-fleet/arc.env
 # Vapula venv carries httpx for the OpenCode client; deploy.sh builds it.

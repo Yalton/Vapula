@@ -25,23 +25,22 @@ import (
 	"vapula.dev/vapula/internal/store"
 )
 
+// exitOn ends vapulad when a start-up step failed.
+func exitOn(what string, err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vapulad %s error: %v\n", what, err)
+		os.Exit(1)
+	}
+}
+
 func main() {
 	cfg, err := config.LoadFromOS()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "vapulad config error: %v\n", err)
-		os.Exit(1)
-	}
+	exitOn("config", err)
 	limits, err := config.LoadLimits(config.DefaultVapulaConfigPath())
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "vapulad config error: %v\n", err)
-		os.Exit(1)
-	}
+	exitOn("config", err)
 	lim := limits.Limits
 	st, err := store.Open(cfg.DBPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "vapulad store error: %v\n", err)
-		os.Exit(1)
-	}
+	exitOn("store", err)
 	defer st.Close()
 
 	forge, forgeToken, ghToken := buildForges(cfg)
@@ -98,6 +97,7 @@ func main() {
 		CatalogURL:      startCatalog(ctx, cfg), // vap-y6sk
 		ResolveAgent:    srv.ResolveAgent,
 		ReviewAgent:     srv.ReviewAgent,
+		ReviewModels:    srv.ReviewModels,  // vap-52rg
 		UsageHandover:   srv.UsageHandover, // vap-lgmp
 		HeldReviewLabel: srv.HeldReviewLabel,
 		FileFollowUp:    srv.FileFollowUp,
@@ -150,7 +150,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapulad: reattach interrupted jobs: %v\n", err)
 	}
 	harnesses.CleanupOrphanWorkers("docker", pipeline.JobsDir, resumed...)
-	go runIntakeLoop(ctx, srv, intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now})
+	go runIntakeLoop(ctx, srv, intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now, HandsOnLabel: srv.HandsOnLabel})
 
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 

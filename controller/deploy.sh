@@ -170,7 +170,7 @@ fi
 # host as vapulad-catalog.env (scripts/catalog-env.sh checks the values and
 # drops a trailing comment). Its owners are the install configuration's
 # FLEET_CATALOG_OWNERS: the deploying machine's, else the host's install.env,
-# which the Python fleet-catalog.service serves today; the list is carried,
+# the list the retired Python fleet-catalog.service served; it is carried,
 # never widened. It listens on VAPULA_CATALOG_LISTEN, by default port 8794 on
 # the host's docker0 address; VAPULA_CATALOG_LISTEN=off turns it off. A
 # missing or refused value leaves the catalog off with a warning and never
@@ -321,6 +321,15 @@ deploy_broker() {
        broker_failed=yes ;;
   esac
 }
+
+# The Python fleet-catalog.service ran from the pre-Go checkout until
+# vapulad's catalog had served a real job (vap-y6sk). A host that still has
+# its unit gets it stopped and removed, with the catalog.env it wrote, on
+# every deploy, whether or not vapulad restarts.
+ssh "$HOST" "if [ -f \$HOME/.config/systemd/user/fleet-catalog.service ]; then \
+    systemctl --user disable --now fleet-catalog.service; \
+    rm -f \$HOME/.config/systemd/user/fleet-catalog.service \$HOME/.config/agent-fleet/catalog.env; \
+    systemctl --user daemon-reload; echo 'retired fleet-catalog.service'; fi"
 
 if [ "$restart_vapulad" = no ]; then
   echo "vapulad: unchanged (${vapulad_hash}), not restarted"

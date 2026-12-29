@@ -47,6 +47,11 @@ type Watcher struct {
 	Beads adapters.BeadsSource
 	Store *store.Store
 	Now   func() time.Time
+	// HandsOnLabel is the label of work for a session with hands on a host
+	// or a credential (Server.HandsOnLabel); beads that carry it are not the
+	// fleet's, whose workers have no such access (vap-9m7t). Nil or "" skips
+	// none.
+	HandsOnLabel func() string
 }
 
 // PollReport summarizes one isolated pass across enrolled repositories.
@@ -90,6 +95,10 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 
 	groups, order := groupByDatabase(repos)
 	marks := newMarkFinder(w.Beads)
+	handsOn := ""
+	if w.HandsOnLabel != nil {
+		handsOn = strings.TrimSpace(w.HandsOnLabel())
+	}
 	for _, db := range order {
 		group := groups[db]
 		beads, err := w.Beads.ListReady(ctx, db)
@@ -111,6 +120,9 @@ func (w Watcher) PollOnce(ctx context.Context, repos []EnrolledRepo) PollReport 
 			}
 			er, holdReason := routeBead(b, group)
 			if hasLabel(b.Labels, "fleet:held") || hasLabel(b.Labels, "human") || hasLabel(b.Labels, "fleet:failed") || hasLabel(b.Labels, "needs-owner") || hasLabel(b.Labels, "plan:pending") {
+				continue
+			}
+			if handsOn != "" && hasLabel(b.Labels, handsOn) {
 				continue
 			}
 			if len(er.Epics) > 0 && !matchesAnyEpic(b, er.Epics) {

@@ -44,7 +44,8 @@ func (s *Server) Models() *harnesses.ModelSubstitutes {
 	return s.models
 }
 
-// namedModels is the frontier models the agents name, per provider.
+// namedModels is the frontier models the agents and reviews name, per
+// provider.
 func (s *Server) namedModels() map[string][]string {
 	cfg, err := s.settings.Load()
 	if err != nil {
@@ -62,6 +63,9 @@ func (s *Server) namedModels() map[string][]string {
 			add(p, m)
 		}
 		add(a.Engine.Provider, a.Engine.Model)
+	}
+	for p, m := range s.ReviewModels() {
+		add(p, m)
 	}
 	return out
 }

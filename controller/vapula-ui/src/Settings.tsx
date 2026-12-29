@@ -5,10 +5,10 @@ import { ProviderSignIns, SignedOutNotice } from "./ProviderSignIn";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 import { ScannerTrustSettings } from "./ScannerTrustSettings";
-import { OwnerConfigSettings } from "./OwnerConfigSettings";
-import { InstallSettings } from "./InstallSettings";
+import { DEFAULT_ORDER, OtherConfigOverview, TechnicalDetails } from "./OtherConfiguration";
 import { CredentialSettings } from "./CredentialSettings";
 import { TrackRecordPanel } from "./TrackRecord";
+import { ReviewerSettings } from "./ReviewerSettings";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 
 const LOCAL_PROVIDERS: string[] = ["local"];
@@ -23,7 +23,8 @@ const DEFAULT_IDLE_MINUTES = 30;
 const idleOf = (agent: AgentSettings) => agent.idle_minutes ?? DEFAULT_IDLE_MINUTES;
 const wholeIn = (value: unknown, low: number, high: number) =>
   typeof value === "number" && Number.isInteger(value) && value >= low && value <= high;
-const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint"];
+const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint", "fleet.review_agents",
+  ...["claude", "antigravity", "codex"].map((p) => `fleet.review_models.${p}`)];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", providers: "Providers", record: "Track record", other: "Other configuration" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
@@ -191,6 +192,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [settings, setSettings] = useState<FleetSettings | null>(null);
   const [engineOptions, setEngineOptions] = useState<EngineOptions | null>(null);
   const [fleet, setFleet] = useState<FleetLimits | null>(null);
+  const [reviewDefaults, setReviewDefaults] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<AgentSettings | null>(null);
   const [team, setTeam] = useState<Team | null>(null);
   const [ownerConfig, setOwnerConfig] = useState<OperatorConfigReply | null>(null);
@@ -228,8 +230,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   const load = (keep: string | null) => {
-    api.settingsDetail().then(({ settings: loaded, engine_options: options }) => {
-      setSettings(loaded); setEngineOptions(options ?? null); setFleet(loaded.fleet); setTeam(loaded.team ?? null);
+    api.settingsDetail().then(({ settings: loaded, engine_options: options, review_model_defaults: reviews }) => {
+      setReviewDefaults(reviews ?? {}); setSettings(loaded); setEngineOptions(options ?? null); setFleet(loaded.fleet); setTeam(loaded.team ?? null);
       setConflict(false); setError(null); setPicture("");
       setDraft(keep && options ? loaded.agents.find((a) => a.id === keep) ?? null : null);
     }).catch(fail);
@@ -596,20 +598,24 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <button onClick={() => saveTeam(shownTeam)} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
     </section> : tab === "providers" ? <ProviderSignIns rows={signIns} onChanged={loadSignIns} onAuthLost={onAuthLost} />
-    : tab === "record" ? <TrackRecordPanel onError={fail} /> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
-      <p>Host and owner settings are shown here as Vapula read them. They are changed on the host, then Vapula is restarted.</p>
-      <button type="button" onClick={reloadOther} disabled={busy}
-        className="rounded-xl border border-white/20 px-3 py-2 text-xs font-semibold text-white hover:border-violet-300/50 disabled:opacity-50">
-        Reload other configuration
-      </button>
-      {hostConfig ? <InstallSettings config={hostConfig} /> : <p role="status">Loading host settings…</p>}
-      {ownerConfig ? <OwnerConfigSettings reply={ownerConfig} /> : <p role="status">Loading owner settings…</p>}
+    : tab === "record" ? <TrackRecordPanel onError={fail} /> : tab === "other" ? <section aria-label="Other configuration" className="max-w-7xl space-y-3 p-5 text-sm text-slate-300">
+      <div className="flex flex-wrap items-center gap-3">
+        <p className="flex-1">How Vapula is set up on its host, in plain words. Most of it never needs changing.</p>
+        <button type="button" onClick={reloadOther} disabled={busy}
+          className="rounded-xl border border-white/20 px-3 py-1.5 text-xs font-semibold text-white hover:border-violet-300/50 disabled:opacity-50">
+          Reload
+        </button>
+      </div>
+      {hostConfig && ownerConfig ? <OtherConfigOverview host={hostConfig} owner={ownerConfig} credentials={credentialStatus}
+        agents={contacts.filter((c) => !c.archived)}
+        settingsAgents={settings.agents} order={fleet.fallback_order?.length ? fleet.fallback_order : DEFAULT_ORDER}
+        onOpenTab={(name) => { setTab(name); setNotice(""); }} /> : <p role="status">Loading…</p>}
       <ScannerTrustSettings key={settings.version} fleet={fleet} busy={busy}
-        onSave={(updated) => saveFleet(updated, "Saved scanner trust rules")} />
+        onSave={(updated) => saveFleet(updated, "Saved repository rules")} />
       {credentialStatus && <CredentialSettings status={credentialStatus} onStatus={setCredentialStatus} />}
-      <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Keep secrets out of <code>install.env</code>.</p>
+      {hostConfig && ownerConfig && <TechnicalDetails host={hostConfig} owner={ownerConfig} />}
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
-      <p className="text-sm text-slate-400">These values are saved in <code>settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
+      <p className="text-sm text-slate-400">These settings take effect without a restart. Later worker launches and capacity decisions use them, in jobs already running too.</p>
       <div>
         <label htmlFor="fleet-threshold" className={label}>Usage threshold (%)</label>
         <input id="fleet-threshold" type="number" min={1} max={100} className={input} value={fleet.usage_threshold}
@@ -622,6 +628,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
         <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
       </div>
+      <ReviewerSettings fleet={fleet} saved={settings.fleet} agents={settings.agents} defaults={reviewDefaults} error={error}
+        busy={busy} onChange={setFleet} onSave={() => saveFleet()} />
       <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.02] p-4">
         <div className="flex items-center justify-between gap-2">
           <div>
@@ -686,6 +694,22 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
         })}
         <FieldMessage error={error} field="fleet.cli_providers" name="cli_providers" />
       </div>
+      {/* Its own block (vap-f4r8); other Fleet sections go above it. */}
+      <fieldset aria-label="Usage drill" className="space-y-1.5 rounded-2xl border border-white/10 p-4">
+        <legend className="px-1 text-sm font-semibold text-white">Usage drill (practice runs)</legend>
+        <p className="text-xs text-slate-400">For a practice run: Vapula treats the providers ticked here as out of usage, so jobs move on as they would for real. Leave all unticked normally.</p>
+        {[["claude", "Claude"], ["antigravity", "Gemini"], ["codex", "Codex"]].map(([id, name]) => {
+          const drilled = fleet.drill_frontier_out ?? [];
+          const on = drilled.includes(id) || drilled.includes("*");
+          return <label key={id} className="mr-4 inline-flex items-center gap-2 text-sm text-slate-200">
+            <input type="checkbox" checked={on} onChange={(e) => {
+              const rest = (drilled.includes("*") ? ["claude", "antigravity", "codex"] : drilled).filter((p) => p !== id);
+              const next = e.target.checked ? [...rest, id] : rest;
+              setFleet({ ...fleet, drill_frontier_out: next.length ? next : undefined });
+            }} />{name}</label>;
+        })}
+        <FieldMessage error={error} field="fleet.drill_frontier_out" name="drill_frontier_out" />
+      </fieldset>
       <button onClick={() => saveFleet()} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>
     </section>}

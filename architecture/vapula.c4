@@ -61,10 +61,10 @@ model {
     }
 
     catalog_service = container 'Module Catalog' {
-      description 'HTTP server indexing reusable module repositories across the fleet'
+      description 'Read-only forge catalog in vapulad that workers search on the docker bridge'
       metadata {
-        source 'controller/catalog'
-        entry 'controller/catalog/server.py'
+        source 'go/internal/catalog'
+        entry 'go/cmd/vapulad/catalog.go'
       }
     }
 
