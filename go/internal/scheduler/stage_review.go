@@ -52,6 +52,10 @@ const reviewDiffFile = ".fleet-review.diff"
 // after a usage limit; past that, or once on local, the PR goes to the owner.
 const maxReviewSwitches = 3
 
+// maxReviewFailures bounds the reviewer runs one review may lose to its
+// providers, counting the medium-tier models tried on one provider.
+const maxReviewFailures = 8
+
 // Phases of a job the review stopped.
 const (
 	PhaseReviewFailed           = store.PhaseReviewFailed
@@ -420,6 +424,9 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 			delete(eng.Models, js.Provider)
 		}
 	}
+	// A named model that does not work reviews as its medium-tier
+	// substitute, never the model that wrote the work (vap-m8ue).
+	eng = g.Models.Apply(eng, js.Provider, js.Model)
 	broker := g.reviewBroker()
 	if rs.Runtime == "" {
 		rt, prov, model := harnesses.ResolveRuntime(eng, g.DefaultModel, broker.Available())
@@ -539,8 +546,24 @@ func (g GitPipelineExecutor) reviewerProviderFailed(ctx context.Context, run *jo
 	}
 	rs.Failures = append(rs.Failures, harnesses.ProviderFailure{Provider: rs.Provider, Model: rs.Model, Outcome: hRes.Outcome,
 		Detail: tailText(hRes.ErrorDetail, 500), At: time.Now().UTC()})
-	if len(rs.Refused) >= maxReviewSwitches {
+	if len(rs.Refused) >= maxReviewSwitches || len(rs.Failures) > maxReviewFailures {
 		return false
+	}
+	if hRes.Outcome == harnesses.OutcomeModelRefused && g.Models != nil {
+		g.Models.Refused(rs.Provider, rs.Model, hRes.ErrorDetail)
+	}
+	avoid := ""
+	if rs.Provider == run.js.Provider {
+		avoid = run.js.Model
+	}
+	if _, ok := g.Models.Use(rs.Provider, rs.Model, avoid); ok && hRes.Outcome == harnesses.OutcomeModelRefused && g.Models != nil {
+		// The provider refused the model: the review runs again on the
+		// provider's medium-tier model; with none it moves on below.
+		g.recordPromptEvent(ctx, run.js.ThreadID, tag, 1, fmt.Sprintf("The reviewer's provider %s refused the model %s (%s); the review runs again on another model.",
+			rs.Provider, cmpOr(rs.Model, "(the default)"), tailText(hRes.ErrorDetail, 300)))
+		rs.Runtime, rs.Provider, rs.Model = "", "", ""
+		run.vs.setStage(stageReview)
+		return true
 	}
 	g.recordPromptEvent(ctx, run.js.ThreadID, tag, 1, fmt.Sprintf("The reviewer's provider %s failed (%s: %s); the review moves to another provider.",
 		rs.Provider, hRes.Outcome, tailText(hRes.ErrorDetail, 300)))

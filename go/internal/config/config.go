@@ -43,6 +43,9 @@ type Config struct {
 	ModelAPIKey   string
 	WorkerImage   string
 	RequireAuth   bool
+	// ModelTiersFile replaces the model tier table Vapula ships
+	// (model_tiers.yaml) when set (VAPULA_MODEL_TIERS).
+	ModelTiersFile string
 	// FromEnv names the environment variables that were set; the others
 	// took their default. The effective-configuration view reads it.
 	FromEnv map[string]bool
@@ -93,6 +96,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		ModelAPIKey:         get("VAPULA_MODEL_API_KEY", ""),
 		DefaultModels:       providerModels(get("VAPULA_DEFAULT_MODELS", "")),
 		WorkerImage:         get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
+		ModelTiersFile:      get("VAPULA_MODEL_TIERS", ""),
 		RequireAuth:         strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
 	}
 

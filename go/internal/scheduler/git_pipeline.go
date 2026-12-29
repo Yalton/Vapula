@@ -18,6 +18,9 @@ import (
 // GitPipelineExecutor executes a WorkItem end-to-end:
 // clone -> branch -> worker container (agent turns, verify, repairs) -> commit/push -> Forge PR.
 type GitPipelineExecutor struct {
+	// Models is the fleet's record of named models that do not work and
+	// their medium-tier substitutes (vap-m8ue); nil substitutes nothing.
+	Models       *harnesses.ModelSubstitutes
 	ForgeURL     string
 	ForgeToken   string
 	GitHubToken  string

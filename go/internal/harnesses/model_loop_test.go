@@ -300,8 +300,9 @@ func TestReattachAfterARestartDoesNotRestartAgain(t *testing.T) {
 	for range 600 {
 		log += thought("/////")
 	}
-	var wrote strings.Builder
-	s := NewACPSession(strings.NewReader(log), &wrote, nil)
+	// The session's cancel can still be writing when the loop returns.
+	wrote := &lockedBuilder{}
+	s := NewACPSession(strings.NewReader(log), wrote, nil)
 	s.loopLimit = 200
 	s.sent = []map[string]any{
 		{"id": 1.0, "method": "initialize"}, {"id": 2.0, "method": "session/new"},
@@ -312,4 +313,22 @@ func TestReattachAfterARestartDoesNotRestartAgain(t *testing.T) {
 	if !errors.Is(err, ErrModelDegenerate) || strings.Contains(wrote.String(), "session/new") {
 		t.Fatalf("err = %v, wrote %q; want the hand-back and no third session", err, wrote.String())
 	}
+}
+
+// lockedBuilder is a strings.Builder safe to read while the session writes.
+type lockedBuilder struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuilder) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuilder) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }

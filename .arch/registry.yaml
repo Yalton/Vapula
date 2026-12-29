@@ -226,6 +226,7 @@ concepts:
       - VAPULA_MODEL_ID
       - VAPULA_MODEL_API_KEY
       - VAPULA_DEFAULT_MODELS  # the model a new Claude, Codex or Antigravity agent starts with; model names stay install config, not code
+      - VAPULA_MODEL_TIERS  # a file that replaces the shipped model tier table (go/internal/config/model_tiers.yaml) that picks the medium-tier substitute for a refused or retired model (vap-m8ue)
       - VAPULA_WORKER_IMAGE
       - VAPULA_REQUIRE_AUTH
   - id: go-cmd

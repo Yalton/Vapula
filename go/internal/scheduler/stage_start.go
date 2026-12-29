@@ -290,8 +290,10 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 			picks = rt == "" || rt == "auto" || strings.TrimSpace(eng.Provider) == "frontier"
 		}
 	}
-	// The providers that already failed this job are left out (vap-m8ue).
+	// A named model that does not work runs as its medium-tier substitute,
+	// and the providers that already failed this job are left out (vap-m8ue).
 	named := len(eng.Models)
+	eng = g.Models.Apply(eng, "", "")
 	eng = eng.WithoutFailed(providerFailures(item.PayloadJSON), time.Now())
 	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
 	// The usage holds keep an unsafe job off an agent whose frontier

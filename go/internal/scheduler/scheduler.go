@@ -97,6 +97,10 @@ type Scheduler struct {
 	// refused for its sign-in, so it counts as out until it is signed in
 	// again (Server.ProviderSignedOut); nil records nothing.
 	ProviderSignedOut func(provider string)
+	// ModelRefused is told each model a provider refused on a job, so the
+	// fleet runs its medium-tier substitute from then on
+	// (ModelSubstitutes.Refused, vap-m8ue); nil records nothing.
+	ModelRefused func(provider, model, detail string)
 	// WaitsForSignIn reports whether every frontier provider of an agent is
 	// out because its sign-in is missing or refused: its jobs wait for the
 	// owner to sign in again instead of going to the owner (vap-m8ue).

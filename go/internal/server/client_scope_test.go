@@ -107,7 +107,7 @@ func TestScopedClientSeesOnlyItsOwnThreads(t *testing.T) {
 func TestScopedClientCannotUseOwnerRoutes(t *testing.T) {
 	_, url, _ := scopeFixture(t)
 	for _, rt := range []struct{ method, path string }{
-		{"GET", "/api/settings"}, {"PUT", "/api/settings"}, {"DELETE", "/api/agents/local"},
+		{"GET", "/api/settings"}, {"GET", "/api/model-substitutes"}, {"PUT", "/api/settings"}, {"DELETE", "/api/agents/local"},
 		{"GET", "/api/alerts"}, {"POST", "/api/alerts/dismiss"}, {"GET", "/api/v1/config/effective"},
 		{"GET", "/api/maintenance/repos"}, {"POST", "/api/maintenance/repos"},
 		{"POST", "/api/v1/compute/runs"}, {"GET", "/api/v1/compute/pool"},
