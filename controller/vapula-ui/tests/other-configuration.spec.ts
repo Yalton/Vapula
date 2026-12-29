@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "./fixtures";
 
 // The Other configuration tab reads in plain words (vap-f4r8): problems first, plain names,
-// and variable names, paths and limits only behind one closed Technical details section.
+// and variable names, addresses, paths and limits only behind one closed Technical details section.
 
 async function openOther(page: Page) {
   await page.goto("/");
@@ -13,12 +13,33 @@ async function openOther(page: Page) {
   }
   await settings.click();
   await page.getByRole("tab", { name: "Other configuration" }).click();
-  return page.getByRole("region", { name: "Other configuration" });
+  const other = page.getByRole("region", { name: "Other configuration" });
+  await expect(other.getByRole("region", { name: "This service" })).toBeVisible();
+  return other;
 }
 
 const shots = process.env.OTHER_CONFIG_SHOTS;
 
-test("the page opens with plain names and keeps raw keys and paths behind Technical details", async ({ page }) => {
+/** The whole page: the app scrolls inside <main>, so the viewport grows to its height first. */
+async function fullShot(page: Page, name: string, width: number, height: number) {
+  if (!shots) return;
+  await page.setViewportSize({ width, height });
+  const tall = await page.evaluate(() => document.querySelector("main")!.scrollHeight);
+  await page.setViewportSize({ width, height: Math.max(height, tall) });
+  await page.screenshot({ path: `${shots}/${name}.png` });
+  await page.setViewportSize({ width, height });
+}
+
+/** Everything up to the closed Technical details line shows without scrolling. */
+async function fitsFirstScreen(page: Page, other: ReturnType<Page["getByRole"]>) {
+  const summary = other.locator("summary").filter({ hasText: "Technical details" });
+  const box = await summary.boundingBox();
+  expect(box!.y + box!.height).toBeLessThanOrEqual(900);
+}
+
+const rawText = /forge_url|VAPULA_|limits\.|settings\.json|\/home\/|\/tmp\/|\b\d{1,3}(\.\d{1,3}){3}\b|https?:\/\/|vapula (password|client-token|forge-token)|API client|principal/;
+
+test("the page opens with plain names and keeps raw keys, addresses and paths behind Technical details", async ({ page }) => {
   test.setTimeout(90_000);  // the screenshots, when asked for, are slow under nice
   await page.setViewportSize({ width: 1440, height: 900 });
   const other = await openOther(page);
@@ -26,32 +47,39 @@ test("the page opens with plain names and keeps raw keys and paths behind Techni
   for (const name of ["Connections", "Sign-in and access", "Agents", "This service"])
     await expect(other.getByRole("region", { name })).toBeVisible();
   await expect(other.getByText("Code forge", { exact: true })).toBeVisible();
-  const details = other.locator("details").filter({ hasText: "Technical details" });
+  const details = other.locator("details").filter({ has: page.locator("summary", { hasText: "Technical details" }) });
   await expect(details).toHaveCount(1);
   await expect(details).not.toHaveAttribute("open", /.*/);
-  // Nothing raw shows until it is opened.
-  for (const raw of ["forge_url", "VAPULA_", "limits.", "settings.json", "/home/"])
-    await expect(other.getByText(raw, { exact: false }).filter({ visible: true })).toHaveCount(0);
-  // The overview fits on the first screen.
-  const box = await other.getByRole("region", { name: "This service" }).boundingBox();
-  expect(box!.y + box!.height).toBeLessThanOrEqual(900);
+  // Nothing raw shows until Technical details is opened: no keys, addresses, paths or commands.
+  const shown = await other.evaluate((el) => (el as HTMLElement).innerText);
+  expect(shown).not.toMatch(rawText);
+  await fitsFirstScreen(page, other);
+  // The sidebar's agents are the page's agents.
+  await expect(other.getByRole("region", { name: "Agents" })).toContainText("Forge");
+  // Only what the banner lists is marked for attention; optional items stay neutral.
+  const banner = await other.getByLabel("Needs your attention").innerText();
+  await expect(other.locator('li[data-tone="attention"]')).toHaveCount(banner.includes("forge sign-in") ? 1 : 0);
+  await expect(other.locator('li[data-tone]').filter({ hasText: "GitHub sign-in" })).toHaveAttribute("data-tone", "neutral");
   if (shots) await page.screenshot({ path: `${shots}/populated-desktop.png` });
+  await fullShot(page, "populated-desktop-full", 1440, 900);
   await page.setViewportSize({ width: 390, height: 844 });
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
   expect(overflow).toBe(false);
-  if (shots) await page.screenshot({ path: `${shots}/populated-mobile.png`, fullPage: true });
+  await fullShot(page, "populated-mobile-full", 390, 844);
   await page.setViewportSize({ width: 1440, height: 900 });
   await details.locator("summary").click();
   await expect(other.getByLabel("Service values", { exact: true })).toContainText("forge_url");
   await expect(other.getByLabel("Job limit values", { exact: true })).toContainText("Wait for checks");
-  if (shots) await page.screenshot({ path: `${shots}/technical-details.png`, fullPage: true });
+  await fullShot(page, "technical-open-desktop-full", 1440, 900);
+  await fullShot(page, "technical-open-mobile-full", 390, 844);
   // The Agents group's control opens the Agents tab.
   await details.locator("summary").click();
   await other.getByRole("button", { name: "Change agents" }).click();
   await expect(page.getByRole("tab", { name: "Agents" })).toHaveAttribute("aria-selected", "true");
 });
 
-test("problems come first, in plain sentences, and secrets never show", async ({ page }) => {
+test("problems come first, in plain sentences, agree with the rows, and secrets never show", async ({ page }) => {
+  test.setTimeout(90_000);
   await page.route((url) => url.pathname === "/api/v1/config/effective", async (route) => {
     const body = await (await route.fetch()).json();
     for (const v of body.service) {
@@ -76,19 +104,24 @@ test("problems come first, in plain sentences, and secrets never show", async ({
   const alertBox = await alert.boundingBox();
   const groupBox = await other.getByRole("region", { name: "Connections" }).boundingBox();
   expect(alertBox!.y).toBeLessThan(groupBox!.y);
-  if (shots) {
-    await page.screenshot({ path: `${shots}/problems-desktop.png` });
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.screenshot({ path: `${shots}/problems-mobile.png` });
-    await page.setViewportSize({ width: 1440, height: 900 });
-  }
+  // Each listed problem marks its row, and nothing else is marked.
+  const marked = other.locator('li[data-tone="attention"]');
+  await expect(marked).toHaveCount(3);
+  for (const name of ["Owner password", "Fleet forge sign-in", "Usage drill"])
+    await expect(marked.filter({ hasText: name })).toHaveCount(1);
+  await fitsFirstScreen(page, other);
+  if (shots) await page.screenshot({ path: `${shots}/problems-desktop.png` });
+  await fullShot(page, "problems-mobile-full", 390, 844);
   await other.getByText("Technical details", { exact: true }).click();
   await expect(other).not.toContainText("sk-should-never-show");
   // A key the page has no name for still reads as words.
   await expect(other.getByLabel("Service values", { exact: true })).toContainText("New thing url");
+  await fullShot(page, "problems-technical-open-desktop-full", 1440, 900);
 });
 
-test("with no agents and no clients the page still reads plainly", async ({ page }) => {
+test("with no agents and no programs the page still reads plainly", async ({ page }) => {
+  await openOther(page);  // signs in first; the empty replies below start with the next load
+  await page.route((url) => url.pathname === "/api/contacts", (route) => route.fulfill({ json: [] }));
   await page.route((url) => url.pathname === "/api/v1/config/effective", async (route) => {
     const body = await (await route.fetch()).json();
     body.agents = [];
@@ -100,19 +133,24 @@ test("with no agents and no clients the page still reads plainly", async ({ page
     await route.fulfill({ json: body });
   });
   await page.setViewportSize({ width: 1440, height: 900 });
-  const other = await openOther(page);
+  await page.goto("/settings?tab=other");
+  const other = page.getByRole("region", { name: "Other configuration" });
   await expect(other.getByRole("region", { name: "Agents" })).toContainText("No agents yet.");
+  await expect(other.getByRole("region", { name: "Sign-in and access" })).toContainText("none yet");
   await expect(other.getByRole("region", { name: "Sign-in and access" })).toContainText("off");
+  await fitsFirstScreen(page, other);
   if (shots) await page.screenshot({ path: `${shots}/empty-desktop.png` });
+  await fullShot(page, "empty-mobile-full", 390, 844);
 });
 
-// The usage drill was a settings-file edit; it now has a control on the Fleet tab, and the
+// The usage drill was a settings-file edit; it now has its own block on the Fleet tab, and the
 // Other configuration page says it is on.
 test("the usage drill is set on the Fleet tab and shows on Other configuration", async ({ page }) => {
   const other = await openOther(page);
   await expect(other.getByRole("region", { name: "This service" })).toContainText("Change it on the Fleet tab.");
   await page.getByRole("tab", { name: "Fleet" }).click();
-  await page.getByRole("checkbox", { name: "Codex" }).check();
+  const drill = page.getByRole("group", { name: "Usage drill" });
+  await drill.getByRole("checkbox", { name: "Codex" }).check();
   await page.getByRole("button", { name: "Save fleet settings" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved fleet settings");
   const saved = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
@@ -121,8 +159,9 @@ test("the usage drill is set on the Fleet tab and shows on Other configuration",
   await page.getByRole("tab", { name: "Other configuration" }).click();
   await expect(page.getByRole("alert", { name: "Needs your attention" })).toContainText("treats Codex as out of usage");
   await page.getByRole("tab", { name: "Fleet" }).click();
-  await expect(page.getByRole("checkbox", { name: "Codex" })).toBeChecked();
-  await page.getByRole("checkbox", { name: "Codex" }).uncheck();
+  await expect(drill.getByRole("checkbox", { name: "Codex" })).toBeChecked();
+  if (shots) await drill.screenshot({ path: `${shots}/fleet-drill-block.png` });
+  await drill.getByRole("checkbox", { name: "Codex" }).uncheck();
   await page.getByRole("button", { name: "Save fleet settings" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved fleet settings");
   const cleared = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);

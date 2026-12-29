@@ -57,9 +57,19 @@ const SECRET = /(token|key|password|secret)$/i;
 export const shownValue = (v: ConfigValue) => SECRET.test(v.key) && v.value !== "set" && v.value !== "not set"
   ? (v.value ? "set" : "not set") : v.value;
 
+/** The names used for the same thing here and under Passwords and sign-ins. */
+export const NAMES = {
+  credentials: "Passwords and sign-ins",
+  password: "Owner password",
+  forge: "Fleet forge sign-in",
+  ownerForge: "Owner forge sign-in",
+  clients: "Programs that use Vapula",
+  principals: "Agent sessions that pass work along",
+} as const;
+
 const CHANGE_TEXT: Record<ChangeWhere, string> = {
   never: "You never need to change this.",
-  credentials: "Change it under Credentials, below.",
+  credentials: `Change it under ${NAMES.credentials}, below.`,
   agents: "Change it on the Agents tab.",
   fleet: "Change it on the Fleet tab.",
   deploy: "Not changed from this page yet; the defaults suit normal use.",
@@ -69,46 +79,58 @@ const PROVIDER: Record<string, string> = { claude: "Claude", codex: "Codex", ant
 
 const byKey = (values: ConfigValue[]) => Object.fromEntries(values.map((v) => [v.key, v]));
 
+/** One thing that needs the owner; key ties it to the row that shows it. */
+export type Problem = { key: string; text: string };
+
 /** What needs the owner now, worst first, in plain sentences. */
-export function problems(host: EffectiveConfig, owner: OperatorConfigReply, credentials: CredentialStatus | null): string[] {
+export function problems(host: EffectiveConfig, owner: OperatorConfigReply, credentials: CredentialStatus | null): Problem[] {
   const s = byKey(host.service);
-  const out: string[] = [];
-  if (s.require_auth?.value === "false") out.push("This page does not ask for a password, so anyone who can reach it can use it.");
-  if (!owner.password_configured) out.push("No owner password is set. Set one under Credentials, below.");
-  if (s.forge_token && shownValue(s.forge_token) !== "set") out.push("The fleet has no forge sign-in, so jobs cannot open pull requests. Set it under Credentials, below.");
+  const out: Problem[] = [];
+  if (s.require_auth?.value === "false") out.push({ key: "require_auth", text: "This page does not ask for a password, so anyone who can reach it can use it." });
+  if (!owner.password_configured) out.push({ key: "password", text: `No owner password is set. Set one under ${NAMES.credentials}, below.` });
+  if (s.forge_token && shownValue(s.forge_token) !== "set")
+    out.push({ key: "forge_token", text: `The fleet has no forge sign-in, so jobs cannot open pull requests. Set it under ${NAMES.credentials}, below.` });
   const drill = s.drill_frontier_out?.value;
-  if (drill === "unreadable") out.push("Vapula cannot read its agent settings file, so saved settings may not apply.");
+  if (drill === "unreadable") out.push({ key: "drill_frontier_out", text: "Vapula cannot read its agent settings file, so saved settings may not apply." });
   else if (drill && drill !== "off") {
     const names = drill.replace(/^on:\s*/, "").split(",").map((p) => p.trim()).filter(Boolean)
       .map((p) => p === "*" ? "every frontier provider" : PROVIDER[p] ?? p);
-    out.push(`A usage drill is on: Vapula treats ${names.join(", ")} as out of usage. Turn it off on the Fleet tab.`);
+    out.push({ key: "drill_frontier_out", text: `A usage drill is on: Vapula treats ${names.join(", ")} as out of usage. Turn it off on the Fleet tab.` });
   }
-  if (credentials?.pending_restart) out.push("Access changes are saved but Vapula has not restarted to load them yet.");
+  if (credentials?.pending_restart) out.push({ key: "pending_restart", text: "Access changes are saved but Vapula has not restarted to load them yet." });
   return out;
 }
 
-type AgentRow = { id: string; runtime: string; provider: string; model: string; most: string };
+type AgentRow = { runtime: string; provider: string; model: string; most: string };
 
 const RUNTIME: Record<string, string> = { "claude-code": "Claude Code", opencode: "OpenCode", antigravity: "Antigravity" };
 
-function agentRows(values: ConfigValue[]): AgentRow[] {
+function agentRows(values: ConfigValue[]): Map<string, AgentRow> {
   const rows = new Map<string, AgentRow>();
   for (const v of values) {
     const m = /^agents\.(.+)\.(runtime|max_concurrent)$/.exec(v.key);
     if (!m) continue;
-    const row = rows.get(m[1]) ?? { id: m[1], runtime: "", provider: "", model: "", most: "" };
+    const row = rows.get(m[1]) ?? { runtime: "", provider: "", model: "", most: "" };
     if (m[2] === "runtime") [row.runtime = "", row.provider = "", row.model = ""] = v.value.split(" / ").map((x) => x.trim());
     else row.most = v.value;
     rows.set(m[1], row);
   }
-  return [...rows.values()];
+  return rows;
 }
 
-function Row({ name, value, what, change, ok }: { name: string; value: string; what: string; change: ChangeWhere; ok?: boolean }) {
-  return <li className="py-1.5">
-    <div className="flex flex-wrap items-baseline gap-x-2">
+/** fine: set up and working; attention: listed under Needs your attention; neutral: optional or not in use. */
+type Tone = "fine" | "attention" | "neutral";
+const TONE: Record<Tone, string> = {
+  fine: "bg-emerald-400/15 text-emerald-200",
+  attention: "bg-amber-400/20 text-amber-100",
+  neutral: "bg-white/8 text-slate-300",
+};
+
+function Row({ name, value, what, change, tone }: { name: string; value: string; what: string; change: ChangeWhere; tone: Tone }) {
+  return <li className="py-1.5" data-tone={tone}>
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
       <span className="font-medium text-slate-100">{name}</span>
-      <span className={`text-xs ${ok === false ? "text-amber-200" : "text-slate-300"}`}>{value}</span>
+      <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${TONE[tone]}`}>{value}</span>
     </div>
     <p className="text-xs text-slate-400">{what} {CHANGE_TEXT[change]}</p>
   </li>;
@@ -121,63 +143,69 @@ function Group({ title, children }: { title: string; children: React.ReactNode }
   </section>;
 }
 
-const plainValue = (key: string, v: ConfigValue | undefined) => {
-  if (!v) return "not reported";
-  const value = shownValue(v);
-  if (key === "forge_url" && value) { try { return new URL(value).host; } catch { return "set up"; } }
-  if (key === "require_auth") return value === "true" ? "yes" : "no";
-  if (key === "drill_frontier_out") return value === "off" || !value ? "off" : value === "unreadable" ? "unknown" : "on";
-  return value || "not set";
-};
+const count = (n: number, one: string, many: string) => n === 1 ? `1 ${one}` : `${n} ${many}`;
 
-const can = (c: ApiClientAccess) => c.owner || c.may_submit_jobs || c.may_run_compute || c.may_write_beads;
+/** An agent as the sidebar lists it. */
+export type OverviewAgent = { id: string; handle?: string; name: string; engine?: string };
 
 /** The overview: problems first, then each group in plain words. */
-export function OtherConfigOverview({ host, owner, credentials, nameOf, onOpenTab }: {
-  host: EffectiveConfig; owner: OperatorConfigReply; credentials: CredentialStatus | null; nameOf: (id: string) => string;
+export function OtherConfigOverview({ host, owner, credentials, agents, onOpenTab }: {
+  host: EffectiveConfig; owner: OperatorConfigReply; credentials: CredentialStatus | null; agents: OverviewAgent[];
   onOpenTab: (tab: "agents" | "fleet") => void;
 }) {
   const s = byKey(host.service);
   const issues = problems(host, owner, credentials);
+  const flagged = new Set(issues.map((p) => p.key));
+  const tone = (key: string, fine: boolean): Tone => flagged.has(key) ? "attention" : fine ? "fine" : "neutral";
   const clients = owner.config.api_clients;
   const asOwner = clients.filter((c) => c.owner).length;
   const principals = owner.config.coordination.principals;
-  const agents = agentRows(host.agents);
+  const routed = agentRows(host.agents);
   const changedLimits = host.limits.filter((v) => v.source !== "default").length;
-  const service = (key: string) => {
-    const label = labelOf(key);
-    return <Row key={key} name={label.name} value={plainValue(key, s[key])} what={label.what} change={label.change}
-      ok={SECRET.test(key) && s[key] ? shownValue(s[key]) === "set" : undefined} />;
-  };
+  const secret = (key: string) => s[key] ? shownValue(s[key]) === "set" : false;
+  const drill = s.drill_frontier_out?.value ?? "off";
+  const forgeSet = !!s.forge_url?.value;
   return <div className="space-y-3">
-    {issues.length ? <div role="alert" aria-label="Needs your attention" className="rounded-2xl border border-amber-300/30 bg-amber-400/10 px-4 py-3">
+    {issues.length ? <div role="alert" aria-label="Needs your attention" className="rounded-2xl border border-amber-300/30 bg-amber-400/10 px-4 py-2.5">
       <h2 className="text-sm font-semibold text-amber-100">Needs your attention</h2>
-      <ul className="mt-1 list-disc space-y-0.5 pl-5 text-sm text-amber-100">{issues.map((p) => <li key={p}>{p}</li>)}</ul>
+      <ul className="mt-0.5 list-disc space-y-0.5 pl-5 text-sm text-amber-100">{issues.map((p) => <li key={p.key}>{p.text}</li>)}</ul>
     </div> : <p role="status" aria-label="Needs your attention" className="rounded-2xl border border-emerald-300/25 bg-emerald-400/10 px-4 py-2 text-sm text-emerald-100">
       Nothing here needs your attention.</p>}
-    <div className="grid gap-3 lg:grid-cols-2">
+    <div className="grid items-start gap-3 md:grid-cols-2 xl:grid-cols-4">
       <Group title="Connections">
-        {service("forge_url")}{service("forge_token")}{service("model_id")}{service("github_token")}
+        <Row name={labelOf("forge_url").name} value={forgeSet ? "set up" : "not set up"} tone={tone("forge_url", forgeSet)}
+          what={labelOf("forge_url").what} change="never" />
+        <Row name={NAMES.forge} value={secret("forge_token") ? "set" : "not set"} tone={tone("forge_token", secret("forge_token"))}
+          what={labelOf("forge_token").what} change="credentials" />
+        <Row name={labelOf("model_id").name} value={s.model_id?.value || "none"} tone={tone("model_id", !!s.model_id?.value)}
+          what={labelOf("model_id").what} change="agents" />
+        <Row name={labelOf("github_token").name} value={secret("github_token") ? "set" : "not used"} tone={tone("github_token", secret("github_token"))}
+          what={labelOf("github_token").what} change="deploy" />
       </Group>
       <Group title="Sign-in and access">
-        <Row name="Owner password" value={owner.password_configured ? "set" : "not set"} ok={owner.password_configured}
+        <Row name={NAMES.password} value={owner.password_configured ? "set" : "not set"} tone={tone("password", owner.password_configured)}
           what="The password for this page." change="credentials" />
-        <Row name="Programs that use Vapula" value={`${clients.length}${asOwner ? `, ${asOwner} acting as you` : ""}`}
-          what={`Other tools that send Vapula work${clients.some((c) => !can(c)) ? "; some may only read" : ""}.`} change="credentials" />
-        <Row name="Agent sessions that pass work along" value={owner.config.coordination.enabled ? `on, ${principals.length}` : "off"}
-          what="Coding sessions that can hand tasks to each other through Vapula." change="credentials" />
+        <Row name={NAMES.clients} value={clients.length ? `${count(clients.length, "program", "programs")}${asOwner ? `, ${asOwner} acting as you` : ""}` : "none yet"}
+          tone={tone("clients", clients.length > 0)} what="Other tools that send Vapula work." change="credentials" />
+        <Row name={NAMES.principals} value={owner.config.coordination.enabled ? `on, ${count(principals.length, "session", "sessions")}` : "off"}
+          tone={tone("principals", owner.config.coordination.enabled)} what="Coding sessions that hand tasks to each other through Vapula." change="credentials" />
       </Group>
       <Group title="Agents">
-        {agents.length ? agents.map((a) => <li key={a.id} className="py-1.5 text-xs text-slate-300">
-          <span className="font-medium text-slate-100">{nameOf(a.id)}</span>{" "}
-          runs {RUNTIME[a.runtime] ?? a.runtime} on {PROVIDER[a.provider] ?? a.provider}{a.model ? ` (${a.model})` : ""}{a.most ? `, up to ${a.most} ${a.most === "1" ? "job" : "jobs"} at once` : ""}.
-        </li>) : <li className="py-1.5 text-xs text-slate-400">No agents yet.</li>}
+        {agents.length ? agents.map((a) => {
+          const r = routed.get(a.id) ?? (a.handle ? routed.get(a.handle) : undefined);
+          const runs = r ? `runs ${RUNTIME[r.runtime] ?? r.runtime} on ${PROVIDER[r.provider] ?? r.provider}${r.model ? ` (${r.model})` : ""}${r.most ? `, up to ${count(Number(r.most), "job", "jobs")} at once` : ""}`
+            : a.engine ? `runs ${a.engine}` : "is set up";
+          return <li key={a.id} className="py-1.5 text-xs text-slate-300"><span className="font-medium text-slate-100">{a.name}</span> {runs}.</li>;
+        }) : <li className="py-1.5 text-xs text-slate-400">No agents yet.</li>}
         <li className="pt-2"><button type="button" onClick={() => onOpenTab("agents")}
           className="rounded-lg border border-white/15 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-white/5">Change agents</button></li>
       </Group>
       <Group title="This service">
-        {service("require_auth")}{service("drill_frontier_out")}
-        <Row name="Job limits" value={changedLimits ? `${changedLimits} changed from the defaults` : "the defaults"}
+        <Row name={labelOf("require_auth").name} value={s.require_auth?.value === "false" ? "no" : "yes"} tone={tone("require_auth", s.require_auth?.value !== "false")}
+          what={labelOf("require_auth").what} change="never" />
+        <Row name={labelOf("drill_frontier_out").name} value={drill === "off" ? "off" : drill === "unreadable" ? "unknown" : "on"}
+          tone={tone("drill_frontier_out", false)} what={labelOf("drill_frontier_out").what} change="fleet" />
+        <Row name="Job limits" value={changedLimits ? `${changedLimits} changed` : "the defaults"} tone="neutral"
           what="Built-in retry and wait limits for jobs." change="deploy" />
       </Group>
     </div>
@@ -208,16 +236,20 @@ export function TechnicalDetails({ host, owner }: { host: EffectiveConfig; owner
       <p className="text-xs text-slate-400">What Vapula started with and where each value came from. Values from its environment file
         change through the deploy and a restart; access from <code>{owner.source || "config.json"}</code> is read when Vapula starts.
         Secrets show only as set or not set. The forge tokens are read from the files named by <code>VAPULA_FORGE_TOKEN_FILE</code> and
-        {" "}<code>VAPULA_OWNER_FORGE_TOKEN_FILE</code>. The full list is in <code>controller/README.md</code>.</p>
+        {" "}<code>VAPULA_OWNER_FORGE_TOKEN_FILE</code>. On the host, <code>vapula password</code>, <code>vapula client-token</code> and <code>vapula forge-token</code>{" "}
+        make the same changes as {NAMES.credentials}; there, programs are API clients and agent sessions are coordination principals.
+        The full list is in <code>controller/README.md</code>.</p>
       <div><h3 className="mb-1 text-xs font-medium text-white">Service</h3><Table label="Service values" values={host.service} /></div>
       <div><h3 className="mb-1 text-xs font-medium text-white">Job limits</h3><Table label="Job limit values" values={host.limits} /></div>
       <div><h3 className="mb-1 text-xs font-medium text-white">Agents</h3><Table label="Agent values" values={host.agents} /></div>
-      <div><h3 className="mb-1 text-xs font-medium text-white">Programs that use Vapula</h3>
+      <div><h3 className="mb-1 text-xs font-medium text-white">{NAMES.clients}</h3>
+        {owner.config.api_clients.length === 0 && <p className="text-xs text-slate-400">None.</p>}
         <ul aria-label="API clients" className="space-y-1 text-xs">{owner.config.api_clients.map((c) => <li key={c.name}>
           <span className="font-medium text-slate-100">{c.name}</span>{" "}
           <span className="text-slate-400">{c.owner ? "acts as the owner" : `agents ${list(c.contacts, "any")} · repositories ${list(c.repos, "none")} · may ${list(MAY.filter(([k]) => c[k]).map(([, t]) => t), "nothing")}${c.max_open_jobs ? ` · up to ${c.max_open_jobs} open jobs` : ""}`}</span>
         </li>)}</ul></div>
-      <div><h3 className="mb-1 text-xs font-medium text-white">Agent sessions that pass work along</h3>
+      <div><h3 className="mb-1 text-xs font-medium text-white">{NAMES.principals}</h3>
+        {owner.config.coordination.principals.length === 0 && <p className="text-xs text-slate-400">None.</p>}
         <ul aria-label="Coordination principals" className="space-y-1 text-xs">{owner.config.coordination.principals.map((p) => <li key={p.id}>
           <span className="font-medium text-slate-100">{p.id}</span>{" "}
           <span className="text-slate-400">scopes {list(p.scopes, "none")} · repositories {list(p.repos, "any")}{p.beads_actor ? ` · beads as ${p.beads_actor}` : ""}</span>
