@@ -2,6 +2,7 @@ package harnesses
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
@@ -42,6 +43,15 @@ func TestResolveRuntimeAllFiveAgents(t *testing.T) {
 	}
 	if got := BuildRuntimeCommand("antigravity", "", "fix"); !reflect.DeepEqual(got, []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "--output-format", "stream-json", "--settings", AgyNoCreditsSettings, "-p", "fix"}) {
 		t.Fatalf("agy cmd mismatch: %#v", got)
+	}
+	// An id from `agy models` is passed on, as a review model or an agent's model is (vap-52rg).
+	for _, m := range []string{"gemini-4-neon-medium", "gemini-3.8-flash-medium"} {
+		if got := BuildRuntimeCommand("antigravity", m, "fix"); got[len(got)-2] != "--model" || got[len(got)-1] != m {
+			t.Fatalf("agy cmd for %s: %#v", m, got)
+		}
+	}
+	if got := BuildRuntimeCommand("antigravity", "not-gemini", "fix"); slices.Contains(got, "--model") {
+		t.Fatalf("agy cmd passed an unknown model: %#v", got)
 	}
 	if got := BuildRuntimeCommand("opencode", "", "fix"); !reflect.DeepEqual(got, []string{"opencode", "acp"}) {
 		t.Fatalf("opencode cmd mismatch: %#v", got)

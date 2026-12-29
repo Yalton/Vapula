@@ -324,8 +324,10 @@ export type FleetLimits = {
   bot_grant_skip?: string[];
   /** Accounts given read or write on the owner's new repositories alongside the bot (at most 50; never admin). Edited in the file, kept by a UI save. */
   extra_collaborators?: { login: string; permission: "read" | "write" }[];
-  /** Reviewer agent per author agent ID ("*": every other author) for the PRs Vapula jobs open; unset: the author's own agent in a fresh session. Edited in the file, kept by a UI save. */
+  /** Reviewer agent per author agent ID ("*": every other author) for the PRs Vapula jobs open; unset: the author's own agent in a fresh session. Set on the Fleet page ("*"); other keys are kept by a UI save. */
   review_agents?: Record<string, string>;
+  /** Model each frontier provider (claude, antigravity, codex) reviews on; unset: review_model_defaults (vap-52rg). */
+  review_models?: Record<string, string>;
   /** Provider order a job moves through when its provider is out of usage; unset: claude, antigravity, codex, local (vap-vvgh). Edited in the file, kept by a UI save. */
   fallback_order?: string[];
   /** Label on a PR the local model wrote while it waits for a frontier or owner review; unset: fleet:needs-review, "-": none. */
@@ -373,7 +375,9 @@ export type TeamLimits = { repos: number; builders: number; max_parallel: number
 /** Used until GET /api/settings answers, or when it carries no limits (a server from before they were sent). */
 export const DEFAULT_TEAM_LIMITS: TeamLimits = { repos: 5, builders: 8, max_parallel: 8, instruction_length: 20000 };
 type SettingsReply = { settings: FleetSettings; version: number; limits?: { team?: Partial<TeamLimits> };
-  engine_options?: EngineOptions };
+  engine_options?: EngineOptions;
+  /** Per provider, the medium-tier model a review runs on when review_models names none; never saved. */
+  review_model_defaults?: Record<string, string> };
 export type ModelOption = { id: string; name: string };
 /** signed_out: the list could not be read because the provider is not signed in (vap-xkla). */
 export type ModelsReply = { models: ModelOption[]; error: string; signed_out?: boolean };

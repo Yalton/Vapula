@@ -62,6 +62,9 @@ type GitPipelineExecutor struct {
 	// ReviewAgent names the agent that reviews a PR the author agent opened
 	// (Server.ReviewAgent); nil turns the review off (tests only).
 	ReviewAgent func(author string) string
+	// ReviewModels is, per frontier provider, the model reviews run on
+	// (Server.ReviewModels, vap-52rg); nil keeps each reviewer's model.
+	ReviewModels func() map[string]string
 	// UsageHandover is why a running job should move to another provider
 	// now, or "" to keep running (Server.UsageHandover, usage_handover.go);
 	// nil never hands a job over.

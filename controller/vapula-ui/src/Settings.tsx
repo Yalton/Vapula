@@ -9,6 +9,7 @@ import { OwnerConfigSettings } from "./OwnerConfigSettings";
 import { InstallSettings } from "./InstallSettings";
 import { CredentialSettings } from "./CredentialSettings";
 import { TrackRecordPanel } from "./TrackRecord";
+import { ReviewerSettings } from "./ReviewerSettings";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 
 const LOCAL_PROVIDERS: string[] = ["local"];
@@ -23,7 +24,8 @@ const DEFAULT_IDLE_MINUTES = 30;
 const idleOf = (agent: AgentSettings) => agent.idle_minutes ?? DEFAULT_IDLE_MINUTES;
 const wholeIn = (value: unknown, low: number, high: number) =>
   typeof value === "number" && Number.isInteger(value) && value >= low && value <= high;
-const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint"];
+const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint", "fleet.review_agents",
+  ...["claude", "antigravity", "codex"].map((p) => `fleet.review_models.${p}`)];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", providers: "Providers", record: "Track record", other: "Other configuration" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
@@ -191,6 +193,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [settings, setSettings] = useState<FleetSettings | null>(null);
   const [engineOptions, setEngineOptions] = useState<EngineOptions | null>(null);
   const [fleet, setFleet] = useState<FleetLimits | null>(null);
+  const [reviewDefaults, setReviewDefaults] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<AgentSettings | null>(null);
   const [team, setTeam] = useState<Team | null>(null);
   const [ownerConfig, setOwnerConfig] = useState<OperatorConfigReply | null>(null);
@@ -228,8 +231,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   const load = (keep: string | null) => {
-    api.settingsDetail().then(({ settings: loaded, engine_options: options }) => {
-      setSettings(loaded); setEngineOptions(options ?? null); setFleet(loaded.fleet); setTeam(loaded.team ?? null);
+    api.settingsDetail().then(({ settings: loaded, engine_options: options, review_model_defaults: reviews }) => {
+      setReviewDefaults(reviews ?? {}); setSettings(loaded); setEngineOptions(options ?? null); setFleet(loaded.fleet); setTeam(loaded.team ?? null);
       setConflict(false); setError(null); setPicture("");
       setDraft(keep && options ? loaded.agents.find((a) => a.id === keep) ?? null : null);
     }).catch(fail);
@@ -622,6 +625,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
         <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
       </div>
+      <ReviewerSettings fleet={fleet} agents={settings.agents} defaults={reviewDefaults} error={error} onChange={setFleet} />
       <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.02] p-4">
         <div className="flex items-center justify-between gap-2">
           <div>

@@ -62,6 +62,9 @@ type FleetLimits struct {
 	// An author with no entry, or one naming an unknown or archived agent,
 	// is reviewed by its own agent in a fresh session (vap-fx5p).
 	ReviewAgents map[string]string `json:"review_agents,omitempty"`
+	// ReviewModels names, per frontier provider, the model reviews run on;
+	// a provider with none uses its medium-tier model (review_models.go).
+	ReviewModels map[string]string `json:"review_models,omitempty"`
 	// FallbackOrder is the order of providers a job moves through when its
 	// provider is out of usage; unset means defaultFallbackOrder (the
 	// owner's decision of 2026-12-13, vap-vvgh).
@@ -289,6 +292,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 			"team": map[string]int{"repos": 5, "builders": 8, "max_parallel": 8, "instruction_length": 20000},
 		},
 		"engine_options": s.defaultEngineOptions(),
+		// What a review runs on when the owner sets no review model (vap-52rg).
+		"review_model_defaults": s.reviewModelDefaults(),
 	})
 }
 
@@ -321,6 +326,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		bad = validateAgents(prepared)
 	}
 	if bad == nil {
+		bad = validateReviewModels(prepared.Fleet)
+	}
+	if bad == nil {
 		if err := maintenance.ValidateCollaborators(prepared.Fleet.ExtraCollaborators); err != nil {
 			bad = &settingsError{message: err.Error(), field: "fleet.extra_collaborators"}
 		}
@@ -342,7 +350,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings": saved,
 		"version":  saved.Version,
-		"warnings": modelWarnings(saved),
+		"warnings": append(modelWarnings(saved), reviewModelWarnings(saved.Fleet)...),
 	})
 }
 
