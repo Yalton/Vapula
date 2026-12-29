@@ -1252,7 +1252,9 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   rounds it could never pass, and the leg stalled as a `Stalled:` bead for
   the owner (homelab-xqmw).
 - **Review again.** A job whose PR passed its checks but whose review did
-  not finish (`review_failed`) shows **Review again** on its page beside
+  not finish (`review_failed`), or whose review repair round did not finish
+  (`review_repair_failed`, for example a killed agent: nothing of the repair
+  was pushed, vap-tc5d), shows **Review again** on its page beside
   **Retry** (`POST /api/threads/{id}/review-again`). It reruns only the
   review of the PR as it stands: the job starts from a fresh checkout of the
   PR's branch, skips the agent, and goes through CI, the review and the

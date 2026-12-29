@@ -22,7 +22,8 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 		id    string
 		pr    int
 		phase string
-	}{{"d-review", 7, "review_failed"}, {"d-nopr", 0, "review_failed"}, {"d-redwip", 8, "verify_failed_pr_open"}} {
+	}{{"d-review", 7, "review_failed"}, {"d-nopr", 0, "review_failed"}, {"d-redwip", 8, "verify_failed_pr_open"},
+		{"d-repairdied", 9, "review_repair_failed"}} {
 		// A job that ends with its PR open says "pr" on its thread, whatever
 		// its work item says (GitPipelineExecutor.finish).
 		if err := st.CreateThread(ctx, store.Thread{ID: c.id, Kind: "direct", Contact: "local", Repo: "yalt/x",
@@ -88,6 +89,18 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 	}
 	if !offered("d-review") || offered("d-redwip") || offered("d-nopr") {
 		t.Fatalf("offered: review %v, verify-failed %v, no PR %v", offered("d-review"), offered("d-redwip"), offered("d-nopr"))
+	}
+
+	// A review repair round that did not finish pushed nothing: its PR is
+	// reviewed again, and a new repair round follows (vap-tc5d).
+	if !offered("d-repairdied") {
+		t.Fatal("Review again is not offered after a review repair round died")
+	}
+	if code := post("d-repairdied", "review-again"); code != http.StatusOK {
+		t.Fatalf("review again after a dead repair round = %d, want 200", code)
+	}
+	if w := item("d-repairdied"); w.State != store.WorkStateQueued || w.Phase != store.PhaseReviewAgain {
+		t.Fatalf("after review again on a dead repair: state %s phase %s", w.State, w.Phase)
 	}
 
 	if code := post("d-review", "review-again"); code != http.StatusOK {
