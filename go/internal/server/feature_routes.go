@@ -447,6 +447,9 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"stage":           stage,
 		"verify_command":  verifyCommand,
 	}
+	// Always set, so a page that merges a newer copy of the job over the one
+	// it holds drops a hand-off the job has since left.
+	out["stop_route"] = nil
 	if route := s.stopRouteUI(context.Background(), th); route != nil {
 		// An agent or the job's sender has it, not the owner (vap-wulp): the
 		// page says what happened, and asks the owner to do nothing.

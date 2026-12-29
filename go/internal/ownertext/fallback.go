@@ -92,12 +92,15 @@ const (
 	LackHost     = "access to a host or repository"
 )
 
+// approvalRE is a report asking for an approval, the owner's yes.
+var approvalRE = regexp.MustCompile(`(?i)approv|says yes|go-ahead`)
+
 // What a blocked job can be missing, named from the words of its report.
 var missingThings = []struct {
 	re   *regexp.Regexp
 	name string
 }{
-	{regexp.MustCompile(`(?i)approv|says yes|go-ahead`), LackApproval},
+	{approvalRE, LackApproval},
 	{regexp.MustCompile(`(?i)\btokens?\b|credential|\b401\b|unauthori[sz]ed|login required|bearer|password`), LackLogin},
 	{regexp.MustCompile(`(?i)unreachable|out of reach|can'?t reach|cannot reach|could not resolve|does(n'?t| not) resolve|\b403\b|private repo|\bssh\b|port \d+|host`), LackHost},
 }
@@ -110,6 +113,12 @@ func Lacking(f Facts) []string {
 		return nil
 	}
 	return lacking(f.Detail)
+}
+
+// AsksApproval reports whether a report asks for an approval, the owner's
+// yes, whatever kind of stop it is: such a stop stays with the owner.
+func AsksApproval(detail string) bool {
+	return approvalRE.MatchString(detail)
 }
 
 func lacking(detail string) []string {

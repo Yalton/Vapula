@@ -138,8 +138,8 @@ func TestBlockedStopsGoToAnAgentOrTheSenderNotTheInbox(t *testing.T) {
 	}
 	th = map[string]any{}
 	getJSON(t, ts.URL+"/api/threads/d-approval", &th)
-	if _, ok := th["stop_route"]; ok {
-		t.Fatalf("d-approval page = %v, want no route", th["stop_route"])
+	if r, ok := th["stop_route"]; !ok || r != nil {
+		t.Fatalf("d-approval page = %v (set %v), want stop_route null", r, ok)
 	}
 
 	// No fault database: the bead cannot be filed, so the job is the owner's,
@@ -207,5 +207,59 @@ func TestStopSenderIsOnlyAScopedClient(t *testing.T) {
 	srv, _, _, _ := stopRouteServer(t)
 	if srv.StopSender("cibot") != "cibot" || srv.StopSender("ownerbot") != "" || srv.StopSender("gone") != "" {
 		t.Fatalf("StopSender = %q, %q, %q", srv.StopSender("cibot"), srv.StopSender("ownerbot"), srv.StopSender("gone"))
+	}
+}
+
+// Review points on PR 909: a stop mail goes only to a mailbox the sender
+// holds; a client that cannot sign in, or was removed, is no sender, and a
+// stop already sent back to it returns to the owner; a rerun that stops
+// with the same report is mailed again.
+func TestStopRoutesFollowWhoCanStillRead(t *testing.T) {
+	srv, ts, st := newTestServer(t, WithAPIClients(
+		VapulaAPIClient{Name: "first", TokenSHA256: tokenHash("tok-1"), Repos: []string{"acme/*"}, Mailboxes: []string{"shared-desk"}},
+		VapulaAPIClient{Name: "second", TokenSHA256: tokenHash("tok-2"), Repos: []string{"acme/*"}, Mailboxes: []string{"shared-desk"}},
+		VapulaAPIClient{Name: "revoked", Repos: []string{"acme/*"}},
+	))
+	ctx := context.Background()
+	e := notify.JobEnd{ItemID: "direct:d-x", ExternalID: "d-x", Repo: "acme/app", FinalState: store.WorkStateBlocked,
+		Phase: scheduler.PhaseNoChangeNeeded, ErrorDetail: "No change made: blocked on the next leg.", EndedAt: 100}
+	if err := srv.TellSender(ctx, "second", e); err != nil {
+		t.Fatal(err)
+	}
+	if mail, _ := st.ListInboxMail(ctx, store.StandingMailboxKey("shared-desk"), 0, time.Now()); len(mail) != 0 {
+		t.Fatalf("second's report reached first's mailbox: %+v", mail)
+	}
+	for _, at := range []int64{100, 100, 200} {
+		e.EndedAt = at
+		if err := srv.TellSender(ctx, "first", e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mail, _ := st.ListInboxMail(ctx, store.StandingMailboxKey("shared-desk"), 0, time.Now()); len(mail) != 2 {
+		t.Fatalf("first has %d mails, want one per end (two)", len(mail))
+	}
+	if got := srv.StopSender("revoked"); got != "" {
+		t.Fatalf("StopSender(revoked) = %q, want none: it has no token", got)
+	}
+
+	if err := st.CreateThread(ctx, store.Thread{ID: "d-sent", Kind: "direct", Contact: "local", Repo: "acme/app", Title: "Job",
+		State: store.WorkStateBlocked, Reason: "No change made: blocked on the next leg.", Client: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetThreadStopRoute(ctx, "d-sent", store.ThreadStopRoute{Route: notify.RouteSender, Target: "first",
+		State: store.WorkStateBlocked}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if inboxThreads(t, ts.URL)["d-sent"] {
+		t.Fatal("d-sent is in the Inbox while first can read it")
+	}
+	srv.vapulaCfg.APIClients = srv.vapulaCfg.APIClients[1:] // first removed
+	if !inboxThreads(t, ts.URL)["d-sent"] {
+		t.Fatal("d-sent is not back in the Inbox after its sender was removed")
+	}
+	var th map[string]any
+	getJSON(t, ts.URL+"/api/threads/d-sent", &th)
+	if th["stop_route"] != nil {
+		t.Fatalf("d-sent page still names its removed sender: %v", th["stop_route"])
 	}
 }

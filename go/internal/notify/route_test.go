@@ -27,6 +27,7 @@ func TestStopRouteOfBlockedEnds(t *testing.T) {
 		{"preflight refusal naming nothing", blocked("preflight_access", "Vapula did not start this job: the access check failed.", ""), RouteAgent, ""},
 		{"approval", blocked("no_change_needed", "No change made: blocked until the owner says yes to the migration.", ""), RouteOwner, "an approval"},
 		{"approval and a token", blocked("no_change_needed", "No change made: blocked, needs approval and a token.", ""), RouteOwner, "an approval and a token or login"},
+		{"approval asked in a plain no-change answer stays with the owner", blocked("no_change_needed", "No change made: I need the owner's approval before deploying", "cibot"), RouteOwner, ""},
 		{"approval from an API client stays with the owner", blocked("no_change_needed", "No change made: blocked until the owner says yes.", "cibot"), RouteOwner, "an approval"},
 		{"plain no change", blocked("no_change_needed", "No change made: the tests already pass.", ""), RouteOwner, ""},
 		{"blocked naming nothing", blocked("no_change_needed", "No change made: blocked by something odd.", ""), RouteOwner, ""},

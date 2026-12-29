@@ -81,7 +81,7 @@ func (s *Scheduler) jobEnd(item *store.WorkItem, outcome ExecutionOutcome) notif
 		jobURL = s.JobLink(itemThreadID(item))
 	}
 	return notify.JobEnd{
-		ItemID: item.ID, SourceKind: item.SourceKind, Repo: item.Repo, ExternalID: item.ExternalID,
+		ItemID: item.ID, EndedAt: item.UpdatedAt, SourceKind: item.SourceKind, Repo: item.Repo, ExternalID: item.ExternalID,
 		Title: p.Title, Labels: p.Labels, Priority: item.Priority, Attempts: item.Attempts,
 		FinalState: outcome.FinalState, Phase: outcome.Phase, ErrorKind: outcome.ErrorKind,
 		ErrorDetail: outcome.ErrorDetail, PRNumber: prNum, PRURL: prURL, JobURL: jobURL,

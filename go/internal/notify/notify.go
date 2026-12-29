@@ -85,7 +85,10 @@ type Signals struct {
 
 // JobEnd is a job's final result, as the scheduler records it.
 type JobEnd struct {
-	ItemID      string
+	ItemID string
+	// EndedAt is when the work item last changed (its UpdatedAt, Unix
+	// seconds): one end of one run, the same if that end is told twice.
+	EndedAt     int64
 	SourceKind  string // bead, direct, ...
 	Repo        string
 	ExternalID  string // the bead or job id

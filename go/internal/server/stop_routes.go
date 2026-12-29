@@ -25,11 +25,23 @@ const stopMailSender = "vapula"
 
 // StopSender is client when it is a scoped API client in the configuration
 // now, else "" (scheduler.Scheduler.SenderOf).
+// A client with no token_sha256 cannot sign in, so cannot read the job,
+// and is no sender either.
 func (s *Server) StopSender(client string) string {
-	if c := s.apiClient(client); c.scoped() {
+	if c := s.apiClient(client); c.scoped() && c.TokenSHA256 != "" {
 		return c.Name
 	}
 	return ""
+}
+
+// routedNow is store.RoutedNow, and for a stop sent back to its sender,
+// that the sender is still one: a client removed or revoked since cannot
+// read the job, so the owner has it again.
+func (s *Server) routedNow(r *store.ThreadStopRoute, th store.Thread) bool {
+	if !store.RoutedNow(r, th) {
+		return false
+	}
+	return r.Route != notify.RouteSender || s.StopSender(r.Target) != ""
 }
 
 // TellSender mails sender's first standing mailbox about its blocked job,
@@ -42,8 +54,17 @@ func (s *Server) TellSender(ctx context.Context, sender string, e notify.JobEnd)
 	if !c.scoped() || len(c.Mailboxes) == 0 || s.store == nil {
 		return nil
 	}
-	box := c.Mailboxes[0]
-	if !standingMailboxName.MatchString(box) {
+	// The first mailbox this client holds: a name another client claimed
+	// first is that client's, and is never sent this job's report.
+	held := s.standingMailboxes()
+	box := ""
+	for _, b := range c.Mailboxes {
+		if held[b] == c.Name {
+			box = b
+			break
+		}
+	}
+	if box == "" {
 		return nil
 	}
 	now := time.Now()
@@ -57,7 +78,7 @@ func (s *Server) TellSender(ctx context.Context, sender string, e notify.JobEnd)
 		ID: "cm-" + randomMailID(), SenderPrincipal: stopMailSender, RecipientKey: store.StandingMailboxKey(box),
 		Body: body, Priority: "normal", State: "queued", CreatedAt: now.Unix(),
 		ExpiresAt: now.Add(HeldMailWindow).Unix(),
-	}, box, "stop:"+e.ItemID+":"+hex.EncodeToString(sum[:8]))
+	}, box, fmt.Sprintf("stop:%s:%d:%s", e.ItemID, e.EndedAt, hex.EncodeToString(sum[:8])))
 	return err
 }
 
@@ -87,7 +108,7 @@ func (s *Server) stopRouteUI(ctx context.Context, th store.Thread) map[string]an
 		return nil
 	}
 	r, err := s.store.ThreadStopRouteOf(ctx, th.ID)
-	if err != nil || !store.RoutedNow(r, th) {
+	if err != nil || !s.routedNow(r, th) {
 		return nil
 	}
 	return map[string]any{"route": r.Route, "to": r.Target, "line": notify.RouteLine(r.Route, r.Target, r.Lacking)}

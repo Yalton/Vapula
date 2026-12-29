@@ -50,7 +50,7 @@ func StopRouteOf(e JobEnd) StopRoute {
 	}
 	f := ownertext.Facts{Repo: e.Repo, Title: e.Title, State: e.FinalState, Phase: e.Phase, ErrorKind: e.ErrorKind, Detail: e.ErrorDetail}
 	lack := ownertext.Lacking(f)
-	if slices.Contains(lack, ownertext.LackApproval) || ownertext.Kind(f) == ownertext.KindOwnerQuestion {
+	if slices.Contains(lack, ownertext.LackApproval) || ownertext.AsksApproval(e.ErrorDetail) || ownertext.Kind(f) == ownertext.KindOwnerQuestion {
 		return StopRoute{To: RouteOwner, Lacking: ownertext.JoinLacking(lack)}
 	}
 	if e.Sender != "" {

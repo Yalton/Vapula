@@ -71,7 +71,7 @@ func (s *Server) registerCoordRoutes() {
 				if store.DismissedNow(dismissed, th) {
 					continue // the owner dismissed it, and nothing has changed since (vap-dqju.4)
 				}
-				if r, ok := routes[th.ID]; ok && store.RoutedNow(&r, th) {
+				if r, ok := routes[th.ID]; ok && s.routedNow(&r, th) {
 					continue // an agent or the job's sender has it (vap-wulp)
 				}
 				if th.State == "needs_owner" || th.State == "needs-you" || th.State == "stalled" || th.State == "usage-wait" || th.State == "blocked" {
