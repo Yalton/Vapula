@@ -83,9 +83,9 @@ func RouteLine(route, sender, lacking string) string {
 	switch route {
 	case RouteAgent:
 		if lacking == "" {
-			return "A helper agent will pick this job up. It lacks access it needs; you hear about it only if no helper can provide that."
+			return "The job lacks access it needs, and a helper agent will try to supply it. You hear about it only if no helper can."
 		}
-		return "A helper agent will pick this job up. It lacks " + lacking + "; you hear about it only if no helper can provide that."
+		return "The job lacks " + lacking + ", and a helper agent will try to supply it. You hear about it only if no helper can."
 	case RouteSender:
 		return sender + ", the program that sent this job, has the outcome and handles it."
 	}

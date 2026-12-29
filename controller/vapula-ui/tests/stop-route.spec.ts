@@ -20,7 +20,7 @@ for (const view of [{ name: "desktop", width: 1440, height: 900 }, { name: "mobi
     await expect(inbox.getByTestId("inbox-item").filter({ hasText: "Seeded job from an API client" })).toHaveCount(0);
 
     await page.goto("/?contact=local&thread=d-seeded-to-agent");
-    await expect(page.getByTestId("stop-route")).toHaveText("No action needed. A helper agent will pick this job up. It lacks a token or login; you hear about it only if no helper can provide that.");
+    await expect(page.getByTestId("stop-route")).toHaveText("No action needed. The job lacks a token or login, and a helper agent will try to supply it. You hear about it only if no helper can.");
     await expect(page.getByTestId("thread-summary")).toHaveCount(0);
     await expect(page.getByTestId("thread-reason")).not.toContainText("Retry");
     if (shots) await page.screenshot({ path: `${shots}/to-agent-${view.name}.png` });

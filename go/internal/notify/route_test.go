@@ -50,7 +50,7 @@ func TestBlockedFaultTitleAndRouteLine(t *testing.T) {
 	if got := FaultPhone("acme/app", "no_change_needed"); got != "In app, a job is missing access it needs." {
 		t.Fatalf("FaultPhone = %q", got)
 	}
-	if got := RouteLine(RouteAgent, "", "a token or login"); got != "A helper agent will pick this job up. It lacks a token or login; you hear about it only if no helper can provide that." {
+	if got := RouteLine(RouteAgent, "", "a token or login"); got != "The job lacks a token or login, and a helper agent will try to supply it. You hear about it only if no helper can." {
 		t.Fatalf("agent line = %q", got)
 	}
 	if got := RouteLine(RouteSender, "cibot", ""); got != "cibot, the program that sent this job, has the outcome and handles it." {
