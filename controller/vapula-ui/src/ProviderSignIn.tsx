@@ -3,7 +3,7 @@ import { CheckCircle2, Copy, ExternalLink, Loader2, LogIn, X } from "lucide-reac
 import { api, isAuthLost, ProviderSignIn, SignIn } from "./api";
 import { clockTime } from "./time";
 
-const primary = "inline-flex items-center gap-1.5 rounded-xl bg-violet-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-slate-300 disabled:hover:bg-white/10";
+const primary = "inline-flex items-center gap-1.5 rounded-xl bg-violet-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:cursor-not-allowed disabled:bg-violet-400/25 disabled:text-violet-100 disabled:hover:bg-violet-400/25";
 const quiet = "inline-flex items-center gap-1.5 rounded-xl border border-white/15 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-white/5 disabled:opacity-50";
 const field = "w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-500 focus:border-violet-300/50";
 const finished = (s: SignIn["state"]) => s === "done" || s === "failed" || s === "expired" || s === "cancelled";
