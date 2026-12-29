@@ -210,3 +210,20 @@ func TestCodexLoginRefreshAndAccountHeader(t *testing.T) {
 		t.Fatalf("a fresh codex login was refreshed again (%d calls, %v)", v.calls.Load(), err)
 	}
 }
+
+// A refused refresh keeps the vendor's OAuth error code, never the rest of
+// the body (vap-i6ch: Claude's refusal on 2026-12-28 said only "returned
+// 400").
+func TestARefusedRefreshSaysTheVendorsReason(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"error":"invalid_grant","error_description":"Refresh token rt-secret not found"}`: " (invalid_grant)",
+		`{"error":{"type":"invalid_grant","message":"x"}}`:                                  " (invalid_grant)",
+		`{"error":"a long sentence with spaces"}`:                                           "",
+		`not json`: "",
+	} {
+		got := oauthErrorCode([]byte(body))
+		if got != want || strings.Contains(got, "rt-secret") {
+			t.Errorf("%s: %q, want %q", body, got, want)
+		}
+	}
+}

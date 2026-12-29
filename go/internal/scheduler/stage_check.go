@@ -28,7 +28,7 @@ func (g GitPipelineExecutor) checkStage(ctx context.Context, run *jobRun) Execut
 	// verify them like a completed run.
 	stoppedByLimit := hRes.Outcome == harnesses.OutcomeIdleTimeout
 	if hRes.Outcome != harnesses.OutcomeCompleted && !stoppedByLimit {
-		return workerFailureOutcome(hRes, js.Provider)
+		return providerFailureOutcome(hRes, js.Provider, js.Model)
 	}
 
 	hasDirty, hasCommits, _, gerr := collectChangedFiles(ctx, repoDir, askpass, js.BaseBranch)
@@ -37,7 +37,7 @@ func (g GitPipelineExecutor) checkStage(ctx context.Context, run *jobRun) Execut
 	}
 	if !hasDirty && !hasCommits {
 		if stoppedByLimit {
-			return workerFailureOutcome(hRes, js.Provider)
+			return providerFailureOutcome(hRes, js.Provider, js.Model)
 		}
 		return noChangesOutcome(item, repoDir, js.Prompt, hRes.FinalMessage)
 	}

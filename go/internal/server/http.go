@@ -41,9 +41,20 @@ type Server struct {
 	// followUpBeads files reviewer follow-up beads (follow_ups.go); nil
 	// means the bd CLI. Tests set a fake.
 	followUpBeads adapters.BeadCreator
-	forgeToken    string
-	githubToken   string
-	mux           *http.ServeMux
+	// faultBeads files agent fault beads (agent_faults.go); nil means the
+	// bd CLI. Tests set a fake.
+	faultBeads faultBeads
+	// signInAlerts remembers which signed-out providers were paged
+	// (signin_alerts.go).
+	signInAlerts signInAlerts
+	// ownerAlert pages the owner (SetOwnerAlert); nil pages nothing.
+	ownerAlert OwnerAlerter
+	// faultWatch remembers which waiting fault beads were paged
+	// (fault_watch.go).
+	faultWatch  faultWatch
+	forgeToken  string
+	githubToken string
+	mux         *http.ServeMux
 	// limits are the limits vapulad loaded (WithLimits); nil in tests.
 	limits *config.LoadedLimits
 	// broker is the credential broker's admin socket, which lists the
@@ -200,6 +211,12 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("GET /api/operator-config", s.requireAuth(http.HandlerFunc(s.handleOperatorConfig)))
 	s.mux.Handle("GET /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleOperatorCredentials)))
 	s.mux.Handle("POST /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleCredentialChange)))
+	// Sign in again (vap-c4f8): the owner's web session only.
+	s.mux.Handle("GET /api/provider-sign-ins", s.requireAuth(http.HandlerFunc(s.handleProviderSignIns)))
+	s.mux.Handle("POST /api/provider-sign-ins/{provider}", s.requireAuth(http.HandlerFunc(s.handleSignInStart)))
+	s.mux.Handle("GET /api/sign-ins/{id}", s.requireAuth(http.HandlerFunc(s.handleSignInStatus)))
+	s.mux.Handle("POST /api/sign-ins/{id}/code", s.requireAuth(http.HandlerFunc(s.handleSignInCode)))
+	s.mux.Handle("POST /api/sign-ins/{id}/cancel", s.requireAuth(http.HandlerFunc(s.handleSignInCancel)))
 	s.mux.Handle("GET /api/v1/config/effective", s.requireAuth(http.HandlerFunc(s.handleEffectiveConfig)))
 	s.mux.Handle("GET /api/coordination/beads", s.requireAuth(http.HandlerFunc(s.handleCoordBeads)))
 

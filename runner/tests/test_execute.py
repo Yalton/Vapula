@@ -193,7 +193,7 @@ def test_create_argv_is_the_whole_boundary(fake):
         "--network", "none",
         "--user", "10001:1000",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--pids-limit", "1024", "--memory", "12g", "--cpus", "8",
+        "--pids-limit", "1024", "--memory", "12g", "--shm-size", "12g", "--cpus", "8",
         "--ulimit", "core=0",
         "--log-driver", "none",
         "--tmpfs", f"/home/worker:{HOME_TMPFS}",
@@ -201,6 +201,21 @@ def test_create_argv_is_the_whole_boundary(fake):
         "--workdir", "/workspace/src",
         "run-python:local", "sh", "-c", "echo $HOME; rm -rf /",
     ]
+
+
+def test_create_argv_gives_a_gpu_only_when_the_spec_names_one(fake):
+    # vap-xm42: --gpus comes right before the working directory; nothing else changes.
+    plain = ex.create_argv(fake.spec())
+    with_gpu = ex.create_argv(fake.spec(gpus="all"))
+    at = with_gpu.index("--gpus")
+    assert with_gpu[at:at + 2] == ["--gpus", "all"] and with_gpu[at + 2] == "--workdir"
+    assert with_gpu[:at] + with_gpu[at + 2:] == plain and "--gpus" not in plain
+
+
+def test_a_gpus_value_that_is_not_a_device_list_is_refused(fake):
+    for value in ("all --privileged", "device=0;rm", "--device=/dev/mem"):
+        with pytest.raises(ex.SpecError, match="gpus"):
+            ex.validate(fake.spec(gpus=value))
 
 
 def test_create_argv_marks_the_unpacked_git_worktree_safe_for_the_container_user(fake):
@@ -422,10 +437,17 @@ def test_a_cancel_from_another_thread_kills_the_container_and_cleans_up(fake, mo
     monkeypatch.setenv("FAKE_DOCKER_MODE", "hang")
     began = time.monotonic()
     with ex.Run(fake.spec(timeout=60), docker=fake.docker) as run:
-        timer = threading.Timer(0.3, run.cancel)
-        timer.start()
+        def cancel_once_started():
+            # The container must be running when the cancel comes: on a loaded host a fixed
+            # delay could land between create and start, where no kill is needed.
+            deadline = time.monotonic() + 5
+            while "start" not in fake.verbs() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            run.cancel()
+        canceller = threading.Thread(target=cancel_once_started)
+        canceller.start()
         list(run.output())
-        timer.join()
+        canceller.join()
         assert (run.exit_status, run.outcome) == (137, ex.CANCELLED)
     assert time.monotonic() - began < 8
     calls = fake.calls()

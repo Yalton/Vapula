@@ -2,10 +2,18 @@
 
 vapulad can tell the owner what the fleet did without anyone having to remember to report it (vap-yk2y.3). It sends two kinds of signal:
 
-- **Pages** go to the owner's phone, for severe problems only:
-  - a job that ends needing the owner (`needs_owner`), except phases listed as quiet (by default `stopped`, the operator's own stop);
-  - a priority-0 or priority-1 bead whose job failed;
-  - an owner alert vapulad raises outside a job: today, its state disk over 92% full (the alert itself appears at 80%; only 92% pages).
+- **Pages** go to the owner's phone only when the owner is really needed (vap-i6ch). The last sentence of every page says what only the owner can do. No job end pages. A page goes out only for an owner alert vapulad raises outside a job:
+  - a provider an agent uses whose sign-in ran out (the broker reports it `needs-login`). This page goes out once per sign-out. Its link opens Settings on the Providers tab (`/settings?tab=providers`), where the provider is signed in again. vapulad checks every 2 minutes. Once the provider is signed in again, a later sign-out pages again. A restart forgets what was sent, so only the dedup window holds a repeat back then. A provider no agent uses does not page. For a provider with no Sign in again button yet, the page tells the owner to ask `signals.owner_helper` for help;
+  - its state disk 97% full or more, because a full disk can stop the agents that should free it. This page goes out once, and again only after the disk has dropped below 92%. It tells the owner to ask `signals.owner_helper` to free space. At 92% an agent gets a bead to free space instead (the alert itself appears in the Inbox at 80%);
+  - a fault bead (label `agent-fault` or `canary-fault`) that is still open and unclaimed 3 hours after it was filed. A claimed bead counts as unclaimed again once it has gone 12 hours without an update; a closed or deferred bead never pages. Each bead pages once; beads that come due together share one page, and these pages go out at most once an hour. The page reads "Vapula: a problem is waiting", one plain line per bead (what failed, in which project), "No agent has picked it up for 3 hours." and "Ask `signals.owner_helper` to look at it." vapulad checks every 10 minutes. Picking these beads up is the coordinator's job; `bin/vapula-faults-waiting` tells it whether any are waiting;
+  - a fault that could not be filed as a bead (for example because the beads server is down). The page reads "Vapula: a problem needs a look", the same plain line, "Vapula could not hand it to an agent, so no one is looking at it yet." and "Ask `signals.owner_helper` to look at it.";
+  - the test page, when `test_on_start` is set. It says it is a test and that nothing needs doing.
+
+  Everything else goes to an agent, not the owner's phone. That covers every job that ends needing the owner and a priority-0 or priority-1 bead whose job failed, such as failing tests or checks, a review that could not finish, a reviewer who still asks for changes after every repair round, or the forge or the model server being down. vapulad files a bead for an agent about it in Vapula's fault database (config.json `canary.fault_database`), labelled `agent-fault` and `agent-fault:<phase>`. There is one bead per pull request or job, and one per cause outside the job (any `*_exhausted` phase, or `env_blocked`), whatever the repository. A repeat while the bead is open adds a note to it. The bead for a reviewer who still asks for changes carries the open review points, for a fresh session on another provider where possible. Every bead tells the agent to claim it first and, when only the owner can decide, to tell whoever dispatched it; only when no one did does the agent ask the owner in the Vapula Inbox (`ask_owner`). New Inbox questions do not page. Two kinds of phase neither page nor file a bead: the quiet phases (by default `stopped`, the operator's own stop), and `pr_closed`, a pull request someone closed.
+
+  A job whose every provider is out of usage or signed out does not end: it waits in the queue and starts by itself once a provider is back. Its queue reason says why it waits. When the reason is a sign-in, the sign-in page is the only page.
+
+  A page is written for the phone. It says what happened, what that means for the work and what only the owner can do, in that order, as three whole sentences. It carries no ids, codes or raw error text.
 - **Posts** go to the outcome feed, one per outcome worth reporting:
   - a pull request opened;
   - a pull request merged;
@@ -20,7 +28,7 @@ Both are off until configured. A signal that fails to send is logged (`notify: p
 
 Every page and post is recorded in the database (`vap_notices`, kept a week) before it is sent. A restart, or a job that ends the same way twice, therefore never sends it again.
 
-- **Dedup.** The same page is not sent again within `dedup_hours` (default 12). An owner alert is "the same" while its condition is, however its numbers change. For a job, "the same page" means the same work item and phase. A cause outside the work hits every job at once: the forge, the model server, the credential broker or provider usage kept failing (any `*_exhausted` phase). That cause pages once per window, however many jobs it stops.
+- **Dedup.** The same page is not sent again within `dedup_hours` (default 12). An owner alert is "the same" while its condition is, however its numbers change. For a job, "the same page" means the same work item and phase.
 - **Hourly limit.** At most `max_per_hour` pages (default 6) go out in any hour. Pages over the limit are held back and counted, and the next page sent says how many were held back. Everything is still in the Vapula Inbox.
 - **Posts** are sent once per outcome. A pull request is posted once when it is opened and once when it is merged. Posts have no hourly limit.
 
@@ -44,9 +52,12 @@ The settings go in `~/.config/vapula/config.json` on the vapulad host. vapulad r
     "url": "http://AGORA-HOST:PORT",
     "token_file": "/home/USER/.config/vapula/agora-token"
   },
-  "test_on_start": false
+  "test_on_start": false,
+  "owner_helper": "your agent session"
 }
 ```
+
+- `owner_helper` names who the owner asks for help with what a page says to do: signing in a provider that has no button yet, or freeing disk space ("Ask <owner_helper> to free space."). Unset, pages say "your agent session".
 
 - `pager.url` is the full ntfy topic URL. The owner's phone must be subscribed to that topic, or the page is delivered and never rings. `token_file` is optional; an open topic needs none.
 - `feed.url` is the Agora server's base URL. vapulad posts to `/api/posts` with the bearer token in `token_file`. Create the account once on the Agora host with `agora account add vapula --name Vapula --json`. It prints the token once: write it to the token file (mode 0600) and nowhere else.

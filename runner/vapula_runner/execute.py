@@ -47,7 +47,6 @@ import json
 import os
 import re
 import select
-import shutil
 import signal
 import stat
 import subprocess
@@ -56,6 +55,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Generator, Iterator, Optional, Sequence
+
+from .trees import _own_tree, _remove_tree, make_run_writable
 
 DOCKER = ("docker",)
 
@@ -85,6 +86,7 @@ EXITED, TIMED_OUT, CANCELLED = "exited", "timeout", "cancelled"
 _RUN_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _IMAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*")
 _NETWORK = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+_GPUS = re.compile(r"all|[1-9][0-9]?|device=[0-9]{1,2}(,[0-9]{1,2}){0,15}")
 _MEMORY = re.compile(r"[1-9][0-9]*[bkmg]?")
 _VOLUME = re.compile(re.escape(CACHE_PREFIX) + r"[a-z0-9][a-z0-9_.-]*")
 _CACHE_TARGET = re.compile(r"(/[A-Za-z0-9._-]+)+")
@@ -176,6 +178,7 @@ class RunSpec:
     # is the group the runner itself runs as (1000 on the fleet's hosts).
     gid: int | None = None
     create_timeout: float = 900     # covers pulling the image
+    gpus: str = ""                  # docker run --gpus value from the runner's configuration; "": no GPU
 
 
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")     # a container's full id, as `docker create` prints it
@@ -323,6 +326,8 @@ def validate(spec: RunSpec) -> None:
     # "host" would put the command on the pool host's own network stack.
     if not isinstance(spec.network, str) or not _NETWORK.fullmatch(spec.network) or spec.network == "host":
         raise SpecError(f"network {spec.network!r} is not allowed")
+    if not isinstance(spec.gpus, str) or (spec.gpus and not _GPUS.fullmatch(spec.gpus)):
+        raise SpecError(f"gpus {spec.gpus!r} is not allowed")
     if isinstance(spec.pids_limit, bool) or not isinstance(spec.pids_limit, int) or spec.pids_limit < 1:
         raise SpecError(f"pids limit {spec.pids_limit!r} is not a positive integer")
     if spec.gid is not None and (isinstance(spec.gid, bool) or not isinstance(spec.gid, int) or spec.gid < 0):
@@ -486,8 +491,8 @@ def create_argv(spec: RunSpec) -> list[str]:
     """`docker create` arguments for the run's container: the whole boundary, kept explicit.
 
     Copied from `_hardening_args` in controller/fleet/isolation.py. The
-    differences are the ones the run asks for (network, memory, cpus, caches)
-    and the runner's labels.
+    differences are the ones the run asks for (network, memory, cpus, caches),
+    the runner's labels, and a /dev/shm the size of the memory limit (vap-9vwy).
     """
     git_dir = Path(spec.workspace) / ".git"
     git_env = []
@@ -511,9 +516,9 @@ def create_argv(spec: RunSpec) -> list[str]:
         *git_env,
         *run_env,
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-        "--pids-limit", str(spec.pids_limit), "--memory", spec.memory, "--cpus", f"{spec.cpus:g}",
-        # No core dumps: a crashing process would otherwise write a large core
-        # file into the workspace.
+        "--pids-limit", str(spec.pids_limit), "--memory", spec.memory, "--shm-size", spec.memory,
+        "--cpus", f"{spec.cpus:g}",
+        # No core dumps: a crash would otherwise write a large core file into the workspace.
         "--ulimit", "core=0",
         # The output is read from the attached stream. Docker's own copy of it
         # would be a log file of unbounded size on the host; nothing reads it.
@@ -525,6 +530,9 @@ def create_argv(spec: RunSpec) -> list[str]:
         *_cache_mounts(spec.caches),
         "--mount", f"type=bind,src={spec.workspace},dst={WORKSPACE_MOUNT}",
         *_warm_mounts(spec.warm),
+        # A GPU is the one device a run may be given, and only when the runner's own
+        # configuration offers it (vap-xm42). Every other flag above stays.
+        *(["--gpus", spec.gpus] if spec.gpus else []),
         "--workdir", workdir_in_container(Path(spec.workspace), spec.workdir),
         spec.image, *spec.command,
     ]
@@ -576,63 +584,6 @@ def outputs_pack_argv(spec: RunSpec, name: str, script: str, *, interactive: boo
         *_warm_mounts(spec.warm, readonly=True),
         "--entrypoint", "sh", spec.image, "-c", script,
     ]
-
-
-def make_run_writable(workspace: Path) -> None:
-    """Give the workspace's group, which the container runs as, the owner's access.
-
-    The fleet's `make_worker_writable`: the snapshot is unpacked as the
-    runner's user, and the container user shares only its group. Modification
-    times are untouched, which incremental builds depend on.
-    """
-    for directory, directories, files in os.walk(workspace):
-        for name in [*directories, *files]:
-            path = Path(directory) / name
-            if path.is_symlink():
-                continue
-            mode = path.stat().st_mode
-            if path.is_dir():
-                path.chmod(mode | 0o070)
-            else:
-                path.chmod(mode | 0o060 | (0o010 if mode & 0o100 else 0))
-    workspace.chmod(workspace.stat().st_mode | 0o070)
-
-
-def _own_tree(path: Path) -> None:
-    """Reopen directories this user owns so that rmtree can empty them.
-
-    It works by path, so it is only for a tree nothing else is writing to: the
-    caller skips it while a container of the run may still be alive. It keeps
-    its own list of directories instead of recursing, because a run can leave
-    a tree thousands of directories deep.
-    """
-    pending = [str(path)]
-    while pending:
-        directory = pending.pop()
-        try:
-            with os.scandir(directory) as entries:
-                children = [entry.path for entry in entries if entry.is_dir(follow_symlinks=False)]
-        except OSError:
-            continue        # not ours to read, or a path too long to name: the helper's job
-        for child in children:
-            try:
-                os.chmod(child, stat.S_IMODE(os.lstat(child).st_mode) | 0o700)
-            except OSError:
-                pass
-            pending.append(child)
-
-
-def _remove_tree(path: Path) -> None:
-    """Delete what this user can of a tree; the caller looks at what is left.
-
-    rmtree recurses on older Pythons and holds a descriptor per level on all
-    of them, so a very deep tree ends it early. That must not end the
-    clean-up: the helper container and the final check come after it.
-    """
-    try:
-        shutil.rmtree(path, ignore_errors=True)
-    except RecursionError:
-        pass
 
 
 class Interrupted(subprocess.SubprocessError):

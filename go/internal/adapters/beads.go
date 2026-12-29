@@ -31,6 +31,9 @@ type SourceBead struct {
 	Parent       string    `json:"parent"`
 	Labels       []string  `json:"labels"`
 	Dependencies []BeadDep `json:"dependencies"`
+	// CreatedAt and UpdatedAt are zero when bd does not report them.
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // BeadsSource reads and updates enrolled repositories' Beads databases directly

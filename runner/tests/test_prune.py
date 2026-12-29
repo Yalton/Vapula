@@ -741,9 +741,13 @@ def test_a_pruner_over_a_whole_service_removes_an_old_slot_through_the_docker_co
         slots._clock = lambda: wall[0]
         found = prune.Pruner(port.service)
         first = found.prune()
-        assert first.removed == [] and not first.by_age, first
-        clock[0] += warm.CLOCK_SETTLE
-        wall[0] += warm.CLOCK_SETTLE
+        # The first pass must be the one that starts the steady count. A pass that could not list
+        # the slots never starts it, and the second pass then fails for that reason instead.
+        assert first.listed and first.removed == [] and not first.by_age, first
+        # A second past CLOCK_SETTLE, so float rounding of a large monotonic reading cannot
+        # leave the count a hair short of it.
+        clock[0] += warm.CLOCK_SETTLE + 1
+        wall[0] += warm.CLOCK_SETTLE + 1
         slots._slots()[name]["last_used"] -= 15 * DAY
         second = found.prune()
         assert second.removed == [name], (second, slots._slots())
