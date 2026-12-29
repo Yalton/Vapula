@@ -8,13 +8,15 @@ Legacy baseline: [Team jobs](runbook.md#team-jobs) and the
 [baseline check](go-team-engine-legacy-baseline.md). The deleted
 `team_engine.py` could not be retrieved from the reviewing job's environment,
 so the comparison against the Python source is still **pending**: that document
-covers only the documented legacy behavior so far. Complete it — retrieve the
-source or record an owner ruling — before any build bead under `vap-dqju.12`
-starts implementation; preparing and filing the beads on the documented
-baseline may proceed. It also records the resolution of the runbook's
-reviewer-failure conflict: the runbook no longer describes approving after
-reviewer failure. A verdict is required, as the Go PR gate does; an exhausted
-or invalid reviewer sticks the piece and wakes the lead.
+covers only the documented legacy behavior so far. Retrieve the Python source
+and complete the transition and recovery comparison before any build bead under
+`vap-dqju.12` starts implementation; owner rulings are reserved for deciding
+which differences to keep, not for skipping the source comparison. Preparing
+and filing the beads on the documented baseline may proceed. That document also
+records the resolution of the runbook's reviewer-failure conflict: the runbook
+no longer describes approving after reviewer failure. A verdict is required, as
+the Go PR gate does; an exhausted or invalid reviewer sticks the piece and
+wakes the lead.
 
 ## Stages and recovery
 

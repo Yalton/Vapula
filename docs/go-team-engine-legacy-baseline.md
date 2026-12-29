@@ -29,9 +29,12 @@ Complete it from a full checkout or an environment with authenticated Forgejo
 access by retrieving `controller/vapula/team_engine.py` (and its sibling
 modules listed in [`controller.c4`](../architecture/controller.c4):
 `pieces.py`, `lead.py`, `plan.py`, `review.py`, `team.py`,
-`workflow_lifecycle.py`) from a revision before `vap-gtqq`, or by recording an
-owner ruling here. Where a claim still needs the source (or an owner decision)
-to be settled, it is marked **needs source**.
+`workflow_lifecycle.py`) from a revision before `vap-gtqq` and comparing their
+transitions and recovery rules against `docs/go-team-engine.md`. Owner rulings
+are reserved for deciding which differences to keep once the comparison is
+done, not for skipping it. Claims that still need the Python source to verify
+are marked **needs source**; choices over which differences Go should keep are
+marked **owner decision**.
 
 ## What stands in for the source
 
@@ -102,7 +105,7 @@ guessed.
 | Owner resume (message / Retry / Change team) | resets `lead_runs`, `invalid_batches`, `final_rounds` to zero; a removed builder's pending pieces get a note and wait for reassignment | "Retry or team change resets stall counters, not history"; stage 1 applies reassignments atomically with queue changes | **gap, unresolved:** the design specifies counter resets only for Retry and team change, while the runbook also resets them when a message resumes the job; only the "not history" half is confirmed by the persisted attempt/review records. Carry the message reset into the design or record dropping it deliberately |
 | Lead batch (`.fleet-lead.json`) | validated whole and removed; actions `say`, `read_repos`, `ask_repo`, `add_pieces`, `reassign`, `cancel_pieces`, `final_review`, `done`; invalid batch refused whole with the reason back to the lead; `done` refused unless a final review approved after the last merge | stage 1: validate the whole batch (membership, unique IDs, acyclic dependencies, limits), apply additions, cancellations and reassignments atomically with queue changes, reject stale revisions, errors back to the lead; stage 5: current final approval bound to plan revision and head SHAs for `done` | same plus D3/D4 strengthening (atomicity, staleness, SHA binding); **gap, unresolved:** the design does not say whether `say`, `read_repos` and `ask_repo` carry over or are dropped |
 | Piece sticks | the lead wakes on it and decides (reassign, cancel, add around it); a stuck piece has its open PR closed with the reason (triggers also include CI failed, no CI checks after 30 minutes, PR closed unmerged); the job parks in `needs-you` once nothing else can run (Reading a stuck piece) | stage 1: stuck pieces and review results wake the lead; park in `needs-you` on no possible progress; stage 4 reuses `stage_ci` and `stage_merge` | same wakeup/park shape; **gap, unresolved:** the design does not state whether sticking a piece closes its open PR with the reason or how CI failure, closed-unmerged PRs and the 30-minute no-CI timeout map to `stuck` |
-| Final review | `.fleet-final-review.json` `approve`/`gaps`; too many gap rounds (`final_rounds`, default 2) parks the job in `needs-you`; at completion a per-repo integration → default PR is opened or reused, never merged by the fleet; Gitea failures retried every minute | stage 5: same artifacts and roles; `approve` applies only to that scope's plan revision and head SHAs; epic mode requires current epic approvals; missing PR links retried after restart; all links reported on completion; only the owner merges | same plus D4/D5 (freshness binding, epic scoping, link reconciliation) |
+| Final review | `.fleet-final-review.json` `approve`/`gaps`; too many gap rounds (`final_rounds`, default 2) parks the job in `needs-you`; at completion a per-repo integration → default PR is opened or reused, never merged by the fleet; Gitea failures retried every minute | stage 5: same artifacts and roles; `approve` applies only to that scope's plan revision and head SHAs; epic mode requires current epic approvals; missing PR links retried after restart; all links reported on completion; only the owner merges | D4 tightening (freshness binding, epic scoping) and post-restart link retry; **gap, unresolved:** the runbook retries failed integration → default PR creation every minute until it opens, while stage 5 specifies retrying missing links only after restart — without live retry, a transient forge failure with no restart could leave the job waiting indefinitely. Specify how Go retries failed PR creation while running and document any intentional difference from the one-minute rule |
 | Lead or reviewer archived / deleted / cannot take direct tasks | job goes `needs-you` ("change the team to continue") | stage 1 validates repo and builder membership on every batch and parks when no progress is possible | **gap, unresolved:** batch validation checks repos and builders only, so it cannot catch an unavailable lead or reviewer while other pieces can still run; this does not establish the runbook's park-the-job outcome. Decide whether an unavailable role parks the job, and when that is detected, and write the rule into the design |
 | Limits and budgets | `pieces`, `lead_runs`, `invalid_batches`, `review_rounds`, `final_rounds`, `worker_budget`, `final_review_budget` in `config.json`; the lead sees `pieces_left` and `lead_runs_left` (Limits / What the workers see) | stage 1 gives the lead "feedback and limits"; claims stay within `max_parallel`, agent slots, usage and resource locks | **gap, unresolved:** `max_parallel` and the slot/usage locks are concurrency controls only; they do not establish the runbook's stall counters (`lead_runs`, `invalid_batches`, `review_rounds`, `final_rounds`), the 30-minute error threshold or `worker_budget`/`final_review_budget`. No defaults carry over until the design says which of these limits and defaults apply |
 | Workspaces and sweeps | `<job>-lead<n>`, `-build<n>`, `-review<n>`, `-final<n>` directories; hourly sweep of ended jobs older than 7 days (`engine.WORKSPACE_RETENTION`) | "Keep `git_pipeline.go` stage dispatch, `job.json` reattachment and cleanup"; events keyed by work item and run | same intent; the design replaces directory names with work-item keys (D6) |
@@ -225,3 +228,10 @@ approval, conflict limit).
 9. Whether legacy lead actions `say`, `read_repos` and `ask_repo` carry over or
    are dropped, and whether sticking a piece closes its open PR with the reason
    (including CI failure, closed-unmerged PRs and the 30-minute no-CI timeout).
+10. Live publication retry for final integration → default PR creation: the
+    runbook retries failed Gitea PR creation every minute until it opens, while
+    stage 5 specifies retrying missing links only after restart, leaving
+    transient forge failures without a restart unspecified. Define how Go
+    retries failed PR creation while running (e.g. periodic retry or a bounded
+    publish retry window) and document any intentional difference from the
+    one-minute rule.
