@@ -300,6 +300,12 @@ write, so `git status` and `git diff` there run nothing the agent planted. The
 work-tree files are the agent's, unchanged, so do not run them. It keeps the
 newest 20, none older than 14 days.
 
+Each deploy that rebuilds vapulad puts its binaries in
+`~/agent-fleet/releases/<commit>/` and points `~/agent-fleet/current` at it.
+`scripts/deploy-go.sh` then keeps the newest 5 releases and always the live
+one (`VAPULA_KEEP_RELEASES` changes the count), so an older release is there
+to point `current` back at. Each release is about 80 MB.
+
 ## Fleet limits
 
 How long a job waits, retries and repairs before it gives up is set in the
