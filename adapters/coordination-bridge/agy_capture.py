@@ -104,17 +104,35 @@ def capture_antigravity_other_live(owner_pid, conv_id, agy_path, read_json, live
     return False
 
 
+def child_entries(owner_pid, proc=Path("/proc")):
+    """The /proc entries of *owner_pid*'s children, or None when /proc cannot be read.
+
+    The kernel lists them in /proc/<pid>/task/<tid>/children, so a session costs a few reads
+    instead of a pass over every process on the host (vap-aphv). Without that file (a kernel
+    built without CONFIG_PROC_CHILDREN) every process is listed; the caller checks the parent.
+    """
+    try:
+        tasks = list((proc / str(owner_pid) / "task").iterdir())
+        pids = set()
+        for task in tasks:
+            pids.update((task / "children").read_text().split())
+        return [proc / pid for pid in sorted(pids, key=int)]
+    except (OSError, ValueError):
+        pass
+    try:
+        return [entry for entry in proc.iterdir() if entry.name.isdigit()]
+    except OSError:
+        return None
+
+
 def capture_antigravity_proc(owner_pid, conv_id, agy_path, save_state):
     """Scan /proc/<child>/environ of *owner_pid* for ANTIGRAVITY_LS_ADDRESS and CSRF token."""
     uid = os.getuid()
-    try:
-        entries = list(Path("/proc").iterdir())
-    except OSError:
+    entries = child_entries(owner_pid)
+    if entries is None:
         return False
     fallback = None
     for entry in entries:
-        if not entry.name.isdigit():
-            continue
         try:
             if entry.stat().st_uid != uid:
                 continue

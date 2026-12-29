@@ -617,7 +617,7 @@ def antigravity_idle_expired(state, path, status_path, status):
 
 
 def code_files():
-    return Path(__file__).resolve(), Path(bridge.__file__).resolve(), Path(mail_signing.__file__).resolve()
+    return tuple(Path(f).resolve() for f in (__file__, bridge.__file__, mail_signing.__file__, agy_capture.__file__))
 
 
 def code_fingerprint():
