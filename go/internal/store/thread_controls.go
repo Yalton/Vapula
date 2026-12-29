@@ -61,3 +61,17 @@ func DismissedNow(dismissed map[string]string, th Thread) bool {
 	at, ok := dismissed[th.ID]
 	return ok && at == th.State+"\x00"+th.Reason
 }
+
+// WorkItemPastGate is the past_gate of item's thread when it is set to "on"
+// or "off", else "" (inherit), the value UsageHolds.ReasonFor takes.
+func (s *Store) WorkItemPastGate(ctx context.Context, item *WorkItem) string {
+	th, err := s.GetThread(ctx, workItemThreadID(item))
+	if err != nil || th == nil {
+		return ""
+	}
+	switch th.PastGate {
+	case "on", "off":
+		return th.PastGate
+	}
+	return ""
+}

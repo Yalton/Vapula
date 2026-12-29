@@ -361,6 +361,12 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		s.recordProviderFailure(ctx, item, &outcome, nowFn())
 		s.fallBack(ctx, item, &outcome, nowFn())
 	}
+	if outcome.Phase == PhaseUsageHandover {
+		// Not a refusal: the provider stays in for other jobs and is not
+		// recorded against this one; the claim's usage gate keeps the job
+		// off it (usage_handover.go).
+		s.fallBack(ctx, item, &outcome, nowFn())
+	}
 
 	s.retryOrStepUp(ctx, item, &outcome, nowFn())
 
