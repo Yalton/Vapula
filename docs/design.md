@@ -786,6 +786,21 @@ and gives each frontier worker a grant that is revoked when the worker stops.
 Because the broker is the only holder, it is the only refresher, so OAuth
 refresh never races between copies of a login.
 
+**The catalog and pay-per-use providers.** Every job gets the read-only
+Gitea catalog as `FLEET_CATALOG_URL` (docs/runbook.md, Gitea catalog), so its
+agent can read the owner's repositories. That is fine while every provider is
+the owner's own: the local model, or a subscription (Claude, Codex,
+Antigravity). Rule for later: a job on a pay-per-use API provider, one that
+bills per token and runs outside the owner's subscriptions, must get no
+catalog, or one limited to the owner's allow list. No such provider exists
+today. The scheduler decides the variable in one place,
+`GitPipelineExecutor.jobCatalogURL(provider)`
+(`go/internal/scheduler/stage_start.go`), which is where the rule goes when
+one is added. The scheduler cannot see two cases: the broker serving Claude or
+Codex with an API key in `token.json` in place of a login, and a
+`VAPULA_MODEL_BASE_URL` that points at a paid endpoint. A provider added for
+either must be named as pay-per-use so that function can tell.
+
 ## Trigger: polling, not webhooks
 
 The scanner runs from the user timer `agent-fleet-scan.timer`, 5 minutes after

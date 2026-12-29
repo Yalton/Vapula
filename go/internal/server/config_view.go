@@ -102,6 +102,7 @@ func (s *Server) serviceConfigValues() []ConfigValue {
 		plain("model_id", "VAPULA_MODEL_ID", c.ModelID),
 		secret("model_api_key", "VAPULA_MODEL_API_KEY", c.ModelAPIKey != ""),
 		plain("worker_image", "VAPULA_WORKER_IMAGE", c.WorkerImage),
+		plain("catalog_listen", "VAPULA_CATALOG_LISTEN", c.CatalogListen),
 		plain("require_auth", "VAPULA_REQUIRE_AUTH", fmt.Sprint(c.RequireAuth)),
 		{Key: "settings_file", Value: s.settings.Path(), Source: src("VAPULA_STATE_DIR"),
 			Note: "the agent settings file vapulad reads (settings.json in the state directory); edit this one"},

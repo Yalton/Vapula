@@ -46,6 +46,18 @@ type Config struct {
 	// ModelTiersFile replaces the model tier table Vapula ships
 	// (model_tiers.yaml) when set (VAPULA_MODEL_TIERS).
 	ModelTiersFile string
+	// CatalogListen is where the workers' read-only forge catalog listens
+	// (VAPULA_CATALOG_LISTEN, such as the docker bridge's address and a
+	// port); empty leaves the catalog off. Never a wildcard address: the
+	// catalog has no login, so it must not reach the LAN.
+	CatalogListen string
+	// CatalogOwners are the forge owners whose repositories the catalog
+	// serves (VAPULA_CATALOG_OWNERS, else the install configuration's
+	// FLEET_CATALOG_OWNERS). None means no catalog, never every owner.
+	CatalogOwners []string
+	// CatalogTokenFile holds the catalog's read-only forge token
+	// (VAPULA_CATALOG_TOKEN_FILE, else ~/.config/agent-fleet/catalog-token).
+	CatalogTokenFile string
 	// FromEnv names the environment variables that were set; the others
 	// took their default. The effective-configuration view reads it.
 	FromEnv map[string]bool
@@ -97,6 +109,9 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		DefaultModels:       providerModels(get("VAPULA_DEFAULT_MODELS", "")),
 		WorkerImage:         get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
 		ModelTiersFile:      get("VAPULA_MODEL_TIERS", ""),
+		CatalogListen:       get("VAPULA_CATALOG_LISTEN", ""),
+		CatalogOwners:       listValues(get("VAPULA_CATALOG_OWNERS", get("FLEET_CATALOG_OWNERS", ""))),
+		CatalogTokenFile:    get("VAPULA_CATALOG_TOKEN_FILE", agentFleetConfigFile("catalog-token")),
 		RequireAuth:         strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
 	}
 
@@ -119,6 +134,15 @@ func (c Config) Validate() error {
 			return fmt.Errorf("invalid %s %q: must be host:port", name, addr)
 		}
 		_ = host
+	}
+	if c.CatalogListen != "" {
+		host, port, err := net.SplitHostPort(c.CatalogListen)
+		if err != nil || port == "" {
+			return fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: must be host:port", c.CatalogListen)
+		}
+		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+			return fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: name one address, such as the docker bridge's; the catalog has no login", c.CatalogListen)
+		}
 	}
 	return nil
 }
@@ -143,11 +167,22 @@ func installedBrokerHome() string {
 
 // ownerForgeTokenFile is where the install keeps the owner's forge token.
 func ownerForgeTokenFile() string {
+	return agentFleetConfigFile("owner-gitea-token")
+}
+
+// agentFleetConfigFile is name in the install's ~/.config/agent-fleet, or ""
+// without a home directory.
+func agentFleetConfigFile(name string) string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return ""
 	}
-	return filepath.Join(home, ".config", "agent-fleet", "owner-gitea-token")
+	return filepath.Join(home, ".config", "agent-fleet", name)
+}
+
+// listValues splits a comma- or space-separated list, dropping empty items.
+func listValues(raw string) []string {
+	return strings.Fields(strings.ReplaceAll(raw, ",", " "))
 }
 
 // providerModels reads "provider=model,provider=model"; malformed pairs are skipped.

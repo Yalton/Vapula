@@ -147,7 +147,7 @@ concepts:
     env: [BEADS_INIT_TIMEOUT, BEADS_CREDENTIALS_FILE, BEADS_DOLT_PASSWORD]  # bin/beads_server_stub.py, shared by beads-enroll, beads-doctor and beads-migrate
   - id: go-core
     name: Go core packages
-    summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).
+    summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench, catalog).
     reason: Side-by-side Go core libraries developed cleanly without coupling to legacy Python concepts until cutover (epic vap-f9m4).
     paths: ["go/internal/**", "go/go.*"]
     storage:
@@ -230,6 +230,11 @@ concepts:
       - VAPULA_WORKER_IMAGE
       - VAPULA_REQUIRE_AUTH
       - FLEET_ANTIGRAVITY_HOME  # the fleet's Antigravity home that workers copy their sign-in from and the page's Gemini sign-in saves into; unset, ~/agent-fleet/antigravity (vap-mcxm)
+      - VAPULA_CATALOG_LISTEN  # address of vapulad's read-only forge catalog for workers, on the docker bridge, never a wildcard; unset, the catalog is off (vap-y6sk, ported from the retired Python catalog)
+      - VAPULA_CATALOG_OWNERS  # forge owners the catalog serves; none means no catalog, never every owner (vap-y6sk)
+      - FLEET_CATALOG_OWNERS  # install.env name the catalog owners fall back to, the list the Python catalog serves (vap-y6sk)
+      - VAPULA_CATALOG_TOKEN_FILE  # the catalog's read-only forge token; unset, ~/.config/agent-fleet/catalog-token; never the bot's write token (vap-y6sk)
+      - FLEET_CATALOG_URL  # set in each job's container (not read by vapulad): where the worker skill search-first reaches the catalog (vap-y6sk)
   - id: go-cmd
     name: Go binary entrypoints
     summary: Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.

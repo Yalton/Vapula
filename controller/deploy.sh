@@ -166,8 +166,41 @@ if [ -n "$API_CLIENTS_FILE" ]; then
   fi
   api_clients_hash="$(sha256sum < "$API_CLIENTS_FILE" | cut -c1-12)"
 fi
+# The workers' read-only forge catalog in vapulad (vap-y6sk), written to the
+# host as vapulad-catalog.env. Its owners are the install configuration's
+# FLEET_CATALOG_OWNERS: the deploying machine's, else the host's install.env,
+# which the Python fleet-catalog.service serves today; the list is carried,
+# never widened. It listens on VAPULA_CATALOG_LISTEN, by default port 8794 on
+# the host's docker0 address; VAPULA_CATALOG_LISTEN=off turns it off. With no
+# owners or no address it stays off. A change restarts vapulad.
+CATALOG_OWNERS="${FLEET_CATALOG_OWNERS:-$(read_env_key "$install_config" FLEET_CATALOG_OWNERS)}"
+if [ -z "$CATALOG_OWNERS" ]; then
+  CATALOG_OWNERS="$(ssh "$HOST" "grep -m1 '^FLEET_CATALOG_OWNERS=' \$HOME/.config/agent-fleet/install.env 2>/dev/null || true" \
+    | sed -e 's/^FLEET_CATALOG_OWNERS=//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+fi
+CATALOG_OWNERS="$(printf '%s' "$CATALOG_OWNERS" | tr -s ', ' ',,' | sed -e 's/^,//' -e 's/,$//')"
+CATALOG_LISTEN="${VAPULA_CATALOG_LISTEN:-$(read_env_key "$install_config" VAPULA_CATALOG_LISTEN)}"
+if [ -z "$CATALOG_LISTEN" ]; then
+  docker0_addr="$(ssh "$HOST" "ip -4 -o addr show docker0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1 | head -n1" || true)"
+  [ -z "$docker0_addr" ] || CATALOG_LISTEN="${docker0_addr}:8794"
+fi
+catalog_env=""
+case "$CATALOG_OWNERS$CATALOG_LISTEN" in
+  *[!A-Za-z0-9_.,:\[\]-]*)
+    echo "refusing to deploy: FLEET_CATALOG_OWNERS or VAPULA_CATALOG_LISTEN has an unexpected character" >&2
+    exit 1 ;;
+esac
+if [ "$CATALOG_LISTEN" = off ]; then
+  echo "catalog: off (VAPULA_CATALOG_LISTEN=off)"
+elif [ -z "$CATALOG_OWNERS" ] || [ -z "$CATALOG_LISTEN" ]; then
+  echo "warning: catalog off: no FLEET_CATALOG_OWNERS, or no docker0 address on ${HOST} for VAPULA_CATALOG_LISTEN" >&2
+else
+  catalog_env="VAPULA_CATALOG_LISTEN=${CATALOG_LISTEN}
+VAPULA_CATALOG_OWNERS=${CATALOG_OWNERS}"
+fi
 vapulad_hash="$({ git -C "$ROOT" rev-parse HEAD:go HEAD:controller/systemd/vapula.service; \
-  [ -z "$api_clients_hash" ] || echo "api-clients ${api_clients_hash}"; } | sha256sum | cut -c1-12)"
+  [ -z "$api_clients_hash" ] || echo "api-clients ${api_clients_hash}"; \
+  [ -z "$catalog_env" ] || printf 'catalog %s\n' "$catalog_env"; } | sha256sum | cut -c1-12)"
 remote_vapulad_hash="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/vapulad.sha256 2>/dev/null || true")"
 restart_vapulad=yes
 if [ "$force" != yes ] && [ "$first_install" != yes ] && [ "$vapulad_hash" = "$remote_vapulad_hash" ] \
@@ -315,6 +348,13 @@ ssh "$HOST" "mkdir -p \$HOME/.config/systemd/user \
   && rm -f /tmp/vapula.service \
   && systemctl --user daemon-reload \
   && systemctl --user enable vapula.service"
+if [ -n "$catalog_env" ]; then
+  printf '%s\n' "$catalog_env" | ssh "$HOST" "umask 077 && mkdir -p \$HOME/.config/agent-fleet \
+    && cat > \$HOME/.config/agent-fleet/vapulad-catalog.env.next \
+    && mv -f \$HOME/.config/agent-fleet/vapulad-catalog.env.next \$HOME/.config/agent-fleet/vapulad-catalog.env"
+else
+  ssh "$HOST" "rm -f \$HOME/.config/agent-fleet/vapulad-catalog.env"
+fi
 
 
 # Running jobs are not waited for: their agents keep working in their worker

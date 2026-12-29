@@ -26,7 +26,7 @@ start at boot without a login), plus Docker containers.
 | Broker | `vapula-broker` user unit (Go), `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; one container `fleet-worker-*` per job, which also runs the job's tests |
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
-| Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at `172.17.0.1:8792` |
+| Gitea catalog | vapulad's own catalog listener, read-only Gitea search for workers on docker0 port 8794 (`VAPULA_CATALOG_LISTEN`); the old Python `fleet-catalog.service` on `172.17.0.1:8792` stays until a job has used the new one |
 | Shared Beads server | `beads-dolt.service` and `beads-backup.timer`; optional ([beads.md](beads.md#shared-server)) |
 | Compute pool | experimental and off by default: the runner on each pool host, user unit `vapula-runner` there ([Compute pool](#compute-pool-experimental)) |
 | Local model | your OpenAI-compatible server (`FLEET_OPENCODE_BASE_URL`), not installed by Vapula |
@@ -95,7 +95,7 @@ restart. `--force`, `--first-install`, or a stopped service always redeploys.
 # fleet
 systemctl --user list-timers agent-fleet-scan.timer agent-fleet-watchdog.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
-systemctl --user status vapula vapula-broker fleet-catalog
+systemctl --user status vapula vapula-broker
 docker ps --filter name=fleet-worker-                # running workers
 ~/agent-fleet/current/bin/vapula-broker login claude   # or codex; needs ssh -t (or Settings -> Providers -> Sign in again)
 
@@ -517,41 +517,57 @@ To turn search off without a redeploy: remove `search.env`, restart
 
 ### Gitea catalog (reusable repositories)
 
-Workers hold no credentials, so `fleet-catalog.service` (`catalog/`) reads
-Gitea for them and serves GET-only routes on `172.17.0.1:8792`: `/search?q=`,
-`/readme`, `/tree`, `/file` and `/archive` (`curl http://172.17.0.1:8792/`
-lists them). Nothing a worker sends is passed to Gitea as a path, header or
-method. A skill such as `search-first` can use it to look in your own Gitea
-before package registries.
+Workers hold no credentials, so vapulad reads Gitea for them on a listener
+of its own (`go/internal/catalog`), separate from port 8800: the catalog has
+no login, so it must never be on an address the LAN reaches. It serves
+GET-only routes: `/search?q=`, `/readme`, `/tree`, `/file` and `/archive`
+(`curl http://<docker0 address>:8794/` lists them). Nothing a worker sends is
+passed to Gitea as a path, header or method, and any other method gets 405.
+Every job gets the listener's URL as `FLEET_CATALOG_URL` while the catalog is
+on, so a skill such as `search-first` can look in your own Gitea before
+package registries.
 
-It reads with `~/.config/agent-fleet/catalog-token`: a token of a read-only
-service account (for example `vapula-catalog`), not the owner's own account.
-That account is granted read on the owner's repositories and organisations,
-and its token has only the **Repository: Read** scope, so it can write
-nothing. A repository the account was not granted read on is not in the
-catalog. Only owners in `FLEET_CATALOG_OWNERS` (install configuration) are
-listed or served. To create or rotate the token: signed in to Gitea as the
-service account, Settings, Applications, Generate New Token, Repository: Read
-and nothing else. Then, from your workstation:
+Only owners in `FLEET_CATALOG_OWNERS` (install configuration) are listed or
+served; an empty list turns the catalog off, it never means every owner.
+Archived repositories count as retired: `/search` leaves them out and every
+other route answers them as not found, exactly like a repository outside the
+owners or one the token cannot read.
+
+It reads with `~/.config/agent-fleet/catalog-token` (`VAPULA_CATALOG_TOKEN_FILE`
+names another file): a token of a read-only service account (for example
+`vapula-catalog`), not the owner's own account. That account is granted read
+on the owner's repositories and organisations, and its token has only the
+**Repository: Read** scope, so it can write nothing. A repository the account
+was not granted read on is not in the catalog. Without that file the catalog
+is off: it never falls back to the bot's `gitea-token`, which can write. The
+token stays in vapulad: it is not passed to jobs, sent in a response or
+logged. To create or rotate it: signed in to Gitea as the service account,
+Settings, Applications, Generate New Token, Repository: Read and nothing else.
+Then, from your workstation:
 
 ```bash
 ssh -t $HOST 'umask 077; cat > ~/.config/agent-fleet/catalog-token'   # paste, Enter, Ctrl-D
-ssh $HOST systemctl --user restart fleet-catalog.service
+ssh $HOST systemctl --user restart vapula.service
 ```
 
-Without that file the service falls back to the scanner bot's `gitea-token`,
-which reads only the repositories the bot was granted. Read access for the bot
-never makes the scanner work a repository: it tracks only repositories the bot
-can push to.
-
-`deploy.sh` restarts the service and writes `FLEET_CATALOG_URL` to
-`~/.config/agent-fleet/catalog.env` only once `/health` answers. The scanner
-and Vapula load that file, and both worker types get the variable. Checks:
+`deploy.sh` writes `~/.config/agent-fleet/vapulad-catalog.env` on the host:
+`VAPULA_CATALOG_LISTEN`, by default port 8794 on the host's docker0 address
+(set `VAPULA_CATALOG_LISTEN` in the install configuration for another one, or
+`off`), and `VAPULA_CATALOG_OWNERS`, the install configuration's
+`FLEET_CATALOG_OWNERS`: the deploying machine's, else the host's
+`install.env`. A change to either restarts vapulad. vapulad refuses a
+wildcard address such as `0.0.0.0`. With no owners, no `VAPULA_FORGE_URL`, no
+token or an address it cannot bind, vapulad logs `catalog off` and runs
+without it. Checks:
 
 ```bash
-systemctl --user status fleet-catalog.service
-curl -s 'http://172.17.0.1:8792/search?q=godot' | jq '.[].repo'
+journalctl --user -u vapula | grep -E 'catalog (listening|off)'
+curl -s "http://$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1):8794/search?q=godot" | jq '.[].repo'
 ```
+
+The Python `fleet-catalog.service` (`172.17.0.1:8792`) is left running from
+the old checkout until a real job has used the new listener; it is then
+retired with its unit and docs (vap-y6sk). No job is given its address.
 
 ### GUI programs and games (Eyesol8)
 
