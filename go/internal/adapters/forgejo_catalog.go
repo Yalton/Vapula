@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -44,7 +45,12 @@ type ForgejoCatalog struct {
 	baseURL string
 	token   string
 	client  *http.Client
+	mu      sync.Mutex
+	ownerID map[string]int64 // owner name (lower case) -> forge id, read once
 }
+
+// ErrCatalogRedirect is a forge redirect the catalog would not follow.
+var ErrCatalogRedirect = errors.New("forge redirect refused")
 
 // catalogJSONLimit bounds a JSON answer the catalog decodes (2 MiB, as the
 // Python catalog read).
@@ -56,7 +62,35 @@ const catalogJSONLimit = 2 << 20
 func NewForgejoCatalog(baseURL, token string) *ForgejoCatalog {
 	client := NewHTTPClient(time.Minute)
 	client.Timeout = 0
-	return &ForgejoCatalog{baseURL: strings.TrimRight(baseURL, "/"), token: strings.TrimSpace(token), client: client}
+	f := &ForgejoCatalog{baseURL: strings.TrimRight(baseURL, "/"), token: strings.TrimSpace(token), client: client,
+		ownerID: map[string]int64{}}
+	client.CheckRedirect = f.checkRedirect
+	return f
+}
+
+// checkRedirect follows a redirect only within the repository the request
+// was for: the same scheme and host as the forge, and a path under
+// /api/v1/repos/<owner>/<name>/ (any case). The token goes with a redirect
+// on the same host, so one elsewhere, or to another repository, would
+// skip the catalog's owner and archived checks.
+func (f *ForgejoCatalog) checkRedirect(req *http.Request, via []*http.Request) error {
+	base, err := url.Parse(f.baseURL)
+	if err != nil || len(via) >= 5 || !strings.EqualFold(req.URL.Scheme, base.Scheme) || !strings.EqualFold(req.URL.Host, base.Host) {
+		return ErrCatalogRedirect
+	}
+	prefix := strings.ToLower(strings.TrimRight(base.EscapedPath(), "/") + "/api/v1/repos/")
+	from := strings.ToLower(via[0].URL.EscapedPath())
+	if !strings.HasPrefix(from, prefix) {
+		return ErrCatalogRedirect
+	}
+	parts := strings.SplitN(from[len(prefix):], "/", 3)
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return ErrCatalogRedirect
+	}
+	if !strings.HasPrefix(strings.ToLower(req.URL.EscapedPath()), prefix+parts[0]+"/"+parts[1]+"/") {
+		return ErrCatalogRedirect
+	}
+	return nil
 }
 
 func (f *ForgejoCatalog) get(ctx context.Context, path string, query url.Values) (*http.Response, error) {
@@ -96,18 +130,53 @@ func (f *ForgejoCatalog) getJSON(ctx context.Context, path string, query url.Val
 	return nil
 }
 
-// Search returns at most limit non-archived repositories whose name or
-// description matches text, most recently updated first.
-func (f *ForgejoCatalog) Search(ctx context.Context, text string, limit int) ([]CatalogRepo, error) {
+// Search returns at most limit non-archived repositories of owner whose
+// name or description matches text, most recently updated first. An owner
+// the forge does not know has none.
+func (f *ForgejoCatalog) Search(ctx context.Context, owner, text string, limit int) ([]CatalogRepo, error) {
+	id, err := f.ownerIDOf(ctx, owner)
+	if err != nil || id == 0 {
+		return nil, err
+	}
 	var found struct {
 		Data []CatalogRepo `json:"data"`
 	}
-	q := url.Values{"q": {text}, "includeDesc": {"true"}, "limit": {strconv.Itoa(limit)},
-		"sort": {"updated"}, "order": {"desc"}, "archived": {"false"}}
+	q := url.Values{"q": {text}, "includeDesc": {"true"}, "limit": {strconv.Itoa(limit)}, "uid": {strconv.FormatInt(id, 10)},
+		"exclusive": {"true"}, "sort": {"updated"}, "order": {"desc"}, "archived": {"false"}}
 	if err := f.getJSON(ctx, "/repos/search", q, &found); err != nil {
 		return nil, err
 	}
 	return found.Data, nil
+}
+
+// ownerIDOf is the forge id of a user or organisation, read once; 0 for one
+// the forge does not know.
+func (f *ForgejoCatalog) ownerIDOf(ctx context.Context, owner string) (int64, error) {
+	key := strings.ToLower(owner)
+	f.mu.Lock()
+	id, ok := f.ownerID[key]
+	f.mu.Unlock()
+	if ok {
+		return id, nil
+	}
+	var who struct {
+		ID int64 `json:"id"`
+	}
+	err := f.getJSON(ctx, "/users/"+url.PathEscape(owner), nil, &who)
+	var se *StatusError
+	if errors.As(err, &se) && se.Code == http.StatusNotFound {
+		err = f.getJSON(ctx, "/orgs/"+url.PathEscape(owner), nil, &who)
+		if errors.As(err, &se) && se.Code == http.StatusNotFound {
+			who.ID, err = 0, nil
+		}
+	}
+	if err != nil {
+		return 0, err
+	}
+	f.mu.Lock()
+	f.ownerID[key] = who.ID
+	f.mu.Unlock()
+	return who.ID, nil
 }
 
 // Repo reads one repository; fullName is OWNER/NAME, already validated.

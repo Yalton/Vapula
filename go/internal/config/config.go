@@ -6,8 +6,10 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -48,8 +50,9 @@ type Config struct {
 	ModelTiersFile string
 	// CatalogListen is where the workers' read-only forge catalog listens
 	// (VAPULA_CATALOG_LISTEN, such as the docker bridge's address and a
-	// port); empty leaves the catalog off. Never a wildcard address: the
-	// catalog has no login, so it must not reach the LAN.
+	// port); empty or "off" leaves the catalog off. vapulad serves it only
+	// on a loopback address or the docker bridge's (CheckCatalogListen,
+	// CatalogBridge): the catalog has no login, so it must not reach the LAN.
 	CatalogListen string
 	// CatalogOwners are the forge owners whose repositories the catalog
 	// serves (VAPULA_CATALOG_OWNERS, else the install configuration's
@@ -58,6 +61,10 @@ type Config struct {
 	// CatalogTokenFile holds the catalog's read-only forge token
 	// (VAPULA_CATALOG_TOKEN_FILE, else ~/.config/agent-fleet/catalog-token).
 	CatalogTokenFile string
+	// CatalogBridge is the network interface whose own address the catalog
+	// may listen on besides loopback (VAPULA_CATALOG_BRIDGE, default
+	// docker0, the bridge the workers are on).
+	CatalogBridge string
 	// FromEnv names the environment variables that were set; the others
 	// took their default. The effective-configuration view reads it.
 	FromEnv map[string]bool
@@ -112,6 +119,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		CatalogListen:       catalogListen(get("VAPULA_CATALOG_LISTEN", "")),
 		CatalogOwners:       listValues(get("VAPULA_CATALOG_OWNERS", get("FLEET_CATALOG_OWNERS", ""))),
 		CatalogTokenFile:    get("VAPULA_CATALOG_TOKEN_FILE", agentFleetConfigFile("catalog-token")),
+		CatalogBridge:       get("VAPULA_CATALOG_BRIDGE", "docker0"),
 		RequireAuth:         strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
 	}
 
@@ -179,20 +187,29 @@ func catalogListen(raw string) string {
 	return raw
 }
 
-// CheckCatalogListen refuses a catalog address that is not host:port or
-// that is a wildcard: the catalog has no login, so it must listen on one
-// address, such as the docker bridge's, and never reach the LAN. vapulad
-// checks it when starting the catalog, so a bad value turns the catalog off
-// and stops no binary.
-func CheckCatalogListen(addr string) error {
+// CheckCatalogListen accepts only a literal IP with a port that is loopback
+// or private, never a wildcard or a host name, which could resolve to any
+// address. The catalog has no login, so vapulad also binds a private
+// address only when it is the docker bridge's own (CatalogBridge), never a
+// LAN one. vapulad checks this when starting the catalog, so a bad value
+// turns the catalog off and stops no binary; deploy.sh's
+// scripts/catalog-env.sh applies the same rule.
+func CheckCatalogListen(addr string) (netip.Addr, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || port == "" {
-		return fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: must be host:port", addr)
+		return netip.Addr{}, fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: must be host:port", addr)
 	}
-	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
-		return fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: name one address, such as the docker bridge's; the catalog has no login", addr)
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return netip.Addr{}, fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: bad port", addr)
 	}
-	return nil
+	ip, err := netip.ParseAddr(host)
+	if err == nil {
+		ip = ip.Unmap()
+	}
+	if err != nil || ip.Zone() != "" || !(ip.IsLoopback() || ip.IsPrivate()) {
+		return netip.Addr{}, fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: must be a loopback address or the docker bridge's; the catalog has no login", addr)
+	}
+	return ip, nil
 }
 
 // listValues splits a comma- or space-separated list, dropping empty items.

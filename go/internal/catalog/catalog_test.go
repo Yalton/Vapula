@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"vapula.dev/vapula/internal/adapters"
 )
@@ -26,6 +27,10 @@ type fakeGitea struct {
 	status  int
 	archive []byte
 	file    []byte
+	// hold, when set, keeps an archive request open until it is closed.
+	hold chan struct{}
+	// slow delays a raw file answer.
+	slow time.Duration
 }
 
 func (f *fakeGitea) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -44,16 +49,31 @@ func (f *fakeGitea) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)
 	}
-	repo := func(full string, archived bool) map[string]any {
+	repo := func(full string, archived bool, updated ...string) map[string]any {
+		at := "2026-12-01T00:00:00Z"
+		if len(updated) > 0 {
+			at = updated[0]
+		}
 		return map[string]any{"full_name": full, "default_branch": "main", "archived": archived,
-			"description": "about " + full, "language": "Go", "topics": nil, "updated_at": "2026-12-01T00:00:00Z"}
+			"description": "about " + full, "language": "Go", "topics": nil, "updated_at": at}
 	}
 	// Contents, trees, files and archives are served for every repository,
 	// so only the catalog's own checks keep a repository out.
 	switch {
+	case p == "/api/v1/users/alice":
+		reply(map[string]int{"id": 1})
+	case p == "/api/v1/orgs/acme": // an organisation: /users/acme is 404
+		reply(map[string]int{"id": 2})
 	case p == "/api/v1/repos/search":
-		reply(map[string]any{"data": []any{repo("alice/tool", false), repo("mallory/tool", false),
-			repo("alice/old", true), repo("Acme/lib", false)}})
+		// The forge honours uid; a stray result of another owner is still dropped.
+		switch r.URL.Query().Get("uid") {
+		case "1":
+			reply(map[string]any{"data": []any{repo("alice/tool", false), repo("alice/old", true), repo("mallory/tool", false)}})
+		case "2":
+			reply(map[string]any{"data": []any{repo("Acme/lib", false, "2026-12-05T00:00:00Z")}})
+		default:
+			reply(map[string]any{"data": []any{repo("mallory/tool", false)}})
+		}
 	case f.status != 0:
 		http.Error(w, "upstream says no "+fakeToken, f.status)
 	case p == "/api/v1/repos/alice/tool":
@@ -65,13 +85,27 @@ func (f *fakeGitea) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(p, "/contents"):
 		reply([]map[string]string{{"name": "src", "type": "dir"}, {"name": "README.txt", "type": "file"},
 			{"name": "readme.MD", "type": "file"}, {"name": "go.mod", "type": "file"}})
+	case strings.HasSuffix(p, "/raw/redir-same"):
+		http.Redirect(w, r, "/api/v1/repos/ALICE/Tool/raw/real?ref=main", http.StatusFound)
+	case strings.HasSuffix(p, "/raw/redir-repo"):
+		http.Redirect(w, r, "/api/v1/repos/alice/secret/raw/x", http.StatusFound)
+	case strings.HasSuffix(p, "/raw/redir-host"):
+		http.Redirect(w, r, "http://elsewhere.invalid/api/v1/repos/alice/tool/raw/x", http.StatusFound)
+	case strings.HasSuffix(p, "/raw/redir-api"):
+		http.Redirect(w, r, "/api/v1/user", http.StatusFound)
 	case strings.Contains(p, "/git/trees/"):
 		page := r.URL.Query().Get("page")
-		reply(map[string]any{"truncated": page == "1", "tree": []map[string]string{
+		reply(map[string]any{"truncated": page == "1" || page == "2", "tree": []map[string]string{
 			{"path": "a" + page, "type": "blob"}, {"path": "dir" + page, "type": "tree"}, {"path": "b" + page, "type": "blob"}}})
 	case strings.Contains(p, "/raw/"):
+		if f.slow > 0 {
+			time.Sleep(f.slow)
+		}
 		_, _ = w.Write(f.file)
 	case strings.Contains(p, "/archive/"):
+		if f.hold != nil {
+			<-f.hold
+		}
 		_, _ = w.Write(f.archive)
 	default:
 		http.NotFound(w, r)
@@ -85,6 +119,7 @@ func (f *fakeGitea) seen() []string {
 }
 
 type fixture struct {
+	h     *Handler
 	gitea *fakeGitea
 	srv   *httptest.Server
 	logs  []string
@@ -102,6 +137,7 @@ func newFixture(t *testing.T, limits Limits) *fixture {
 	h.SpoolDir = t.TempDir()
 	var mu sync.Mutex
 	h.Log = func(line string) { mu.Lock(); fx.logs = append(fx.logs, line); mu.Unlock() }
+	fx.h = h
 	fx.srv = httptest.NewServer(h)
 	t.Cleanup(fx.srv.Close)
 	return fx
@@ -156,15 +192,26 @@ func TestSearchKeepsToTheOwnersAndLeavesArchivedOut(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].Repo != "alice/tool" || got[1].Repo != "Acme/lib" {
+	// Newest first across the owners.
+	if len(got) != 2 || got[0].Repo != "Acme/lib" || got[1].Repo != "alice/tool" {
 		t.Fatalf("search = %+v", got)
 	}
-	if got[0].Topics == nil || got[0].DefaultBranch != "main" || got[0].Description != "about alice/tool" {
-		t.Errorf("result fields %+v", got[0])
+	if got[1].Topics == nil || got[1].DefaultBranch != "main" || got[1].Description != "about alice/tool" {
+		t.Errorf("result fields %+v", got[1])
 	}
-	q, _ := url.ParseQuery(strings.SplitN(fx.gitea.seen()[0], "?", 2)[1])
-	if q.Get("limit") != "20" || q.Get("archived") != "false" || q.Get("q") != "tool" {
-		t.Errorf("forge search query %v", q)
+	searches := 0
+	for _, req := range fx.gitea.seen() {
+		if !strings.HasPrefix(req, "GET /api/v1/repos/search?") {
+			continue
+		}
+		searches++
+		q, _ := url.ParseQuery(strings.SplitN(req, "?", 2)[1])
+		if q.Get("limit") != "20" || q.Get("archived") != "false" || q.Get("q") != "tool" || q.Get("exclusive") != "true" || q.Get("uid") == "" {
+			t.Errorf("forge search query %v", q)
+		}
+	}
+	if searches != 2 {
+		t.Errorf("%d forge searches, want one per owner", searches)
 	}
 	for _, p := range []string{"/search", "/search?q=" + strings.Repeat("x", 101)} {
 		if code, _, _ := fx.do(t, "GET", p); code != 400 {
@@ -338,3 +385,95 @@ func containsPrefix(list []string, prefix string) bool {
 
 func longRef() string  { return strings.Repeat("r", 201) }
 func longPath() string { return strings.Repeat("p", 501) }
+
+// Each owner is searched on its own, owner ids are read once, and the merged
+// list is capped at the limit (vap-y6sk review).
+func TestSearchAsksEachOwnerAndCapsTheMergedList(t *testing.T) {
+	fx := newFixture(t, Limits{Search: 1, Tree: 10, File: 64, Archive: 64})
+	for i := 0; i < 2; i++ {
+		code, body, _ := fx.do(t, "GET", "/search?q=tool")
+		var got []SearchResult
+		if err := json.Unmarshal([]byte(body), &got); code != 200 || err != nil || len(got) != 1 || got[0].Repo != "Acme/lib" {
+			t.Fatalf("search %d: %d %s", i, code, body)
+		}
+	}
+	lookups := 0
+	for _, req := range fx.gitea.seen() {
+		if strings.HasPrefix(req, "GET /api/v1/users/") || strings.HasPrefix(req, "GET /api/v1/orgs/") {
+			lookups++
+		}
+	}
+	if lookups != 3 { // alice; acme as a user (404), then as an org
+		t.Errorf("%d owner lookups over two searches, want 3: %v", lookups, fx.gitea.seen())
+	}
+}
+
+// A redirect is followed only within the same repository on the forge's own
+// host; any other answers 502 and is never fetched.
+func TestRedirectsStayInTheRepository(t *testing.T) {
+	fx := newFixture(t, DefaultLimits())
+	if code, body, _ := fx.do(t, "GET", "/file?repo=alice/tool&path=redir-same"); code != 200 || body != "hello\n" {
+		t.Errorf("same-repository redirect: %d %q", code, body)
+	}
+	for _, p := range []string{"redir-repo", "redir-host", "redir-api"} {
+		code, body, _ := fx.do(t, "GET", "/file?repo=alice/tool&path="+p)
+		if code != 502 || !strings.Contains(body, "redirect refused") {
+			t.Errorf("%s: %d %s", p, code, body)
+		}
+	}
+	for _, req := range fx.gitea.seen() {
+		if strings.Contains(req, "alice/secret") || strings.HasPrefix(req, "GET /api/v1/user?") || req == "GET /api/v1/user" {
+			t.Errorf("a refused redirect was fetched: %s", req)
+		}
+	}
+}
+
+// At most two archives are fetched at once; a third waits briefly, then gets 503.
+func TestArchivesAreLimitedToTwoAtOnce(t *testing.T) {
+	fx := newFixture(t, DefaultLimits())
+	fx.gitea.hold = make(chan struct{})
+	fx.h.ArchiveWait = 50 * time.Millisecond
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); fx.do(t, "GET", "/archive?repo=alice/tool") }()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(fx.h.archives) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	code, body, _ := fx.do(t, "GET", "/archive?repo=alice/tool")
+	close(fx.gitea.hold)
+	wg.Wait()
+	if code != 503 || !strings.Contains(body, "busy") {
+		t.Fatalf("third archive: %d %s", code, body)
+	}
+	if code, _, _ := fx.do(t, "GET", "/archive?repo=alice/tool"); code != 200 {
+		t.Errorf("after the others finished: %d", code)
+	}
+}
+
+// A request is bounded as a whole.
+func TestRequestsHaveADeadline(t *testing.T) {
+	old := requestTimeout
+	requestTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { requestTimeout = old })
+	fx := newFixture(t, DefaultLimits())
+	fx.gitea.slow = 500 * time.Millisecond
+	if code, body, _ := fx.do(t, "GET", "/file?repo=alice/tool&path=x"); code != 502 || !strings.Contains(body, "timeout") {
+		t.Errorf("slow forge: %d %s", code, body)
+	}
+}
+
+// Stopping at the tree limit while the forge had more pages reports
+// truncated; a tree that ends exactly at the limit does not.
+func TestTreeAtTheLimitIsTruncatedOnlyWhenTheForgeHadMore(t *testing.T) {
+	for limit, want := range map[int]bool{4: true, 6: false} {
+		fx := newFixture(t, Limits{Search: 20, Tree: limit, File: 64, Archive: 64})
+		_, body, _ := fx.do(t, "GET", "/tree?repo=alice/tool")
+		var tree Tree
+		if err := json.Unmarshal([]byte(body), &tree); err != nil || len(tree.Paths) != limit || tree.Truncated != want {
+			t.Errorf("limit %d: %s, want truncated %v", limit, body, want)
+		}
+	}
+}

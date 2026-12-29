@@ -22,7 +22,7 @@ func TestCatalogSettings(t *testing.T) {
 	if cfg.CatalogTokenFile != "/home/someone/.config/agent-fleet/catalog-token" {
 		t.Fatalf("default token file %q", cfg.CatalogTokenFile)
 	}
-	env := map[string]string{"VAPULA_CATALOG_LISTEN": "10.0.0.1:8794", "FLEET_CATALOG_OWNERS": "alice, acme bob"}
+	env := map[string]string{"VAPULA_CATALOG_LISTEN": "172.17.0.1:8794", "FLEET_CATALOG_OWNERS": "alice, acme bob"}
 	if cfg, err = Load(lookIn(env)); err != nil || !reflect.DeepEqual(cfg.CatalogOwners, []string{"alice", "acme", "bob"}) {
 		t.Fatalf("owners from FLEET_CATALOG_OWNERS: %v, %v", cfg.CatalogOwners, err)
 	}
@@ -33,23 +33,26 @@ func TestCatalogSettings(t *testing.T) {
 	}
 }
 
-// The catalog has no login, so it may not listen on every address; "off"
-// is the same as unset, and a bad address fails no binary's config load.
+// The catalog has no login, so its address must be a literal loopback or
+// private IP (vapulad then also requires the bridge's own address); "off" is
+// the same as unset, and a bad address fails no binary's config load.
 func TestCatalogListenMustNameOneAddress(t *testing.T) {
-	for _, addr := range []string{"0.0.0.0:8794", "[::]:8794", ":8794", "8794"} {
-		if err := CheckCatalogListen(addr); err == nil || !strings.Contains(err.Error(), "VAPULA_CATALOG_LISTEN") {
+	for _, addr := range []string{"0.0.0.0:8794", "[::]:8794", ":8794", "8794", "0:8794", "localhost:8794",
+		"docker0:8794", "192.0.2.10:8794", "198.51.100.1:8794", "[2001:db8::1]:8794", "[fe80::1%eth0]:8794",
+		"172.17.0.1:0", "172.17.0.1:99999", "[::ffff:192.0.2.1]:8794"} {
+		if _, err := CheckCatalogListen(addr); err == nil || !strings.Contains(err.Error(), "VAPULA_CATALOG_LISTEN") {
 			t.Errorf("%q: got %v, want refused", addr, err)
 		}
 		if _, err := Load(lookIn(map[string]string{"VAPULA_CATALOG_LISTEN": addr})); err != nil {
 			t.Errorf("%q: config load failed: %v", addr, err)
 		}
 	}
-	for _, addr := range []string{"10.0.0.1:8794", "[fd00::1]:8794", "localhost:8794"} {
-		if err := CheckCatalogListen(addr); err != nil {
+	for _, addr := range []string{"172.17.0.1:8794", "127.0.0.1:8794", "[::1]:8794", "[::ffff:172.17.0.1]:8794"} {
+		if _, err := CheckCatalogListen(addr); err != nil {
 			t.Errorf("%q refused: %v", addr, err)
 		}
 	}
-	if cfg, err := Load(lookIn(map[string]string{"VAPULA_CATALOG_LISTEN": "off"})); err != nil || cfg.CatalogListen != "" {
-		t.Errorf("off: %q, %v", cfg.CatalogListen, err)
+	if cfg, err := Load(lookIn(map[string]string{"VAPULA_CATALOG_LISTEN": "off"})); err != nil || cfg.CatalogListen != "" || cfg.CatalogBridge != "docker0" {
+		t.Errorf("off: %q %q, %v", cfg.CatalogListen, cfg.CatalogBridge, err)
 	}
 }

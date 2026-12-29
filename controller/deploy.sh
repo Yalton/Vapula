@@ -167,42 +167,26 @@ if [ -n "$API_CLIENTS_FILE" ]; then
   api_clients_hash="$(sha256sum < "$API_CLIENTS_FILE" | cut -c1-12)"
 fi
 # The workers' read-only forge catalog in vapulad (vap-y6sk), written to the
-# host as vapulad-catalog.env. Its owners are the install configuration's
+# host as vapulad-catalog.env (scripts/catalog-env.sh checks the values and
+# drops a trailing comment). Its owners are the install configuration's
 # FLEET_CATALOG_OWNERS: the deploying machine's, else the host's install.env,
 # which the Python fleet-catalog.service serves today; the list is carried,
 # never widened. It listens on VAPULA_CATALOG_LISTEN, by default port 8794 on
-# the host's docker0 address; VAPULA_CATALOG_LISTEN=off turns it off. With no
-# owners or no address it stays off. A change restarts vapulad.
+# the host's docker0 address; VAPULA_CATALOG_LISTEN=off turns it off. A
+# missing or refused value leaves the catalog off with a warning and never
+# stops the deploy. A change restarts vapulad.
 CATALOG_OWNERS="${FLEET_CATALOG_OWNERS:-$(read_env_key "$install_config" FLEET_CATALOG_OWNERS)}"
 if [ -z "$CATALOG_OWNERS" ]; then
-  CATALOG_OWNERS="$(ssh "$HOST" "grep -m1 '^FLEET_CATALOG_OWNERS=' \$HOME/.config/agent-fleet/install.env 2>/dev/null || true" \
-    | sed -e 's/^FLEET_CATALOG_OWNERS=//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+  CATALOG_OWNERS="$(ssh "$HOST" "grep -m1 '^FLEET_CATALOG_OWNERS=' \$HOME/.config/agent-fleet/install.env 2>/dev/null || true")"
+  CATALOG_OWNERS="${CATALOG_OWNERS#FLEET_CATALOG_OWNERS=}"
 fi
-CATALOG_OWNERS="$(printf '%s' "$CATALOG_OWNERS" | tr -s ', ' ',,' | sed -e 's/^,//' -e 's/,$//')"
 CATALOG_LISTEN="${VAPULA_CATALOG_LISTEN:-$(read_env_key "$install_config" VAPULA_CATALOG_LISTEN)}"
-if [ -z "$CATALOG_LISTEN" ]; then
-  docker0_addr="$(ssh "$HOST" "ip -4 -o addr show docker0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1 | head -n1" || true)"
-  [ -z "$docker0_addr" ] || CATALOG_LISTEN="${docker0_addr}:8794"
+docker0_addr="$(ssh "$HOST" "ip -4 -o addr show docker0 2>/dev/null | awk '{print \$4}' | cut -d/ -f1 | head -n1" || true)"
+if [ -z "$CATALOG_LISTEN" ] && [ -n "$docker0_addr" ]; then
+  CATALOG_LISTEN="${docker0_addr}:8794"
 fi
-catalog_env=""
-case "$CATALOG_OWNERS$CATALOG_LISTEN" in
-  *[!A-Za-z0-9_.,:\[\]-]*)
-    echo "refusing to deploy: FLEET_CATALOG_OWNERS or VAPULA_CATALOG_LISTEN has an unexpected character" >&2
-    exit 1 ;;
-esac
-case "$CATALOG_LISTEN" in
-  0.0.0.0:*|\[::\]:*|:*)
-    echo "refusing to deploy: VAPULA_CATALOG_LISTEN ${CATALOG_LISTEN} is a wildcard; the catalog has no login" >&2
-    exit 1 ;;
-esac
-if [ "$CATALOG_LISTEN" = off ]; then
-  echo "catalog: off (VAPULA_CATALOG_LISTEN=off)"
-elif [ -z "$CATALOG_OWNERS" ] || [ -z "$CATALOG_LISTEN" ]; then
-  echo "warning: catalog off: no FLEET_CATALOG_OWNERS, or no docker0 address on ${HOST} for VAPULA_CATALOG_LISTEN" >&2
-else
-  catalog_env="VAPULA_CATALOG_LISTEN=${CATALOG_LISTEN}
-VAPULA_CATALOG_OWNERS=${CATALOG_OWNERS}"
-fi
+catalog_env="$(bash "$SRC/scripts/catalog-env.sh" "$CATALOG_OWNERS" "$CATALOG_LISTEN" "$docker0_addr")"
+CATALOG_LISTEN="$(printf '%s\n' "$catalog_env" | sed -n 's/^VAPULA_CATALOG_LISTEN=//p')"
 vapulad_hash="$({ git -C "$ROOT" rev-parse HEAD:go HEAD:controller/systemd/vapula.service; \
   [ -z "$api_clients_hash" ] || echo "api-clients ${api_clients_hash}"; \
   [ -z "$catalog_env" ] || printf 'catalog %s\n' "$catalog_env"; } | sha256sum | cut -c1-12)"
@@ -382,7 +366,8 @@ ssh "$HOST" "printf '%s\n' '${vapulad_hash}' > \$HOME/.config/agent-fleet/vapula
 echo "vapula: deployed and healthy on ${HOST} (HTTP 200)"
 if [ -n "$catalog_env" ]; then
   # Only a warning: vapulad runs without the catalog (no catalog-token, for one).
-  if ssh "$HOST" "curl -sS -m 5 http://${CATALOG_LISTEN}/health" 2>/dev/null | grep -q '"ok": true'; then
+  catalog_health="$(ssh "$HOST" "curl -sS -m 5 http://${CATALOG_LISTEN}/health" 2>/dev/null || true)"
+  if [[ "$catalog_health" == *'"ok": true'* ]]; then
     echo "catalog: answering on ${CATALOG_LISTEN}"
   else
     echo "warning: catalog not answering on ${CATALOG_LISTEN}; see journalctl --user -u vapula | grep 'catalog off' on ${HOST}" >&2

@@ -33,7 +33,8 @@ import (
 // Source is the forge the catalog reads; adapters.ForgejoCatalog is the
 // Forgejo/Gitea one. Every method is a read.
 type Source interface {
-	Search(ctx context.Context, text string, limit int) ([]adapters.CatalogRepo, error)
+	// Search lists one owner's non-archived matches, newest first.
+	Search(ctx context.Context, owner, text string, limit int) ([]adapters.CatalogRepo, error)
 	Repo(ctx context.Context, fullName string) (adapters.CatalogRepo, error)
 	Contents(ctx context.Context, fullName, ref string) ([]adapters.CatalogEntry, error)
 	TreePage(ctx context.Context, fullName, ref string, page, perPage int) ([]string, bool, error)
@@ -61,9 +62,16 @@ func DefaultLimits() Limits {
 
 const (
 	treePerPage = 1000
-	// upstreamTimeout bounds a JSON read; transferTimeout a file or archive.
+	// upstreamTimeout bounds one JSON read of the forge.
 	upstreamTimeout = 60 * time.Second
-	transferTimeout = 10 * time.Minute
+	// archiveSlots is how many archives are fetched at once.
+	archiveSlots = 2
+)
+
+// requestTimeout bounds a whole request; archiveTimeout an /archive one.
+var (
+	requestTimeout = 2 * time.Minute
+	archiveTimeout = 10 * time.Minute
 )
 
 // Usage is the text GET / and GET /help answer.
@@ -77,9 +85,14 @@ GET /archive?repo=OWNER/NAME[&ref=REF] the source as .tar.gz
 
 // Handler serves the catalog routes.
 type Handler struct {
-	source Source
-	owners map[string]bool
-	limits Limits
+	source     Source
+	owners     map[string]bool
+	ownerNames []string // sorted, lower case
+	limits     Limits
+	archives   chan struct{}
+	// ArchiveWait is how long an /archive request waits for one of the
+	// archiveSlots before it gets 503.
+	ArchiveWait time.Duration
 	// SpoolDir holds an archive while its size is checked ("" is the
 	// system temp directory), so a large one is not kept in memory.
 	SpoolDir string
@@ -102,7 +115,13 @@ func New(source Source, owners []string, limits Limits) (*Handler, error) {
 	if source == nil {
 		return nil, errors.New("catalog: no forge")
 	}
-	return &Handler{source: source, owners: set, limits: limits}, nil
+	names := make([]string, 0, len(set))
+	for o := range set {
+		names = append(names, o)
+	}
+	sort.Strings(names)
+	return &Handler{source: source, owners: set, ownerNames: names, limits: limits,
+		archives: make(chan struct{}, archiveSlots), ArchiveWait: 5 * time.Second}, nil
 }
 
 type requestError struct {
@@ -134,7 +153,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(rec, http.StatusMethodNotAllowed, map[string]string{"error": "read-only: GET only"})
 		return
 	}
-	if err := h.route(rec, r); err != nil {
+	limit := requestTimeout
+	if r.URL.Path == "/archive" {
+		limit = archiveTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), limit)
+	defer cancel()
+	if err := h.route(rec, r.WithContext(ctx)); err != nil {
 		writeError(rec, err)
 	}
 }
@@ -169,9 +194,12 @@ func (h *Handler) route(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), transferTimeout)
-		defer cancel()
-		body, err := h.source.Archive(ctx, repo, ref)
+		release, err := h.archiveSlot(r.Context())
+		if err != nil {
+			return err
+		}
+		defer release()
+		body, err := h.source.Archive(r.Context(), repo, ref)
 		if err != nil {
 			return err
 		}
@@ -200,9 +228,7 @@ func (h *Handler) file(w http.ResponseWriter, r *http.Request, q url.Values) err
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), transferTimeout)
-	defer cancel()
-	body, err := h.source.Raw(ctx, repo, path, ref)
+	body, err := h.source.Raw(r.Context(), repo, path, ref)
 	if err != nil {
 		return err
 	}
@@ -270,16 +296,26 @@ func (h *Handler) search(ctx context.Context, q url.Values) ([]SearchResult, err
 	if text == "" || utf8.RuneCountInString(text) > 100 {
 		return nil, badRequest("q is required (at most 100 characters)")
 	}
-	ctx, cancel := context.WithTimeout(ctx, upstreamTimeout)
-	defer cancel()
-	found, err := h.source.Search(ctx, text, h.limits.Search)
-	if err != nil {
-		return nil, err
+	// Each owner is asked on its own, so other owners' matches cannot fill
+	// the limit and hide the served ones.
+	var found []adapters.CatalogRepo
+	for _, owner := range h.ownerNames {
+		octx, cancel := context.WithTimeout(ctx, upstreamTimeout)
+		repos, err := h.source.Search(octx, owner, text, h.limits.Search)
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		found = append(found, repos...)
 	}
+	sort.SliceStable(found, func(i, j int) bool { return newer(found[i].Updated, found[j].Updated) })
 	out := []SearchResult{}
 	for _, r := range found {
 		if r.Archived || !h.served(r.FullName) {
 			continue
+		}
+		if len(out) == h.limits.Search {
+			break
 		}
 		topics := r.Topics
 		if topics == nil {
@@ -289,6 +325,30 @@ func (h *Handler) search(ctx context.Context, q url.Values) ([]SearchResult, err
 			Topics: topics, Updated: r.Updated, DefaultBranch: r.DefaultBranch})
 	}
 	return out, nil
+}
+
+// newer reports whether forge time a is after b; unreadable times sort last.
+func newer(a, b string) bool {
+	ta, errA := time.Parse(time.RFC3339, a)
+	tb, errB := time.Parse(time.RFC3339, b)
+	if errA != nil || errB != nil {
+		return errA == nil && errB != nil
+	}
+	return ta.After(tb)
+}
+
+// archiveSlot takes one of the archive slots, waiting at most ArchiveWait.
+func (h *Handler) archiveSlot(ctx context.Context) (func(), error) {
+	wait := time.NewTimer(h.ArchiveWait)
+	defer wait.Stop()
+	select {
+	case h.archives <- struct{}{}:
+		return func() { <-h.archives }, nil
+	case <-wait.C:
+		return nil, requestError{http.StatusServiceUnavailable, "busy: too many archives at once; try again"}
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (h *Handler) readmePath(ctx context.Context, repo, ref string) (string, error) {
@@ -328,6 +388,7 @@ type Tree struct {
 
 func (h *Handler) tree(ctx context.Context, repo, ref string) (Tree, error) {
 	paths := []string{}
+	lastTruncated := false
 	for page := 1; len(paths) < h.limits.Tree; page++ {
 		pctx, cancel := context.WithTimeout(ctx, upstreamTimeout)
 		batch, truncated, err := h.source.TreePage(pctx, repo, ref, page, treePerPage)
@@ -336,11 +397,13 @@ func (h *Handler) tree(ctx context.Context, repo, ref string) (Tree, error) {
 			return Tree{}, err
 		}
 		paths = append(paths, batch...)
+		lastTruncated = truncated && len(batch) > 0
 		if !truncated || len(batch) == 0 {
 			break
 		}
 	}
-	more := len(paths) > h.limits.Tree
+	// Stopping at the limit while the forge had more is truncated too.
+	more := len(paths) > h.limits.Tree || (len(paths) >= h.limits.Tree && lastTruncated)
 	if more {
 		paths = paths[:h.limits.Tree]
 	}
@@ -371,6 +434,8 @@ func failureKind(err error) string {
 	switch {
 	case errors.Is(err, adapters.ErrCatalogResponse):
 		return "bad response"
+	case errors.Is(err, adapters.ErrCatalogRedirect):
+		return "redirect refused"
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &ne) && ne.Timeout():
 		return "timeout"
 	default:

@@ -550,15 +550,29 @@ ssh -t $HOST 'umask 077; cat > ~/.config/agent-fleet/catalog-token'   # paste, E
 ssh $HOST systemctl --user restart vapula.service
 ```
 
-`deploy.sh` writes `~/.config/agent-fleet/vapulad-catalog.env` on the host:
-`VAPULA_CATALOG_LISTEN`, by default port 8794 on the host's docker0 address
-(set `VAPULA_CATALOG_LISTEN` in the install configuration for another one, or
-`off`), and `VAPULA_CATALOG_OWNERS`, the install configuration's
-`FLEET_CATALOG_OWNERS`: the deploying machine's, else the host's
-`install.env`. A change to either restarts vapulad. vapulad refuses a
-wildcard address such as `0.0.0.0` (deploy.sh stops on one). With no owners, no `VAPULA_FORGE_URL`, no
-token or an address it cannot bind, vapulad logs `catalog off` and runs
-without it. Checks:
+`deploy.sh` writes `~/.config/agent-fleet/vapulad-catalog.env` on the host
+(`controller/scripts/catalog-env.sh` checks the values and drops a trailing
+`# comment`): `VAPULA_CATALOG_LISTEN`, by default port 8794 on the host's
+docker0 address (set `VAPULA_CATALOG_LISTEN` in the install configuration
+for another one, or `off`), and `VAPULA_CATALOG_OWNERS`, the install
+configuration's `FLEET_CATALOG_OWNERS`: the deploying machine's, else the
+host's `install.env`. A change to either restarts vapulad. The address must
+be a literal IP that is loopback or the docker bridge's own address (the
+interface `VAPULA_CATALOG_BRIDGE`, by default `docker0`); a LAN address, a
+wildcard such as `0.0.0.0` or a host name is refused by both deploy.sh and
+vapulad. A refused or missing value leaves the
+catalog off with a warning and never stops the deploy. With no owners, no
+`VAPULA_FORGE_URL` or no token, vapulad logs `catalog off` and runs without
+it. vapulad binds the address in the background, every 5 seconds for up to
+5 minutes, so its start never waits for docker0; jobs may get the URL a
+little before it answers.
+
+Each request is bounded: 10 minutes for an archive, 2 minutes for anything
+else. At most two archives are fetched at once; another waits 5 seconds and
+then gets 503. A forge redirect is followed only within the same repository
+on the forge's own host; any other answers 502. `/search` asks the forge
+once per owner (owner ids are read once), then merges the matches, newest
+first, up to 20. Checks:
 
 ```bash
 journalctl --user -u vapula | grep -E 'catalog (listening|off)'
