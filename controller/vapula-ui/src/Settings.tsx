@@ -176,7 +176,7 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
     </select>
     {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)}
       placeholder={optional ? "Not set (off): type a model name to turn it on" : "Type the model name"} />}
-    {signedOut && typing && unlisted && <p className="mt-1 text-xs text-slate-300">Its models cannot be listed until it is signed in, so type the model name above. It is saved with the agent.</p>}
+    {signedOut && typing && unlisted && <p className="mt-1 text-xs text-slate-300">{providerLabel} cannot list its models until it is signed in again. Type the model name above; it is saved with the agent.</p>}
     {signedOut ?? (listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>)}
     {/* A signed-out provider runs no model at all: the sign-in notice says so alone, and the
         substitute note comes back once it is signed in. */}

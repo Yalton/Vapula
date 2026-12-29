@@ -50,6 +50,21 @@ test("Nova picks gemini-3.8-flash-medium from the list, and it stays after a rel
   await page.reload();
   await page.getByRole("region", { name: "Agent list" }).getByRole("button", { name: /Nova/ }).first().click();
   await expect(page.getByLabel(FIELD)).toHaveValue("gemini-3.8-flash-medium");
+});
+
+test("signed in, the list is agy's Gemini models and the known ones, and the pick shows plainly", async ({ page }) => {
+  await page.route((url) => url.pathname === "/api/models" && url.searchParams.get("provider") === "antigravity",
+    (route) => route.fulfill({ json: { error: "", models: ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-medium", "gemini-3.8-flash-medium"]
+      .map((id) => ({ id, name: id })) } }));
+  await page.route("**/api/provider-sign-ins", (route) => route.fulfill({ json: { providers: [
+    { provider: "antigravity", label: "Gemini (Google Antigravity)", state: "ok", signed_out: false, can_sign_in: true, agents: ["Gem", "Nova"] },
+  ] } }));
+  await openNova(page);
+  const field = page.getByLabel(FIELD);
+  await expect(field).toHaveValue("gemini-3.8-flash-medium");
+  await expect(field.locator("option")).toHaveText(["Not set (off)", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-medium", "gemini-3.8-flash-medium", "Other…"]);
+  await expect(page.getByTestId("signed-out-antigravity")).toHaveCount(0);
+  await expect(page.getByLabel(TYPED)).toHaveCount(0);
   await capture(page, "gemini-picked");
 });
 
@@ -81,7 +96,7 @@ test("signed out, the field still takes a typed model and shows the sign-in butt
   await expect(notice).toContainText("The Gemini (Google Antigravity) sign-in has expired, so Nova cannot use Gemini (Google Antigravity) until it is signed in again.");
   await expect(notice.getByRole("button", { name: "Sign in again" })).toBeVisible();
   await expect(page.getByLabel(TYPED)).toHaveValue("gemini-4-neon-medium");
-  await expect(page.getByText("Its models cannot be listed until it is signed in, so type the model name above. It is saved with the agent.")).toBeVisible();
+  await expect(page.getByText("Gemini (Google Antigravity) cannot list its models until it is signed in again. Type the model name above; it is saved with the agent.")).toBeVisible();
   await capture(page, "gemini-signed-out");
 });
 
