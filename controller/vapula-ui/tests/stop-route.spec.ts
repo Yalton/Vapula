@@ -1,3 +1,4 @@
+import { contrastWithPage } from "./contrast";
 import { expect, test } from "./fixtures";
 
 // vap-wulp: a blocked job missing a token went to an agent, and one an API
@@ -19,18 +20,21 @@ for (const view of [{ name: "desktop", width: 1440, height: 900 }, { name: "mobi
     await expect(inbox.getByTestId("inbox-item").filter({ hasText: "Seeded job from an API client" })).toHaveCount(0);
 
     await page.goto("/?contact=local&thread=d-seeded-to-agent");
-    await expect(page.getByTestId("stop-route")).toHaveText("Sent to an agent: it is missing a token or login. You will hear about it only if no agent can provide that.");
-    await expect(page.getByTestId("thread-summary").locator("strong")).toHaveText("For your information:");
-    await expect(page.getByTestId("thread-summary")).toContainText("because it is missing a token or login.");
-    await expect(page.getByTestId("thread-summary")).not.toContainText("Retry");
+    await expect(page.getByTestId("stop-route")).toHaveText("No action needed. An agent has it: the job is missing a token or login. You will hear about it only if no agent can provide that.");
+    await expect(page.getByTestId("thread-summary")).toHaveCount(0);
+    await expect(page.getByTestId("thread-reason")).not.toContainText("Retry");
     if (shots) await page.screenshot({ path: `${shots}/to-agent-${view.name}.png` });
 
     await page.goto("/?contact=local&thread=d-seeded-to-sender");
-    await expect(page.getByTestId("stop-route")).toHaveText("Sent back to cibot, which sent this job. It reads the outcome through Vapula's API.");
+    await expect(page.getByTestId("stop-route")).toHaveText("No action needed. cibot has it: it sent this job, and reads the outcome through Vapula's API.");
     if (shots) await page.screenshot({ path: `${shots}/to-sender-${view.name}.png` });
-    // The line stays readable in the light theme, which remaps the pale text colours.
-    await page.emulateMedia({ colorScheme: "light" });
-    await expect(page.getByTestId("stop-route")).toHaveCSS("color", "rgb(7, 89, 133)");
+    // The note and its Details toggle stay readable in both themes.
+    for (const scheme of ["dark", "light"] as const) {
+      await page.emulateMedia({ colorScheme: scheme });
+      expect(await contrastWithPage(page.getByTestId("stop-route"))).toBeGreaterThan(4.5);
+      expect(await contrastWithPage(page.getByTestId("stop-route").locator("strong"))).toBeGreaterThan(4.5);
+      expect(await contrastWithPage(page.getByTestId("thread-reason").locator("summary"))).toBeGreaterThan(4.5);
+    }
     if (shots) await page.screenshot({ path: `${shots}/to-sender-${view.name}-light.png` });
   });
 }
