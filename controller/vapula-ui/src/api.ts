@@ -186,6 +186,8 @@ export type Thread = {
   instruction: string | null; state: string; reason: string;
   /** A usage-wait thread's expected restart (UTC ISO); empty when unknown. */
   resume_at?: string | null; pr_number: number | null; pr_url: string | null;
+  /** Thread detail: the PR passed its checks but its review did not finish, so Review again is offered (vap-iu4c). */
+  review_again?: boolean;
   /** The branch the owner's Release pushed the chat's unpublished work to; empty when never released. */
   released_branch?: string;
   followups: number; repo_created: boolean; created_at: string; updated_at: string; readonly: boolean;
@@ -482,6 +484,8 @@ export const api = {
   agentMessage: (id: string, to: string, text: string, urgent: boolean) =>
     call<AgentMessageResult>(`/api/threads/${id}/agent-messages`, { method: "POST", body: JSON.stringify({ to, text, urgent }) }),
   retry: (id: string) => call(`/api/threads/${id}/retry`, { method: "POST", body: "{}" }),
+  // Reruns only the review of the job's open PR, as it stands (vap-iu4c).
+  reviewAgain: (id: string) => call(`/api/threads/${id}/review-again`, { method: "POST", body: "{}" }),
   stop: (id: string) => call<Thread>(`/api/threads/${id}/stop`, { method: "POST", body: "{}" }),
   release: (id: string) => call<Thread>(`/api/threads/${id}/release`, { method: "POST", body: "{}" }),
   handoff: (id: string, contact: string) =>

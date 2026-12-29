@@ -84,6 +84,7 @@ Living HTTP, SSE, and MCP route contract for `vapulad` (`go/internal/server`), c
 - `PUT /api/threads/{id}/usage-gate` — set a direct job's `past_usage_gate` (`inherit`, `on` or `off`); the scheduler's usage gate reads it at its next claim. `on` lets the job start past `fleet.usage_threshold` (it still waits at 100%) and is the owner's: a scoped API client gets 403. 404 for a thread that is not a direct job.
 - `POST /api/threads/{id}/dismiss` — take a job out of `GET /api/inbox` while its state and reason stay as they are; a new stall or question brings it back. The owner's only (403 for a scoped API client).
 - `POST /api/threads/{id}/retry` — requeue a failed or needs-owner thread under normal per-agent slot limits.
+- `POST /api/threads/{id}/review-again` — rerun only the review of a job whose open pull request passed its checks but whose review did not finish, as the PR stands; 409 for any other job (vap-iu4c).
 - `POST /api/threads/{id}/handoff` — reassign a stopped, failed, or needs-owner thread to another agent and requeue it.
 - `POST /api/threads/{id}/messages` — steer a live ACP session mid-run or queue a follow-up turn.
 - `POST /api/threads/{id}/agent-messages` — steer a team job agent by address.

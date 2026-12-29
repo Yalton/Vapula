@@ -65,6 +65,7 @@ func TestScopedClientSeesOnlyItsOwnThreads(t *testing.T) {
 		{"GET", "/events", ""},
 		{"POST", "/stop", "{}"},
 		{"POST", "/retry", "{}"},
+		{"POST", "/review-again", "{}"},
 		{"POST", "/handoff", `{"to":"local"}`},
 		{"POST", "/messages", `{"text":"hi"}`},
 		{"POST", "/agent-messages", `{"text":"hi"}`},

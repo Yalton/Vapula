@@ -27,9 +27,12 @@ func (g GitPipelineExecutor) startAttempt(ctx context.Context, item *store.WorkI
 	if g.Store == nil || js.AttemptID != 0 {
 		return
 	}
+	// A Review again run records the PR's writer (review_again.go), so the
+	// next one finds the writer again.
+	provider, model := js.writer()
 	id, err := g.Store.StartAttempt(ctx, store.Attempt{
 		ThreadID: js.ThreadID, WorkItemID: item.ID, Agent: item.AgentID,
-		Runtime: js.Runtime, Provider: js.Provider, Model: js.Model,
+		Runtime: js.Runtime, Provider: provider, Model: model,
 	}, time.Now())
 	if err != nil {
 		return
