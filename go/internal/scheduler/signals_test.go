@@ -88,7 +88,8 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: "tests failed"}
 		case "b-review":
 			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: PhaseReviewFailed, ErrorKind: PhaseReviewFailed,
-				ErrorDetail: "the reviewer did not finish", PRNumber: 5, PRURL: "https://forge.example/org/r/pulls/5"}
+				ErrorDetail: "the reviewer did not finish", PRNumber: 5, PRURL: "https://forge.example/org/r/pulls/5",
+				Cause: "refused", Provider: "codex"}
 		case "b-pr":
 			return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: store.PhasePROpened, PRNumber: 4, PRURL: "https://forge.example/org/r/pulls/4"}
 		}
@@ -125,6 +126,12 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 	if len(faults) != 3 || review.JobTitle != "Fix the login" || review.PRURL != "https://forge.example/org/r/pulls/5" ||
 		tests.JobURL != "https://vapula.example/?thread=bead-b-tests" || changes.Detail != "still asks for changes" {
 		t.Fatalf("agent faults = %+v, want one each for b-owner, b-review and b-tests", faults)
+	}
+	// The review's stable cause and the provider it refused on ride into
+	// the fault, so its bead and the owner's paging can key one cause
+	// across repositories (vap-i6ch); the other faults carry none.
+	if review.Cause != "refused" || review.Provider != "codex" || tests.Cause != "" || changes.Provider != "" {
+		t.Fatalf("review fault = %+v, tests = %+v: want the review's cause and provider carried", review, tests)
 	}
 	if len(posts) != 4 {
 		t.Fatalf("posts = %v, want b-owner's, b-tests', b-review's and b-pr's", posts)
