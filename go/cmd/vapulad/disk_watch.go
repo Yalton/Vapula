@@ -49,7 +49,13 @@ func diskAlert(dir string, usedPercent float64, free uint64, threshold int) stri
 	if gib >= 10 {
 		label = fmt.Sprintf("%.0f", gib)
 	}
-	return fmt.Sprintf("Disk usage at %s is %d%% (%s GiB free, alert threshold %d%%)", dir, int(usedPercent), label, threshold)
+	return diskAlertKey(dir) + fmt.Sprintf("%d%% (%s GiB free, alert threshold %d%%)", int(usedPercent), label, threshold)
+}
+
+// diskAlertKey starts every alert for dir, so a new reading replaces the
+// listed one instead of adding a row (vap-2123).
+func diskAlertKey(dir string) string {
+	return fmt.Sprintf("Disk usage at %s is ", dir)
 }
 
 // diskWatch turns disk readings into the alert, an agent bead past
@@ -74,7 +80,7 @@ func (w *diskWatch) check(ctx context.Context, pct float64, free uint64) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "vapulad: %s\n", msg)
-	if err := w.st.RecordAlert(ctx, msg, time.Now()); err != nil {
+	if err := w.st.RecordKeyedAlert(ctx, diskAlertKey(w.dir), msg, time.Now()); err != nil {
 		fmt.Fprintf(os.Stderr, "disk watch: could not record the alert: %v\n", err)
 	}
 	if pct < diskAgentPercent {
