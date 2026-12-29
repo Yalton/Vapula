@@ -276,7 +276,8 @@ test("the fleet tab shows the one local endpoint and refuses a different one", a
   await expect(page.getByLabel("Local endpoint", { exact: true })).toHaveValue("http://model-host.test:8080/v1");
   await expect(page.getByLabel("Small local endpoint")).toHaveCount(0);
   await page.getByLabel("Local endpoint", { exact: true }).fill("http://other-host.test:8080/v1");
-  await page.getByRole("button", { name: "Save fleet settings" }).click();
+  // The Reviews card has the same button; this is the one at the bottom of the page.
+  await page.getByRole("button", { name: "Save fleet settings" }).last().click();
   await expect(page.getByTestId("error-local_endpoint")).toContainText("VAPULA_MODEL_BASE_URL");
 });
 

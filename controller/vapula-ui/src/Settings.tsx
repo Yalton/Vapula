@@ -625,7 +625,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
         <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
       </div>
-      <ReviewerSettings fleet={fleet} agents={settings.agents} defaults={reviewDefaults} error={error} onChange={setFleet} />
+      <ReviewerSettings fleet={fleet} saved={settings.fleet} agents={settings.agents} defaults={reviewDefaults} error={error}
+        busy={busy} onChange={setFleet} onSave={() => saveFleet()} />
       <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.02] p-4">
         <div className="flex items-center justify-between gap-2">
           <div>
