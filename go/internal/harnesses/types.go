@@ -190,6 +190,8 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeModelRefused, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrSignInFailed):
 		return RunResult{Outcome: OutcomeSignInFailed, ErrorDetail: err.Error()}
+	case errors.Is(err, ErrUsageLimit):
+		return RunResult{Outcome: OutcomeUsageLimit, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrModelUnavailable):
 		return RunResult{Outcome: OutcomeModelUnavailable, ErrorDetail: err.Error()}
 	case IsSignInFailure(err.Error()):
@@ -220,6 +222,8 @@ var usageLimitMarkers = []string{
 	"rate_limit_error",
 	"resource_exhausted",
 	"quota exceeded",
+	"usage limit has been reached", // Codex through OpenCode
+	"provider.quota",
 }
 
 // IsUsageLimit reports whether an agent's failure is its provider's usage
