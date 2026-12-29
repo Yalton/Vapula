@@ -98,7 +98,8 @@ func TestFaultBeadsNoAgentPicksUpPageOnceAnHour(t *testing.T) {
 }
 
 // When the bead cannot be filed, the owner is paged instead, in the plain
-// form, so the trouble is not lost.
+// form, so the trouble is not lost. The page links the pull request, or the
+// job's page when there is no pull request (vap-i6ch).
 func TestAFaultBeadThatCannotBeFiledPagesTheOwner(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	srv.vapulaCfg.Canary.FaultDatabase = "vap"
@@ -108,17 +109,36 @@ func TestAFaultBeadThatCannotBeFiledPagesTheOwner(t *testing.T) {
 	srv.SetOwnerAlert(func(_ context.Context, key, title, text, link string) {
 		sent = append(sent, sentAlert{key, title, text, link})
 	})
-	err := srv.FileAgentFault(context.Background(), scheduler.AgentFault{Title: "In tally, the tests for “Fix the login” do not pass",
-		Repo: "org/tally", Phase: "verify_failed"})
-	if err == nil {
-		t.Fatal("filing did not fail")
+	page := func(fault scheduler.AgentFault) sentAlert {
+		t.Helper()
+		before := len(sent)
+		if err := srv.FileAgentFault(context.Background(), fault); err == nil {
+			t.Fatal("filing did not fail")
+		}
+		if len(sent) != before+1 {
+			t.Fatalf("pages = %+v, want one more", sent)
+		}
+		return sent[len(sent)-1]
 	}
-	want := sentAlert{key: "fault-unfiled:In tally, the tests for “Fix the login” do not pass", title: "Vapula: a problem needs a look",
-		text: "In tally, the tests for “Fix the login” do not pass.\n" +
-			"Vapula could not hand it to an agent, so no one is looking at it yet.\n" +
-			"Ask Helper Example to look at it."}
-	if len(sent) != 1 || sent[0] != want {
-		t.Fatalf("pages = %+v\nwant %+v", sent, want)
+	title := "In tally, the tests for “Fix the login” do not pass"
+	text := title + ".\n" +
+		"Vapula could not hand it to an agent, so no one is looking at it yet.\n" +
+		"Ask Helper Example to look at it."
+	got := page(scheduler.AgentFault{Title: title, Repo: "org/tally", Phase: "verify_failed",
+		PRURL: "https://forge.example/org/tally/pulls/5", JobURL: "https://vapula.example/?thread=t"})
+	want := sentAlert{key: "fault-unfiled:" + title, title: "Vapula: a problem needs a look", text: text,
+		link: "https://forge.example/org/tally/pulls/5"}
+	if got != want {
+		t.Fatalf("page = %+v\nwant %+v", got, want)
+	}
+	// A trouble with no pull request links the job's page; one with neither
+	// links nothing.
+	if got := page(scheduler.AgentFault{Title: title, Repo: "org/tally", Phase: "verify_failed",
+		JobURL: "https://vapula.example/?thread=t"}); got.link != "https://vapula.example/?thread=t" {
+		t.Fatalf("page link = %q, want the job's page", got.link)
+	}
+	if got := page(scheduler.AgentFault{Title: title, Repo: "org/tally", Phase: "verify_failed"}); got.link != "" {
+		t.Fatalf("page link = %q, want none", got.link)
 	}
 }
 

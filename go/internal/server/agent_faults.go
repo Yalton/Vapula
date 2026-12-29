@@ -55,13 +55,19 @@ func (s *Server) threadURL(th store.Thread) string {
 // share it, and a repeat while it is open adds a note.
 //
 // When the bead cannot be filed, for one because the beads server is down,
-// the owner is paged instead, so the trouble is not lost (vap-i6ch).
+// the owner is paged instead, so the trouble is not lost (vap-i6ch). The
+// page links the pull request, or the job's page when the trouble has no
+// pull request, so the owner can open it from the phone.
 func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) error {
 	err := s.fileAgentFault(ctx, f)
 	if err != nil && s.ownerAlert != nil {
+		link := f.PRURL
+		if link == "" {
+			link = f.JobURL
+		}
 		s.ownerAlert(ctx, "fault-unfiled:"+f.Title, "Vapula: a problem needs a look",
 			notify.FaultLine(f.Title, nil)+"\nVapula could not hand it to an agent, so no one is looking at it yet.\n"+
-				"Ask "+s.SignalsConfig().Helper()+" to look at it.", "")
+				"Ask "+s.SignalsConfig().Helper()+" to look at it.", link)
 	}
 	return err
 }

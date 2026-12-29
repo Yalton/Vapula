@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // NtfyClient pushes a notice to a phone through an ntfy server (vap-yk2y.3).
@@ -29,13 +30,13 @@ type NtfyMessage struct {
 
 const ntfyMessageMax = 4000 // ntfy turns a longer message into an attachment
 
+// ellipsis marks a page cut back to whole lines.
+const ellipsis = "…"
+
 // Push sends m, retrying once on a network error or a 5xx answer. Header
 // values are kept to one line of ASCII: net/http refuses anything else.
 func (c NtfyClient) Push(ctx context.Context, m NtfyMessage) error {
-	msg := m.Message
-	if len(msg) > ntfyMessageMax {
-		msg = msg[:ntfyMessageMax]
-	}
+	msg := wholeLines(m.Message, ntfyMessageMax)
 	build := func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.URL, "/"), strings.NewReader(msg))
 		if err != nil {
@@ -67,6 +68,33 @@ func (c NtfyClient) client() *http.Client {
 		return c.HTTP
 	}
 	return NewHTTPClient(10 * time.Second)
+}
+
+// wholeLines is s kept to at most max bytes without cutting a sentence off:
+// a message longer than the limit ends at its last whole line before the
+// limit, or at its last word when it has no line break there, and never
+// inside a character. The cut is marked with "…" so the owner knows the page
+// went on (vap-i6ch: pages are written one sentence per line).
+func wholeLines(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	limit := max - len(ellipsis)
+	cut := -1
+	for _, sep := range []byte{'\n', ' '} {
+		if i := strings.LastIndexByte(s[:limit], sep); i > 0 {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 {
+		// No break at all: cut at the limit, back off a split character.
+		cut = limit
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+	}
+	return strings.TrimRight(s[:cut], " \t\r") + ellipsis
 }
 
 // asciiLine is text on one line of printable ASCII, at most max bytes.
