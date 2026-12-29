@@ -126,7 +126,7 @@ func TestBlockedStopsGoToAnAgentOrTheSenderNotTheInbox(t *testing.T) {
 	var th map[string]any
 	getJSON(t, ts.URL+"/api/threads/d-token", &th)
 	route, _ := th["stop_route"].(map[string]any)
-	if route["route"] != notify.RouteAgent || !strings.HasPrefix(route["line"].(string), "A helper agent will get the job a token or login it is missing.") ||
+	if route["route"] != notify.RouteAgent || !strings.HasPrefix(route["line"].(string), "A helper agent will pick this job up. It lacks a token or login;") ||
 		th["summary_cue"] != ownertext.CueFYI {
 		t.Fatalf("d-token page route = %v cue %v", route, th["summary_cue"])
 	}
