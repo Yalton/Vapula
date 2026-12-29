@@ -144,7 +144,7 @@ func TestAJobUnderTheGateIsNotHandedOver(t *testing.T) {
 			d := &longRunDriver{boundaries: true, turns: 20}
 			f := newKeepWorkFixture(t, d)
 			f.g.ResolveAgent = eng
-					f.g.UsageHandover = func(_ context.Context, _ *store.WorkItem, provider string) string {
+			f.g.UsageHandover = func(_ context.Context, _ *store.WorkItem, provider string) string {
 				if name == "local" {
 					return "asked for a local run"
 				}
