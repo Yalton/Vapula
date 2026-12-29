@@ -402,11 +402,12 @@ func TestAFaultBatchTooLongForThePagerStillEndsWhatItNeeds(t *testing.T) {
 	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
 	var beads []adapters.SourceBead
 	for i := range 200 { // far more than the pager's limit holds
+		// Each in a project of its own: one project's repeats are told once.
 		beads = append(beads, adapters.SourceBead{
-			ID: fmt.Sprintf("vap-%03d", i), Title: fmt.Sprintf("In app, the review of pull request #%d could not finish", i+1),
+			ID: fmt.Sprintf("vap-%03d", i), Title: fmt.Sprintf("In app%d, the review of pull request #%d could not finish", i, i+1),
 			Status: "open", Labels: []string{"bug", "agent-fault", "agent-fault:review_failed"},
-			Description: agentFaultBody(scheduler.AgentFault{Repo: "org/app", Phase: "review_failed",
-				PRURL: fmt.Sprintf("https://forge.example/org/app/pulls/%d", i+1)}),
+			Description: agentFaultBody(scheduler.AgentFault{Repo: fmt.Sprintf("org/app%d", i), Phase: "review_failed",
+				PRURL: fmt.Sprintf("https://forge.example/org/app%d/pulls/%d", i, i+1)}),
 			CreatedAt: now.Add(-4 * time.Hour), UpdatedAt: now.Add(-4 * time.Hour)})
 	}
 	srv.faultBeads = &faultBeadsByLabel{beads: beads}
@@ -483,5 +484,27 @@ func TestARealFaultBeadNobodyClaimsPages(t *testing.T) {
 	}
 	if waiting, err := srv.WaitingFaults(ctx, time.Now().Add(2*time.Hour)); err != nil || len(waiting) != 0 {
 		t.Fatalf("after the claim, waiting = %+v, %v", waiting, err)
+	}
+}
+
+// One reviewer refusal that stalls two pull requests in one project, both
+// due in the same check, is told once on the page (vap-lpuj).
+func TestTheWaitingPageTellsOneCauseInAProjectOnce(t *testing.T) {
+	bead := func(id, prURL string) adapters.SourceBead {
+		return adapters.SourceBead{ID: id, Title: "t", Status: "open",
+			Labels:      []string{"bug", "agent-fault", "agent-fault:review_failed"},
+			Description: agentFaultBody(scheduler.AgentFault{Repo: "org/app", Phase: "review_failed", Cause: "refused", PRURL: prURL})}
+	}
+	text := waitingFaultText([]adapters.SourceBead{
+		bead("vap-r1", "https://forge.example/org/app/pulls/7"),
+		bead("vap-r2", "https://forge.example/org/app/pulls/8"),
+	}, 3*time.Hour, "an agent")
+	for _, line := range []string{"In app, a review could not finish.", "The pull request cannot be merged until the review succeeds."} {
+		if n := strings.Count(text, line); n != 1 {
+			t.Fatalf("%q appears %d times:\n%s", line, n, text)
+		}
+	}
+	if strings.Contains(text, "more problem") {
+		t.Fatalf("a repeat is not a further problem:\n%s", text)
 	}
 }

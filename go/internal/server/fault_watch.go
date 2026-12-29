@@ -216,11 +216,18 @@ func waitingFaultText(due []adapters.SourceBead, wait time.Duration, helper stri
 	limit := adapters.NtfyMessageMax - len(tail[0]) - len(tail[1]) - 3 - len(moreWaitingText(len(due)))
 	var lines []string
 	used, omitted := 0, 0
+	seen := map[string]bool{}
 	for _, b := range due {
 		entry := faultBeadLine(b)
 		if impact := notify.FaultImpact(faultBeadPhase(b.Labels)); impact != "" {
 			entry += "\n" + impact // what the failure means for the work, before the action
 		}
+		// One cause stalling several pull requests in a project reads the
+		// same; the owner is told it once, not once per bead (vap-lpuj).
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
 		n := len(entry)
 		if len(lines) > 0 {
 			n++ // the newline before it
