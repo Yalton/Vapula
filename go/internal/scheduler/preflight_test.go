@@ -82,6 +82,12 @@ func TestNamedAccessReadsWhatTheTextNames(t *testing.T) {
 		{"the host of a Jenkins URL is one need", "trigger Jenkins at https://jenkins.example.net/job/x", []string{"jenkins https://jenkins.example.net/job/x"}},
 		{"a jenkins host inside another URL's query is no need", "see https://grafana.example.net/d?src=jenkins.example.net", nil},
 		{"bare Jenkins names no endpoint", "the Jenkins queue is stuck, ask #ci", nil},
+		// Code in a task or a pasted patch is no host (d-55583a55bd25): a
+		// member, class or file name ends in no network's suffix.
+		{"Groovy code names no Jenkins host", "+import jenkins.model.Jenkins\n+def j = Jenkins.get()\n+Jenkins.instance.save()\n+jenkins.getExtensionList(x); jenkins.rootDir\n+jenkins.pluginManager.uberClassLoader\n+jenkins.slaves.JnlpAgentReceiver jenkins.branch.OrganizationFolder", nil},
+		{"file names are no Jenkins host", "edit jenkins-config.json and jenkins-config.groovy, then run jenkins-setup.sh", nil},
+		{"a jenkins host on a private network suffix", "the jenkins.internal queue is stuck; so is ci.jenkins.homelab", []string{"jenkins http://jenkins.internal", "jenkins http://ci.jenkins.homelab"}},
+		{"a jenkins host on a public domain in a code block", "```\ncurl -s jenkins.example.org/api/json\n```", []string{"jenkins http://jenkins.example.org"}},
 		{"cloudflare word", "update the Cloudflare DNS record for api.example.com", []string{"cloudflare Cloudflare API"}},
 	}
 	for _, c := range cases {
