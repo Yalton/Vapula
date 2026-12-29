@@ -37,7 +37,7 @@ const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provid
 const DEFAULT_FRONTIER_PROVIDERS: FrontierProviderOption[] = [
   { id: "claude", label: "Claude", builtin: true, required: true },
   { id: "codex", label: "Codex", builtin: true, required: true },
-  { id: "antigravity", label: "Antigravity (Gemini)", builtin: true, required: false },
+  { id: "antigravity", label: "Gemini (Google Antigravity)", builtin: true, required: false },
 ];
 
 function engineSummary(engine: EngineSettings, options: EngineOptions | null) {
@@ -148,12 +148,17 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
   const wants = usable
     ? (value === "" ? !optional : !known.some((m) => m.id === value))
     : (!optional && value === "");
+  // A list that came back empty (it cannot be read, or the provider is signed out) opens the
+  // typed input by itself, optional field or not: a select of "Not set" and "Other…" hid it.
+  const unlisted = listing !== undefined && !usable;
   // Once the typed input is shown it stays until the user picks from the select. It is set
   // while rendering, not in an effect: an effect left a gap after the list arrived in which
   // a pick from the select was then overwritten, leaving the typed input up.
-  const [typed, setTyped] = useState(wants);
+  const [typed, setTyped] = useState(wants || unlisted);
   const [wanted, setWanted] = useState(wants);
-  if (wants !== wanted) { setWanted(wants); setTyped(wants); }
+  const [wasUnlisted, setWasUnlisted] = useState(unlisted);
+  if (wants !== wanted) { setWanted(wants); setTyped(wants || unlisted); }
+  if (unlisted !== wasUnlisted) { setWasUnlisted(unlisted); if (unlisted) setTyped(true); }
   const typing = typed || wants;
   const options = usable ? known : value ? [{ id: value, name: value }] : [];
   const text = (m: { id: string; name: string }) =>
@@ -168,7 +173,8 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
       {options.map((m) => <option key={m.id} value={m.id}>{text(m)}</option>)}
       <option value={OTHER}>Other…</option>
     </select>
-    {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)} />}
+    {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)}
+      placeholder={optional ? "Not set (off): type a model name to turn it on" : "Type the model name"} />}
     {signedOut ?? (listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>)}
     {/* A signed-out provider runs no model at all: the sign-in notice says so alone, and the
         substitute note comes back once it is signed in. */}
@@ -270,7 +276,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   useEffect(() => {
     wanted.filter((provider) => !models[provider]).forEach((provider) => {
       const keep = (reply: ModelsReply) => setModels((known) => ({ ...known, [provider]: reply }));
-      api.models(provider).then(keep).catch(() => keep({ models: [], error: "could not list models" }));
+      api.models(provider).then(keep).catch(() => keep({ models: [], error: "Vapula could not load the model list; type the model name" }));
     });
   }, [wantedKey, modelsAsked]);
 
