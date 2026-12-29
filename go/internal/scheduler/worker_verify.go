@@ -129,9 +129,12 @@ type verifySession struct {
 	nestedRepos []string
 	lastExit    int
 	baseChecked bool
-	basePasses  bool                  // the base branch ran and passed
-	baseOutput  string                // the base branch's failing output, if it failed
-	pr          *adapters.PullRequest // the job's PR once it is open
+	basePasses  bool   // the base branch ran and passed
+	baseOutput  string // the base branch's failing output, if it failed
+	// envMissing names what the worker lacks when the verify command
+	// cannot pass in it, base branch included (verify_env.go).
+	envMissing string
+	pr         *adapters.PullRequest // the job's PR once it is open
 
 	// onStage, when set, records the job's stage and this session's state
 	// (job.json), so a vapulad restart resumes where the job was.
@@ -162,7 +165,7 @@ func (v *verifySession) setStage(stage string) {
 func (v *verifySession) snapshot() verifySnapshot {
 	return verifySnapshot{
 		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, BaseFleetJSON: &v.baseFleet, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit, Flaky: v.flaky, TriedIt: v.triedIt, NestedRepos: v.nestedRepos,
-		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, PR: v.pr, Pending: v.pending,
+		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, EnvMissing: v.envMissing, PR: v.pr, Pending: v.pending,
 	}
 }
 
@@ -172,6 +175,7 @@ func (v *verifySession) restore(s verifySnapshot) {
 	v.triedIt = s.TriedIt
 	v.nestedRepos = s.NestedRepos
 	v.baseChecked, v.basePasses, v.baseOutput = s.BaseChecked, s.BasePasses, s.BaseOutput
+	v.envMissing = s.EnvMissing
 	v.pr = s.PR
 	v.pending = s.Pending
 	if s.BaseAuthority != nil {
@@ -232,6 +236,12 @@ func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event
 	if !v.baseChecked {
 		v.checkBase(ctx, emit)
 		v.baseChecked = true
+	}
+	if what := v.envBlocker(); what != "" {
+		// No repair turn can give the worker what it lacks (vap-i355).
+		v.state, v.envMissing = verifyFailing, what
+		v.setStage(v.stage)
+		return ""
 	}
 	v.repairs++
 	v.setStage(v.stage)
@@ -405,6 +415,9 @@ func (v *verifySession) repairPrompt() string {
 	case v.basePasses:
 		fmt.Fprintf(&b, "\nOn the base branch `%s` without your changes the command passes, so these failures come from your change.\n", v.baseBranch)
 	}
+	if len(v.baseCommand) > 0 {
+		b.WriteString("\nThis command comes from the base branch's .fleet.json: changing verify_command on your branch does not change the command that runs, so fix the failures themselves.\n")
+	}
 	b.WriteString("\nFix the failures and keep the changes minimal. Your earlier changes are committed on the branch; keep working in /workspace.")
 	return b.String()
 }
@@ -517,6 +530,9 @@ func shortCommand(cmd string) string {
 func (v *verifySession) failureSummary() string {
 	if v.state == verifyIncomplete {
 		return fmt.Sprintf("The verify command `%s` did not finish", shortCommand(v.commandText()))
+	}
+	if v.envMissing != "" {
+		return v.envFailureSummary()
 	}
 	return fmt.Sprintf("The verify command `%s` still fails after %d repair turns", shortCommand(v.commandText()), v.repairs)
 }
