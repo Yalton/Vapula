@@ -55,10 +55,10 @@ model {
 
   extend vapula.catalog_service {
     module_catalog = component 'Module Catalog Server' {
-      description 'HTTP index serving reusable module repository metadata and tags'
+      description 'GET-only search, readme, tree, file and archive routes over the owner allow list'
       metadata {
-        source 'controller/catalog'
-        entry 'controller/catalog/server.py'
+        source 'go/internal/catalog'
+        entry 'go/cmd/vapulad/catalog.go'
       }
     }
   }
