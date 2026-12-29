@@ -1,6 +1,6 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, EffectiveConfig, OperatorConfigReply, Team } from "./api";
+import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, ModelSubstitute, EffectiveConfig, OperatorConfigReply, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 import { ScannerTrustSettings } from "./ScannerTrustSettings";
@@ -115,9 +115,20 @@ type ModelProvider = string;
 const OTHER = "__other__";
 
 /** A model select over one provider's list, ending in "Other…" for a typed id. */
-function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false }: {
+/** What Vapula runs in place of a named model that does not work; the owner's setting is kept. */
+function SubstituteNote({ id, sub }: { id: string; sub: ModelSubstitute }) {
+  const day = new Date(sub.since).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  const why = sub.reason === "missing" ? `the provider no longer offers ${sub.named}` : `the provider refused ${sub.named} on ${day}`;
+  return <p id={id} data-testid="model-substitute" className="mt-1 rounded-lg border border-sky-300/25 bg-sky-300/8 px-2 py-1.5 text-xs text-sky-100">
+    {sub.use
+      ? `Vapula uses ${sub.use} for now, because ${why}. Your choice stays saved; pick another model here to change it.`
+      : `This agent uses its next provider for now, because ${why} and there is no medium model to use instead. Pick another model here to change it.`}
+  </p>;
+}
+
+function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false, substitute }: {
   id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
-  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean }) {
+  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean; substitute?: ModelSubstitute }) {
   const known = listing?.models ?? [];
   // With no list (loading, failed, empty) the select holds just the current value.
   const usable = known.length > 0;
@@ -146,6 +157,7 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
     </select>
     {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)} />}
     {listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>}
+    {substitute && substitute.named === value && <SubstituteNote id={`${id}-substitute`} sub={substitute} />}
     {error}
   </div>;
 }
@@ -163,6 +175,10 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [tab, setTab] = useState<keyof typeof TABS>("agents");
   // Each local engine's own server lists its models, fetched once per page.
   const [models, setModels] = useState<Partial<Record<ModelProvider, ModelsReply>>>({});
+  // Named models Vapula runs a substitute for (vap-m8ue), read with the page.
+  const [substitutes, setSubstitutes] = useState<ModelSubstitute[]>([]);
+  const substituteFor = (provider: string, named: string | undefined) =>
+    substitutes.find((s) => s.provider === provider && s.named === named);
   const [picture, setPicture] = useState("");
   const [error, setError] = useState<FieldError | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -190,6 +206,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   useEffect(() => { load(null); }, []);
+  useEffect(() => { api.modelSubstitutes().then((r) => setSubstitutes(r.substitutes)).catch(() => setSubstitutes([])); }, [tab]);
   const reloadOther = () => {
     begin();
     Promise.all([api.operatorConfig(), api.effectiveConfig(), api.credentialStatus()])
@@ -452,7 +469,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <ModelField key={`${draft.id}:${provider.id}`} id={`agent-model-${provider.id}`}
             title={provider.required ? `${provider.label} model` : `${provider.label} model (optional)`}
             textLabel={`Custom model ID (${provider.id})`} value={draft.engine.models?.[provider.id] ?? ""} listing={models[provider.id]}
-            optional={!provider.required}
+            optional={!provider.required} substitute={substituteFor(provider.id, draft.engine.models?.[provider.id])}
             error={<FieldMessage error={error} field={at(`engine.models.${provider.id}`)} name={`model-${provider.id}`} />}
             onChange={(value) => {
               const next: Record<string, string> = {
@@ -474,7 +491,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             onChange={(value) => update({ engine: { ...draft.engine, fallback_model: value } })} />}
         </>
         : <ModelField key={`${draft.id}:${draft.engine.provider}`} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
-            listing={models[draft.engine.provider as ModelProvider]}
+            listing={models[draft.engine.provider as ModelProvider]} substitute={substituteFor(draft.engine.provider, draft.engine.model)}
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
         <div>

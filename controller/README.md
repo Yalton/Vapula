@@ -510,6 +510,15 @@ written against how Headroom routes requests. The upstream must be a plain
 `http://` URL on a trusted address: the broker's worker proxy does not open
 TLS connections.
 
+When a provider refuses a model an agent names, or its model list no longer
+has it (Vapula checks the lists at start and every six hours), Vapula runs
+that provider's medium-tier model in its place, then the agent's next
+provider. The agent's setting is not changed; Settings shows the substitute
+under the model. The tiers come from the vendors' model pages and ship in
+`go/internal/config/model_tiers.yaml`; set `VAPULA_MODEL_TIERS` to a YAML file of
+the same shape to use your own. A model the table does not list is never
+picked as a substitute.
+
 #### Google Antigravity (optional)
 
 An Antigravity agent runs Google's own `agy` CLI, pinned in the worker image.

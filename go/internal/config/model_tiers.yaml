@@ -1,0 +1,21 @@
+# Model tiers per provider, from the vendors' own model pages (checked
+# 2026-12-28). When a named model is refused or no longer offered, Vapula
+# runs the provider's medium-tier model, in the order listed, then the
+# agent's next provider. A model not listed here has no known tier and is
+# never picked by Vapula. Update this file when the vendors change their
+# lineup; VAPULA_MODEL_TIERS names a file of the same shape to use instead.
+sources:
+  codex:
+    - https://help.openai.com/en/articles/20001354
+    - https://learn.chatgpt.com/docs/models
+  claude:
+    - https://platform.claude.com/docs/en/models/overview
+tiers:
+  codex:
+    high: [gpt-6.3-astra, gpt-6.2-astra, gpt-6-astra]
+    medium: [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]
+    low: [gpt-6.1-terra, gpt-6-luna]
+  claude:
+    high: [claude-fable-5-2, claude-opus-5-6, claude-opus-5-5]
+    medium: [claude-sonnet-5-6, claude-sonnet-5-5]
+    low: [claude-haiku-5-5]

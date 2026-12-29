@@ -66,17 +66,8 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	// A stop signal cancels everything with harnesses.ErrShutdown as the
-	// cause, so a job's verify run is left going for the next vapulad
-	// instead of being killed (vap-yvf0).
-	ctx, stop := context.WithCancelCause(context.Background())
+	ctx, stop := shutdownContext()
 	defer stop(nil)
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigs
-		stop(harnesses.ErrShutdown)
-	}()
 
 	driver := harnesses.CLIDriver{
 		Backend: harnesses.ACPBackend{
@@ -114,6 +105,7 @@ func main() {
 		Store:           st,
 		OnPublish:       srv.PublishEvent,
 		JobsDir:         filepath.Join(cfg.StateDir, "jobs"),
+		Models:          srv.Models(), // vap-m8ue
 	}
 	// The release route pushes a stopped job's held checkout (vap-dqju.5).
 	srv.SetThreadReleaser(pipeline)
@@ -136,9 +128,11 @@ func main() {
 		ProviderRefused:   srv.ProviderRefused,
 		LeaseTTL:          lim.LeaseTTL,
 		ProviderSignedOut: srv.ProviderSignedOut, // vap-m8ue
+		ModelRefused:      srv.Models().Refused,
 		WaitsForSignIn:    srv.WaitsForSignIn,
 		Signals:           startSignals(ctx, srv.SignalsConfig(), st),
 	}
+	go srv.CheckModels(ctx)
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	if prs, ok := forge.(adapters.PRReader); ok {
 		sched.PRs = prs
@@ -409,4 +403,18 @@ func runBotAccess(ctx context.Context, cfg config.Config, botToken string, setti
 			pass()
 		}
 	}
+}
+
+// shutdownContext is cancelled by a stop signal with harnesses.ErrShutdown as
+// the cause, so a job's verify run is left going for the next vapulad
+// instead of being killed (vap-yvf0).
+func shutdownContext() (context.Context, context.CancelCauseFunc) {
+	ctx, stop := context.WithCancelCause(context.Background())
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigs
+		stop(harnesses.ErrShutdown)
+	}()
+	return ctx, stop
 }

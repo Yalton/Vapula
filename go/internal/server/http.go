@@ -64,6 +64,9 @@ type Server struct {
 	// refusals are the providers that refused a job for its usage limit
 	// lately (provider_refusals.go).
 	refusals providerRefusals
+	// models is the fleet's named models that do not work and their
+	// medium-tier substitutes (vap-m8ue).
+	models *harnesses.ModelSubstitutes
 	// projectStates drops stopped projects from intake (project_states.go).
 	projectStates *projectStatesCache
 	// now is the clock the orchestrator budget's day is read from.
@@ -92,6 +95,7 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.models = s.newModelSubstitutes()
 	s.registerRoutes()
 	return s
 }
@@ -197,6 +201,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("POST /api/alerts/dismiss", s.requireAuth(http.HandlerFunc(s.handleDismissAlerts)))
 	s.mux.Handle("GET /api/track-record", s.requireAuth(http.HandlerFunc(s.handleTrackRecord)))
 	s.mux.Handle("GET /api/models", s.requireAuth(http.HandlerFunc(s.handleModels)))
+	s.mux.Handle("GET /api/model-substitutes", s.requireAuth(http.HandlerFunc(s.handleModelSubstitutes)))
 	s.mux.Handle("GET /api/operator-config", s.requireAuth(http.HandlerFunc(s.handleOperatorConfig)))
 	s.mux.Handle("GET /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleOperatorCredentials)))
 	s.mux.Handle("POST /api/operator-credentials", s.requireAuth(http.HandlerFunc(s.handleCredentialChange)))
