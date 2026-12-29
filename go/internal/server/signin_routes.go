@@ -212,4 +212,7 @@ func (s *Server) signedIn(provider string) {
 	if provider == "antigravity" && s.agyCredits != nil {
 		s.agyCredits.readSoon()
 	}
+	if provider == "antigravity" && s.agyModels != nil {
+		s.agyModels.forget()
+	}
 }

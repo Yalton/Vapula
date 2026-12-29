@@ -81,6 +81,8 @@ type Server struct {
 	// agyCredits keeps Antigravity out unless the account's AI credit
 	// balance reads 0 (agy_credits_gate.go); nil gates nothing.
 	agyCredits *agyCreditsGate
+	// agyModels is the Gemini model list Settings offers (agy_models.go).
+	agyModels *agyModels
 	// projectStates drops stopped projects from intake (project_states.go).
 	projectStates *projectStatesCache
 	// now is the clock the orchestrator budget's day is read from.
@@ -108,6 +110,7 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 	s.projectStates = newProjectStatesCache(vcfg.ProjectStates)
 	s.agyCredits = newAgyCreditsGate(cfg.StateDir, cfg.WorkerImage)
 	s.agyCredits.fault = s.fileAgyCreditsFault
+	s.agyModels = newAgyModels(cfg.WorkerImage)
 	for _, opt := range opts {
 		opt(s)
 	}

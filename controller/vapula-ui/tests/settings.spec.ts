@@ -185,24 +185,26 @@ test("Other… reveals a text input and a custom model saves", async ({ page }) 
   await expect(page.getByLabel("Custom model ID")).toHaveValue("claude-opus-9-9");
 });
 
-test("a model list that fails still leaves the current value and Other…, and a custom id saves", async ({ page }) => {
+test("a model list that fails opens the text field with the current value, and a custom id saves", async ({ page }) => {
   await page.route((url) => url.pathname === "/api/models", (route) =>
     route.fulfill({ json: { models: [], error: "could not list models: broker down" } }));
   await editAnvil(page);
   const model = page.getByLabel("Model", { exact: true });
   await expect(page.getByText("could not list models: broker down")).toBeVisible();
-  const current = await model.inputValue();
+  // vap-xkla: the text field opens by itself; the select keeps the current value to go back to.
+  const custom = page.getByLabel("Custom model ID");
+  await expect(custom).toBeVisible();
+  const current = await custom.inputValue();
+  await expect(model).toHaveValue("__other__");
   await expect(model.locator("option")).toHaveText([current, "Other…"]);
   await expect(model).toHaveAttribute("aria-describedby", "agent-model-error");
-  await model.selectOption({ label: "Other…" });
-  const custom = page.getByLabel("Custom model ID");
-  await expect(custom).toHaveValue(current);
   await custom.fill("claude-sonnet-9-1");
   await page.getByRole("button", { name: "Save agent" }).click();
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
   await page.reload();
   await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
-  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("claude-sonnet-9-1");
+  // The list still fails, so the saved id is back in the text field.
+  await expect(page.getByLabel("Custom model ID")).toHaveValue("claude-sonnet-9-1");
 });
 
 test("the alias opus saves as the alias", async ({ page }) => {
@@ -377,11 +379,13 @@ test("the ticket hint names both ticket tiers", async ({ page }) => {
   await expect(page.getByText("only the local and frontier ticket tiers exist today")).toBeVisible();
 });
 
-test("an agent can run on Antigravity, typing its model, under the same ticket hint", async ({ page }) => {
+test("an agent can run on Gemini (Google Antigravity), picking a known model, under the same ticket hint", async ({ page }) => {
   await editAnvil(page);
+  await expect(page.getByLabel("Engine").locator("option[value='antigravity/antigravity']")).toHaveText("Gemini (Google Antigravity)");
   await page.getByLabel("Engine").selectOption("antigravity/antigravity");
   await expect(page.getByText("only the local and frontier ticket tiers exist today")).toBeVisible();
-  await expect(page.getByLabel("Model")).toHaveValue("gemini-4-argon");
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("gemini-3.8-flash-medium");
+  await expect(page.getByLabel("Custom model ID")).toHaveCount(0);
 });
 
 test("upload a picture, cropped to a 256 pixel square", async ({ page }) => {

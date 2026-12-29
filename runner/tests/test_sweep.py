@@ -644,15 +644,19 @@ def test_without_a_listing_nothing_is_touched_and_the_first_pass_is_still_to_com
         assert found.sweep().listed is False
         assert sweep.Sweeper(port.service, docker=[str(port.work_root / "no-such-docker")]).sweep().listed is False
         docker.mode("ps-hangs")
+        limit = sweep.LIST_TIMEOUT
         monkeypatch.setattr(sweep, "LIST_TIMEOUT", 0.3)
         began = time.monotonic()
         assert found.sweep().listed is False
         assert time.monotonic() - began < 10
+        monkeypatch.setattr(sweep, "LIST_TIMEOUT", limit)
     assert docker.containers() == ["vrun-r1"] and "vrun-r1" in left(port)
     assert "docker could not list the containers" in caplog.text and "docker could not be run" in caplog.text
     assert "did not list the containers within" in caplog.text
     assert SECRET not in caplog.text and "[secret]" in caplog.text
     # Docker answers again: what the crash left still goes at once, however young.
+    # The short limit above was only for the hang: a busy machine can take
+    # longer than 0.3 s just to start the fake docker.
     docker.mode("exit:0")
     done = found.sweep()
     assert (done.containers, done.directories) == (["vrun-r1"], ["r1"])
