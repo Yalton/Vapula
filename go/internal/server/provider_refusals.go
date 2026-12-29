@@ -25,19 +25,31 @@ const providerRefusalCooldown = time.Hour
 // overUsage counts as out.
 const refusedState = "usage_limit"
 
+// signedOutState is the broker state of a provider whose sign-in is
+// missing or refused; a provider that refused a job's sign-in is given it.
+const signedOutState = "needs-login"
+
 type providerRefusals struct {
 	mu    sync.Mutex
 	until map[string]time.Time
+	// signIn marks the providers whose refusal was their sign-in.
+	signIn map[string]bool
 }
 
 // note records that provider refused a job for its usage limit at now.
 func (r *providerRefusals) note(provider string, now time.Time) {
+	r.noteFor(provider, now, false)
+}
+
+// noteFor records a refusal at now, for its sign-in when signIn.
+func (r *providerRefusals) noteFor(provider string, now time.Time, signIn bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.until == nil {
-		r.until = map[string]time.Time{}
+		r.until, r.signIn = map[string]time.Time{}, map[string]bool{}
 	}
 	r.until[provider] = now.Add(providerRefusalCooldown)
+	r.signIn[provider] = signIn
 }
 
 // apply is statuses with each provider still in its cooldown at now marked
@@ -51,6 +63,7 @@ func (r *providerRefusals) apply(statuses map[string]harnesses.BrokerProviderSta
 	for p, until := range r.until {
 		if !now.Before(until) {
 			delete(r.until, p)
+			delete(r.signIn, p)
 			continue
 		}
 		if out == nil {
@@ -60,6 +73,11 @@ func (r *providerRefusals) apply(statuses map[string]harnesses.BrokerProviderSta
 			if out == nil {
 				out = map[string]harnesses.BrokerProviderStatus{}
 			}
+		}
+		if r.signIn[p] {
+			out[p] = harnesses.BrokerProviderStatus{State: signedOutState,
+				Detail: "refused a job's sign-in; out until it is signed in again or " + until.UTC().Format(time.RFC3339)}
+			continue
 		}
 		out[p] = harnesses.BrokerProviderStatus{State: refusedState,
 			Detail: "refused a job for its usage limit; out until " + until.UTC().Format(time.RFC3339)}
@@ -86,4 +104,60 @@ func (s *Server) refusalClock() time.Time {
 		return s.now()
 	}
 	return time.Now()
+}
+
+// ProviderSignedOut records that provider refused a job's sign-in (the
+// scheduler calls it): it counts as out, like a usage limit, and as signed
+// out for WaitsForSignIn.
+func (s *Server) ProviderSignedOut(provider string) {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" || p == "local" {
+		return
+	}
+	s.refusals.noteFor(p, s.refusalClock(), true)
+}
+
+// WaitsForSignIn reports whether every frontier provider agentID may use is
+// out because its sign-in is missing or refused, so its jobs can only wait
+// for the owner to sign in again (vap-m8ue).
+func (s *Server) WaitsForSignIn(agentID string) bool {
+	provs := s.agentProviders(agentID)
+	if len(provs) == 0 {
+		return false
+	}
+	statuses, err := s.providerStatuses()
+	if err != nil {
+		return false
+	}
+	for _, p := range provs {
+		if statuses[p].State != signedOutState {
+			return false
+		}
+	}
+	return true
+}
+
+// agentProviders is the frontier providers agentID's engine names, as set
+// (before any provider out of usage is dropped).
+func (s *Server) agentProviders(agentID string) []string {
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return nil
+	}
+	for _, a := range cfg.Agents {
+		if a.ID != agentID && a.Handle != agentID {
+			continue
+		}
+		var out []string
+		for p, m := range a.Engine.Models {
+			if strings.TrimSpace(m) != "" && p != "local" {
+				out = append(out, p)
+			}
+		}
+		if p := strings.TrimSpace(a.Engine.Provider); len(out) == 0 && p != "" && p != "local" && p != "frontier" {
+			out = append(out, p)
+		}
+		return out
+	}
+	return nil
 }

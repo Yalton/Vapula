@@ -320,6 +320,7 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `max_launch_failures` | `3` | failed worker launches before the item goes to the owner |
 | `max_infra_requeues` | `3` | requeues for a model server or forge that stays down before the owner is told |
 | `model_retry_window` | `20m` | how long a turn retries a failing model server; keep it below `idle_timeout` |
+| `frontier_retry_window` | `3m` | how long a turn retries a failing frontier provider before the job moves to the next provider (vap-m8ue) |
 | `max_repairs` | `2` | repair turns for a failing verify command |
 | `idle_timeout` | `30m` | stop a worker idle this long, unless its agent sets `idle_minutes`; `0s` never stops |
 | `checkin_interval` | `30m` | how often a running job's record gets a line saying what its agent did since the last one (the job API's `checkin`); `0s` never. Only `idle_timeout` stops a job; there is no total-time cap |
@@ -1192,11 +1193,19 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   wrong nonce, not approve or request_changes) gets one more turn to fix it.
   A reviewer that does not finish, or still leaves no valid verdict, sends
   the PR to the owner as `review_failed`, unmerged.
-- **Out of usage.** A reviewer that its provider stops with a usage limit
-  reviews again on the next provider the reviewer agent names (Nova: in
-  `fleet.fallback_order`), with a grant of its own there, and on its local fallback
-  model when none is left. A usage limit on local, or a fourth one, sends the
-  PR to the owner as `review_failed`.
+- **A provider fails.** A reviewer whose provider stops it (usage limit,
+  refused model, expired sign-in, or an outage that outlasts
+  `frontier_retry_window`) reviews again on the next provider the reviewer
+  agent names (Nova: in `fleet.fallback_order`), with a grant of its own
+  there, and on its local fallback model when none is left. The provider and
+  model that wrote the PR never review it. A failure on local, or a fourth
+  one, sends the PR to the owner as `review_failed`, naming what each
+  provider said (vap-m8ue).
+- **The author's provider fails.** The same failures move a writing job to
+  the next provider its agent may use; the failures are kept on the job, and
+  when every provider has failed the job goes to the owner with what each
+  one said. When every provider the agent may use needs a fresh sign-in, the
+  job waits and starts by itself after the sign-in.
 - A rebase onto the base after a merge conflict is not reviewed again; it
   brings in only the base's commits, and at most a commit regenerating arc's
   architecture blocks.
