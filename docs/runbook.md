@@ -1476,8 +1476,8 @@ builder's own model, and the piece's note, the review attempt's detail and the
 job's timeline say it was a same-model review. If a piece's reviewer fails and
 no other reviewer can replace it, the retry falls back once to the builder's
 own local agent, unless the failed review already ran on its model; a second
-failure waits for you. To avoid same-model reviews, add a local agent on
-another model in Fleet settings. A leftover `review_models` key in
+failure sticks the piece (see States). To avoid same-model reviews, add a local
+agent on another model in Fleet settings. A leftover `review_models` key in
 `config.json` is ignored.
 
 ### States
@@ -1505,9 +1505,16 @@ final-round counters to zero. A removed builder is milder: its pending pieces
 get a note and wait for the lead to reassign them.
 
 A piece goes `pending`, `building`, `reviewing`, `publishing`, `awaiting-ci`,
-`merged`; or ends `stuck` or `cancelled`. A builder or reviewer that fails once
-is retried once; a second failure sticks the piece. If the piece reviewer fails
-twice in a round, the piece is approved without review and its note says so.
+`merged`; or ends `stuck` or `cancelled`. A leftover from the legacy store may
+also be in state `done`: that value is kept for compatibility and its exact
+semantics are unverified — do not read it as "work finished, merge pending". A
+builder that fails once is retried once; a second failure sticks the piece. A
+failed piece reviewer follows the fallback under *The team*; when those runs are
+exhausted, or its verdicts keep failing validation, the piece sticks with a note
+saying so and the lead wakes on it. A piece is never approved without a review
+verdict on record: as in a direct job's PR review, a failed reviewer or a
+missing valid verdict is not an approval, and the job parks in `needs-you` once
+nothing else can run.
 
 ### Limits
 
@@ -1610,8 +1617,10 @@ If the lead leaves it, the job parks in `needs-you` once nothing else is left to
 To see why it stuck, read in this order:
 
 1. The piece's note: the reason (the builder ended with a bad status, the
-   reviewer still asked for changes after the allowed rounds, CI failed, no CI
-   checks after 30 minutes, the PR was closed unmerged, or a second conflict).
+   reviewer still asked for changes after the allowed rounds, the piece
+   reviewer's runs were exhausted or kept writing unusable verdicts, CI failed,
+   no CI checks after 30 minutes, the PR was closed unmerged, or a second
+   conflict).
 2. Its last review: the piece reviewer's verdict and notes are listed under the
    piece in the job.
 3. Its PR, linked from the piece. A stuck piece has its open PR closed with the
