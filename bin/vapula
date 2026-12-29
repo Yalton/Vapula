@@ -507,51 +507,6 @@ def path_pattern(pattern, floating=False):
     return re.compile(expression + "(?:/.*)?", re.DOTALL)
 
 
-_WARM_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
-MAX_WARM_PATHS = 128
-
-
-def warm_paths(values):
-    """The `[warm] paths` of the repository file as the runner takes them, or ValueError.
-
-    Concrete paths are checked identically to `warm.check` in runner/vapula_runner/warm.py.
-    A pattern whose last segment is literal (such as `tests/**/obj` or `src/*/bin`) is also
-    accepted here and expanded against the snapshot's directories before sending.
-    """
-    found = []
-    for value in values:
-        path = value[:-1] if value.endswith("/") and len(value) > 1 else value
-        names = path.split("/")
-        if any(name in (".", "..") for name in names):
-            raise ValueError(f"{_show(value)!r} must be relative and stay inside the tree")
-        if any(name.lower() == ".git" for name in names):
-            raise ValueError(f"{_show(value)!r} is inside .git")
-        if len(names) > 16:
-            raise ValueError(f"{_show(value)!r} is too deep")
-        if any(char in names[-1] for char in "*?["):
-            raise ValueError(f"{_show(value)!r} has wildcards in its last segment; the directory "
-                             "name must be literal, such as tests/**/obj")
-        if any(char in path for char in "*?["):
-            if not all(name and re.fullmatch(r"[A-Za-z0-9._*?\[\]-]+", name) for name in names[:-1]) \
-                    or not _WARM_PATH.fullmatch(names[-1]) or len(path) > 255:
-                raise ValueError(f"{_show(value)!r} must be a relative path/pattern of plain names "
-                                 "with a literal directory name, at most 255 characters")
-        else:
-            if not _WARM_PATH.fullmatch(path) or len(path) > 255:
-                raise ValueError(f"{_show(value)!r} must be a relative path of plain names "
-                                 "(letters, digits, '.', '_' and '-'), at most 255 characters")
-        found.append(path)
-    if len(found) > MAX_WARM_PATHS:
-        raise ValueError(f"at most {MAX_WARM_PATHS} paths")
-    for path in found:
-        if found.count(path) > 1:
-            raise ValueError(f"{path!r} is listed twice")
-        if not any(char in path for char in "*?[") and any(
-                not any(char in other for char in "*?[") and path.startswith(other + "/") for other in found):
-            raise ValueError(f"{path!r} lies inside another warm path")
-    return found
-
-
 def expand_warm_paths(patterns, entries):
     """Expand any wildcard `[warm] paths` (e.g. `tests/**/obj`) against *entries*' directories."""
     if not any(any(char in p for char in "*?[") for p in patterns):
@@ -573,9 +528,10 @@ def expand_warm_paths(patterns, entries):
             if (d == "" and parent in ("", "**")) or (d and matcher is not None and matcher.fullmatch(d)):
                 expanded.append(f"{d}/{leaf}" if d else leaf)
     unique = sorted(set(expanded))
-    if len(unique) > MAX_WARM_PATHS:
+    most = _sibling("vapula_warm").MAX_WARM_PATHS
+    if len(unique) > most:
         raise RunError(EX_CONFIG, f"{RUN_FILE}: [warm] paths expanded to {len(unique)} directories "
-                                  f"(at most {MAX_WARM_PATHS})")
+                                  f"(at most {most})")
     for path in unique:
         if any(path.startswith(other + "/") for other in unique):
             raise RunError(EX_CONFIG, f"{RUN_FILE}: {path!r} lies inside another warm path")
@@ -653,7 +609,7 @@ def load_run_file(top, profile=None):
 
     def warm(values):
         try:
-            return warm_paths(values)
+            return _sibling("vapula_warm").warm_paths(values, _show)
         except ValueError as error:
             raise bad(f"[warm] paths: {error}") from None
 
@@ -725,6 +681,12 @@ def load_run_file(top, profile=None):
             entry["cpus"] = sc
         services[svc_name] = entry
 
+    kept = table("warm", ("paths", "max_size"))
+    try:
+        warm_max_bytes = _sibling("vapula_warm").max_bytes(kept)
+    except ValueError as error:
+        raise bad(f"[warm] {error}") from None
+
     snapshot = table("snapshot", ("exclude", "git_history"))
     git_history = snapshot.get("git_history", 0)
     # Git reserves 2147483647 as its sentinel for unlimited depth.
@@ -741,7 +703,8 @@ def load_run_file(top, profile=None):
         "cache": dict(cache),
         "env": run_env,
         "services": services,
-        "warm": warm(strings(table("warm", ("paths",)).get("paths", []), "[warm] paths")),
+        "warm": warm(strings(kept.get("paths", []), "[warm] paths")),
+        "warm_max_bytes": warm_max_bytes,
         "exclude": patterns(strings(snapshot.get("exclude", []), "[snapshot] exclude"), "[snapshot] exclude", True),
         "git_history": git_history,
         "outputs": patterns(strings(table("outputs", ("paths",)).get("paths", []), "[outputs] paths"),
@@ -1129,10 +1092,11 @@ class _Router:
 
     def pool(self, warm=None, timeout=TIMEOUT):
         """GET /pool: the hosts and the queue length, or RunError. With *warm* (the request's
-        warm object), each host also says whether it holds that tree's warm slot free."""
+        warm object), each host also says whether it holds that tree's warm slot free (`slot`),
+        and whether it lets the repository keep as much as it asks for (`slot_room`)."""
         asked = ""
         if warm:
-            asked = "?" + urllib.parse.urlencode({"repo": warm["repo"], "tree": warm["tree"]})
+            asked = "?" + urllib.parse.urlencode({key: warm[key] for key in ("repo", "tree", "max_bytes") if key in warm})
         status, answer = self.call("GET", "/pool" + asked, timeout=timeout)
         if status != 200 or not isinstance(answer.get("hosts"), list):
             raise self._refused(status, answer, 0)
@@ -1407,7 +1371,7 @@ def _choice(pool, cpus, requires, pin, warm=False, memory=None):
         idle = number(host, "idle_cores")
         return (idle is None, -(idle or 0.0))
 
-    return min(fit, key=lambda host: (not kept(host),
+    return min(fit, key=lambda host: (not kept(host), not (warm and host.get("slot_room") is True),
                                       *rank_idle(host),
                                       float("inf") if number(host, "pressure") is None else number(host, "pressure"),
                                       -number(host, "free_cores"), host["name"])), passed
@@ -1934,6 +1898,8 @@ def run(args):
         hint = repo_hint(top)
         if hint:
             request["warm"] = {"paths": described["warm"], "repo": hint, "tree": tree_identity(top, args.profile)}
+            if described["warm_max_bytes"]:
+                request["warm"]["max_bytes"] = described["warm_max_bytes"]
             if args.clean:
                 request["warm"]["clean"] = True
         else:

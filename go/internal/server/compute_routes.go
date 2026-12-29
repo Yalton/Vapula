@@ -62,8 +62,18 @@ type computeHostState struct {
 	// Live is whether the host heartbeated within hostLiveWindow, so a run may be
 	// placed on it; set when the pool is listed. bin/vapula's --dry-run reads it.
 	Live bool `json:"live"`
+	// WarmSlots is whether its runner keeps build directories. Slot and SlotRoom answer a listing
+	// asked for one tree: whether the host holds that tree's slot free, and whether it lets the
+	// repository keep as much as it asks for (compute_warm.go).
+	WarmSlots bool `json:"warm_slots"`
+	Slot      bool `json:"slot"`
+	SlotRoom  bool `json:"slot_room"`
 	// listed is the runs the host's runner listed in its last heartbeat.
 	listed map[string]bool
+	// freeSlots is the keys of the kept build directories no run holds, from the last heartbeat;
+	// repoMaxBytes the repositories its configuration lets keep a larger one, in lower case.
+	freeSlots    map[string]bool
+	repoMaxBytes map[string]int64
 }
 
 // hostLiveWindow is how long after its last heartbeat a host still takes runs.
@@ -148,17 +158,19 @@ func (s *Server) registerComputePoolRoutes() {
 			return
 		}
 		var body struct {
-			DataURL       string   `json:"data_url"`
-			Labels        []string `json:"labels"`
-			Cores         int      `json:"cores"`
-			MemoryMB      int      `json:"memory_mb"`
-			RunnerVersion string   `json:"runner_version"`
-			Version       string   `json:"version"`
-			CodeHash      string   `json:"code_hash"`
-			ImagesHash    string   `json:"images_hash"`
-			MaxRunCPUs    float64  `json:"max_run_cpus"`
-			MaxRunMemory  int64    `json:"max_run_memory_bytes"`
-			MaxRuns       int      `json:"max_runs"`
+			DataURL       string           `json:"data_url"`
+			Labels        []string         `json:"labels"`
+			Cores         int              `json:"cores"`
+			MemoryMB      int              `json:"memory_mb"`
+			RunnerVersion string           `json:"runner_version"`
+			Version       string           `json:"version"`
+			CodeHash      string           `json:"code_hash"`
+			ImagesHash    string           `json:"images_hash"`
+			MaxRunCPUs    float64          `json:"max_run_cpus"`
+			MaxRunMemory  int64            `json:"max_run_memory_bytes"`
+			MaxRuns       int              `json:"max_runs"`
+			WarmSlots     bool             `json:"warm_slots"`
+			RepoMaxBytes  map[string]int64 `json:"warm_repository_max_bytes"`
 			hostWork
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -173,10 +185,11 @@ func (s *Server) registerComputePoolRoutes() {
 			RunnerVersion: body.RunnerVersion, Enabled: !disabled, DisabledReason: reason, LastSeenAt: time.Now().Unix(),
 			MaxRunCPUs: body.MaxRunCPUs, MaxRunMemoryBytes: body.MaxRunMemory, MaxRuns: max(body.MaxRuns, 0),
 			CodeHash: body.CodeHash, ImagesHash: body.ImagesHash,
+			WarmSlots: body.WarmSlots, repoMaxBytes: lowerNames(body.RepoMaxBytes),
 		}
-		// A runner registers again when its labels change: the runs it listed still hold their places.
+		// A runner registers again when its labels change: the runs and slots it listed still count.
 		if old := cp.hosts[rn.Name]; old != nil {
-			h.listed = old.listed
+			h.listed, h.freeSlots = old.listed, old.freeSlots
 		}
 		body.hostWork.apply(h)
 		cp.hosts[rn.Name] = h
@@ -195,6 +208,7 @@ func (s *Server) registerComputePoolRoutes() {
 			RunningRuns []string        `json:"running_runs"`
 			PruneResult json.RawMessage `json:"prune_result"`
 			UpdateError string          `json:"update_error"`
+			Slots       []heldSlot      `json:"slots"`
 			hostWork
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -208,6 +222,7 @@ func (s *Server) registerComputePoolRoutes() {
 		h.Load1m = body.Load1m
 		h.LastSeenAt = time.Now().Unix()
 		h.UpdateError = body.UpdateError
+		h.freeSlots = freeSlots(body.Slots)
 		body.hostWork.apply(h)
 		// A run its client gave up (POST .../stop) is stopped by its runner here (vap-abki).
 		stop := []string{}
@@ -235,7 +250,8 @@ func (s *Server) registerComputePoolRoutes() {
 		writeJSON(w, http.StatusOK, answer)
 	})
 
-	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	s.mux.Handle("GET /api/v1/compute/pool", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slot := slotAsked(r.URL.Query())
 		wantCode, wantImages := wantedRunner(runnerBundleDir(s.vapulaCfg.Compute))
 		cp.mu.RLock()
 		hosts := make([]computeHostState, 0, len(cp.hosts))
@@ -245,6 +261,7 @@ func (s *Server) registerComputePoolRoutes() {
 			c := *h
 			c.showLoad(loads[h.Name])
 			c.Live = h.live(now)
+			c.Slot, c.SlotRoom = slot.heldBy(h), slot.roomOn(h)
 			c.Runner, c.Images = staleness(h.CodeHash, wantCode), staleness(h.ImagesHash, wantImages)
 			hosts = append(hosts, c)
 		}
@@ -292,7 +309,7 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 		b := make([]byte, 5)
 		_, _ = rand.Read(b)
 		runID := "r-" + hex.EncodeToString(b)
-		best, secret, refusal, reason := cp.lease(runID, body.Host, body.Requires, size, body.Command, body.DryRun)
+		best, secret, refusal, reason := cp.lease(runID, body.Host, body.Requires, size, slotWanted(body.Request), body.Command, body.DryRun)
 		if best == nil {
 			if reason == "no host free" {
 				w.Header().Set("Retry-After", "5")
@@ -305,7 +322,7 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 			reqBytes, _ = json.Marshal(body)
 		}
 		expires := time.Now().Add(5 * time.Minute).Unix()
-		tok, err := runner.SignTicket(secret, runID, "cli", expires, reqBytes, body.Repo)
+		tok, err := runner.SignTicket(secret, runID, computeTicketClient, expires, reqBytes, body.Repo)
 		if err != nil {
 			cp.mu.Lock()
 			delete(cp.runs, runID) // no ticket, so no run: its place is free again
@@ -345,7 +362,7 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 			return
 		}
 		expires := time.Now().Add(5 * time.Minute).Unix()
-		tok, err := runner.SignTicket(secret, rec.ID, "cli", expires, nil, "")
+		tok, err := runner.SignTicket(secret, rec.ID, computeTicketClient, expires, nil, "")
 		if err != nil {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 			return

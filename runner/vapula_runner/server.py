@@ -28,7 +28,6 @@ import logging
 import os
 import re
 import select
-import shutil
 import socket
 import socketserver
 import stat
@@ -41,7 +40,7 @@ import zlib
 from dataclasses import dataclass, field, fields, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
 from . import busy
@@ -49,11 +48,11 @@ from . import caches as caching
 from . import execute as ex
 from . import ticket as tickets
 from . import warm as warmth
+from . import disk, warm_limits
 from .request import _SIZE, Refused, Request, _size, check_request, output_pattern
 
 log = logging.getLogger("vapula_runner")
 
-_DOCKER_ROOT_TIMEOUT = 20       # the one question at start-up where Docker keeps its data
 _DISK_SHORT = "this host is short of disk space for kept build directories"
 
 if not hasattr(tarfile, "data_filter"):     # pragma: no cover - depends on the interpreter
@@ -148,6 +147,8 @@ class Config:
     warm_max_slots: int = 3                 # per repository on this runner; 0: no warm slots, every run is cold
     warm_max_slot_bytes: int = 5 * GIB      # a slot larger than this after a run is deleted
     warm_budget_bytes: int = 40 * GIB       # all slots together; the least recently used go first
+    warm_repository_max_bytes: Mapping[str, int] = field(default_factory=dict)  # more, for these (warm_limits.py)
+    warm_large_min_free_bytes: int = 40 * GIB   # what such a slot must leave free on the disk
     warm_max_total_slots: int = 64          # of all repositories together on this runner; likewise
     # The pruner (prune.py): how often it looks, how long a slot may go unused (spec: 14 days),
     # and the free space under the work root below which the start of a run asks for a pass now.
@@ -209,6 +210,8 @@ class Config:
         number("warm_max_slot_bytes", 1, whole=True)
         number("warm_budget_bytes", 1, whole=True)
         number("warm_max_total_slots", 1, whole=True)
+        number("warm_large_min_free_bytes", 0, whole=True)
+        need(*warm_limits.checked(self.warm_repository_max_bytes, self.warm_budget_bytes))
         # An attached run holds its connection; the rest are for status, outputs and cancelling.
         need(self.max_connections > self.max_runs, "max_connections must be above max_runs")
         need(self.max_connections_per_address <= self.max_connections,
@@ -845,8 +848,8 @@ class Service:
         self.caches = caching.Caches(self.work_root, docker=self.docker, allowed_images=config.images,
                                      budget_bytes=config.warm_budget_bytes)
         self.slots = warmth.Slots(self.work_root, docker=self.docker, max_slots=config.warm_max_slots,
-                                  max_slot_bytes=config.warm_max_slot_bytes, budget_bytes=config.warm_budget_bytes,
-                                  max_total_slots=config.warm_max_total_slots,
+                                  limits=warm_limits.of(config, self.slot_disk_free),
+                                  budget_bytes=config.warm_budget_bytes, max_total_slots=config.warm_max_total_slots,
                                   other_bytes=self.caches.total_bytes)
         from .prune import ImageUsage
         self.images = ImageUsage(self.work_root, docker=self.docker, allowed_images=config.images,
@@ -1092,7 +1095,7 @@ class Service:
                 if lease is not None:
                     def over_cap(size: int) -> None:
                         exceeded_reason.append(
-                            f"the warm slot passed the {self.slots.max_slot_bytes}-byte limit ({size} bytes)")
+                            f"the warm slot passed the {lease.max_bytes}-byte limit ({size} bytes)")
                         run.cancel()
                     watchdog = threading.Thread(
                         target=self.slots.watch, args=(lease, watchdog_stop, over_cap),
@@ -1162,17 +1165,14 @@ class Service:
         there, and that may be another disk than the work root's. One bounded call. None (and
         the work root's disk stands in) when Docker does not say, or names no directory of
         this machine whose free space can be read. Never raises."""
-        try:
-            done = ex._docker_call(self.docker, ["info", "--format", "{{.DockerRootDir}}"], _DOCKER_ROOT_TIMEOUT)
-            said = done.stdout.strip() if done.returncode == 0 else ""
-            if said and "\n" not in said and len(said) < 4096 and os.path.isabs(said) and os.path.isdir(said):
-                shutil.disk_usage(said)
-                self.docker_root = Path(said)
-        except Exception as error:
-            log.warning("Docker did not say where it keeps its data (%s)", type(error).__name__)
+        self.docker_root = disk.docker_root(self.docker)
         if self.docker_root is None:
             log.info("free space for warm slots is read under the work root: Docker named no local directory")
         return self.docker_root
+
+    def slot_disk_free(self) -> Optional[int]:
+        """The bytes free on the disk slots are kept on, or None when that cannot be read."""
+        return disk.free(self.docker_root or self.work_root)
 
     def _check_disk(self) -> bool:
         """Ask for a pruning pass when the disk the work root is on, or the one Docker keeps
@@ -1185,11 +1185,10 @@ class Service:
             return False
         short = []
         for place in (self.work_root, self.docker_root or self.work_root):
-            try:
-                short.append(shutil.disk_usage(place).free < least)
-            except Exception:       # a run never fails, or waits, or loses its slot for this
+            free = disk.free(place)
+            if free is None:        # a run never fails, or waits, or loses its slot for this
                 log.warning("the free space under %s could not be read", place)
-                short.append(False)
+            short.append(free is not None and free < least)
         if any(short) and self.disk_short is not None:
             try:
                 self.disk_short()

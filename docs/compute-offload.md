@@ -201,6 +201,7 @@ nuget = "/home/worker/.nuget/packages"
 
 [warm]                        # build directories kept between runs (opt-in, see below)
 paths = ["bin", "obj", "tests/Core.Tests/bin", "tests/Core.Tests/obj"]   # directories by name; no wildcards
+max_size = "14g"              # optional: keep more than the host's usual 5 GB, where the host allows it
 
 [snapshot]
 exclude = ["Assets/**/*.png", "*.import"]   # on top of .gitignore
@@ -366,7 +367,8 @@ Design; the built router is far smaller (see the status at the top and
 5. Drop hosts whose CPU pressure is above the threshold, unless the run
    names the host (`--host`).
 6. Of the rest, prefer a host that holds a free warm slot for this tree
-   (see "Warm build directories"); then take the most idle cores (hosts
+   (see "Warm build directories"), then one whose configuration lets the
+   repository keep as large a slot as it asks for; then take the most idle cores (hosts
    without reported idle cores rank after those with them); break ties
    by lowest CPU pressure, then most free cores.
 7. If none remain, queue the request in arrival order until `--wait`
@@ -376,12 +378,13 @@ Design; the built router is far smaller (see the status at the top and
 
 The Go router (`go/internal/server/compute_capacity.go`) applies steps 1
 and 2: enabled, live, not busy, the labels, the size of one run, the free
-cores and the number of runs (vap-lia4). A run counts on its host from its
+cores and the number of runs (vap-lia4), and of step 6 the warm slot
+(`compute_warm.go`, vap-d0k7) and then the most free cores. A run counts on its host from its
 lease until its result is in: while its runner lists it in `running_runs`,
 and, before the runner first lists it, for five and a half minutes, the life
 of its ticket and one heartbeat more, so a lease nobody took up does not hold
 a place for good. A full or busy host makes the answer "no host free", so
-the client waits. The idle-core, pressure, exclusive-label and warm-slot
+the client waits. The idle-core, pressure and exclusive-label
 rules and the queue are not in the Go router yet: a client waits and asks
 again instead of queueing.
 
@@ -662,6 +665,15 @@ pruning alone:
   recently used slot.
 - A size cap per slot (default 5 GB). A run that leaves its slot over the
   cap has the slot deleted, and the run's result says so.
+- A repository whose build output is larger asks for more with `max_size`
+  under `[warm]`. That is a wish and raises nothing by itself: a host gives
+  it only when its own configuration names the repository
+  (`warm_repository_max_bytes`) with at least that size. Elsewhere the run
+  is cold, with the reason, because a run in a slot too small for it would
+  be stopped part way. A larger slot is also refused while the disk could
+  not take it and still keep `warm_large_min_free_bytes` free (40 GB). The
+  name is the one the client says (from the `origin` remote), as for caches
+  and slots; nothing in the repository's files can change it.
 - A total budget per host for all warm slots and caches together (default
   40 GB, set per host). Over budget, least recently used goes first.
 

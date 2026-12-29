@@ -1941,6 +1941,12 @@ the changed `config.json`.
   repository, default 3), `warm_max_slot_bytes` (5 GB each) and
   `warm_budget_bytes` (40 GB together). Over a bound, the least recently
   used free slot is deleted. The defaults are guesses, not measurements.
+- **A larger kept build directory for one repository**, per host:
+  `--set 'warm_repository_max_bytes={"OWNER/NAME": 15032385536}'`, with
+  `warm_budget_bytes` large enough for it and the host's caches. The
+  repository asks for it with `max_size = "14g"` under `[warm]` in its
+  `.vapula/run.toml`. Update the runner first: one from before this key
+  refuses a configuration that has it.
 
 `GET /api/v1/compute/pool` (what `vapula run --dry-run` reads) shows each
 host's cores, free cores, idle cores, running runs and warm disk use, and
