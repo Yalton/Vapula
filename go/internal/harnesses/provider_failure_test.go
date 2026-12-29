@@ -59,6 +59,7 @@ func TestCLIProviderFailuresAreClassified(t *testing.T) {
 		"claude retired model": {`{"is_error":true,"api_error_status":404,"result":"API Error: 404 {\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"model: claude-opus-9\"}}"}`, OutcomeModelRefused},
 		"claude expired login": {`{"is_error":true,"api_error_status":401,"result":"API Error: 401 OAuth token has expired"}`, OutcomeSignInFailed},
 		"agy expired login":    {`Error: Authentication expired. Please sign in again.`, OutcomeSignInFailed},
+		"agy with no sign-in":  {"Waiting for authentication (timeout 60s)...\nError: authentication timed out.\nerror: authentication failed or timed out", OutcomeSignInFailed},
 		"broker has no login":  {`{"is_error":true,"api_error_status":503,"api_error_type":"fleet_broker","result":"API Error: 503 claude needs login"}`, OutcomeSignInFailed},
 		"broker unknown grant": {`{"is_error":true,"api_error_status":401,"api_error_type":"fleet_broker","result":"API Error: 401 unknown token"}`, OutcomeBrokerRefused},
 		"a test failing":       {`{"is_error":true,"result":"the tests failed: model.go:12 not found"}`, OutcomeFailed},

@@ -1215,7 +1215,14 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   match (vap-wvlb). A reviewer that finishes with no usable verdict either
   way moves the review to the next provider, as a provider failure does;
   only when none is left does the PR go to the owner as `review_failed`,
-  naming the providers tried. Afterwards the
+  naming the providers tried. A review that moves to Gemini runs in the
+  job's container, which may have been started for Claude or Codex: the
+  container is then started again with the Antigravity sign-in mounted (the
+  checkout is a bind mount, so nothing is lost). A reviewer whose provider
+  refuses the sign-in marks that provider signed out for the fleet, so the
+  next review or job leaves it out without spending a turn, and Settings →
+  Providers shows it as **Sign-in expired** with **Sign in again**
+  (vap-tbsm). Afterwards the
   checkout is reset to the reviewed commit, so nothing the reviewer changed
   is published, and the file is never committed.
 - **The verdict** is posted on the PR as a comment (`Vapula review: approved`

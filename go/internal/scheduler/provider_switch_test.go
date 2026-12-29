@@ -134,7 +134,14 @@ func TestAJobWithOnlySignedOutProvidersWaits(t *testing.T) {
 func TestEveryProviderFailureMovesTheReviewOn(t *testing.T) {
 	for _, o := range []harnesses.RunOutcome{harnesses.OutcomeModelRefused, harnesses.OutcomeSignInFailed, harnesses.OutcomeModelUnavailable} {
 		f, d, _ := novaFixture(t, o, harnesses.OutcomeCompleted)
+		var signedOut []string
+		f.g.ProviderSignedOut = func(p string) { signedOut = append(signedOut, p) }
 		f.restart(t)
+		// A refused sign-in counts the provider out for the fleet, so the
+		// next review leaves it out without a turn (vap-tbsm).
+		if got := strings.Join(signedOut, ","); (o == harnesses.OutcomeSignInFailed) != (got == "claude") {
+			t.Fatalf("%s: signed out %q", o, got)
+		}
 		if got := f.state(t); got.Phase != "merged" {
 			t.Fatalf("%s: item = %s/%s %s; want merged after the next provider approved", o, got.State, got.Phase, got.ErrorDetail)
 		}
