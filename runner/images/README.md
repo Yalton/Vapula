@@ -41,8 +41,15 @@ paths = ["target"]
 The runner stops a run whose warm slot grows past the cap (exit 70, "the
 warm slot passed the ...-byte limit"). A large workspace, such as a Bevy game
 whose tests and clippy leave 8 to 11 GB in `target/`, leaves `[warm]` out and
-builds `target/` anew each run, or keeps compiled dependencies in a size-capped
-sccache cache volume instead.
+builds `target/` anew each run (measured 2026-12-28 for Ontokinetic on 4
+cores: 48 minutes for the workspace tests, 10.9 GB in `target/`). Keeping
+compiled dependencies in an sccache cache volume instead is not measured yet.
+
+Cache volumes and warm slots together count against the host's
+`warm_budget_bytes` and are pruned least recently used first, and after 14
+days unused. A Bevy toolchain with clippy and rustfmt takes about 1.5 GB in
+`~/.rustup` and its crates about 0.5 GB in `~/.cargo`, so a host with a 2 GB
+budget keeps little else.
 
 ## The user
 
