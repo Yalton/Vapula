@@ -95,6 +95,7 @@ func main() {
 		DefaultModel:    cfg.ModelID,
 		CoordURL:        workerCoordURL(cfg.ListenAddr),
 		BrokerURL:       cfg.BrokerListen,
+		CatalogURL:      startCatalog(ctx, cfg), // vap-y6sk
 		ResolveAgent:    srv.ResolveAgent,
 		ReviewAgent:     srv.ReviewAgent,
 		HeldReviewLabel: srv.HeldReviewLabel,
@@ -105,6 +106,7 @@ func main() {
 		Store:           st,
 		OnPublish:       srv.PublishEvent,
 		JobsDir:         filepath.Join(cfg.StateDir, "jobs"),
+		Models:          srv.Models(), // vap-m8ue
 	}
 	// The release route pushes a stopped job's held checkout (vap-dqju.5).
 	srv.SetThreadReleaser(pipeline)
@@ -127,12 +129,14 @@ func main() {
 		ProviderRefused:   srv.ProviderRefused,
 		LeaseTTL:          lim.LeaseTTL,
 		ProviderSignedOut: srv.ProviderSignedOut, // vap-m8ue
+		ModelRefused:      srv.Models().Refused,
 		WaitsForSignIn:    srv.WaitsForSignIn,
 		WaitsForProviders: srv.WaitsForProviders,
 		JobLink:           srv.JobLink,        // vap-i6ch
 		FileAgentFault:    srv.FileAgentFault, // vap-i6ch
 		Signals:           startSignals(ctx, srv.SignalsConfig(), st),
 	}
+	go srv.CheckModels(ctx)
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	if prs, ok := forge.(adapters.PRReader); ok {
 		sched.PRs = prs

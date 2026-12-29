@@ -20,15 +20,28 @@ import (
 )
 
 type computeHostState struct {
-	Name          string   `json:"name"`
-	DataURL       string   `json:"data_url"`
-	Labels        []string `json:"labels"`
-	Cores         int      `json:"cores"`
-	MemoryMB      int      `json:"memory_mb"`
-	ActiveRuns    int      `json:"active_runs"`
-	FreeCores     float64  `json:"free_cores"`
-	Load1m        float64  `json:"load_1m"`
-	RunnerVersion string   `json:"runner_version"`
+	Name     string   `json:"name"`
+	DataURL  string   `json:"data_url"`
+	Labels   []string `json:"labels"`
+	Cores    int      `json:"cores"`
+	MemoryMB int      `json:"memory_mb"`
+	// ActiveRuns and Running are the runs the host holds, and FreeCores its cores less those
+	// promised to them, as the router counts them (compute_capacity.go); set when the pool is
+	// listed. Running is the key bin/vapula reads, active_runs the one pool list read first.
+	ActiveRuns int     `json:"active_runs"`
+	Running    int     `json:"running"`
+	FreeCores  float64 `json:"free_cores"`
+	// MaxRuns is the most runs its runner takes at once (0: an older runner that says none).
+	MaxRuns int `json:"max_runs,omitempty"`
+	// Busy is the runner's word that the host is doing other work and takes no run now.
+	Busy       bool   `json:"busy"`
+	BusyReason string `json:"busy_reason,omitempty"`
+	// HostCores is all the host's cores (Cores is what it gives the pool), and
+	// CoresInUseElsewhere how many work the pool did not start is using; nil when not said.
+	HostCores           int      `json:"host_cores,omitempty"`
+	CoresInUseElsewhere *float64 `json:"cores_in_use_elsewhere,omitempty"`
+	Load1m              float64  `json:"load_1m"`
+	RunnerVersion       string   `json:"runner_version"`
 	// CodeHash and ImagesHash are what the host's runner reports it runs and
 	// last built (vap-mqap); Runner and Images say whether they match the
 	// deployed bundle: current, stale or unknown. Set when the pool is listed.
@@ -49,6 +62,8 @@ type computeHostState struct {
 	// Live is whether the host heartbeated within hostLiveWindow, so a run may be
 	// placed on it; set when the pool is listed. bin/vapula's --dry-run reads it.
 	Live bool `json:"live"`
+	// listed is the runs the host's runner listed in its last heartbeat.
+	listed map[string]bool
 }
 
 // hostLiveWindow is how long after its last heartbeat a host still takes runs.
@@ -66,6 +81,10 @@ type computeRunRecord struct {
 	Command []string `json:"command"`
 	Exit    *int     `json:"exit_code,omitempty"`
 	Created int64    `json:"created_at"`
+	// CPUs is the cores the run is counted for on its host (runSize.promise).
+	CPUs float64 `json:"cpus,omitempty"`
+	// seen is whether its runner has listed it in a heartbeat.
+	seen bool
 }
 
 type computePoolState struct {
@@ -139,6 +158,8 @@ func (s *Server) registerComputePoolRoutes() {
 			ImagesHash    string   `json:"images_hash"`
 			MaxRunCPUs    float64  `json:"max_run_cpus"`
 			MaxRunMemory  int64    `json:"max_run_memory_bytes"`
+			MaxRuns       int      `json:"max_runs"`
+			hostWork
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.RunnerVersion == "" {
@@ -146,13 +167,19 @@ func (s *Server) registerComputePoolRoutes() {
 		}
 		cp.mu.Lock()
 		reason, disabled := cp.disabled[rn.Name]
-		cp.hosts[rn.Name] = &computeHostState{
+		h := &computeHostState{
 			Name: rn.Name, DataURL: body.DataURL, Labels: body.Labels,
 			Cores: body.Cores, MemoryMB: body.MemoryMB, FreeCores: float64(body.Cores),
 			RunnerVersion: body.RunnerVersion, Enabled: !disabled, DisabledReason: reason, LastSeenAt: time.Now().Unix(),
-			MaxRunCPUs: body.MaxRunCPUs, MaxRunMemoryBytes: body.MaxRunMemory,
+			MaxRunCPUs: body.MaxRunCPUs, MaxRunMemoryBytes: body.MaxRunMemory, MaxRuns: max(body.MaxRuns, 0),
 			CodeHash: body.CodeHash, ImagesHash: body.ImagesHash,
 		}
+		// A runner registers again when its labels change: the runs it listed still hold their places.
+		if old := cp.hosts[rn.Name]; old != nil {
+			h.listed = old.listed
+		}
+		body.hostWork.apply(h)
+		cp.hosts[rn.Name] = h
 		cp.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "host": rn.Name})
 	})
@@ -164,12 +191,11 @@ func (s *Server) registerComputePoolRoutes() {
 			return
 		}
 		var body struct {
-			ActiveRuns  int             `json:"active_runs"`
 			Load1m      float64         `json:"load_1m"`
-			FreeCores   float64         `json:"free_cores"`
 			RunningRuns []string        `json:"running_runs"`
 			PruneResult json.RawMessage `json:"prune_result"`
 			UpdateError string          `json:"update_error"`
+			hostWork
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		cp.mu.Lock()
@@ -179,17 +205,20 @@ func (s *Server) registerComputePoolRoutes() {
 			writeError(w, r, http.StatusConflict, "host not registered", "", nil)
 			return
 		}
-		h.ActiveRuns = body.ActiveRuns
 		h.Load1m = body.Load1m
-		if body.FreeCores > 0 {
-			h.FreeCores = body.FreeCores
-		}
 		h.LastSeenAt = time.Now().Unix()
 		h.UpdateError = body.UpdateError
+		body.hostWork.apply(h)
 		// A run its client gave up (POST .../stop) is stopped by its runner here (vap-abki).
 		stop := []string{}
+		h.listed = make(map[string]bool, len(body.RunningRuns))
 		for _, id := range body.RunningRuns {
-			if rec := cp.adopt(rn.Name, id, "running"); rec != nil && rec.Host == rn.Name && rec.State == "stopped" {
+			rec := cp.adopt(rn.Name, id, "running")
+			if rec == nil || rec.Host != rn.Name {
+				continue
+			}
+			h.listed[id], rec.seen = true, true
+			if rec.State == "stopped" {
 				stop = append(stop, id)
 			}
 		}
@@ -211,8 +240,10 @@ func (s *Server) registerComputePoolRoutes() {
 		cp.mu.RLock()
 		hosts := make([]computeHostState, 0, len(cp.hosts))
 		now := time.Now()
+		loads := cp.loads(now)
 		for _, h := range cp.hosts {
 			c := *h
+			c.showLoad(loads[h.Name])
 			c.Live = h.live(now)
 			c.Runner, c.Images = staleness(h.CodeHash, wantCode), staleness(h.ImagesHash, wantImages)
 			hosts = append(hosts, c)
@@ -258,7 +289,10 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "request", nil)
 			return
 		}
-		best, secret, refusal, reason := cp.choose(body.Host, body.Requires, size)
+		b := make([]byte, 5)
+		_, _ = rand.Read(b)
+		runID := "r-" + hex.EncodeToString(b)
+		best, secret, refusal, reason := cp.lease(runID, body.Host, body.Requires, size, body.Command, body.DryRun)
 		if best == nil {
 			if reason == "no host free" {
 				w.Header().Set("Retry-After", "5")
@@ -266,9 +300,6 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 			writeNoHost(w, r, refusal, reason)
 			return
 		}
-		b := make([]byte, 5)
-		_, _ = rand.Read(b)
-		runID := "r-" + hex.EncodeToString(b)
 		reqBytes := []byte(strings.TrimSpace(string(body.Request)))
 		if len(reqBytes) == 0 {
 			reqBytes, _ = json.Marshal(body)
@@ -276,14 +307,11 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 		expires := time.Now().Add(5 * time.Minute).Unix()
 		tok, err := runner.SignTicket(secret, runID, "cli", expires, reqBytes, body.Repo)
 		if err != nil {
+			cp.mu.Lock()
+			delete(cp.runs, runID) // no ticket, so no run: its place is free again
+			cp.mu.Unlock()
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 			return
-		}
-		rec := &computeRunRecord{ID: runID, Host: best.Name, DataURL: best.DataURL, State: "leased", Command: body.Command, Created: time.Now().Unix()}
-		if !body.DryRun {
-			cp.mu.Lock()
-			cp.runs[runID] = rec
-			cp.mu.Unlock()
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"run":            map[string]any{"id": runID},
@@ -373,7 +401,8 @@ func (cp *computePoolState) adopt(host, id, state string) *computeRunRecord {
 	}
 	rec := &computeRunRecord{ID: id, Host: host, State: state, Created: time.Now().Unix()}
 	if h := cp.hosts[host]; h != nil {
-		rec.DataURL = h.DataURL
+		// Its size was lost with vapulad's memory: it is counted for the most one run may use.
+		rec.DataURL, rec.CPUs = h.DataURL, runSize{}.promise(h)
 	}
 	cp.runs[id] = rec
 	return rec
@@ -466,54 +495,4 @@ func writeNoHost(w http.ResponseWriter, r *http.Request, msg, reason string) {
 	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 		"error": msg, "reason": reason, "request_id": adapters.RequestIDFromContext(r.Context()),
 	})
-}
-
-// choose picks the online host with the most free cores that has the labels,
-// matches the pin and allows a run of this size. With none, it says whether
-// waiting can help: "no host free" when a configured host that could take the
-// run is offline or has not registered yet (as right after a vapulad
-// restart), so `vapula run --wait` asks again (vap-4x5r); "no host can take
-// the run" when no configured host could, so a wrong --requires or --host
-// fails at once instead of waiting out --wait.
-func (cp *computePoolState) choose(pin string, requires []string, size runSize) (best *computeHostState, secret, refusal, reason string) {
-	cp.mu.RLock()
-	defer cp.mu.RUnlock()
-	tooSmall, later := 0, false
-	for name := range cp.secrets {
-		if pin != "" && name != pin {
-			continue
-		}
-		h := cp.hosts[name]
-		if h == nil {
-			later = true // not registered since vapulad started: its labels are not known yet
-			continue
-		}
-		if !h.Enabled || !hostHasLabels(h.Labels, requires) {
-			continue
-		}
-		if !h.live(time.Now()) {
-			later = true
-			continue
-		}
-		if !size.fits(h) {
-			tooSmall++
-			continue
-		}
-		if best == nil || h.FreeCores > best.FreeCores {
-			best = h
-		}
-	}
-	switch {
-	case best != nil:
-		return best, cp.secrets[best.Name], "", ""
-	case later:
-		return nil, "", "no online compute pool host can take this run yet", "no host free"
-	case tooSmall > 0:
-		// Not a matter of waiting: every host that could run it allows less in one run.
-		return nil, "", fmt.Sprintf("no pool host allows %s in one run", size), "no host can take the run"
-	case pin != "":
-		return nil, "", fmt.Sprintf("no enabled pool host %q with labels %v", pin, requires), "no host can take the run"
-	default:
-		return nil, "", fmt.Sprintf("no enabled pool host has labels %v", requires), "no host can take the run"
-	}
 }

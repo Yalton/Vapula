@@ -30,6 +30,22 @@ var (
 	alertCredential = regexp.MustCompile(`(?i)\b(?:key|token|secret|authorization|password)\s*[:=]\s*\S+`)
 )
 
+// CleanDetailText cleans a longer fault detail as CleanAlertText does, but
+// keeps up to limit runes, and when it must cut, keeps the start and the end:
+// a failure's cause is in the last lines of its output, after the command.
+func CleanDetailText(message string, limit int) string {
+	text := strings.Join(strings.Fields(message), " ")
+	text = alertURL.ReplaceAllString(text, "[redacted endpoint]")
+	text = alertCredential.ReplaceAllString(text, "[redacted credential]")
+	r := []rune(text)
+	if limit <= 0 || len(r) <= limit {
+		return text
+	}
+	head := limit / 4
+	tail := limit - head - 3
+	return string(r[:head]) + " … " + string(r[len(r)-tail:])
+}
+
 // CleanAlertText keeps an alert to one short line with no endpoint or credential in it.
 func CleanAlertText(message string) string {
 	text := strings.Join(strings.Fields(message), " ")
@@ -105,6 +121,16 @@ func (s *Store) DismissAlert(ctx context.Context, text, at string) (bool, error)
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
+}
+
+// DismissAlertsStartingWith removes every alert whose text starts with
+// prefix, such as a provider's sign-in alert once it is signed in again.
+func (s *Store) DismissAlertsStartingWith(ctx context.Context, prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_alerts WHERE substr(text, 1, ?) = ?`, len(prefix), prefix)
+	return err
 }
 
 // DismissAllAlerts removes every alert.

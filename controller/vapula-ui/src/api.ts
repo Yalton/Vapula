@@ -376,6 +376,9 @@ type SettingsReply = { settings: FleetSettings; version: number; limits?: { team
   engine_options?: EngineOptions };
 export type ModelOption = { id: string; name: string };
 export type ModelsReply = { models: ModelOption[]; error: string };
+/** A model an agent names that Vapula does not use now, and the provider's medium-tier model it
+ * uses instead ("" when there is none and the agent's next provider runs). vap-m8ue. */
+export type ModelSubstitute = { provider: string; named: string; use?: string; reason: "refused" | "missing"; detail?: string; since: string };
 export type AvatarReply = { avatar: string; version: number };
 
 /** A refused request: *field* names the bad value (400), *version* is the file's current one (409);
@@ -404,7 +407,7 @@ export type ProviderSignIn = {
 /** A sign-in from the page: the vendor's own sign-in page, any one-time code it shows, and a plain message. */
 export type SignIn = {
   id: string; provider: string; state: "starting" | "waiting" | "checking" | "done" | "failed" | "expired" | "cancelled";
-  link?: string; device_code?: string; needs_code: boolean; message: string; expires_at: string;
+  link?: string; device_code?: string; needs_code: boolean; code_hint?: string; message: string; expires_at: string;
 };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
@@ -525,6 +528,7 @@ export const api = {
   // The server answers 204 with no body; call() reads that as {}.
   deleteAgent: (id: string) => call<Record<string, never>>(`/api/agents/${id}`, { method: "DELETE" }),
   models: (provider: string = "local") => call<ModelsReply>(`/api/models?provider=${encodeURIComponent(provider)}`),
+  modelSubstitutes: () => call<{ substitutes: ModelSubstitute[] }>("/api/model-substitutes"),
   uploadAvatar: (id: string, image: string) =>
     call<AvatarReply>(`/api/agents/${id}/avatar`, { method: "POST", body: JSON.stringify({ image }) }),
   dismissThread: (id: string) =>

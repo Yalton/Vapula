@@ -502,12 +502,23 @@ func tailText(s string, n int) string {
 	return s
 }
 
+// shortCommand names a verify command in a one-line summary. The full command
+// is in the repository's .fleet.json; a long one would push the output that
+// says what failed off the end of a bead or alert.
+func shortCommand(cmd string) string {
+	cmd = strings.Join(strings.Fields(cmd), " ")
+	if r := []rune(cmd); len(r) > 80 {
+		return string(r[:79]) + "…"
+	}
+	return cmd
+}
+
 // failureSummary says in one line why the job's PR is marked WIP.
 func (v *verifySession) failureSummary() string {
 	if v.state == verifyIncomplete {
-		return fmt.Sprintf("The verify command `%s` did not finish", v.commandText())
+		return fmt.Sprintf("The verify command `%s` did not finish", shortCommand(v.commandText()))
 	}
-	return fmt.Sprintf("The verify command `%s` still fails after %d repair turns", v.commandText(), v.repairs)
+	return fmt.Sprintf("The verify command `%s` still fails after %d repair turns", shortCommand(v.commandText()), v.repairs)
 }
 
 // recoverInterruptedRun puts the checkout back after vapulad stopped during a

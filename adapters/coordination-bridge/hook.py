@@ -617,7 +617,7 @@ def antigravity_idle_expired(state, path, status_path, status):
 
 
 def code_files():
-    return Path(__file__).resolve(), Path(bridge.__file__).resolve(), Path(mail_signing.__file__).resolve()
+    return tuple(Path(f).resolve() for f in (__file__, bridge.__file__, mail_signing.__file__, agy_capture.__file__))
 
 
 def code_fingerprint():
@@ -1796,6 +1796,7 @@ def watch(path):
         repos = RepoWatch(state, log)
         mail = MailWatch(path, state, log)
         daemon = DaemonPresence(state, log, path)
+        agy_pace = agy_capture.AgyCapturePacer()
         reload = False
         reported = None
         reported_bead = ""
@@ -1844,16 +1845,8 @@ def watch(path):
                     break
                 bead = current_bead(bead_path)
                 model = current_model(model_path) or state["model"]
-                agy_needs_creds = False
-                if state["runtime"] == "antigravity":
-                    agy_path = path.with_suffix(".agy")
-                    if not agy_path.exists():
-                        if status == "working":
-                            conv = read_json(path.with_suffix(".push")).get("antigravityConversation")
-                            if conv and not capture_antigravity_api(state["ownerPid"], conv, agy_path):
-                                agy_needs_creds = True
-                        else:
-                            capture_antigravity_sibling(state["ownerPid"], agy_path)
+                agy_needs_creds = state["runtime"] == "antigravity" and agy_capture.recapture(
+                    state, path, status, agy_pace, read_json, capture_antigravity_api, capture_antigravity_sibling)
                 mail.poll(url, state, status)  # Off this thread: never delays a heartbeat.
                 if time.monotonic() < next_heartbeat and (
                         not state.get("sessionToken")

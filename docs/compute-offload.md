@@ -257,7 +257,8 @@ default file; a name is lower-case letters, digits, `-` and `_` (64 otherwise).
 Vapula keeps a small set of general run images, one per toolchain, built
 from Dockerfiles under `runner/images/` (owner decision, 2026-11-13). The
 first are `run-dotnet8`, `run-godot47` (Godot 4.7 mono, headless, with the
-.NET 8 SDK), `run-python` and `run-go` (Go 1.26, with gcc for `go test -race`). A repository names one of them; it does not
+.NET 8 SDK), `run-python`, `run-go` (Go 1.26, with gcc for `go test -race`) and
+`run-rust` (rustup, gcc and the Linux -dev packages of GUI and game crates). A repository names one of them; it does not
 supply its own Dockerfile. The repository file still takes any image on
 the controller's allowlist, so per-repository images can be allowed later
 without changing the format.
@@ -372,6 +373,17 @@ Design; the built router is far smaller (see the status at the top and
    expires, then answer 75. A request that no enabled host could ever take
    (labels no host has, or a size above every host's limits) is not queued:
    it is answered at once, also 75.
+
+The Go router (`go/internal/server/compute_capacity.go`) applies steps 1
+and 2: enabled, live, not busy, the labels, the size of one run, the free
+cores and the number of runs (vap-lia4). A run counts on its host from its
+lease until its result is in: while its runner lists it in `running_runs`,
+and, before the runner first lists it, for five and a half minutes, the life
+of its ticket and one heartbeat more, so a lease nobody took up does not hold
+a place for good. A full or busy host makes the answer "no host free", so
+the client waits. The idle-core, pressure, exclusive-label and warm-slot
+rules and the queue are not in the Go router yet: a client waits and asks
+again instead of queueing.
 
 A host label may be marked exclusive in configuration (for example `gpu`,
 in `compute.exclusive_labels` on the controller): a run that requires it

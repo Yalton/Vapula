@@ -26,7 +26,7 @@ start at boot without a login), plus Docker containers.
 | Broker | `vapula-broker` user unit (Go), `172.17.0.1:8790`; sole holder of the frontier logins |
 | Workers | `fleet-worker:latest`, built from `controller/worker-image/Dockerfile`; one container `fleet-worker-*` per job, which also runs the job's tests |
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
-| Gitea catalog | `fleet-catalog.service`, read-only Gitea search for workers at `172.17.0.1:8792` |
+| Gitea catalog | vapulad's own catalog listener, read-only Gitea search for workers on docker0 port 8794 (`VAPULA_CATALOG_LISTEN`); the old Python `fleet-catalog.service` on `172.17.0.1:8792` stays until a job has used the new one |
 | Shared Beads server | `beads-dolt.service` and `beads-backup.timer`; optional ([beads.md](beads.md#shared-server)) |
 | Compute pool | experimental and off by default: the runner on each pool host, user unit `vapula-runner` there ([Compute pool](#compute-pool-experimental)) |
 | Local model | your OpenAI-compatible server (`FLEET_OPENCODE_BASE_URL`), not installed by Vapula |
@@ -95,7 +95,7 @@ restart. `--force`, `--first-install`, or a stopped service always redeploys.
 # fleet
 systemctl --user list-timers agent-fleet-scan.timer agent-fleet-watchdog.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
-systemctl --user status vapula vapula-broker fleet-catalog
+systemctl --user status vapula vapula-broker
 docker ps --filter name=fleet-worker-                # running workers
 ~/agent-fleet/current/bin/vapula-broker login claude   # or codex; needs ssh -t (or Settings -> Providers -> Sign in again)
 
@@ -517,41 +517,71 @@ To turn search off without a redeploy: remove `search.env`, restart
 
 ### Gitea catalog (reusable repositories)
 
-Workers hold no credentials, so `fleet-catalog.service` (`catalog/`) reads
-Gitea for them and serves GET-only routes on `172.17.0.1:8792`: `/search?q=`,
-`/readme`, `/tree`, `/file` and `/archive` (`curl http://172.17.0.1:8792/`
-lists them). Nothing a worker sends is passed to Gitea as a path, header or
-method. A skill such as `search-first` can use it to look in your own Gitea
-before package registries.
+Workers hold no credentials, so vapulad reads Gitea for them on a listener
+of its own (`go/internal/catalog`), separate from port 8800: the catalog has
+no login, so it must never be on an address the LAN reaches. It serves
+GET-only routes: `/search?q=`, `/readme`, `/tree`, `/file` and `/archive`
+(`curl http://<docker0 address>:8794/` lists them). Nothing a worker sends is
+passed to Gitea as a path, header or method, and any other method gets 405.
+Every job gets the listener's URL as `FLEET_CATALOG_URL` while the catalog is
+on, so a skill such as `search-first` can look in your own Gitea before
+package registries.
 
-It reads with `~/.config/agent-fleet/catalog-token`: a token of a read-only
-service account (for example `vapula-catalog`), not the owner's own account.
-That account is granted read on the owner's repositories and organisations,
-and its token has only the **Repository: Read** scope, so it can write
-nothing. A repository the account was not granted read on is not in the
-catalog. Only owners in `FLEET_CATALOG_OWNERS` (install configuration) are
-listed or served. To create or rotate the token: signed in to Gitea as the
-service account, Settings, Applications, Generate New Token, Repository: Read
-and nothing else. Then, from your workstation:
+Only owners in `FLEET_CATALOG_OWNERS` (install configuration) are listed or
+served; an empty list turns the catalog off, it never means every owner.
+Archived repositories count as retired: `/search` leaves them out and every
+other route answers them as not found, exactly like a repository outside the
+owners or one the token cannot read.
+
+It reads with `~/.config/agent-fleet/catalog-token` (`VAPULA_CATALOG_TOKEN_FILE`
+names another file): a token of a read-only service account (for example
+`vapula-catalog`), not the owner's own account. That account is granted read
+on the owner's repositories and organisations, and its token has only the
+**Repository: Read** scope, so it can write nothing. A repository the account
+was not granted read on is not in the catalog. Without that file the catalog
+is off: it never falls back to the bot's `gitea-token`, which can write. The
+token stays in vapulad: it is not passed to jobs, sent in a response or
+logged. To create or rotate it: signed in to Gitea as the service account,
+Settings, Applications, Generate New Token, Repository: Read and nothing else.
+Then, from your workstation:
 
 ```bash
 ssh -t $HOST 'umask 077; cat > ~/.config/agent-fleet/catalog-token'   # paste, Enter, Ctrl-D
-ssh $HOST systemctl --user restart fleet-catalog.service
+ssh $HOST systemctl --user restart vapula.service
 ```
 
-Without that file the service falls back to the scanner bot's `gitea-token`,
-which reads only the repositories the bot was granted. Read access for the bot
-never makes the scanner work a repository: it tracks only repositories the bot
-can push to.
+`deploy.sh` writes `~/.config/agent-fleet/vapulad-catalog.env` on the host
+(`controller/scripts/catalog-env.sh` checks the values and drops a trailing
+`# comment`): `VAPULA_CATALOG_LISTEN`, by default port 8794 on the host's
+docker0 address (set `VAPULA_CATALOG_LISTEN` in the install configuration
+for another one, or `off`), and `VAPULA_CATALOG_OWNERS`, the install
+configuration's `FLEET_CATALOG_OWNERS`: the deploying machine's, else the
+host's `install.env`. A change to either restarts vapulad. The address must
+be a literal IP that is loopback or the docker bridge's own address (the
+interface `VAPULA_CATALOG_BRIDGE`, by default `docker0`); a LAN address, a
+wildcard such as `0.0.0.0` or a host name is refused by both deploy.sh and
+vapulad. A refused or missing value leaves the
+catalog off with a warning and never stops the deploy. With no owners, no
+`VAPULA_FORGE_URL` or no token, vapulad logs `catalog off` and runs without
+it. vapulad binds the address in the background, every 5 seconds for up to
+5 minutes, so its start never waits for docker0; jobs may get the URL a
+little before it answers.
 
-`deploy.sh` restarts the service and writes `FLEET_CATALOG_URL` to
-`~/.config/agent-fleet/catalog.env` only once `/health` answers. The scanner
-and Vapula load that file, and both worker types get the variable. Checks:
+Each request is bounded: 10 minutes for an archive, 2 minutes for anything
+else. At most two archives are fetched at once; another waits 5 seconds and
+then gets 503. A forge redirect is followed only within the same repository
+on the forge's own host; any other answers 502. `/search` asks the forge
+once per owner (owner ids are read once), then merges the matches, newest
+first, up to 20. Checks:
 
 ```bash
-systemctl --user status fleet-catalog.service
-curl -s 'http://172.17.0.1:8792/search?q=godot' | jq '.[].repo'
+journalctl --user -u vapula | grep -E 'catalog (listening|off)'
+curl -s "http://$(ip -4 -o addr show docker0 | awk '{print $4}' | cut -d/ -f1):8794/search?q=godot" | jq '.[].repo'
 ```
+
+The Python `fleet-catalog.service` (`172.17.0.1:8792`) is left running from
+the old checkout until a real job has used the new listener; it is then
+retired with its unit and docs (vap-y6sk). No job is given its address.
 
 ### GUI programs and games (Eyesol8)
 
@@ -1231,12 +1261,14 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   state and the agents it affects; an agent on a signed-out provider says so
   where its model list would be. **Sign in again** runs the provider's own
   sign-in tool through the broker with no terminal: open the sign-in page it
-  links, sign in, then paste the code that page shows (Claude) or enter the
-  code the button shows (Codex). The old login stays until the new one
+  links, sign in, then paste the code that page shows (Claude), enter the
+  code the button shows (Codex), or paste the code or the full address of
+  the page Google ends on (Gemini). The old login stays until the new one
   works, an unfinished attempt stops after 15 minutes, and jobs waiting for
-  the sign-in start by themselves once it works (vap-c4f8). Gemini has no
-  button yet: agy has no login command it can run without a terminal
-  (vap-mcxm).
+  the sign-in start by themselves once it works (vap-c4f8). Gemini's button
+  needs the fleet's Antigravity home to exist, so the very first Gemini
+  sign-in on a new install is still `scripts/antigravity-login.sh login` in a
+  terminal (vap-mcxm).
 - A rebase onto the base after a merge conflict is not reviewed again; it
   brings in only the base's commits, and at most a commit regenerating arc's
   architecture blocks.
@@ -1476,8 +1508,8 @@ builder's own model, and the piece's note, the review attempt's detail and the
 job's timeline say it was a same-model review. If a piece's reviewer fails and
 no other reviewer can replace it, the retry falls back once to the builder's
 own local agent, unless the failed review already ran on its model; a second
-failure waits for you. To avoid same-model reviews, add a local agent on
-another model in Fleet settings. A leftover `review_models` key in
+failure sticks the piece (see States). To avoid same-model reviews, add a local
+agent on another model in Fleet settings. A leftover `review_models` key in
 `config.json` is ignored.
 
 ### States
@@ -1505,9 +1537,16 @@ final-round counters to zero. A removed builder is milder: its pending pieces
 get a note and wait for the lead to reassign them.
 
 A piece goes `pending`, `building`, `reviewing`, `publishing`, `awaiting-ci`,
-`merged`; or ends `stuck` or `cancelled`. A builder or reviewer that fails once
-is retried once; a second failure sticks the piece. If the piece reviewer fails
-twice in a round, the piece is approved without review and its note says so.
+`merged`; or ends `stuck` or `cancelled`. A leftover from the legacy store may
+also be in state `done`: that value is kept for compatibility and its exact
+semantics are unverified — do not read it as "work finished, merge pending". A
+builder that fails once is retried once; a second failure sticks the piece. A
+failed piece reviewer follows the fallback under *The team*; when those runs are
+exhausted, or its verdicts keep failing validation, the piece sticks with a note
+saying so and the lead wakes on it. A piece is never approved without a review
+verdict on record: as in a direct job's PR review, a failed reviewer or a
+missing valid verdict is not an approval, and the job parks in `needs-you` once
+nothing else can run.
 
 ### Limits
 
@@ -1610,8 +1649,10 @@ If the lead leaves it, the job parks in `needs-you` once nothing else is left to
 To see why it stuck, read in this order:
 
 1. The piece's note: the reason (the builder ended with a bad status, the
-   reviewer still asked for changes after the allowed rounds, CI failed, no CI
-   checks after 30 minutes, the PR was closed unmerged, or a second conflict).
+   reviewer still asked for changes after the allowed rounds, the piece
+   reviewer's runs were exhausted or kept writing unusable verdicts, CI failed,
+   no CI checks after 30 minutes, the PR was closed unmerged, or a second
+   conflict).
 2. Its last review: the piece reviewer's verdict and notes are listed under the
    piece in the job.
 3. Its PR, linked from the piece. A stuck piece has its open PR closed with the

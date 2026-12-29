@@ -786,6 +786,21 @@ and gives each frontier worker a grant that is revoked when the worker stops.
 Because the broker is the only holder, it is the only refresher, so OAuth
 refresh never races between copies of a login.
 
+**The catalog and pay-per-use providers.** Every job gets the read-only
+Gitea catalog as `FLEET_CATALOG_URL` (docs/runbook.md, Gitea catalog), so its
+agent can read the owner's repositories. That is fine while every provider is
+the owner's own: the local model, or a subscription (Claude, Codex,
+Antigravity). Rule for later: a job on a pay-per-use API provider, one that
+bills per token and runs outside the owner's subscriptions, must get no
+catalog, or one limited to the owner's allow list. No such provider exists
+today. The scheduler decides the variable in one place,
+`GitPipelineExecutor.jobCatalogURL(provider)`
+(`go/internal/scheduler/stage_start.go`), which is where the rule goes when
+one is added. The scheduler cannot see two cases: the broker serving Claude or
+Codex with an API key in `token.json` in place of a login, and a
+`VAPULA_MODEL_BASE_URL` that points at a paid endpoint. A provider added for
+either must be named as pay-per-use so that function can tell.
+
 ## Trigger: polling, not webhooks
 
 The scanner runs from the user timer `agent-fleet-scan.timer`, 5 minutes after
@@ -855,8 +870,18 @@ no Antigravity login, mints no grant, rewrites nothing and forwards nothing.
 `agy` alone touches the token:
 
 - One interactive owner sign-in (`scripts/antigravity-login.sh login`) fills a
-  master home, `~/agent-fleet/antigravity`. The sign-in container has no D-Bus,
-  so `agy` keeps the token in its file storage under `.gemini/`.
+  master home, `~/agent-fleet/antigravity` (`FLEET_ANTIGRAVITY_HOME`). The
+  sign-in container has no D-Bus, so `agy` keeps the token in its file storage
+  under `.gemini/`.
+- Later sign-ins can come from the page (Settings → Providers → **Sign in
+  again**, vap-mcxm). The broker only starts a container from the worker image
+  and passes it the code the owner pastes; it never reads, stores, refreshes or
+  forwards the token. In the container, `agy-login login --no-browser` (a
+  newer official `agy`, pinned in the image for sign-in only, since the jobs'
+  `agy` has no `login` command) signs in to a scratch home. The jobs' `agy`
+  then reads the new sign-in with `/credits`; only if it can is the token file
+  moved into the master home, mode 0600. Otherwise the old sign-in stays and
+  the page says the new one could not be used.
 - Each worker gets its own copy of that `.gemini`, in
   `~/agent-fleet/antigravity-workers/<container>/`. The copy is mounted
   read-only and copied into the worker's private tmpfs home before `agy`
@@ -970,6 +995,19 @@ the message, since a rerun would redo it. A rerun of a job that opened a pull
 request continues from its branch on the forge, so the earlier work stays in
 the pull request; with no new edit it verifies and publishes that work again
 (vap-ygek.36).
+
+**Work kept across a provider switch.** A job whose agent ran and that then
+goes back to the queue (its provider ran out of usage, refused the model or
+the sign-in, or the model server kept failing) keeps the agent's edits. Before
+the job directory is removed, vapulad commits them with its own git directory
+as a `WIP:` commit, after the same credential and tamper guards a publish
+runs, and force-pushes it to the job's branch. The commit is recorded on the
+work item (`saved_work` in its payload), so the next attempt, on any provider
+or agent, continues from it even with no pull request and is told so. If the
+branch no longer points at that commit, the attempt starts over from the base.
+When a guard stops the edits or the push fails, nothing is pushed and the
+checkout is kept on the host under `held-checkouts/` instead. The WIP commit
+is squashed into the job's one commit when it publishes (vap-ozfn).
 
 **Owner messages.** Headless `agy` takes no input mid-turn, so a message waits
 for the turn to end. The finished turn then continues the same conversation

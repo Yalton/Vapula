@@ -1,6 +1,6 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, EffectiveConfig, OperatorConfigReply, ProviderSignIn, Team } from "./api";
+import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, ModelSubstitute, EffectiveConfig, OperatorConfigReply, ProviderSignIn, Team } from "./api";
 import { ProviderSignIns, SignedOutNotice } from "./ProviderSignIn";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
@@ -116,9 +116,30 @@ type ModelProvider = string;
 const OTHER = "__other__";
 
 /** A model select over one provider's list, ending in "Other…" for a typed id. */
-function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false, signedOut }: {
+/** What Vapula runs in place of a named model that does not work; the owner's setting is kept.
+ * nameOf gives a model's name as the picker shows it, without its "(now …)" part. */
+/** others names the agent's other providers that have a model set, which run its jobs meanwhile. */
+function SubstituteNote({ id, sub, provider, pinned, others, nameOf }: { id: string; sub: ModelSubstitute; provider: string; pinned: boolean; others: string[]; nameOf: (id: string) => string }) {
+  // A non-breaking space keeps "Dec 28" on one line on a narrow screen.
+  const dayOf = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" }).replace(" ", "\u00a0");
+  const since = new Date(sub.since).getTime();
+  const named = nameOf(sub.named);
+  const headline = sub.use
+    ? <>Runs for now: <code className="font-mono">{nameOf(sub.use)}</code>, a similar {provider} model.</>
+    : pinned ? <>No similar model is known, so this agent's jobs still use {named}.</>
+      : others.length > 0 ? <>This agent's jobs go to {others.join(" and ")} for now.</>
+        : <>No other provider is on, so this agent's jobs cannot run for now.</>;
+  return <div id={id} data-testid="model-substitute" className="mt-1 space-y-0.5 rounded-lg border border-sky-300/20 bg-sky-300/5 px-2 py-1.5 text-xs text-slate-300">
+    <p className="text-sm font-semibold text-sky-100">{headline}</p>
+    <p>{sub.reason === "missing" ? `${provider} no longer lists ${named}. Vapula checks for ${named} again every few hours.`
+      : `${provider} refused ${named} on ${dayOf(since)}. Vapula tries it again on ${dayOf(since + 86_400_000)}.`}</p>
+    <p>Your choice is still saved.</p>
+  </div>;
+}
+
+function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false, substitute, providerLabel = "The provider", pinned = false, others = [], signedOut }: {
   id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
-  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean;
+  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean; substitute?: ModelSubstitute; providerLabel?: string; pinned?: boolean; others?: string[];
   /** Shown in place of the model-list error when the provider is signed out. */
   signedOut?: React.ReactNode }) {
   const known = listing?.models ?? [];
@@ -149,6 +170,10 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
     </select>
     {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)} />}
     {signedOut ?? (listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>)}
+    {/* A signed-out provider runs no model at all: the sign-in notice says so alone, and the
+        substitute note comes back once it is signed in. */}
+    {!signedOut && substitute && substitute.named === value && <SubstituteNote id={`${id}-substitute`} sub={substitute} provider={providerLabel} pinned={pinned} others={others}
+      nameOf={(m) => (known.find((k) => k.id === m)?.name ?? m).replace(/ \(now [^)]*\)$/, "")} />}
     {error}
   </div>;
 }
@@ -172,6 +197,10 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [modelsAsked, setModelsAsked] = useState(0);
   // Each local engine's own server lists its models, fetched once per page.
   const [models, setModels] = useState<Partial<Record<ModelProvider, ModelsReply>>>({});
+  // Named models Vapula runs a substitute for (vap-m8ue), read with the page.
+  const [substitutes, setSubstitutes] = useState<ModelSubstitute[]>([]);
+  const substituteFor = (provider: string, named: string | undefined) =>
+    substitutes.find((s) => s.provider === provider && s.named === named);
   const [picture, setPicture] = useState("");
   const [error, setError] = useState<FieldError | null>(null);
   const [conflict, setConflict] = useState(false);
@@ -199,6 +228,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   useEffect(() => { load(null); }, []);
+  useEffect(() => { api.modelSubstitutes().then((r) => setSubstitutes(r.substitutes)).catch(() => setSubstitutes([])); }, [tab]);
   // Sign-in state per provider (vap-c4f8): the Providers tab, and each agent's model fields.
   const loadSignIns = () => api.providerSignIns().then((r) => setSignIns(r.providers)).catch((err) => {
     if (isAuthLost(err)) onAuthLost(); else setSignIns((known) => known ?? []);
@@ -475,7 +505,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <ModelField key={`${draft.id}:${provider.id}`} id={`agent-model-${provider.id}`}
             title={provider.required ? `${provider.label} model` : `${provider.label} model (optional)`}
             textLabel={`Custom model ID (${provider.id})`} value={draft.engine.models?.[provider.id] ?? ""} listing={models[provider.id]}
-            optional={!provider.required} signedOut={signedOut(provider.id)}
+            optional={!provider.required} signedOut={signedOut(provider.id)} substitute={substituteFor(provider.id, draft.engine.models?.[provider.id])} providerLabel={provider.label}
+            others={frontierProviders.filter((p) => p.id !== provider.id && (p.required || draft.engine.models?.[p.id])).map((p) => p.label)}
             error={<FieldMessage error={error} field={at(`engine.models.${provider.id}`)} name={`model-${provider.id}`} />}
             onChange={(value) => {
               const next: Record<string, string> = {
@@ -497,7 +528,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             onChange={(value) => update({ engine: { ...draft.engine, fallback_model: value } })} />}
         </>
         : <ModelField key={`${draft.id}:${draft.engine.provider}`} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
-            listing={models[draft.engine.provider as ModelProvider]} signedOut={signedOut(draft.engine.provider)}
+            listing={models[draft.engine.provider as ModelProvider]} substitute={substituteFor(draft.engine.provider, draft.engine.model)} pinned signedOut={signedOut(draft.engine.provider)}
+            providerLabel={frontierProviders.find((p) => p.id === draft.engine.provider)?.label}
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
         <div>

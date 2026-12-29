@@ -166,7 +166,7 @@ func (s *Server) fileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 			if where != "" {
 				note += " (" + where + ")"
 			}
-			return beads.Note(ctx, db, b.ID, note+": "+store.CleanAlertText(f.Detail))
+			return beads.Note(ctx, db, b.ID, note+": "+store.CleanDetailText(f.Detail, maxFaultDetail))
 		}
 	}
 	p := 1
@@ -174,6 +174,10 @@ func (s *Server) fileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 		Labels: []string{"bug", agentFaultLabel, label}})
 	return err
 }
+
+// maxFaultDetail bounds the error text on an agent bead: room for the end of
+// a failing command's output, which an alert's one line has no space for.
+const maxFaultDetail = 1200
 
 // agentFaultBody says which job stopped, where to look and what to do. Its
 // first line and its fault data section are read back off the bead by the
@@ -199,7 +203,7 @@ func agentFaultBody(f scheduler.AgentFault) string {
 	if f.Phase == "review_changes_requested" {
 		label = "Open review points"
 	}
-	fmt.Fprintf(&body, "\n%s: %s\n\n", label, store.CleanAlertText(f.Detail))
+	fmt.Fprintf(&body, "\n%s: %s\n\n", label, store.CleanDetailText(f.Detail, maxFaultDetail))
 	switch f.Phase {
 	case "review_changes_requested":
 		body.WriteString("The reviewer still asks for changes after every repair round. In a fresh session, on another provider than the author's where possible, " +

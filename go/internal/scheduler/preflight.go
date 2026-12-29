@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/publicsuffix"
+
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/store"
 )
@@ -170,7 +172,7 @@ func namedAccess(text string) []accessNeed {
 	for _, m := range jenkinsHostRE.FindAllStringSubmatchIndex(text, -1) {
 		// A host inside a URL is that URL's business: a Jenkins URL is
 		// already a need with its own scheme, and any other URL is not one.
-		if insideAny(urls, m[2]) {
+		if insideAny(urls, m[2]) || !hostShaped(text[m[2]:m[3]]) || strings.HasPrefix(text[m[3]:], "(") {
 			continue
 		}
 		add(accessNeed{Kind: "jenkins", Target: "http://" + text[m[2]:m[3]]})
@@ -179,6 +181,38 @@ func namedAccess(text string) []accessNeed {
 		add(accessNeed{Kind: "cloudflare", Target: "Cloudflare API"})
 	}
 	return needs
+}
+
+// privateSuffixes are the last labels of names on a home or office network
+// that are no public top-level domain (jenkins.internal, ci.jenkins.homelab).
+var privateSuffixes = map[string]bool{
+	"lan": true, "local": true, "home": true, "homelab": true, "internal": true,
+	"intranet": true, "corp": true, "localdomain": true, "localhost": true,
+	"test": true, "example": true, "invalid": true,
+}
+
+// hostShaped reports whether a bare dotted name outside a URL reads as a
+// host name rather than code: it is all lower case, and its last label is a
+// public top-level domain or a private network suffix and no file extension.
+// Code in a task or a pasted patch (jenkins.model.Jenkins, Jenkins.get,
+// jenkins-config.json, jenkins.rootDir) has a capital or ends in a member,
+// class or file extension that no network names, and a call
+// (Jenkins.instance.save()) is skipped by the caller; a real host
+// (jenkins.example.net, jenkins.internal) still counts. Jenkins named by a URL is
+// checked whatever its host.
+func hostShaped(name string) bool {
+	if strings.ToLower(name) != name {
+		return false
+	}
+	last := name[strings.LastIndex(name, ".")+1:]
+	if fileExtBlacklist[last] {
+		return false
+	}
+	if privateSuffixes[last] {
+		return true
+	}
+	_, icann := publicsuffix.PublicSuffix(name)
+	return icann
 }
 
 // jenkinsURL reports whether a URL's own endpoint identifies Jenkins and

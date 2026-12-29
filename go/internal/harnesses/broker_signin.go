@@ -16,6 +16,7 @@ type BrokerSignIn struct {
 	Link       string    `json:"link,omitempty"`
 	DeviceCode string    `json:"device_code,omitempty"`
 	NeedsCode  bool      `json:"needs_code"`
+	CodeHint   string    `json:"code_hint,omitempty"`
 	Message    string    `json:"message"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }

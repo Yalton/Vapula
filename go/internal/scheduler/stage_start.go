@@ -92,7 +92,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
 	branch := BranchName(item.ExternalID)
-	continued, out, err := checkoutJobBranch(ctx, repoDir, askpass, branch, itemBench(item) != nil || item.PRNumber <= 0)
+	continued, out, err := checkoutItemBranch(ctx, item, repoDir, askpass, branch, baseBranch)
 	if err != nil {
 		return envBlocked("git checkout of " + branch + " failed: " + out)
 	}
@@ -290,8 +290,10 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 			picks = rt == "" || rt == "auto" || strings.TrimSpace(eng.Provider) == "frontier"
 		}
 	}
-	// The providers that already failed this job are left out (vap-m8ue).
+	// A named model that does not work runs as its medium-tier substitute,
+	// and the providers that already failed this job are left out (vap-m8ue).
 	named := len(eng.Models)
+	eng = g.Models.Apply(eng, "", "")
 	eng = eng.WithoutFailed(providerFailures(item.PayloadJSON), time.Now())
 	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
 	// The usage holds keep an unsafe job off an agent whose frontier
@@ -328,6 +330,9 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 		"VAPULA_AGENT_ID":  eng.Name,
 		"VAPULA_COORD_URL": g.CoordURL,
 	}
+	if catalog := g.jobCatalogURL(provName); catalog != "" {
+		env["FLEET_CATALOG_URL"] = catalog
+	}
 	// The PR reviewer runs in this container too, so the Antigravity login
 	// is mounted when the reviewer may run on Antigravity (vap-isog).
 	if rtName == "antigravity" || g.reviewerMayUseAntigravity(item.AgentID) {
@@ -345,6 +350,16 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 		modelName: modelName, brokerURL: brokerURL, brokerToken: brokerToken, workerEnv: env,
 		idleTimeout: idleTimeout,
 	}, cleanup, nil
+}
+
+// jobCatalogURL is the catalog a job on provider is given as
+// FLEET_CATALOG_URL, or "" for none. Every job gets it while the catalog is
+// on. Rule for later (docs/design.md, Backends): a job on a pay-per-use API
+// provider must get no catalog, or one limited to the owner's allow list;
+// no provider is billed per use today, so none is left out yet.
+func (g GitPipelineExecutor) jobCatalogURL(provider string) string {
+	_ = provider
+	return g.CatalogURL
 }
 
 // reviewerMayUseAntigravity reports whether the agent that reviews author's

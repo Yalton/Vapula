@@ -18,6 +18,9 @@ import (
 // GitPipelineExecutor executes a WorkItem end-to-end:
 // clone -> branch -> worker container (agent turns, verify, repairs) -> commit/push -> Forge PR.
 type GitPipelineExecutor struct {
+	// Models is the fleet's record of named models that do not work and
+	// their medium-tier substitutes (vap-m8ue); nil substitutes nothing.
+	Models       *harnesses.ModelSubstitutes
 	ForgeURL     string
 	ForgeToken   string
 	GitHubToken  string
@@ -25,6 +28,9 @@ type GitPipelineExecutor struct {
 	DefaultModel string
 	CoordURL     string
 	BrokerURL    string
+	// CatalogURL is where a worker reaches vapulad's read-only forge
+	// catalog; empty when the catalog is off (vap-y6sk, jobCatalogURL).
+	CatalogURL   string
 	ResolveAgent func(agentID string) harnesses.AgentEngine
 	Driver       harnesses.Driver
 	// Containers runs the job's worker container; nil means docker.
@@ -121,6 +127,11 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	g.finishAttempt(ctx, js, out)
 	g.noteFleetPull(ctx, item, js, dir, out)
 	hold := g.holdsCheckout(out, dir)
+	if keepsWork(item, js, out) && !stopped(ctx) {
+		note, keep := g.keepWork(ctx, item, js, dir, target)
+		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
+		hold = hold || (keep && g.heldCheckoutsDir() != "")
+	}
 	if hold {
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.heldCheckoutNote(dir))
 	}
