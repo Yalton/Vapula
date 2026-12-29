@@ -115,17 +115,9 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		}
 	}
 
-	tryIt := ""
-	if walk := itemWalk(item); walk != nil {
-		// A walk is told how the program starts in its own prompt; its
-		// result file is never a change.
-		prompt = intake.WalkPrompt(item.Repo, *walk, readRepoPolicyFromDir(repoDir).TryCommand)
-		if err := excludeFromCommits(repoDir, "/"+intake.WalkResultFile); err != nil {
-			return envBlocked("could not set up the checkout: " + err.Error())
-		}
-	} else if itemBench(item) == nil {
-		// Read from the fresh clone of the base branch, before the agent runs.
-		tryIt = tryItInstruction(readRepoPolicyFromDir(repoDir).TryCommand)
+	prompt, tryIt, err := promptSteps(item, repoDir, baseBranch, prompt)
+	if err != nil {
+		return envBlocked("could not set up the checkout: " + err.Error())
 	}
 	image := g.workerImage()
 	rtCfg, cleanupGrant, err := g.prepareAgentRuntime(ctx, item, image, repoDir, threadID)
@@ -489,4 +481,24 @@ func itemThreadID(item *store.WorkItem) string {
 // BranchName is the work branch a job runs on: vapula/<sanitized job id>.
 func BranchName(externalID string) string {
 	return "vapula/" + sanitizeName(externalID)
+}
+
+// promptSteps is the job's prompt and the steps appended to it: a walk is
+// told how the program starts in its own prompt, and its result file is
+// never a change; other runs but benchmarks get the try-it step, read from
+// the fresh clone of the base branch before the agent runs, and a direct job
+// also the already-done note (vap-9jlf).
+func promptSteps(item *store.WorkItem, repoDir, baseBranch, prompt string) (string, string, error) {
+	if walk := itemWalk(item); walk != nil {
+		prompt = intake.WalkPrompt(item.Repo, *walk, readRepoPolicyFromDir(repoDir).TryCommand)
+		return prompt, "", excludeFromCommits(repoDir, "/"+intake.WalkResultFile)
+	}
+	if itemBench(item) != nil {
+		return prompt, "", nil
+	}
+	tryIt := tryItInstruction(readRepoPolicyFromDir(repoDir).TryCommand)
+	if item.SourceKind == "direct" {
+		tryIt += alreadyDoneInstruction(baseBranch)
+	}
+	return prompt, tryIt, nil
 }
