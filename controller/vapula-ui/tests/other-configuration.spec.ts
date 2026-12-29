@@ -174,3 +174,36 @@ test("the usage drill is set on the Fleet tab and shows on Other configuration",
   const cleared = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
   expect(cleared.drill_frontier_out ?? []).toEqual([]);
 });
+
+// An agent on Auto is described from its saved settings: the providers it picks from, in the
+// fleet's order, and its own job limit; a pinned agent says what it runs (owner review, 2026-12-29).
+test("an agent on Auto says which providers it picks from, from its real settings", async ({ page }) => {
+  const other = await openOther(page);
+  const settings = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings);
+  const order: string[] = settings.fleet.fallback_order?.length ? settings.fleet.fallback_order : ["claude", "antigravity", "codex", "local"];
+  const names: Record<string, string> = { claude: "Claude", codex: "Codex", antigravity: "Gemini" };
+  const card = other.getByRole("region", { name: "Agents" });
+  type Saved = { name: string; archived: boolean; max_concurrent?: number;
+    engine: { runtime: string; provider: string; model?: string; models?: Record<string, string>; fallback_model?: string } };
+  const auto = (settings.agents as Saved[]).filter((a) => !a.archived && (a.engine.runtime === "auto" || !a.engine.runtime || a.engine.provider === "frontier"));
+  expect(auto.length).toBeGreaterThan(0);
+  for (const a of auto) {
+    const row = card.getByRole("listitem").filter({ hasText: a.name });
+    await expect(row).toContainText(`${a.name} picks`);
+    await expect(row).not.toContainText("runs Claude Code on Claude");
+    for (const p of order.filter((p) => p !== "local" && a.engine.models?.[p]))
+      await expect(row).toContainText(`${names[p] ?? p} (${a.engine.models![p]})`);
+    if (a.max_concurrent) await expect(row).toContainText(`up to ${a.max_concurrent} job`);
+  }
+  // A changed setting changes the line: give the first Auto agent its own limit.
+  const first = auto[0];
+  await page.route((url) => url.pathname === "/api/settings", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    const body = await (await route.fetch()).json();
+    body.settings.agents.find((x: Saved) => x.name === first.name).max_concurrent = 7;
+    await route.fulfill({ json: body });
+  });
+  await page.goto("/settings?tab=other");
+  await expect(page.getByRole("region", { name: "Agents" }).getByRole("listitem").filter({ hasText: first.name }))
+    .toContainText("up to 7 jobs at once");
+});

@@ -1,4 +1,4 @@
-import { ApiClientAccess, ConfigValue, CredentialStatus, EffectiveConfig, OperatorConfigReply } from "./api";
+import { AgentSettings, ApiClientAccess, ConfigValue, CredentialStatus, EffectiveConfig, OperatorConfigReply } from "./api";
 
 // The Other configuration tab in plain words (vap-f4r8): what needs the owner first, then each
 // group with a plain name, what it is and whether the owner ever needs to touch it. Variable
@@ -148,9 +148,33 @@ const count = (n: number, one: string, many: string) => n === 1 ? `1 ${one}` : `
 /** An agent as the sidebar lists it. */
 export type OverviewAgent = { id: string; handle?: string; name: string; engine?: string };
 
+/** The provider order a picking agent moves through when fleet.fallback_order is unset
+ * (harnesses.DefaultProviderOrder). */
+export const DEFAULT_ORDER = ["claude", "antigravity", "codex", "local"];
+
+const either = (names: string[]) => names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+
+/** What an agent runs, from its saved settings: an agent on Auto picks from its providers in
+ * the fleet's order; a pinned one says what it runs after routing (routed, when known). */
+export function agentRuns(agent: AgentSettings | undefined, routed: AgentRow | undefined, order: string[], fallback?: string): string {
+  const most = agent?.max_concurrent ? String(agent.max_concurrent) : routed?.most;
+  const limit = most ? `, up to ${count(Number(most), "job", "jobs")} at once` : "";
+  const e = agent?.engine;
+  if (e && (!e.runtime || e.runtime === "auto" || e.provider === "frontier")) {
+    const picks = order.filter((p) => p !== "local" && e.models?.[p]?.trim()).map((p) => `${PROVIDER[p] ?? p} (${e.models![p]})`);
+    const local = e.fallback_model ? `, then the local model (${e.fallback_model})` : "";
+    return picks.length ? `picks ${either(picks)}, whichever has usage left${local}${limit}`
+      : `runs on the local model${e.fallback_model ? ` (${e.fallback_model})` : ""}${limit}`;
+  }
+  if (routed) return `runs ${RUNTIME[routed.runtime] ?? routed.runtime} on ${PROVIDER[routed.provider] ?? routed.provider}${routed.model ? ` (${routed.model})` : ""}${limit}`;
+  if (e) return `runs ${RUNTIME[e.runtime] ?? e.runtime} on ${PROVIDER[e.provider] ?? e.provider}${e.model ? ` (${e.model})` : ""}${limit}`;
+  return fallback ? `runs ${fallback}` : "is set up";
+}
+
 /** The overview: problems first, then each group in plain words. */
-export function OtherConfigOverview({ host, owner, credentials, agents, onOpenTab }: {
+export function OtherConfigOverview({ host, owner, credentials, agents, settingsAgents, order, onOpenTab }: {
   host: EffectiveConfig; owner: OperatorConfigReply; credentials: CredentialStatus | null; agents: OverviewAgent[];
+  settingsAgents: AgentSettings[]; order: string[];
   onOpenTab: (tab: "agents" | "fleet") => void;
 }) {
   const s = byKey(host.service);
@@ -193,8 +217,8 @@ export function OtherConfigOverview({ host, owner, credentials, agents, onOpenTa
       <Group title="Agents">
         {agents.length ? agents.map((a) => {
           const r = routed.get(a.id) ?? (a.handle ? routed.get(a.handle) : undefined);
-          const runs = r ? `runs ${RUNTIME[r.runtime] ?? r.runtime} on ${PROVIDER[r.provider] ?? r.provider}${r.model ? ` (${r.model})` : ""}${r.most ? `, up to ${count(Number(r.most), "job", "jobs")} at once` : ""}`
-            : a.engine ? `runs ${a.engine}` : "is set up";
+          const saved = settingsAgents.find((x) => x.id === a.id || (!!a.handle && x.handle === a.handle));
+          const runs = agentRuns(saved, r, order, a.engine);
           return <li key={a.id} className="py-1.5 text-xs text-slate-300"><span className="font-medium text-slate-100">{a.name}</span> {runs}.</li>;
         }) : <li className="py-1.5 text-xs text-slate-400">No agents yet.</li>}
         <li className="pt-2"><button type="button" onClick={() => onOpenTab("agents")}

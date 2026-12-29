@@ -5,7 +5,7 @@ import { ProviderSignIns, SignedOutNotice } from "./ProviderSignIn";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 import { ScannerTrustSettings } from "./ScannerTrustSettings";
-import { OtherConfigOverview, TechnicalDetails } from "./OtherConfiguration";
+import { DEFAULT_ORDER, OtherConfigOverview, TechnicalDetails } from "./OtherConfiguration";
 import { CredentialSettings } from "./CredentialSettings";
 import { TrackRecordPanel } from "./TrackRecord";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
@@ -605,6 +605,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       </div>
       {hostConfig && ownerConfig ? <OtherConfigOverview host={hostConfig} owner={ownerConfig} credentials={credentialStatus}
         agents={contacts.filter((c) => !c.archived)}
+        settingsAgents={settings.agents} order={fleet.fallback_order?.length ? fleet.fallback_order : DEFAULT_ORDER}
         onOpenTab={(name) => { setTab(name); setNotice(""); }} /> : <p role="status">Loading…</p>}
       <ScannerTrustSettings key={settings.version} fleet={fleet} busy={busy}
         onSave={(updated) => saveFleet(updated, "Saved repository rules")} />
