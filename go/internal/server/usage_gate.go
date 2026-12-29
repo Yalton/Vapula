@@ -71,7 +71,7 @@ func (s *Server) UsageHolds() store.UsageHolds {
 			continue
 		}
 		if st := statuses[prov]; st.State == creditsState {
-			holds[a.ID] = store.UsageHold{AtLimit: true, Reason: "Antigravity is out: " + st.Detail +
+			holds[a.ID] = store.UsageHold{AtLimit: true, Reason: "Gemini (Google Antigravity) is out: " + st.Detail +
 				". The job waits, or moves to the next agent on the fallback order"}
 			continue
 		}
