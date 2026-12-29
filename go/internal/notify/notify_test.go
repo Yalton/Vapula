@@ -66,7 +66,7 @@ func TestNeedsOwnerPagesAndPostsOnce(t *testing.T) {
 		t.Fatalf("pages=%d posts=%d, want 1 and 1", len(r.pager.pages), len(r.feed.posts))
 	}
 	p := r.pager.pages[0]
-	if !strings.Contains(p.Title, "needs you") || !strings.Contains(p.Message, "r-1 Fix the thing") {
+	if p.Title != "Vapula: r needs you" || !strings.Contains(p.Message, "“Fix the thing”") || strings.Contains(p.Message, "r-1") {
 		t.Fatalf("page = %+v", p)
 	}
 	for _, text := range []string{p.Message, r.feed.posts[0].Summary, r.feed.posts[0].Body} {
@@ -98,7 +98,7 @@ func TestOnlyPriorityOneFailuresPage(t *testing.T) {
 	for _, e := range []JobEnd{p2, p1, direct} {
 		r.sig.JobEnded(ctx, e)
 	}
-	if len(r.pager.pages) != 1 || !strings.Contains(r.pager.pages[0].Title, "P1 job failed") {
+	if len(r.pager.pages) != 1 || !strings.Contains(r.pager.pages[0].Title, "priority-1 job failed") {
 		t.Fatalf("pages = %+v, want one for the P1 bead", r.pager.pages)
 	}
 	if len(r.feed.posts) != 3 {
@@ -212,5 +212,73 @@ func TestNewIsOffWithoutURLs(t *testing.T) {
 	}
 	if _, err := New(Config{Feed: FeedConfig{URL: "https://x", TokenFile: filepath.Join(t.TempDir(), "missing")}}, nil); err == nil {
 		t.Fatal("a missing token file was accepted")
+	}
+}
+
+// vap-i6ch: a page says what happened, what it means and what to do, as
+// whole sentences, with no ids, phase codes or raw error text.
+func TestAPageIsPlainSentencesWithoutIdsOrCodes(t *testing.T) {
+	phases := []string{"review_changes_requested", "forge_unavailable_exhausted", "model_unavailable_exhausted",
+		"broker_refused_exhausted", "usage_limit_exhausted", "no_frontier_exhausted", "provider_failed_exhausted",
+		"launch_failed_exhausted", "credential_check", "env_blocked", "integration_branch", "worker_oom", "tamper_check",
+		"smoke_failed", "verify_failed_pr_open", "ci_failed", "ci_wait_failed", "ci_repair_failed", "merge_failed",
+		"rebase_conflict", "ci_repair_push", "pr_check", "pr_closed", "worker_failed", "idle_timeout", "verify_failed", "something_new"}
+	for _, phase := range phases {
+		e := needsOwner("x-9", phase)
+		_, msg := pageText(e)
+		lines := strings.Split(msg, "\n")
+		if len(lines) != 3 {
+			t.Fatalf("%s: %d lines, want what happened, what it means and what to do: %q", phase, len(lines), msg)
+		}
+		for _, l := range lines {
+			if !strings.HasSuffix(l, ".") {
+				t.Fatalf("%s: %q is not a whole sentence", phase, l)
+			}
+		}
+		for _, bad := range []string{"x-9", phase, "verify failed", "token", "forge.example", "bead:"} {
+			if strings.Contains(msg, bad) {
+				t.Fatalf("%s: page carries %q: %q", phase, bad, msg)
+			}
+		}
+	}
+}
+
+// A review that could not finish is Vapula's trouble: an agent gets it,
+// the owner's phone does not. The feed still reports it.
+func TestAReviewFailureDoesNotPage(t *testing.T) {
+	r := newRig(t)
+	r.sig.JobEnded(context.Background(), needsOwner("r-3", "review_failed"))
+	if len(r.pager.pages) != 0 || len(r.feed.posts) != 1 {
+		t.Fatalf("pages=%d posts=%d, want 0 and 1", len(r.pager.pages), len(r.feed.posts))
+	}
+}
+
+// A page with no pull request links the job; a long title is cut at a word.
+func TestAPageLinksTheJobAndCutsALongTitleAtAWord(t *testing.T) {
+	r := newRig(t)
+	e := needsOwner("r-4", "worker_oom")
+	e.JobURL = "https://vapula.example/?contact=clio&thread=t1"
+	e.Title = strings.Repeat("Make the settings page say plainly ", 4)
+	r.sig.JobEnded(context.Background(), e)
+	p := r.pager.pages[0]
+	if p.Link != e.JobURL {
+		t.Fatalf("link = %q, want the job", p.Link)
+	}
+	first := strings.Split(p.Message, "\n")[0]
+	if !strings.Contains(first, " the…” ran out of memory.") {
+		t.Fatalf("title cut = %q", first)
+	}
+}
+
+func TestAnOwnerAlertKeepsItsTitleTextAndLink(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	r.sig.OwnerAlert(ctx, "signin:claude", "Vapula: sign in to Claude again", "Claude is signed out.", "https://vapula.example/settings?tab=providers")
+	r.sig.OwnerAlert(ctx, "signin:claude", "Vapula: sign in to Claude again", "Claude is signed out.", "https://vapula.example/settings?tab=providers")
+	if len(r.pager.pages) != 1 {
+		t.Fatalf("pages = %d, want 1", len(r.pager.pages))
+	}
+	if p := r.pager.pages[0]; p.Title != "Vapula: sign in to Claude again" || p.Link != "https://vapula.example/settings?tab=providers" {
+		t.Fatalf("page = %+v", p)
 	}
 }

@@ -3,9 +3,15 @@
 vapulad can tell the owner what the fleet did without anyone having to remember to report it (vap-yk2y.3). It sends two kinds of signal:
 
 - **Pages** go to the owner's phone, for severe problems only:
-  - a job that ends needing the owner (`needs_owner`), except phases listed as quiet (by default `stopped`, the operator's own stop);
+  - a job that ends needing the owner (`needs_owner`). Two kinds of phase are left out:
+    - phases listed as quiet (by default `stopped`, the operator's own stop);
+    - phases that are Vapula's own trouble rather than an owner decision. Today that is `review_failed`, a review that could not finish. vapulad files a bead for an agent about it in Vapula's fault database (config.json `canary.fault_database`), labelled `agent-fault` and `agent-fault:<phase>`, one bead per pull request; a repeat adds a note to it;
   - a priority-0 or priority-1 bead whose job failed;
-  - an owner alert vapulad raises outside a job: today, its state disk over 92% full (the alert itself appears at 80%; only 92% pages).
+  - an owner alert vapulad raises outside a job:
+    - its state disk over 92% full (the alert itself appears at 80%; only 92% pages);
+    - a provider whose sign-in ran out (the broker reports it `needs-login`). This page goes out once per sign-out, naming the agents whose jobs wait and the ones that switch to another provider. Its link opens Settings on the Providers tab (`/settings?tab=providers`), where the provider is signed in again. vapulad checks every 2 minutes. Once the provider is signed in again, a later sign-out pages again. A restart forgets what was sent, so only the dedup window holds a repeat back then.
+
+  A page is written for the phone. It says what happened, what that means for the work and what to do, in that order, as three whole sentences. It carries no bead or job ids, no phase codes and no raw error text; the job and the feed post keep those. Only the job's title is shortened, at a word. The page links the pull request, or else the job's page when `VAPULA_PUBLIC_URL` is set.
 - **Posts** go to the outcome feed, one per outcome worth reporting:
   - a pull request opened;
   - a pull request merged;
@@ -20,7 +26,7 @@ Both are off until configured. A signal that fails to send is logged (`notify: p
 
 Every page and post is recorded in the database (`vap_notices`, kept a week) before it is sent. A restart, or a job that ends the same way twice, therefore never sends it again.
 
-- **Dedup.** The same page is not sent again within `dedup_hours` (default 12). An owner alert is "the same" while its condition is, however its numbers change. For a job, "the same page" means the same work item and phase. A cause outside the work hits every job at once: the forge, the model server, the credential broker or provider usage kept failing (any `*_exhausted` phase). That cause pages once per window, however many jobs it stops.
+- **Dedup.** The same page is not sent again within `dedup_hours` (default 12). An owner alert is "the same" while its condition is, however its numbers change. For a job, "the same page" means the same work item and phase. A cause outside the work hits every job at once: the forge, the model server, the credential broker or provider usage kept failing (any `*_exhausted` phase), or a credential or setting is missing (`credential_check`, `env_blocked`). That cause pages once per window, however many jobs it stops.
 - **Hourly limit.** At most `max_per_hour` pages (default 6) go out in any hour. Pages over the limit are held back and counted, and the next page sent says how many were held back. Everything is still in the Vapula Inbox.
 - **Posts** are sent once per outcome. A pull request is posted once when it is opened and once when it is merged. Posts have no hourly limit.
 

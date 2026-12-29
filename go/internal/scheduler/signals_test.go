@@ -65,7 +65,7 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 
 	ctx := context.Background()
 	payload := `{"title":"Fix the login","labels":["order:trip"]}`
-	for _, id := range []string{"b-owner", "b-pr", "b-retry"} {
+	for _, id := range []string{"b-owner", "b-pr", "b-retry", "b-review"} {
 		if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "bead:org/r:" + id, SourceKind: "bead", ExternalID: id, Repo: "org/r",
 			AgentID: "local", Priority: 2, PayloadJSON: payload}, time.Now()); err != nil {
 			t.Fatal(err)
@@ -82,25 +82,43 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed"}
 		case "b-owner":
 			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed", ErrorKind: "code_fail", ErrorDetail: "tests failed"}
+		case "b-review":
+			return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: PhaseReviewFailed, ErrorKind: PhaseReviewFailed,
+				ErrorDetail: "the reviewer did not finish", PRNumber: 5, PRURL: "https://forge.example/org/r/pulls/5"}
 		case "b-pr":
 			return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: store.PhasePROpened, PRNumber: 4, PRURL: "https://forge.example/org/r/pulls/4"}
 		}
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable"}
 	}}
-	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 4},
-		LeaseTTL: time.Minute, MaxInfraRequeues: 99, Signals: signals}
-	if _, err := sched.Tick(ctx, 4); err != nil {
+	var faults []AgentFault
+	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 5},
+		LeaseTTL: time.Minute, MaxInfraRequeues: 99, Signals: signals,
+		JobLink: func(thread string) string { return "https://vapula.example/?thread=" + thread },
+		FileAgentFault: func(_ context.Context, f AgentFault) error {
+			mu.Lock()
+			faults = append(faults, f)
+			mu.Unlock()
+			return nil
+		}}
+	if _, err := sched.Tick(ctx, 5); err != nil {
 		t.Fatal(err)
 	}
 	sched.Wait()
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(pages) != 1 || !strings.Contains(pages[0], "needs you - org/r") || !strings.Contains(pages[0], "b-owner Fix the login") {
-		t.Fatalf("pages = %q, want one for b-owner", pages)
+	// vap-i6ch: the page is plain sentences with no ids; the review that
+	// could not finish goes to an agent, not the owner's phone.
+	if len(pages) != 1 || !strings.HasPrefix(pages[0], "Vapula: r needs you|The tests for “Fix the login” do not pass.") ||
+		strings.Contains(pages[0], "b-owner") {
+		t.Fatalf("pages = %q, want one plain page for b-owner", pages)
 	}
-	if len(posts) != 2 {
-		t.Fatalf("posts = %v, want b-owner's and b-pr's", posts)
+	if len(faults) != 1 || faults[0].PRNumber != 5 || faults[0].JobTitle != "Fix the login" ||
+		faults[0].JobURL != "https://vapula.example/?thread=bead-b-review" {
+		t.Fatalf("agent faults = %+v, want one for b-review", faults)
+	}
+	if len(posts) != 3 {
+		t.Fatalf("posts = %v, want b-owner's, b-review's and b-pr's", posts)
 	}
 	var sawPR bool
 	for _, p := range posts {

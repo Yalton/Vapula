@@ -81,6 +81,14 @@ type Scheduler struct {
 	// now, to review PRs the local model wrote (ReviewHeldPRs); "" when
 	// none can. nil: held PRs wait for the owner.
 	HeldReviewAgent func() string
+	// JobLink is the web page address of a job's thread for the owner's
+	// page, or "" (Server.JobLink); nil links no job.
+	JobLink func(threadID string) string
+	// FileAgentFault files a bead for an agent about a job that stopped for
+	// Vapula's own trouble, such as a review that could not finish, so the
+	// owner is not paged for it (vap-i6ch; Server.FileAgentFault). nil
+	// files nothing.
+	FileAgentFault FaultFiler
 	// ProviderRefused is told the provider of each job its provider refused
 	// for a usage limit, so it counts as out for a while (Server.
 	// ProviderRefused); nil records nothing.
@@ -358,6 +366,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	s.recordBeadOutcome(ctx, item, outcome, nowFn)
 
 	s.alertGaveUp(ctx, item, outcome, nowFn())
+	s.fileAgentFault(ctx, item, outcome)
 	s.signalEnd(ctx, item, outcome)
 	s.settleWalk(ctx, item, outcome)
 

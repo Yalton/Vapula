@@ -41,9 +41,15 @@ type Server struct {
 	// followUpBeads files reviewer follow-up beads (follow_ups.go); nil
 	// means the bd CLI. Tests set a fake.
 	followUpBeads adapters.BeadCreator
-	forgeToken    string
-	githubToken   string
-	mux           *http.ServeMux
+	// faultBeads files agent fault beads (agent_faults.go); nil means the
+	// bd CLI. Tests set a fake.
+	faultBeads faultBeads
+	// signInAlerts remembers which signed-out providers were paged
+	// (signin_alerts.go).
+	signInAlerts signInAlerts
+	forgeToken   string
+	githubToken  string
+	mux          *http.ServeMux
 	// limits are the limits vapulad loaded (WithLimits); nil in tests.
 	limits *config.LoadedLimits
 	// broker is the credential broker's admin socket, which lists the

@@ -163,7 +163,11 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [ownerConfig, setOwnerConfig] = useState<OperatorConfigReply | null>(null);
   const [hostConfig, setHostConfig] = useState<EffectiveConfig | null>(null);
   const [credentialStatus, setCredentialStatus] = useState<CredentialStatus | null>(null);
-  const [tab, setTab] = useState<keyof typeof TABS>("agents");
+  // A link can open a tab: /settings?tab=providers is the sign-in alert's (vap-i6ch).
+  const [tab, setTab] = useState<keyof typeof TABS>(() => {
+    const asked = new URLSearchParams(window.location.search).get("tab");
+    return asked && asked in TABS ? asked as keyof typeof TABS : "agents";
+  });
   const [signIns, setSignIns] = useState<ProviderSignIn[] | null>(null);
   const [modelsAsked, setModelsAsked] = useState(0);
   // Each local engine's own server lists its models, fetched once per page.

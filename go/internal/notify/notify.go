@@ -96,6 +96,9 @@ type JobEnd struct {
 	ErrorDetail string
 	PRNumber    int
 	PRURL       string
+	// JobURL opens the job in Vapula's web page; the page links it when
+	// there is no pull request. "" when vapulad has no public URL.
+	JobURL string
 }
 
 // JobEnded sends what a job's end calls for: a page when the job needs the
@@ -129,6 +132,16 @@ func (s *Signals) Alert(ctx context.Context, key, text string) {
 	s.page(ctx, "alert:"+key, Page{Title: "Vapula alert", Message: text, Tags: []string{"warning"}})
 }
 
+// OwnerAlert pages an owner alert with its own title and link, such as a
+// provider whose sign-in ran out (vap-i6ch). Its text is written for the
+// phone already: whole sentences with no ids, so it is not cut.
+func (s *Signals) OwnerAlert(ctx context.Context, key, title, text, link string) {
+	if s == nil || key == "" || strings.TrimSpace(text) == "" {
+		return
+	}
+	s.page(ctx, "alert:"+key, Page{Title: title, Message: text, Link: link, Tags: []string{"warning"}})
+}
+
 // Test sends one test page and one test post, at most once a day, so a new
 // set-up can be seen working end to end (config.json signals.test_on_start).
 func (s *Signals) Test(ctx context.Context) {
@@ -150,12 +163,9 @@ func (s *Signals) Test(ctx context.Context) {
 }
 
 func (s *Signals) jobPage(e JobEnd) (string, Page, bool) {
-	var title string
 	switch {
-	case e.FinalState == store.WorkStateNeedsOwner && !s.QuietPhases[e.Phase]:
-		title = "Vapula: needs you - " + e.Repo
+	case e.FinalState == store.WorkStateNeedsOwner && !s.QuietPhases[e.Phase] && !AgentPhases[e.Phase]:
 	case e.FinalState == store.WorkStateFailed && e.SourceKind == "bead" && e.Priority <= 1:
-		title = fmt.Sprintf("Vapula: P%d job failed - %s", e.Priority, e.Repo)
 	default:
 		return "", Page{}, false
 	}
@@ -165,8 +175,12 @@ func (s *Signals) jobPage(e JobEnd) (string, Page, bool) {
 	if systemic(e.Phase) {
 		key = "phase:" + e.Phase
 	}
-	msg := what(e) + "\n" + reason(e)
-	return key, Page{Title: title, Message: msg, Link: e.PRURL, Tags: []string{"rotating_light"}}, true
+	title, msg := pageText(e)
+	link := e.PRURL
+	if link == "" {
+		link = e.JobURL
+	}
+	return key, Page{Title: title, Message: msg, Link: link, Tags: []string{"rotating_light"}}, true
 }
 
 func (s *Signals) jobPost(e JobEnd) (string, Post, bool) {
@@ -271,8 +285,13 @@ func (s *Signals) logf(format string, args ...any) {
 }
 
 // systemic reports a phase whose cause is outside the job: the forge, the
-// model server, the credential broker or provider usage kept failing.
+// model server, the credential broker or provider usage kept failing, or a
+// credential or setting is missing. One page covers every job it stops.
 func systemic(phase string) bool {
+	switch phase {
+	case "credential_check", "env_blocked":
+		return true // a missing credential or setting stops every job that needs it
+	}
 	return strings.HasSuffix(phase, "_exhausted")
 }
 
