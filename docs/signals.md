@@ -2,16 +2,17 @@
 
 vapulad can tell the owner what the fleet did without anyone having to remember to report it (vap-yk2y.3). It sends two kinds of signal:
 
-- **Pages** go to the owner's phone, for severe problems only:
-  - a job that ends needing the owner (`needs_owner`). Two kinds of phase are left out:
-    - phases listed as quiet (by default `stopped`, the operator's own stop);
-    - phases that are Vapula's own trouble rather than an owner decision. Today that is `review_failed`, a review that could not finish. vapulad files a bead for an agent about it in Vapula's fault database (config.json `canary.fault_database`), labelled `agent-fault` and `agent-fault:<phase>`, one bead per pull request; a repeat adds a note to it;
-  - a priority-0 or priority-1 bead whose job failed;
+- **Pages** go to the owner's phone only when the owner is really needed: agents have tried and cannot go on, and only the owner can act or decide (vap-i6ch). The last sentence of every page says what only the owner can do. A page goes out for:
+  - a reviewer that still asks for changes after every repair round (`review_changes_requested`). Only the owner decides whether to merge it as it is, close it, or say what to change;
   - an owner alert vapulad raises outside a job:
     - its state disk over 92% full (the alert itself appears at 80%; only 92% pages);
-    - a provider whose sign-in ran out (the broker reports it `needs-login`). This page goes out once per sign-out, naming the agents whose jobs wait and the ones that switch to another provider. Its link opens Settings on the Providers tab (`/settings?tab=providers`), where the provider is signed in again. vapulad checks every 2 minutes. Once the provider is signed in again, a later sign-out pages again. A restart forgets what was sent, so only the dedup window holds a repeat back then.
+    - a provider an agent uses whose sign-in ran out (the broker reports it `needs-login`). This page goes out once per sign-out. Its link opens Settings on the Providers tab (`/settings?tab=providers`), where the provider is signed in again. vapulad checks every 2 minutes. Once the provider is signed in again, a later sign-out pages again. A restart forgets what was sent, so only the dedup window holds a repeat back then. A provider no agent uses does not page. For a provider with no Sign in again button yet, the page names who helps instead: `signals.sign_in_helper` in config.json.
 
-  A page is written for the phone. It says what happened, what that means for the work and what to do, in that order, as three whole sentences. It carries no bead or job ids, no phase codes and no raw error text; the job and the feed post keep those. Only the job's title is shortened, at a word. The page links the pull request, or else the job's page when `VAPULA_PUBLIC_URL` is set.
+  Everything else goes to an agent, not the owner's phone. That covers every other job that ends needing the owner, such as failing tests or checks, a review that could not finish, the forge or the model server being down, and a priority-0 or priority-1 bead whose job failed. vapulad files a bead for an agent about it in Vapula's fault database (config.json `canary.fault_database`), labelled `agent-fault` and `agent-fault:<phase>`. There is one bead per pull request or job, and one per cause outside the job (any `*_exhausted` phase, or `env_blocked`), whatever the repository. A repeat while the bead is open adds a note to it. Two kinds of phase neither page nor file a bead: the quiet phases (by default `stopped`, the operator's own stop), and `pr_closed`, a pull request someone closed.
+
+  A job whose every provider is out of usage or signed out does not end: it waits in the queue and starts by itself once a provider is back. Its queue reason says why it waits. When the reason is a sign-in, the sign-in page is the only page.
+
+  A page is written for the phone. It says what happened, what that means for the work and what only the owner can do, in that order, as three whole sentences. It carries no bead or job ids, no phase codes and no raw error text; the job and the feed post keep those. Only the job's title is shortened, at a word. The page links the pull request, or else the job's page when `VAPULA_PUBLIC_URL` is set.
 - **Posts** go to the outcome feed, one per outcome worth reporting:
   - a pull request opened;
   - a pull request merged;
@@ -26,7 +27,7 @@ Both are off until configured. A signal that fails to send is logged (`notify: p
 
 Every page and post is recorded in the database (`vap_notices`, kept a week) before it is sent. A restart, or a job that ends the same way twice, therefore never sends it again.
 
-- **Dedup.** The same page is not sent again within `dedup_hours` (default 12). An owner alert is "the same" while its condition is, however its numbers change. For a job, "the same page" means the same work item and phase. A cause outside the work hits every job at once: the forge, the model server, the credential broker or provider usage kept failing (any `*_exhausted` phase), or a credential or setting is missing (`credential_check`, `env_blocked`). That cause pages once per window, however many jobs it stops.
+- **Dedup.** The same page is not sent again within `dedup_hours` (default 12). An owner alert is "the same" while its condition is, however its numbers change. For a job, "the same page" means the same work item and phase.
 - **Hourly limit.** At most `max_per_hour` pages (default 6) go out in any hour. Pages over the limit are held back and counted, and the next page sent says how many were held back. Everything is still in the Vapula Inbox.
 - **Posts** are sent once per outcome. A pull request is posted once when it is opened and once when it is merged. Posts have no hourly limit.
 
@@ -50,9 +51,12 @@ The settings go in `~/.config/vapula/config.json` on the vapulad host. vapulad r
     "url": "http://AGORA-HOST:PORT",
     "token_file": "/home/USER/.config/vapula/agora-token"
   },
-  "test_on_start": false
+  "test_on_start": false,
+  "sign_in_helper": "your agent session"
 }
 ```
+
+- `sign_in_helper` names who helps the owner sign a provider in again when it has no Sign in again button yet. The sign-in page then ends "There is no button for Gemini yet. Ask <sign_in_helper> to help you sign in." Unset, it says "your agent session".
 
 - `pager.url` is the full ntfy topic URL. The owner's phone must be subscribed to that topic, or the page is delivered and never rings. `token_file` is optional; an open topic needs none.
 - `feed.url` is the Agora server's base URL. vapulad posts to `/api/posts` with the bearer token in `token_file`. Create the account once on the Agora host with `agora account add vapula --name Vapula --json`. It prints the token once: write it to the token file (mode 0600) and nowhere else.

@@ -50,7 +50,8 @@ func (s *Server) threadURL(th store.Thread) string {
 }
 
 // FileAgentFault files a bead for an agent about f in Vapula's fault
-// database (scheduler.FaultFiler).
+// database (scheduler.FaultFiler). One bead per title: jobs one cause stops
+// share it, and a repeat while it is open adds a note.
 func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) error {
 	db := s.CanaryConfig().FaultDatabase
 	if db == "" {
@@ -60,20 +61,37 @@ func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 	if beads == nil {
 		beads = adapters.CLIBeadsClient{}
 	}
-	title := agentFaultTitle(f)
 	label := agentFaultLabel + ":" + f.Phase
-	detail := store.CleanAlertText(f.Detail)
 	open, err := beads.WithLabel(ctx, db, label, false)
 	if err != nil {
 		return fmt.Errorf("list agent faults: %w", err)
 	}
+	where := f.JobURL
+	if f.PRURL != "" {
+		where = f.PRURL
+	}
 	for _, b := range open {
-		if b.Title == title {
-			return beads.Note(ctx, db, b.ID, "Again: "+detail)
+		if b.Title == f.Title {
+			note := "Again"
+			if f.JobTitle != "" {
+				note += ", for " + f.JobTitle
+			}
+			if where != "" {
+				note += " (" + where + ")"
+			}
+			return beads.Note(ctx, db, b.ID, note+": "+store.CleanAlertText(f.Detail))
 		}
 	}
+	p := 1
+	_, err = beads.Create(ctx, db, adapters.NewBead{Title: f.Title, Description: agentFaultBody(f), IssueType: "bug", Priority: &p,
+		Labels: []string{"bug", agentFaultLabel, label}})
+	return err
+}
+
+// agentFaultBody says which job stopped, where to look and what to do.
+func agentFaultBody(f scheduler.AgentFault) string {
 	var body strings.Builder
-	fmt.Fprintf(&body, "A job in %s stopped for Vapula's own trouble (%s), so the owner was not paged; this bead is for an agent.\n\n", f.Repo, f.Phase)
+	fmt.Fprintf(&body, "A job in %s stopped (%s). An agent can look into this, so the owner was not paged; this bead is for an agent.\n\n", f.Repo, f.Phase)
 	if f.JobTitle != "" {
 		fmt.Fprintf(&body, "Job: %s\n", f.JobTitle)
 	}
@@ -83,24 +101,8 @@ func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 	if f.PRURL != "" {
 		fmt.Fprintf(&body, "Pull request: %s\n", f.PRURL)
 	}
-	fmt.Fprintf(&body, "\nError: %s\n\nFind why it failed and fix Vapula. Then press Review again on the job, or rerun it. A repeat while this bead is open adds a note here.", detail)
-	p := 1
-	_, err = beads.Create(ctx, db, adapters.NewBead{Title: title, Description: body.String(), IssueType: "bug", Priority: &p,
-		Labels: []string{"bug", agentFaultLabel, label}})
-	return err
-}
-
-// agentFaultTitle names the pull request, or the job when it has none.
-func agentFaultTitle(f scheduler.AgentFault) string {
-	what := "The review"
-	if f.Phase != "review_failed" {
-		what = "A job"
-	}
-	switch {
-	case f.PRNumber > 0:
-		return fmt.Sprintf("%s of %s PR #%d could not finish", what, f.Repo, f.PRNumber)
-	case f.JobTitle != "":
-		return fmt.Sprintf("%s in %s could not finish: %s", what, f.Repo, f.JobTitle)
-	}
-	return fmt.Sprintf("%s in %s could not finish", what, f.Repo)
+	fmt.Fprintf(&body, "\nError: %s\n\n", store.CleanAlertText(f.Detail))
+	body.WriteString("Find out why it stopped and fix the cause, in Vapula or in the job's repository. Then rerun the job, or press Review again on a review. " +
+		"If only the owner can go on, say on this bead what the owner must do or decide. Other jobs this cause stops add notes here while the bead is open.")
+	return body.String()
 }

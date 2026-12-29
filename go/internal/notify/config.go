@@ -18,6 +18,10 @@ type Config struct {
 	// TestOnStart sends one test page and one test post when vapulad starts,
 	// at most once a day, to see a new set-up work. Turn it off afterwards.
 	TestOnStart bool `json:"test_on_start,omitempty"`
+	// SignInHelper names who helps the owner sign a provider in again when
+	// it has no Sign in again button yet, as the page says it: "Ask
+	// <helper> to help you sign in." Empty: "your agent session".
+	SignInHelper string `json:"sign_in_helper,omitempty"`
 }
 
 // PagerConfig names the pager. Kind "ntfy" is the one implemented; URL is

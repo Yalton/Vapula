@@ -197,3 +197,37 @@ func TestAJobWaitsWhenEveryProviderIsSignedOut(t *testing.T) {
 		t.Error("with both providers signed out, Nova's jobs do not wait for the sign-in")
 	}
 }
+
+// vap-i6ch: an agent whose providers are all out, one signed out and one
+// out of usage, waits too (WaitsForProviders), though not for the sign-in
+// alone; a provider in an unknown state does not count as waiting.
+func TestAJobWaitsWhenEveryProviderIsOutOfUsageOrSignedOut(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	settings := `{"version":1,"agents":[
+		{"id":"nova","engine":{"runtime":"auto","models":{"claude":"opus","codex":"gpt-6.3-astra"}}},
+		{"id":"forge","engine":{"runtime":"opencode","provider":"local","model":"deep"}}]}`
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codex := "ok"
+	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+		return map[string]harnesses.BrokerProviderStatus{"claude": {State: "needs-login"}, "codex": {State: codex}}, nil
+	}
+	if srv.WaitsForProviders("nova") {
+		t.Fatal("Nova waits with Codex signed in and with usage")
+	}
+	srv.ProviderRefused("codex")
+	srv.usage = usageCache{}
+	if !srv.WaitsForProviders("nova") || srv.WaitsForSignIn("nova") {
+		t.Fatal("with Claude signed out and Codex out of usage, Nova should wait, though not for the sign-in alone")
+	}
+	if srv.WaitsForProviders("forge") {
+		t.Fatal("a local agent waits for providers")
+	}
+	srv.refusals.clear("codex")
+	codex = "error"
+	srv.usage = usageCache{}
+	if srv.WaitsForProviders("nova") {
+		t.Fatal("a provider in an unknown state counts as waiting")
+	}
+}

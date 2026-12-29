@@ -5,11 +5,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"vapula.dev/vapula/internal/harnesses"
 )
 
-// Sign-in alerts (vap-i6ch). When a provider's sign-in runs out, the owner
-// gets one page that says which provider, which agents wait or switch, and
-// what to do, with a link to its Sign in again button. It is not repeated
+// Sign-in alerts (vap-i6ch). When a provider an agent uses has its sign-in
+// run out, the owner gets one page that says which provider, that the jobs
+// needing it wait, whether other jobs carry on, and what to do, with a link
+// to its Sign in again button. It is the only page for those jobs: they
+// wait queued and start by themselves after the sign-in. It is not repeated
 // while the provider stays signed out; once it is signed in again, a new
 // sign-out pages again. A restart forgets what was sent, so the pager's
 // dedup window (signals.pager.dedup_hours) is what holds a repeat back then.
@@ -44,10 +48,12 @@ func (s *Server) WatchSignIns(ctx context.Context, alert OwnerAlerter) {
 	}
 }
 
-// checkSignIns sends one alert for each provider newly signed out and
-// forgets the ones signed in again.
+// checkSignIns sends one alert for each provider newly signed out that an
+// agent uses, and forgets the ones signed in again. A provider no agent uses
+// does not need the owner now, so it does not page.
 func (s *Server) checkSignIns(ctx context.Context, alert OwnerAlerter) {
-	if _, err := s.providerStatuses(); err != nil {
+	statuses, err := s.providerStatuses()
+	if err != nil {
 		return // the broker could not be read: say nothing rather than guess
 	}
 	rows := s.providerSignIns()
@@ -58,7 +64,7 @@ func (s *Server) checkSignIns(ctx context.Context, alert OwnerAlerter) {
 	var due []ProviderSignIn
 	for _, row := range rows {
 		switch {
-		case row.SignedOut && !s.signInAlerts.sent[row.Provider]:
+		case row.SignedOut && len(row.Agents) > 0 && !s.signInAlerts.sent[row.Provider]:
 			s.signInAlerts.sent[row.Provider] = true
 			due = append(due, row)
 		case !row.SignedOut && row.State != "unknown":
@@ -67,7 +73,7 @@ func (s *Server) checkSignIns(ctx context.Context, alert OwnerAlerter) {
 	}
 	s.signInAlerts.mu.Unlock()
 	for _, row := range due {
-		title, text := signInAlertText(row)
+		title, text := signInAlertText(row, s.otherJobsRun(row.Provider, statuses), s.SignalsConfig().SignInHelper)
 		link := ""
 		if s.cfg.PublicURL != "" {
 			link = strings.TrimRight(s.cfg.PublicURL, "/") + "/settings?tab=providers"
@@ -77,30 +83,49 @@ func (s *Server) checkSignIns(ctx context.Context, alert OwnerAlerter) {
 	}
 }
 
-// signInAlertText is the page for a signed-out provider: what happened,
-// what it means for the agents, and what to do.
-func signInAlertText(row ProviderSignIn) (title, text string) {
-	name := shortProviderName(row)
-	happened := name + "'s sign-in for the fleet has run out."
-	var means []string
-	if len(row.Waiting) > 0 {
-		means = append(means, agentNames(row.Waiting)+"'s jobs wait until you sign in again.")
+// otherJobsRun reports whether some agent can still run jobs while
+// provider is signed out: a local agent, or one with another provider
+// signed in and not out of usage.
+func (s *Server) otherJobsRun(provider string, statuses map[string]harnesses.BrokerProviderStatus) bool {
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return false
 	}
-	if len(row.Switching) > 0 {
-		verb := " uses"
-		if len(row.Switching) > 1 {
-			verb = " use"
+	for _, a := range cfg.Agents {
+		if a.Archived {
+			continue
 		}
-		means = append(means, agentNames(row.Switching)+verb+" another provider meanwhile.")
+		provs := s.agentProviders(a.ID)
+		if len(provs) == 0 {
+			return true // a local agent
+		}
+		for _, p := range provs {
+			if p != provider && !overUsage(statuses, p, cfg.Fleet.UsageThreshold) {
+				return true
+			}
+		}
 	}
-	if len(means) == 0 {
-		means = append(means, "No agent uses "+name+" now, so no job waits for it.")
+	return false
+}
+
+// signInAlertText is the page for a signed-out provider: what happened,
+// what it means for the jobs, and what only the owner can do. helper names
+// who helps with a provider that has no button yet.
+func signInAlertText(row ProviderSignIn, othersRun bool, helper string) (title, text string) {
+	name := shortProviderName(row)
+	happened := name + "'s sign-in for Vapula has run out."
+	means := "Jobs that need " + name + " wait until you sign in."
+	if othersRun {
+		means += " Other jobs carry on."
 	}
-	do := "Open the link and press Sign in again next to " + name + "."
+	do := "Open the link and press \"Sign in again\" next to " + name + "."
 	if !row.CanSignIn {
-		do = "There is no sign-in button for " + name + " yet: ask your agent session to sign it in again on the computer that runs the fleet."
+		if strings.TrimSpace(helper) == "" {
+			helper = "your agent session"
+		}
+		do = "There is no button for " + name + " yet. Ask " + strings.TrimSpace(helper) + " to help you sign in."
 	}
-	return "Vapula: sign in to " + name + " again", happened + "\n" + strings.Join(means, " ") + "\n" + do
+	return "Vapula: sign in to " + name + " again", happened + "\n" + means + "\n" + do
 }
 
 // shortProviderName is the provider's label without its maker in brackets:
@@ -114,15 +139,4 @@ func shortProviderName(row ProviderSignIn) string {
 		name = row.Provider
 	}
 	return name
-}
-
-// agentNames joins agent names as "A", "A and B" or "A, B and C".
-func agentNames(list []string) string {
-	switch len(list) {
-	case 0:
-		return ""
-	case 1:
-		return list[0]
-	}
-	return strings.Join(list[:len(list)-1], ", ") + " and " + list[len(list)-1]
 }

@@ -1,6 +1,6 @@
 // Package notify sends Vapula's outward signals (vap-yk2y.3): a page to the
-// owner's phone when a job needs the owner or a priority-1 job fails, or when
-// vapulad raises an owner alert, and one feed post for each job outcome worth
+// owner's phone when only the owner can go on with a job, or when vapulad
+// raises an owner alert, and one feed post for each job outcome worth
 // reporting (a pull request opened or merged, a job failed or handed to the
 // owner). Pages are for severe problems: each has a dedup window and an
 // hourly limit, kept in the store so a restart does not page twice.
@@ -101,8 +101,8 @@ type JobEnd struct {
 	JobURL string
 }
 
-// JobEnded sends what a job's end calls for: a page when the job needs the
-// owner or a priority-1 bead failed, and a feed post for an opened or merged
+// JobEnded sends what a job's end calls for: a page when only the owner can
+// go on (PagesOwner), and a feed post for an opened or merged
 // pull request, a failure, or a hand-off to the owner. Retries (queued),
 // holds and jobs that changed nothing are silent.
 func (s *Signals) JobEnded(ctx context.Context, e JobEnd) {
@@ -151,7 +151,7 @@ func (s *Signals) Test(ctx context.Context) {
 	day := s.now().UTC().Format("2006-01-02")
 	s.page(ctx, "test:"+day, Page{
 		Title:   "Vapula test page",
-		Message: "Vapula can page you. This is a one-off test; real pages come only when a job needs you or a priority-1 job fails.",
+		Message: "Vapula can page you. This is a one-off test; real pages come only when you alone can go on with a job, or a provider needs you to sign in again.",
 		Tags:    []string{"test_tube"},
 	})
 	s.post(ctx, "test:"+day, Post{
@@ -163,25 +163,30 @@ func (s *Signals) Test(ctx context.Context) {
 }
 
 func (s *Signals) jobPage(e JobEnd) (string, Page, bool) {
-	switch {
-	case e.FinalState == store.WorkStateNeedsOwner && !s.QuietPhases[e.Phase] && !AgentPhases[e.Phase]:
-	case e.FinalState == store.WorkStateFailed && e.SourceKind == "bead" && e.Priority <= 1:
-	default:
+	if e.FinalState != store.WorkStateNeedsOwner || s.QuietPhases[e.Phase] || !PagesOwner(e.Phase) {
 		return "", Page{}, false
-	}
-	// A cause outside the work (the forge, the model server, usage) hits
-	// every job at once: one page for it, not one per job.
-	key := "job:" + e.ItemID + ":" + e.Phase
-	if systemic(e.Phase) {
-		key = "phase:" + e.Phase
 	}
 	title, msg := pageText(e)
 	link := e.PRURL
 	if link == "" {
 		link = e.JobURL
 	}
-	return key, Page{Title: title, Message: msg, Link: link, Tags: []string{"rotating_light"}}, true
+	return "job:" + e.ItemID + ":" + e.Phase, Page{Title: title, Message: msg, Link: link, Tags: []string{"rotating_light"}}, true
 }
+
+// ForAgent reports whether e goes to an agent as a bead (the package
+// ForAgent), with these signals' quiet phases. A nil *Signals still knows
+// the operator's own stop is quiet.
+func (s *Signals) ForAgent(e JobEnd) bool {
+	quiet := defaultQuiet
+	if s != nil && len(s.QuietPhases) > 0 {
+		quiet = s.QuietPhases
+	}
+	return ForAgent(e, quiet)
+}
+
+// defaultQuiet are the quiet phases with none configured.
+var defaultQuiet = map[string]bool{"stopped": true}
 
 func (s *Signals) jobPost(e JobEnd) (string, Post, bool) {
 	var verb, key string
@@ -285,14 +290,11 @@ func (s *Signals) logf(format string, args ...any) {
 }
 
 // systemic reports a phase whose cause is outside the job: the forge, the
-// model server, the credential broker or provider usage kept failing, or a
-// credential or setting is missing. One page covers every job it stops.
+// model server, the credential broker, worker launches or the providers
+// kept failing, or something Vapula needs to run jobs is missing. One agent
+// bead covers every job it stops (FaultTitle).
 func systemic(phase string) bool {
-	switch phase {
-	case "credential_check", "env_blocked":
-		return true // a missing credential or setting stops every job that needs it
-	}
-	return strings.HasSuffix(phase, "_exhausted")
+	return phase == "env_blocked" || strings.HasSuffix(phase, "_exhausted")
 }
 
 // broken reports a phase where Vapula's own tooling kept a job from running.

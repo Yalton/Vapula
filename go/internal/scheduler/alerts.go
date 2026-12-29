@@ -32,13 +32,27 @@ func (s *Scheduler) alertGaveUp(ctx context.Context, item *store.WorkItem, outco
 }
 
 // signalEnd hands a job's final outcome to the outward signals (vap-yk2y.3):
-// a page when the owner is needed, a feed post for an outcome worth
-// reporting. A requeued job has not ended and sends nothing.
+// a page when only the owner can go on, a feed post for an outcome worth
+// reporting, and a bead for an agent for trouble an agent can look into
+// (vap-i6ch). A requeued job has not ended and sends nothing.
 func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome) {
 	// A benchmark task's result is a measurement, not an outcome to report.
-	if s.Signals == nil || outcome.FinalState == store.WorkStateQueued || item.SourceKind == SourceKindBench {
+	if outcome.FinalState == store.WorkStateQueued || item.SourceKind == SourceKindBench {
 		return
 	}
+	e := s.jobEnd(item, outcome)
+	if s.FileAgentFault != nil && s.Signals.ForAgent(e) {
+		f := AgentFault{Title: notify.FaultTitle(e), Repo: e.Repo, JobTitle: e.Title, Phase: e.Phase,
+			Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL}
+		if err := s.FileAgentFault(ctx, f); err != nil {
+			fmt.Printf("vapulad agent fault not filed item=%s err=%v\n", item.ID, err)
+		}
+	}
+	s.Signals.JobEnded(ctx, e) // a nil Signals sends nothing
+}
+
+// jobEnd is the job's end as the signals see it.
+func (s *Scheduler) jobEnd(item *store.WorkItem, outcome ExecutionOutcome) notify.JobEnd {
 	var p struct {
 		Title       string   `json:"title"`
 		Labels      []string `json:"labels"`
@@ -65,45 +79,22 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 	if s.JobLink != nil {
 		jobURL = s.JobLink(itemThreadID(item))
 	}
-	s.Signals.JobEnded(ctx, notify.JobEnd{
+	return notify.JobEnd{
 		ItemID: item.ID, SourceKind: item.SourceKind, Repo: item.Repo, ExternalID: item.ExternalID,
 		Title: p.Title, Labels: p.Labels, Priority: item.Priority, Attempts: item.Attempts,
 		FinalState: outcome.FinalState, Phase: outcome.Phase, ErrorKind: outcome.ErrorKind,
 		ErrorDetail: outcome.ErrorDetail, PRNumber: prNum, PRURL: prURL, JobURL: jobURL,
-	})
+	}
 }
 
-// AgentFault is a job that stopped for Vapula's own trouble, for an agent
-// to look into.
+// AgentFault is a job that stopped for trouble an agent can look into.
+// Title is the bead's (notify.FaultTitle): jobs stopped by one cause outside
+// them share it.
 type AgentFault struct {
-	Repo, JobTitle, Phase, Detail string
-	PRNumber                      int
-	PRURL, JobURL                 string
+	Title, Repo, JobTitle, Phase, Detail string
+	PRURL, JobURL                        string
 }
 
 // FaultFiler files one bead for an agent about f; a repeat of an open one
 // adds a note to it instead.
 type FaultFiler func(ctx context.Context, f AgentFault) error
-
-// fileAgentFault hands a job that stopped in one of notify.AgentPhases to
-// an agent, in place of the owner's page.
-func (s *Scheduler) fileAgentFault(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome) {
-	if s.FileAgentFault == nil || outcome.FinalState != store.WorkStateNeedsOwner || !notify.AgentPhases[outcome.Phase] {
-		return
-	}
-	var p struct {
-		Title string `json:"title"`
-	}
-	_ = json.Unmarshal([]byte(item.PayloadJSON), &p)
-	f := AgentFault{Repo: item.Repo, JobTitle: p.Title, Phase: outcome.Phase, Detail: outcome.ErrorDetail,
-		PRNumber: outcome.PRNumber, PRURL: outcome.PRURL}
-	if f.PRNumber == 0 {
-		f.PRNumber, f.PRURL = item.PRNumber, item.PRURL
-	}
-	if s.JobLink != nil {
-		f.JobURL = s.JobLink(itemThreadID(item))
-	}
-	if err := s.FileAgentFault(ctx, f); err != nil {
-		fmt.Printf("vapulad agent fault not filed item=%s err=%v\n", item.ID, err)
-	}
-}

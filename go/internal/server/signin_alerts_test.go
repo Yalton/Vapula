@@ -13,9 +13,9 @@ import (
 
 type sentAlert struct{ key, title, text, link string }
 
-// vap-i6ch: a provider whose sign-in runs out pages the owner once, with
-// who waits, who switches and a link to its Sign in again button; once it
-// is signed in again, a new sign-out pages again.
+// vap-i6ch: a provider whose sign-in runs out pages the owner once, in the
+// coordinator's wording, with a link to its Sign in again button; once it is
+// signed in again, a new sign-out pages again.
 func TestASignedOutProviderPagesOnceUntilItIsSignedInAgain(t *testing.T) {
 	srv, _ := signInFixture(t)
 	srv.cfg.PublicURL = "https://vapula.example/"
@@ -36,16 +36,16 @@ func TestASignedOutProviderPagesOnceUntilItIsSignedInAgain(t *testing.T) {
 	want := sentAlert{
 		key:   "signin:claude",
 		title: "Vapula: sign in to Claude again",
-		text: "Claude's sign-in for the fleet has run out.\n" +
-			"Clio's jobs wait until you sign in again. Nova uses another provider meanwhile.\n" +
-			"Open the link and press Sign in again next to Claude.",
+		text: "Claude's sign-in for Vapula has run out.\n" +
+			"Jobs that need Claude wait until you sign in. Other jobs carry on.\n" +
+			"Open the link and press \"Sign in again\" next to Claude.",
 		link: "https://vapula.example/settings?tab=providers",
 	}
 	if sent[0] != want {
 		t.Fatalf("alert =\n%+v\nwant\n%+v", sent[0], want)
 	}
 	alerts, err := srv.store.ListAlerts(ctx)
-	if err != nil || len(alerts) != 1 || !strings.Contains(alerts[0].Text, "Clio's jobs wait") {
+	if err != nil || len(alerts) != 1 || !strings.Contains(alerts[0].Text, "Jobs that need Claude wait") {
 		t.Fatalf("alerts panel = %+v, %v", alerts, err)
 	}
 
@@ -74,13 +74,53 @@ func TestAnUnreadableBrokerSendsNoSignInAlert(t *testing.T) {
 	}
 }
 
-func TestASignInAlertForAProviderWithNoButtonSaysWhatToDo(t *testing.T) {
-	_, text := signInAlertText(ProviderSignIn{Provider: "antigravity", Label: "Gemini (Google Antigravity)", SignedOut: true})
-	want := "Gemini's sign-in for the fleet has run out.\n" +
-		"No agent uses Gemini now, so no job waits for it.\n" +
-		"There is no sign-in button for Gemini yet: ask your agent session to sign it in again on the computer that runs the fleet."
+// With every provider signed out and no local agent, no job carries on, so
+// the page does not say so; it names no agent.
+func TestASignInAlertSaysOtherJobsCarryOnOnlyWhenTheyDo(t *testing.T) {
+	srv, _ := signInFixture(t)
+	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+		return map[string]harnesses.BrokerProviderStatus{"claude": {State: "needs-login"}, "codex": {State: "needs-login"}}, nil
+	}
+	var sent []sentAlert
+	srv.checkSignIns(context.Background(), func(_ context.Context, key, title, text, link string) {
+		sent = append(sent, sentAlert{key, title, text, link})
+	})
+	if len(sent) != 2 {
+		t.Fatalf("alerts = %+v, want one each for Claude and Codex", sent)
+	}
+	for _, a := range sent {
+		if strings.Contains(a.text, "carry on") || strings.Contains(a.text, "Clio") || strings.Contains(a.text, "Nova") {
+			t.Fatalf("alert %q says other jobs carry on, or names an agent", a.text)
+		}
+	}
+}
+
+// A provider no agent uses does not need the owner now: no page.
+func TestASignedOutProviderNoAgentUsesDoesNotPage(t *testing.T) {
+	srv, _ := signInFixture(t)
+	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+		return map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok"}, "codex": {State: "ok"}, "antigravity": {State: "needs-login"}}, nil
+	}
+	n := 0
+	srv.checkSignIns(context.Background(), func(context.Context, string, string, string, string) { n++ })
+	if n != 0 {
+		t.Fatalf("alerts = %d, want none", n)
+	}
+}
+
+// A provider with no button yet names the helper from config.json
+// (signals.sign_in_helper), or a general one when none is set.
+func TestASignInAlertForAProviderWithNoButtonNamesTheHelper(t *testing.T) {
+	row := ProviderSignIn{Provider: "antigravity", Label: "Gemini (Google Antigravity)", SignedOut: true}
+	_, text := signInAlertText(row, true, "Helper Example")
+	want := "Gemini's sign-in for Vapula has run out.\n" +
+		"Jobs that need Gemini wait until you sign in. Other jobs carry on.\n" +
+		"There is no button for Gemini yet. Ask Helper Example to help you sign in."
 	if text != want {
 		t.Fatalf("text =\n%s\nwant\n%s", text, want)
+	}
+	if _, text := signInAlertText(row, false, ""); !strings.HasSuffix(text, "Ask your agent session to help you sign in.") {
+		t.Fatalf("text with no helper = %q", text)
 	}
 }
 
@@ -105,15 +145,14 @@ func (f *fakeFaultBeads) Note(_ context.Context, _, _, text string) error {
 	return nil
 }
 
-// A review that could not finish files one bead for an agent per pull
-// request; a repeat adds a note to it.
-func TestAReviewFailureFilesOneAgentBeadPerPullRequest(t *testing.T) {
+// One bead per title: a repeat adds a note naming the job and its link.
+func TestAnAgentFaultFilesOneBeadPerTitle(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	fb := &fakeFaultBeads{}
 	srv.faultBeads = fb
 	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
-	f := scheduler.AgentFault{Repo: "org/app", JobTitle: "Add the export button", Phase: "review_failed",
-		Detail: "no provider the reviewer may use could review PR #7", PRNumber: 7, PRURL: "https://forge.example/org/app/pulls/7"}
+	f := scheduler.AgentFault{Title: "app: the review of pull request #7 could not finish", Repo: "org/app", JobTitle: "Add the export button",
+		Phase: "review_failed", Detail: "no provider the reviewer may use could review PR #7", PRURL: "https://forge.example/org/app/pulls/7"}
 	ctx := context.Background()
 	if err := srv.FileAgentFault(ctx, f); err != nil {
 		t.Fatal(err)
@@ -125,8 +164,11 @@ func TestAReviewFailureFilesOneAgentBeadPerPullRequest(t *testing.T) {
 		t.Fatalf("created %d, noted %d; want 1 and 1", len(fb.created), len(fb.notes))
 	}
 	b := fb.created[0]
-	if b.Title != "The review of org/app PR #7 could not finish" || !strings.Contains(b.Description, f.PRURL) ||
+	if b.Title != f.Title || !strings.Contains(b.Description, f.PRURL) ||
 		!strings.Contains(strings.Join(b.Labels, ","), "agent-fault:review_failed") {
 		t.Fatalf("bead = %+v", b)
+	}
+	if !strings.Contains(fb.notes[0], "Add the export button") || !strings.Contains(fb.notes[0], f.PRURL) {
+		t.Fatalf("note = %q", fb.notes[0])
 	}
 }

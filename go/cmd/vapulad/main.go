@@ -128,6 +128,7 @@ func main() {
 		LeaseTTL:          lim.LeaseTTL,
 		ProviderSignedOut: srv.ProviderSignedOut, // vap-m8ue
 		WaitsForSignIn:    srv.WaitsForSignIn,
+		WaitsForProviders: srv.WaitsForProviders,
 		JobLink:           srv.JobLink,        // vap-i6ch
 		FileAgentFault:    srv.FileAgentFault, // vap-i6ch
 		Signals:           startSignals(ctx, srv.SignalsConfig(), st),

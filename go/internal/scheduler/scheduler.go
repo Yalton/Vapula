@@ -101,6 +101,10 @@ type Scheduler struct {
 	// out because its sign-in is missing or refused: its jobs wait for the
 	// owner to sign in again instead of going to the owner (vap-m8ue).
 	WaitsForSignIn func(agentID string) bool
+	// WaitsForProviders reports whether every frontier provider of an agent
+	// is out of usage or signed out, so its jobs wait queued and start by
+	// themselves (Server.WaitsForProviders, vap-i6ch); nil: never.
+	WaitsForProviders func(agentID string) bool
 
 	// Stops lets the operator stop a running job by its thread (POST
 	// /api/threads/{id}/stop).
@@ -366,7 +370,6 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	s.recordBeadOutcome(ctx, item, outcome, nowFn)
 
 	s.alertGaveUp(ctx, item, outcome, nowFn())
-	s.fileAgentFault(ctx, item, outcome)
 	s.signalEnd(ctx, item, outcome)
 	s.settleWalk(ctx, item, outcome)
 
