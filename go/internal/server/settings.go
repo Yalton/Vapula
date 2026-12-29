@@ -242,7 +242,7 @@ func (s *Server) defaultEngineOptions() map[string]any {
 			{"value": "opencode/local", "runtime": "opencode", "provider": "local", "model_field": "model", "label": "OpenCode (local)"},
 			{"value": "claude-code/claude", "runtime": "claude-code", "provider": "claude", "model_field": "model", "label": "Claude Code"},
 			{"value": "opencode/codex", "runtime": "opencode", "provider": "codex", "model_field": "model", "label": "OpenCode (Codex)"},
-			{"value": "antigravity/antigravity", "runtime": "antigravity", "provider": "antigravity", "model_field": "model", "label": "Antigravity"},
+			{"value": "antigravity/antigravity", "runtime": "antigravity", "provider": "antigravity", "model_field": "model", "label": providerLabels["antigravity"]},
 			{"value": "auto/frontier", "runtime": "auto", "provider": "frontier", "model_field": "models", "label": "Auto (frontier)"},
 		},
 		"default_models": map[string]string{
@@ -263,7 +263,7 @@ func (s *Server) defaultEngineOptions() map[string]any {
 		"frontier_providers": []map[string]any{
 			{"id": "claude", "label": "Claude", "builtin": true, "required": false},
 			{"id": "codex", "label": "Codex", "builtin": true, "required": false},
-			{"id": "antigravity", "label": "Antigravity", "builtin": true, "required": false},
+			{"id": "antigravity", "label": providerLabels["antigravity"], "builtin": true, "required": false},
 		},
 	}
 }
@@ -463,7 +463,8 @@ func (s *Server) handleDismissAlerts(w http.ResponseWriter, r *http.Request) {
 
 // handleModels lists the models Settings offers for an agent: the local
 // model server's for "local", the vendor's (through the credential broker)
-// for claude and codex. A list that cannot be read comes back empty with
+// for claude and codex, agy's and the known Gemini models for antigravity
+// (agy_models.go). A list that cannot be read comes back empty with
 // the reason, so the owner can still type a model by hand.
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
@@ -477,6 +478,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		reply["error"] = err.Error()
+		// Settings shows the provider's sign-in button with the field.
+		reply["signed_out"] = errors.Is(err, harnesses.ErrAgyNotSignedIn)
 	}
 	writeJSON(w, http.StatusOK, reply)
 }
@@ -490,8 +493,17 @@ func (s *Server) listModels(ctx context.Context, provider string) ([]harnesses.M
 		return withClaudeAliases(models), err
 	case "codex":
 		return s.broker.Models(provider)
+	case "antigravity":
+		if s.agyModels == nil {
+			return harnesses.WithAgyKnownModels(nil), nil
+		}
+		return s.agyModels.list(ctx)
 	default:
-		return nil, fmt.Errorf("Vapula cannot list %s models; type the model name", provider)
+		label := providerLabels[provider]
+		if label == "" {
+			label = provider
+		}
+		return nil, fmt.Errorf("Vapula has no model list for %s, so type the model name.", label)
 	}
 }
 

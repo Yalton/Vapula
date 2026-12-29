@@ -150,7 +150,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapulad: reattach interrupted jobs: %v\n", err)
 	}
 	harnesses.CleanupOrphanWorkers("docker", pipeline.JobsDir, resumed...)
-	go runIntakeLoop(ctx, srv, intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now})
+	go runIntakeLoop(ctx, srv, intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now, HandsOnLabel: srv.HandsOnLabel})
 
 	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
 
@@ -257,9 +257,11 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // expires questions left unanswered for a day (vap-ygek.18), and deletes mail that
 // expired a month ago (vap-ygek.9).
 // startMaintenance starts the background upkeep loops: approval sweeps, the
-// disk watch, the bot's repository access and the canary.
+// disk watch, the bot's repository access, the canary, and the fault and
+// default-branch watches.
 func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
 	go srv.WatchFaults(ctx, signals.OwnerAlert)
+	go srv.WatchDefaultBranches(ctx) // a red default branch files a bead (vap-5d5n)
 	go runApprovalSweep(ctx, st)
 	go runDiskWatch(ctx, &diskWatch{dir: cfg.StateDir, st: st, fault: srv.FileAgentFault, page: signals.OwnerAlert,
 		helper: srv.SignalsConfig().Helper()})

@@ -107,6 +107,13 @@ commands of a CLI. It records the steps and what happened in
 `.fleet-evidence/tried-it.md`, which starts with `## Tried it`. A change with
 nothing reachable gets one line instead: `Not user-reachable: <why>`.
 
+A direct job's worker that finds its work already on the default branch and
+changes nothing writes `.fleet-evidence/already-done.md` instead, starting
+`Already done: <commit>` (vap-9jlf). Vapula checks that the commit is on the
+default branch and ends the job done, so the order that asked for it closes. A
+commit it cannot find there leaves the job blocked for the owner, as any other
+direct job that changes nothing is, with what could not be found.
+
 A repository may set `try_command` in `.fleet.json` to say how its program
 starts, for example `"python -m tally summary examples/sample.csv"` or
 `"npm run dev"`. Without it the worker works this out from README.md, AGENTS.md
@@ -1114,13 +1121,17 @@ text names:
 
 Systems the text does not name are never probed: a job that would succeed by
 another route is not refused for a system it never mentioned. A check that
-fails refuses the job before its worker starts: the job ends `blocked` with
-phase `preflight_access`, the thread carries the reason, the bead it stands
-for gets the hands-on label (settings `fleet.hands_on_label`, default
-`agent:hands-on`; `-` for none) and the missing access as a note. Missing
-access is work for an agent with hands on the host, not an owner decision, so
-the bead is not labelled `needs:owner`; the picker holds `agent:hands-on`
-beads back from the fleet. A forge that is down requeues the job like any
+fails refuses the job before its worker starts, with phase
+`preflight_access`, and the thread carries the reason. The bead it stands for
+gets the hands-on label (settings `fleet.hands_on_label`, default
+`agent:hands-on`; `-` for none) and the missing access as a note; the job is
+then `held` and the bead released for a session that has the access. A job
+with no bead to label ends `blocked` for the owner. Missing access is work for
+an agent with hands on the host, not an owner decision, so the bead is not
+labelled `needs:owner`. Intake leaves beads with the hands-on label out of the
+fleet, and a job queued for the hands-on agent before that is held without
+starting a worker (vap-9m7t: such beads used to start on a worker with no
+credentials and fail after a long run). A forge that is down requeues the job like any
 other step; only a refusal that actually answers is refused. Whoever grants
 the missing access (or rescopes the task) retries the thread.
 

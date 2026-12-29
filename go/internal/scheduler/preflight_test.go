@@ -696,10 +696,10 @@ func TestSchedulerRefusesBeadJobNamingUnreachableHost(t *testing.T) {
 		t.Fatalf("items = %+v, %v", items, err)
 	}
 	got := items[0]
-	if got.State != store.WorkStateBlocked || got.Phase != PhasePreflightDenied {
-		t.Fatalf("item state = %q phase = %q, want blocked %q", got.State, got.Phase, PhasePreflightDenied)
+	if got.State != store.WorkStateHeld || got.Phase != PhasePreflightDenied {
+		t.Fatalf("item state = %q phase = %q, want held %q", got.State, got.Phase, PhasePreflightDenied)
 	}
-	for _, want := range []string{"deploy@127.0.0.1:1", "cannot reach"} {
+	for _, want := range []string{"deploy@127.0.0.1:1", "cannot reach", "labelled agent:hands-on for a session that has this access"} {
 		if !strings.Contains(got.ErrorDetail, want) {
 			t.Fatalf("refusal %q does not say %q", got.ErrorDetail, want)
 		}
@@ -716,13 +716,13 @@ func TestSchedulerRefusesBeadJobNamingUnreachableHost(t *testing.T) {
 	if len(notes) == 0 || !strings.Contains(notes[0], "deploy@127.0.0.1:1") {
 		t.Fatalf("the bead does not carry the reason: %v", notes)
 	}
-	// The job is blocked, not released: it waits for the owner, and a retry
-	// claims it again.
+	// The job is held, not left with the owner, and its bead is released
+	// for a session that has the access (vap-9m7t).
 	beads.mu.Lock()
 	released := strings.Contains(strings.Join(beads.released, ","), "z-9")
 	beads.mu.Unlock()
-	if released {
-		t.Fatalf("a refused job's bead was released")
+	if !released {
+		t.Fatalf("a refused job's labelled bead was not released for the hands-on session")
 	}
 
 	// The thread the owner sees carries the state and the reason.
@@ -730,7 +730,7 @@ func TestSchedulerRefusesBeadJobNamingUnreachableHost(t *testing.T) {
 	if err != nil || th == nil {
 		t.Fatalf("thread for the bead: %v %v", th, err)
 	}
-	if th.State != store.WorkStateBlocked || !strings.Contains(th.Reason, "deploy@127.0.0.1:1") {
+	if th.State != store.WorkStateHeld || !strings.Contains(th.Reason, "deploy@127.0.0.1:1") {
 		t.Fatalf("thread = state %q reason %q", th.State, th.Reason)
 	}
 

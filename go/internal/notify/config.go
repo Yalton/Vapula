@@ -23,6 +23,14 @@ type Config struct {
 	// yet or freeing disk space: "Ask <helper> to ...". Empty: "your agent
 	// session".
 	OwnerHelper string `json:"owner_helper,omitempty"`
+	// WatchDefaultBranch names the repositories ("owner/name") whose
+	// default-branch head vapulad watches for failing checks (vap-5d5n,
+	// docs/signals.md). Nothing is watched unless it is listed.
+	WatchDefaultBranch []string `json:"watch_default_branch,omitempty"`
+	// NotRequiredContexts are check contexts that do not make a watched
+	// default branch red, each either a context name or a pattern whose "*"
+	// matches any run of characters ("deploy/*").
+	NotRequiredContexts []string `json:"not_required_contexts,omitempty"`
 }
 
 // PagerConfig names the pager. Kind "ntfy" is the one implemented; URL is

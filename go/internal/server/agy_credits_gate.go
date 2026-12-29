@@ -93,7 +93,7 @@ func (g *agyCreditsGate) out(now time.Time) (bool, string) {
 	}
 	switch {
 	case g.tried && g.readErr == nil && g.balance > 0:
-		return true, fmt.Sprintf("the Google account holds %g AI credits; Antigravity takes no job while it could spend them", g.balance)
+		return true, fmt.Sprintf("the Google account holds %g AI credits; Gemini (Google Antigravity) takes no job while it could spend them", g.balance)
 	case g.tried && g.readErr == nil:
 		return false, ""
 	case !g.zeroAt.IsZero() && now.Sub(g.zeroAt) < agyCreditsGrace:

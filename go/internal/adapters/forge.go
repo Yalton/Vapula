@@ -102,6 +102,26 @@ type PushChecker interface {
 	CanPush(ctx context.Context, owner, repo string) (bool, error)
 }
 
+// CommitStatus is one check on a commit's combined status, as the forge
+// reports it: its context (name), lower-case state ("success", "failure",
+// "error" or "pending") and the run's link when the check reports one.
+type CommitStatus struct {
+	Context   string
+	State     string
+	TargetURL string
+}
+
+// BranchStatusReader is an optional capability on Forge implementations that
+// reads a branch's head commit and one commit's combined status check by
+// check, with links, so a repository's default branch can be watched for
+// failing checks (vap-5d5n).
+type BranchStatusReader interface {
+	// BranchHead returns the SHA of the head commit of owner/repo's branch.
+	BranchHead(ctx context.Context, owner, repo, branch string) (string, error)
+	// CommitStatuses returns every check reported on a commit.
+	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error)
+}
+
 // PRCommenter is an optional capability on Forge implementations that adds
 // a comment to a pull request, used for the reviewer agent's verdict
 // (vap-fx5p). A plain comment, not a forge review: the reviewer posts with

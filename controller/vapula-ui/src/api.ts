@@ -375,7 +375,8 @@ export const DEFAULT_TEAM_LIMITS: TeamLimits = { repos: 5, builders: 8, max_para
 type SettingsReply = { settings: FleetSettings; version: number; limits?: { team?: Partial<TeamLimits> };
   engine_options?: EngineOptions };
 export type ModelOption = { id: string; name: string };
-export type ModelsReply = { models: ModelOption[]; error: string };
+/** signed_out: the list could not be read because the provider is not signed in (vap-xkla). */
+export type ModelsReply = { models: ModelOption[]; error: string; signed_out?: boolean };
 /** A model an agent names that Vapula does not use now, and the provider's medium-tier model it
  * uses instead ("" when there is none and the agent's next provider runs). vap-m8ue. */
 export type ModelSubstitute = { provider: string; named: string; use?: string; reason: "refused" | "missing"; detail?: string; since: string };
