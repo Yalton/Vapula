@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"regexp"
 	"strings"
 	"time"
@@ -83,6 +84,47 @@ func (s *Store) RecordJobAlert(ctx context.Context, message, repo, thread string
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO vap_alerts (text, first_at, last_at, repo, thread_id) VALUES (?, ?, ?, ?, ?)`, text, at, at, repo, thread); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM vap_alerts WHERE id NOT IN
+		(SELECT id FROM vap_alerts ORDER BY last_at DESC, id DESC LIMIT ?)`, maxAlerts); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RecordKeyedAlert lists an alert whose reading changes, such as a disk's
+// fill level: the open alert whose text starts with key takes the new text
+// and counts the repeat, so each new reading does not add a row (vap-2123).
+// The message must start with key.
+func (s *Store) RecordKeyedAlert(ctx context.Context, key, message string, now time.Time) error {
+	text := CleanAlertText(message)
+	key = CleanAlertText(key)
+	if text == "" || key == "" || !strings.HasPrefix(text, key) {
+		return s.RecordAlert(ctx, message, now)
+	}
+	at := now.UTC().Format(time.RFC3339)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM vap_alerts WHERE substr(text, 1, ?) = ? AND thread_id = '' AND dismissed = 0
+		ORDER BY last_at DESC, id DESC LIMIT 1`, len([]rune(key)), key).Scan(&id)
+	switch {
+	case err == sql.ErrNoRows:
+		if _, err := tx.ExecContext(ctx, `INSERT INTO vap_alerts (text, first_at, last_at, repo, thread_id) VALUES (?, ?, ?, '', '')`, text, at, at); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	default:
+		if _, err := tx.ExecContext(ctx, `UPDATE vap_alerts SET text = ?, last_at = ?, count = count + 1 WHERE id = ?`, text, at, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM vap_alerts WHERE substr(text, 1, ?) = ? AND thread_id = '' AND dismissed = 0 AND id <> ?`, len([]rune(key)), key, id); err != nil {
 			return err
 		}
 	}
