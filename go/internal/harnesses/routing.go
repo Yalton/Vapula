@@ -103,7 +103,9 @@ func BuildRuntimeCommand(runtime, model, prompt string) []string {
 		}
 		return args
 	case "antigravity":
-		args := []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "--output-format", "stream-json", "-p", prompt}
+		// Credits stay off for this session whatever the home's settings say (agy_credits.go).
+		args := []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "--output-format", "stream-json",
+			"--settings", AgyNoCreditsSettings, "-p", prompt}
 		if strings.HasPrefix(model, "Gemini ") || strings.HasPrefix(model, "Claude ") {
 			args = append(args, "--model", model)
 		}

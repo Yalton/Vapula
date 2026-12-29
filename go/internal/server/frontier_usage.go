@@ -36,7 +36,8 @@ type usageCache struct {
 // providerStatuses is the broker's usage per provider, read at most once per
 // usageCacheTTL, with each provider that refused a job lately marked out
 // (providerRefusals.apply) and each provider of a drill marked out
-// (applyDrill).
+// (applyDrill), and Antigravity marked out while its credit balance is not
+// known to be 0 (applyAgyCredits).
 func (s *Server) providerStatuses() (map[string]harnesses.BrokerProviderStatus, error) {
 	read := s.usageStatus
 	if read == nil {
@@ -49,7 +50,7 @@ func (s *Server) providerStatuses() (map[string]harnesses.BrokerProviderStatus, 
 		c.data, c.err = read()
 		c.at = time.Now()
 	}
-	return s.applyDrill(s.refusals.apply(c.data, c.err, s.refusalClock()))
+	return s.applyAgyCredits(s.applyDrill(s.refusals.apply(c.data, c.err, s.refusalClock())))
 }
 
 // overUsage reports whether provider cannot take work: the broker reports
