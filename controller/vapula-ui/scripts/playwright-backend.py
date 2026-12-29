@@ -102,10 +102,14 @@ os.chdir(root)
 # (vap-c4f8: the code "good#code" signs in), until vapulad (our exec'd self)
 # exits. Its messages are go/internal/broker/signin.go's.
 SIGNIN_LINKS = {"claude": "https://claude.com/cai/oauth/authorize?code=true&state=fixture",
-                "codex": "https://auth.openai.com/codex/device"}
+                "codex": "https://auth.openai.com/codex/device",
+                "antigravity": "https://accounts.google.com/o/oauth2/auth?client_id=c&response_type=code&state=fixture"}
+# What the page asks for, where a driver sets it (go/internal/broker/signin_drivers.go).
+SIGNIN_HINTS = {"antigravity": "Paste the code the sign-in page shows, or the full address of the page it ends on:"}
 SIGNIN_TEXT = {
     "claude": "Open the sign-in page, sign in, then paste the code it shows here.",
     "codex": "Open the sign-in page, sign in, and enter the code shown here. This page notices by itself when you are done.",
+    "antigravity": "Open the sign-in page, sign in, then paste the code it shows here.",
     "checking": "Checking the new sign-in.",
     "done": "Signed in. Jobs waiting for this provider will continue by themselves.",
     "failed": "That code was not accepted. It may be mistyped or too old. The old sign-in is unchanged. Start again for a new sign-in page and a new code.",
@@ -123,7 +127,8 @@ def signin_reply(request, attempts):
             return {"ok": False, "error": "this provider cannot be signed in from the page"}
         ident = f"si-{len(attempts) + 1}"
         attempts[ident] = {"id": ident, "provider": provider, "state": "waiting", "link": SIGNIN_LINKS[provider],
-                           "device_code": "ABCD-12345" if provider == "codex" else "", "needs_code": provider == "claude",
+                           "device_code": "ABCD-12345" if provider == "codex" else "", "needs_code": provider != "codex",
+                           "code_hint": SIGNIN_HINTS.get(provider, ""),
                            "message": SIGNIN_TEXT[provider],
                            "expires_at": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=15)).isoformat()}
         return {"ok": True, "signin": attempts[ident]}

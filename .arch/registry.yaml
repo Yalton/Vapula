@@ -229,6 +229,7 @@ concepts:
       - VAPULA_MODEL_TIERS  # a file that replaces the shipped model tier table (go/internal/config/model_tiers.yaml) that picks the medium-tier substitute for a refused or retired model (vap-m8ue)
       - VAPULA_WORKER_IMAGE
       - VAPULA_REQUIRE_AUTH
+      - FLEET_ANTIGRAVITY_HOME  # the fleet's Antigravity home that workers copy their sign-in from and the page's Gemini sign-in saves into; unset, ~/agent-fleet/antigravity (vap-mcxm)
   - id: go-cmd
     name: Go binary entrypoints
     summary: Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.

@@ -105,6 +105,14 @@ func (g *agyCreditsGate) out(now time.Time) (bool, string) {
 	}
 }
 
+// readSoon has the next check read the balance again, as after a new
+// sign-in: the last reading was of the old one.
+func (g *agyCreditsGate) readSoon() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.readAt = time.Time{}
+}
+
 // refresh reads the balance once and records it.
 func (g *agyCreditsGate) refresh() {
 	balance, err := g.read(context.Background())

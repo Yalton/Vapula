@@ -165,6 +165,19 @@ RUN if curl -fsSL --retry 2 -o /tmp/agy.tar.gz \
     then echo "agy installed"; \
     else rm -f /usr/local/bin/agy; echo "warning: agy not installed; Antigravity is unavailable in this image" >&2; fi \
     && rm -rf /tmp/agy /tmp/agy.tar.gz
+# A newer official agy for the page's Gemini sign-in only (vap-mcxm): the jobs'
+# agy above has no `login` command, and `agy-login login --no-browser` prints
+# the Google sign-in link and reads the code back. Jobs never run it. Same
+# manifest, same rules; optional the same way.
+RUN if curl -fsSL --retry 2 -o /tmp/agy-login.tar.gz \
+        https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.5-6320729260687360/linux-x64/cli_linux_x64.tar.gz \
+    && echo "3b9749fb83e1b10b22aa168449467d417b216a1dac595d574453f86c7f8022c46004381f9d5bf8898b44dd5bbc6cbacc9abc3c4b338dbcafb02f4962f36bb1f8  /tmp/agy-login.tar.gz" \
+        | sha512sum -c - \
+    && mkdir /tmp/agy-login && tar -xzf /tmp/agy-login.tar.gz -C /tmp/agy-login \
+    && install -m 0755 "$(find /tmp/agy-login -type f -name antigravity | head -n 1)" /usr/local/bin/agy-login; \
+    then echo "agy-login installed"; \
+    else rm -f /usr/local/bin/agy-login; echo "warning: agy-login not installed; the page cannot sign Gemini in" >&2; fi \
+    && rm -rf /tmp/agy-login /tmp/agy-login.tar.gz
 # Playwright MCP (installed with the agent CLIs above): its headless Chromium
 # and system libraries, installed by the Playwright copy it bundles so the
 # browser build matches.

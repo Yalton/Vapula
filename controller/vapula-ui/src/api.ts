@@ -407,7 +407,7 @@ export type ProviderSignIn = {
 /** A sign-in from the page: the vendor's own sign-in page, any one-time code it shows, and a plain message. */
 export type SignIn = {
   id: string; provider: string; state: "starting" | "waiting" | "checking" | "done" | "failed" | "expired" | "cancelled";
-  link?: string; device_code?: string; needs_code: boolean; message: string; expires_at: string;
+  link?: string; device_code?: string; needs_code: boolean; code_hint?: string; message: string; expires_at: string;
 };
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {

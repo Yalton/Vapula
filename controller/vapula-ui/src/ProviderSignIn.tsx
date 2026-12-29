@@ -76,10 +76,10 @@ export function SignInAgain({ row, onDone, onLive, onAuthLost, showAffects = fal
           <button type="button" className={quiet} onClick={copy}><Copy size={13} aria-hidden="true" />{copied ? "Copied" : "Copy code"}</button>
         </div></li>}
       {attempt.needs_code && <li>
-        <label htmlFor={`sign-in-code-${row.provider}`}>Paste the code the sign-in page shows:</label>
+        <label htmlFor={`sign-in-code-${row.provider}`}>{attempt.code_hint || "Paste the code the sign-in page shows:"}</label>
         <form className="mt-1 flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); act(() => api.signInCode(attempt.id, code)); }}>
           <input id={`sign-in-code-${row.provider}`} className={`${field} min-w-0 flex-1 basis-48`} value={code} autoComplete="off" spellCheck={false}
-            placeholder="Paste the code here" onChange={(e) => setCode(e.target.value)} disabled={attempt.state !== "waiting"} />
+            placeholder={attempt.code_hint ? "Paste it here" : "Paste the code here"} onChange={(e) => setCode(e.target.value)} disabled={attempt.state !== "waiting"} />
           <button type="submit" className={primary} disabled={busy || attempt.state !== "waiting" || code.trim() === ""}>
             {attempt.state === "checking" ? "Checking…" : "Finish sign-in"}</button>
         </form></li>}
