@@ -158,7 +158,8 @@ export type GoalIteration = {
   metric: number | null; detail: string; created_at: string; finished_at: string;
 };
 /** A thread waiting on the owner (vap-7al4): why, and the repo bead whose agent asked, if any. */
-export type InboxItem = { thread: Thread; why: string; bead: string | null; updated_at: string };
+/** summary is the plain lead the owner reads first (vap-xw46); why is the full report. */
+export type InboxItem = { thread: Thread; why: string; summary?: string; bead: string | null; updated_at: string };
 /** One question an agent session queued for the owner (vap-zm2c). answer is an option key or "";
  * dismissed is true when the owner dismissed it instead of answering (vap-lb7i); acted is what the
  * agent did with the answer, which locks it, or null. */
@@ -183,7 +184,7 @@ export const inboxCount = (r: InboxReply) => r.items.length
 export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
-  instruction: string | null; state: string; reason: string;
+  instruction: string | null; state: string; reason: string; summary?: string;
   /** A usage-wait thread's expected restart (UTC ISO); empty when unknown. */
   resume_at?: string | null; pr_number: number | null; pr_url: string | null;
   /** Thread detail: the PR passed its checks but its review did not finish, so Review again is offered (vap-iu4c). */

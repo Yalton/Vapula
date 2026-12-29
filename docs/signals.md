@@ -22,6 +22,8 @@ vapulad can tell the owner what the fleet did without anyone having to remember 
 
   Retries, holds, jobs that changed nothing and progress are never posted.
 
+  A post about a job that failed or was handed to the owner leads with the owner's plain summary (vap-xw46). The summary is at most three short sentences: what the job was for, what happened, and what the owner must do, or "Nothing for you to do". It carries no ids, hashes, commands, file names or process numbers, and the raw detail stays in the post's body. The fleet's own model server (`VAPULA_MODEL_BASE_URL`, never a paid provider) drafts it, and code checks every draft against those rules. A draft that breaks a rule, or one not ready within 10 seconds, is replaced by a fixed sentence for that kind of stop. The Inbox and the job page lead with the same kind of summary, and the job page keeps the full report behind a closed Details section. A job waiting for provider usage starts again by itself, so it does not appear in the owner's Inbox.
+
 Both are off until configured. A signal that fails to send is logged (`notify: page not sent: ...`) and never changes a job's result. Log lines name the service and the HTTP status only, never a URL or a token.
 
 ## Limits

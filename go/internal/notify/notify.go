@@ -78,6 +78,9 @@ type Signals struct {
 	QuietPhases map[string]bool
 	Now         func() time.Time
 	Logf        func(format string, args ...any)
+	// Summary is the plain summary of a job that did not finish, which a
+	// post leads with (vap-xw46); nil uses the phase and error text.
+	Summary func(ctx context.Context, e JobEnd) string
 }
 
 // JobEnd is a job's final result, as the scheduler records it.
@@ -109,6 +112,11 @@ func (s *Signals) JobEnded(ctx context.Context, e JobEnd) {
 		return
 	}
 	if key, post, ok := s.jobPost(e); ok {
+		if s.Summary != nil && e.FinalState != store.WorkStateDone && s.Feed != nil {
+			if text := strings.TrimSpace(s.Summary(ctx, e)); text != "" {
+				post.Summary = text
+			}
+		}
 		s.post(ctx, key, post)
 	}
 }
