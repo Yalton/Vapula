@@ -54,7 +54,7 @@ func (a *agyModels) list(ctx context.Context) ([]harnesses.ModelInfo, error) {
 	}
 	models := harnesses.WithAgyKnownModels(a.models)
 	if a.err != nil {
-		return models, fmt.Errorf("Vapula could not read the Gemini model list (%v), so only the known models are offered; you can also type a model name", a.err)
+		return models, fmt.Errorf("Vapula could not read the full Gemini model list: %v. The models known to work are listed; choose Other… to type another name.", a.err)
 	}
 	return models, nil
 }

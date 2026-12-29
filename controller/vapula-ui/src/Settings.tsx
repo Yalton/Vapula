@@ -276,7 +276,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   useEffect(() => {
     wanted.filter((provider) => !models[provider]).forEach((provider) => {
       const keep = (reply: ModelsReply) => setModels((known) => ({ ...known, [provider]: reply }));
-      api.models(provider).then(keep).catch(() => keep({ models: [], error: "Vapula could not load the model list; type the model name" }));
+      api.models(provider).then(keep).catch((err) => keep({ models: [],
+        error: `Vapula could not load the model list (${err instanceof Error ? err.message : String(err)}), so type the model name.` }));
     });
   }, [wantedKey, modelsAsked]);
 

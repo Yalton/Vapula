@@ -79,7 +79,7 @@ func TestModelsAsksTheBrokerForTheVendorsModels(t *testing.T) {
 	if reply := getModels(t, ts.URL, "claude"); ids(reply) != "" || reply["error"] != "claude needs login" {
 		t.Fatalf("claude = %+v; want the broker's reason", reply)
 	}
-	if reply := getModels(t, ts.URL, "someother"); ids(reply) != "" || reply["error"] != "Vapula cannot list someother models; type the model name" {
+	if reply := getModels(t, ts.URL, "someother"); ids(reply) != "" || reply["error"] != "Vapula has no model list for someother, so type the model name." {
 		t.Fatalf("someother = %+v; want an empty list and why it cannot be listed", reply)
 	}
 }
@@ -99,7 +99,7 @@ func TestModelsListsAgysGeminiModelsAndTheKnownOnes(t *testing.T) {
 		}
 		return []harnesses.ModelInfo{{ID: "gemini-4-neon-medium", Name: "Gemini Neon (Medium)"}}, nil
 	}}
-	want := "gemini-4-neon-medium=Gemini Neon (Medium),gemini-3.8-flash-medium=Gemini 3.8 Flash (Medium)"
+	want := "gemini-4-neon-medium=Gemini Neon (Medium),gemini-3.8-flash-medium=gemini-3.8-flash-medium"
 	for range 2 {
 		if reply := getModels(t, ts.URL, "antigravity"); ids(reply) != want || reply["error"] != "" {
 			t.Fatalf("antigravity = %+v; want %s", reply, want)
@@ -113,10 +113,10 @@ func TestModelsListsAgysGeminiModelsAndTheKnownOnes(t *testing.T) {
 	now = now.Add(agyModelsFresh)
 	readErr = errors.New("no Antigravity sign-in on this host")
 	reply := getModels(t, ts.URL, "antigravity")
-	if ids(reply) != "gemini-3.8-flash-medium=Gemini 3.8 Flash (Medium)" {
+	if ids(reply) != "gemini-3.8-flash-medium=gemini-3.8-flash-medium" {
 		t.Fatalf("agy unreadable: models = %q; want the known models", ids(reply))
 	}
-	if msg, _ := reply["error"].(string); !strings.Contains(msg, "no Antigravity sign-in on this host") || !strings.Contains(msg, "type a model name") {
+	if msg, _ := reply["error"].(string); !strings.Contains(msg, "no Antigravity sign-in on this host") || !strings.Contains(msg, "choose Other… to type another name") {
 		t.Fatalf("agy unreadable: error = %q; want the reason and that a name can be typed", msg)
 	}
 	// A failure is retried sooner, and a new sign-in reads at once.

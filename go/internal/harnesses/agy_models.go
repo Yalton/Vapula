@@ -18,7 +18,7 @@ import (
 // and 1.5.29 leave it out of `agy models`. Add a model here only when agy
 // is known to run it.
 var AgyKnownModels = []ModelInfo{
-	{ID: "gemini-3.8-flash-medium", Name: "Gemini 3.8 Flash (Medium)"},
+	{ID: "gemini-3.8-flash-medium", Name: "gemini-3.8-flash-medium"},
 }
 
 // agyModelsTimeout bounds one model list read: the container start and
@@ -33,7 +33,7 @@ const agyModelsTimeout = 90 * time.Second
 // lists no Gemini model.
 func ListAgyModels(ctx context.Context, dockerBin, image, authDir string) ([]ModelInfo, error) {
 	if authDir == "" {
-		return nil, errors.New("no Antigravity sign-in on this host")
+		return nil, errors.New("Gemini (Google Antigravity) is not signed in on the computer that runs the fleet")
 	}
 	if image == "" {
 		image = "fleet-worker:latest"
@@ -55,11 +55,13 @@ func ListAgyModels(ctx context.Context, dockerBin, image, authDir string) ([]Mod
 	return ParseAgyModels(stdout.Bytes())
 }
 
-// ParseAgyModels reads `agy models` output: one "id<TAB>name" line per
+// ParseAgyModels reads `agy models` output: one "id<TAB>label" line per
 // model, after a "Fetching available models..." line. Only Gemini models are
 // kept; agy also lists other vendors' models, which the fleet runs through
-// their own providers. An "Error:" line (agy says "Please sign in" that way)
-// or a list with no Gemini model is an error.
+// their own providers. Each is named by its id: the id says the version,
+// family and thinking level, and agy's label drops the version
+// (gemini-4-neon-high is "Gemini Neon (High)"). An "Error:" line (agy says
+// "Please sign in" that way) or a list with no Gemini model is an error.
 func ParseAgyModels(out []byte) ([]ModelInfo, error) {
 	var models []ModelInfo
 	for _, line := range strings.Split(string(out), "\n") {
@@ -67,15 +69,12 @@ func ParseAgyModels(out []byte) ([]ModelInfo, error) {
 		if rest, ok := strings.CutPrefix(line, "Error:"); ok {
 			return nil, fmt.Errorf("agy models: %s", strings.TrimSpace(rest))
 		}
-		id, name, ok := strings.Cut(line, "\t")
-		id, name = strings.TrimSpace(id), strings.TrimSpace(name)
+		id, _, ok := strings.Cut(line, "\t")
+		id = strings.TrimSpace(id)
 		if !ok || !strings.HasPrefix(id, "gemini-") || strings.ContainsAny(id, " \t") {
 			continue
 		}
-		if name == "" {
-			name = id
-		}
-		models = append(models, ModelInfo{ID: id, Name: name})
+		models = append(models, ModelInfo{ID: id, Name: id})
 	}
 	if len(models) == 0 {
 		return nil, fmt.Errorf("agy models listed no Gemini model: %s", tail(out, 300))

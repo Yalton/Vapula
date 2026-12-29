@@ -497,7 +497,11 @@ func (s *Server) listModels(ctx context.Context, provider string) ([]harnesses.M
 		}
 		return s.agyModels.list(ctx)
 	default:
-		return nil, fmt.Errorf("Vapula cannot list %s models; type the model name", provider)
+		label := providerLabels[provider]
+		if label == "" {
+			label = provider
+		}
+		return nil, fmt.Errorf("Vapula has no model list for %s, so type the model name.", label)
 	}
 }
 

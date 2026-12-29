@@ -41,8 +41,8 @@ async function capture(page: Page, name: string) {
 test("Nova picks gemini-3.8-flash-medium from the list, and it stays after a reload", async ({ page }) => {
   await openNova(page);
   const field = page.getByLabel(FIELD);
-  await expect(field.locator("option[value='gemini-3.8-flash-medium']")).toHaveText("Gemini 3.8 Flash (Medium) (gemini-3.8-flash-medium)");
-  await expect(page.getByText("Vapula could not read the Gemini model list (no Antigravity sign-in on this host)")).toBeVisible();
+  await expect(field.locator("option[value='gemini-3.8-flash-medium']")).toHaveText("gemini-3.8-flash-medium");
+  await expect(page.getByText("Vapula could not read the full Gemini model list: Gemini (Google Antigravity) is not signed in on the computer that runs the fleet. The models known to work are listed; choose Other… to type another name.")).toBeVisible();
   await field.selectOption("gemini-3.8-flash-medium");
   await expect(page.getByLabel(TYPED)).toHaveCount(0);
   await save(page);
@@ -54,12 +54,12 @@ test("Nova picks gemini-3.8-flash-medium from the list, and it stays after a rel
 
 test("a Gemini list that cannot be loaded opens a text field, and a typed model saves", async ({ page }) => {
   await page.route((url) => url.pathname === "/api/models" && url.searchParams.get("provider") === "antigravity",
-    (route) => route.fulfill({ json: { models: [], error: "Vapula cannot list antigravity models; type the model name" } }));
+    (route) => route.fulfill({ status: 502, json: { error: "the server is restarting" } }));
   await openNova(page);
   const typed = page.getByLabel(TYPED);
   await expect(typed).toBeVisible();
   await expect(typed).toHaveValue("gemini-3.8-flash-medium");
-  await expect(page.getByText("Vapula cannot list antigravity models; type the model name")).toBeVisible();
+  await expect(page.getByText("Vapula could not load the model list (the server is restarting), so type the model name.")).toBeVisible();
   await typed.fill("gemini-4-neon-medium");
   await save(page);
   await page.reload();
@@ -70,7 +70,7 @@ test("a Gemini list that cannot be loaded opens a text field, and a typed model 
 
 test("signed out, the field still takes a typed model and shows the sign-in button", async ({ page }) => {
   await page.route((url) => url.pathname === "/api/models" && url.searchParams.get("provider") === "antigravity",
-    (route) => route.fulfill({ json: { models: [], error: "Vapula could not read the Gemini model list (agy models: Please sign in)" } }));
+    (route) => route.fulfill({ json: { models: [], error: "Vapula could not read the full Gemini model list: agy models: Please sign in to view available models." } }));
   await page.route("**/api/provider-sign-ins", (route) => route.fulfill({ json: { providers: [
     { provider: "antigravity", label: "Gemini (Google Antigravity)", state: "needs-login", signed_out: true, can_sign_in: true,
       agents: ["Gem", "Nova"], waiting: ["Gem"], switching: ["Nova"] },
@@ -85,7 +85,7 @@ test("signed out, the field still takes a typed model and shows the sign-in butt
 
 test("an optional field with no list starts as a text field, empty meaning off", async ({ page }) => {
   await page.route((url) => url.pathname === "/api/models" && url.searchParams.get("provider") === "antigravity",
-    (route) => route.fulfill({ json: { models: [], error: "Vapula cannot list antigravity models; type the model name" } }));
+    (route) => route.fulfill({ json: { models: [], error: "Vapula has no model list for Gemini (Google Antigravity), so type the model name." } }));
   await openNova(page);
   await page.getByLabel(FIELD).selectOption("");
   await save(page);

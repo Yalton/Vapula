@@ -23,7 +23,7 @@ func TestParseAgyModels(t *testing.T) {
 	for _, m := range got {
 		ids = append(ids, m.ID+"="+m.Name)
 	}
-	if want := "gemini-4-neon-high=Gemini Neon (High),gemini-4-neon-medium=Gemini Neon (Medium),gemini-helium-low=Gemini Helium (Low)"; strings.Join(ids, ",") != want {
+	if want := "gemini-4-neon-high=gemini-4-neon-high,gemini-4-neon-medium=gemini-4-neon-medium,gemini-helium-low=gemini-helium-low"; strings.Join(ids, ",") != want {
 		t.Fatalf("ParseAgyModels = %q; want %q", strings.Join(ids, ","), want)
 	}
 	for name, out := range map[string]string{
@@ -53,7 +53,7 @@ func TestWithAgyKnownModels(t *testing.T) {
 // worker container with the sign-in mounted, and reads only its stdout (agy
 // 1.4.12 logs to stderr); without a sign-in it runs nothing.
 func TestListAgyModelsRunsAgyWithCreditsOff(t *testing.T) {
-	if _, err := ListAgyModels(t.Context(), "/nonexistent/docker", "img", ""); err == nil || !strings.Contains(err.Error(), "no Antigravity sign-in") {
+	if _, err := ListAgyModels(t.Context(), "/nonexistent/docker", "img", ""); err == nil || !strings.Contains(err.Error(), "is not signed in") {
 		t.Fatalf("no sign-in: err = %v", err)
 	}
 	dir := t.TempDir()
