@@ -255,6 +255,9 @@ func (m *SignIns) scan(a *signInAttempt, d SignInDriver, text []byte) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	v := &a.view
+	if finished(v.State) {
+		return // output read after the end must not bring the link back
+	}
 	if v.Link == "" {
 		v.Link = string(d.Link.Find(text))
 	}
@@ -297,9 +300,12 @@ func (m *SignIns) watch(ctx context.Context, a *signInAttempt, d SignInDriver, s
 			m.mu.Lock()
 			// A CLI that showed its sign-in page and then stopped with
 			// no login was refused: a wrong or expired code.
-			if a.view.State == SignInStarting {
+			switch {
+			case a.view.State == SignInStarting:
 				m.endLocked(a, SignInFailed, msgNoStart)
-			} else {
+			case a.view.State == SignInChecking:
+				m.endLocked(a, SignInFailed, msgCodeRefused)
+			default:
 				m.endLocked(a, SignInFailed, msgRefused)
 			}
 			m.mu.Unlock()
@@ -403,8 +409,11 @@ const (
 	msgChecking      = "Checking the new sign-in."
 	msgDone          = "Signed in. Jobs waiting for this provider will continue by themselves."
 	msgRefused       = "The provider did not accept that sign-in. The old sign-in is unchanged. Start again for a new sign-in page."
-	msgNoStart       = "The sign-in tool stopped before it showed a sign-in page. The old sign-in is unchanged. Try again in a minute."
-	msgNotSaved      = "The provider accepted the sign-in, but it could not be saved. The old sign-in is unchanged. Start again."
-	msgExpired       = "The sign-in was not finished in time and was stopped. The old sign-in is unchanged. Start again."
-	msgCancelled     = "The sign-in was cancelled. The old sign-in is unchanged."
+	// msgCodeRefused is a pasted code the provider did not take: wrong, or
+	// too old. The vendor tool stops on it, so a new code needs a new start.
+	msgCodeRefused = "That code was not accepted. It may be mistyped or too old. The old sign-in is unchanged. Start again for a new sign-in page and a new code."
+	msgNoStart     = "The sign-in tool stopped before it showed a sign-in page. The old sign-in is unchanged. Try again in a minute."
+	msgNotSaved    = "The provider accepted the sign-in, but it could not be saved. The old sign-in is unchanged. Start again."
+	msgExpired     = "The sign-in was not finished in time and was stopped. The old sign-in is unchanged. Start again."
+	msgCancelled   = "The sign-in was cancelled. The old sign-in is unchanged."
 )

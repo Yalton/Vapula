@@ -108,7 +108,7 @@ SIGNIN_TEXT = {
     "codex": "Open the sign-in page, sign in, and enter the code shown here. This page notices by itself when you are done.",
     "checking": "Checking the new sign-in.",
     "done": "Signed in. Jobs waiting for this provider will continue by themselves.",
-    "failed": "The provider did not accept that sign-in. The old sign-in is unchanged. Start again for a new sign-in page.",
+    "failed": "That code was not accepted. It may be mistyped or too old. The old sign-in is unchanged. Start again for a new sign-in page and a new code.",
     "cancelled": "The sign-in was cancelled. The old sign-in is unchanged.",
     "expired": "The sign-in was not finished in time and was stopped. The old sign-in is unchanged. Start again.",
 }

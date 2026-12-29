@@ -160,7 +160,7 @@ func TestAWrongCodeKeepsTheOldLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	v = r.waitFor(t, v.ID, SignInDone, SignInFailed)
-	if v.State != SignInFailed || v.Message != msgRefused {
+	if v.State != SignInFailed || v.Message != msgCodeRefused {
 		t.Fatalf("after a wrong code: %+v", v)
 	}
 	noLeak(t, v)

@@ -137,7 +137,7 @@ function ProviderCard({ row, onChanged, onAuthLost }: { row: ProviderSignIn; onC
 export function ProviderSignIns({ rows, onChanged, onAuthLost }: { rows: ProviderSignIn[] | null; onChanged: () => void; onAuthLost: () => void }) {
   if (rows === null) return <p role="status" className="p-5 text-sm text-slate-400">Loading providers…</p>;
   return <section id="provider-sign-ins" aria-label="Provider sign-ins" className="max-w-2xl space-y-4 p-5">
-    <p className="text-sm text-slate-300">Each provider is signed in once for the whole fleet. Signing in again replaces the old sign-in only once the new one works.</p>
+    <p className="text-sm text-slate-300">Signing a provider in again replaces its old sign-in only once the new one works.</p>
     {rows.length === 0 && <p className="text-sm text-slate-400">No agent uses a frontier provider.</p>}
     {rows.map((row) => <ProviderCard key={row.provider} row={row} onChanged={onChanged} onAuthLost={onAuthLost} />)}
   </section>;
