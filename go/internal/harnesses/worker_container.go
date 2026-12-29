@@ -141,17 +141,21 @@ func containerExists(ctx context.Context, dockerBin, name string) bool {
 // EnsureWorkerContainer starts the job's container unless it is already
 // running. The pipeline normally starts it; a backend used alone starts it here.
 //
-// A running container that lacks the Antigravity sign-in this run needs is
+// A running container that lacks the Antigravity sign-in an agy run needs is
 // started again with it: a review that moves to Gemini runs in a container
 // started for Claude or Codex (vap-tbsm). The checkout and the control
-// directory are bind mounts, so nothing of the job is lost.
+// directory are bind mounts, so nothing of the job is lost. Only an agy run
+// restarts it: any other run may be a turn reattached after vapulad
+// restarted, which a new container would kill, and it does not need the
+// sign-in.
 func EnsureWorkerContainer(ctx context.Context, dockerBin string, spec RunSpec) error {
 	dockerBin = dockerOrDefault(dockerBin)
 	out, err := exec.CommandContext(ctx, dockerBin, "inspect", "-f",
 		"{{.State.Running}} {{range .Mounts}}{{.Destination}},{{end}}", spec.WorkerName).Output()
 	if err == nil {
 		running, mounts, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
-		if running == "true" && (spec.Env[AgyAuthEnv] == "" || slices.Contains(strings.Split(mounts, ","), agyAuthMount)) {
+		needsAgy := spec.Runtime == "antigravity" && spec.Env[AgyAuthEnv] != ""
+		if running == "true" && (!needsAgy || slices.Contains(strings.Split(mounts, ","), agyAuthMount)) {
 			return nil
 		}
 	}

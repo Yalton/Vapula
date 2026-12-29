@@ -42,16 +42,20 @@ func TestEnsureWorkerContainerAddsAMissingAgySignIn(t *testing.T) {
 	needs := map[string]string{AgyAuthEnv: "/srv/agy/.gemini"}
 	for name, tc := range map[string]struct {
 		inspect string
+		runtime string
 		env     map[string]string
 		restart bool
 	}{
-		"no sign-in needed":     {inspect: "true /workspace,/vapula-ctl,", restart: false},
-		"sign-in already there": {inspect: "true /workspace,/tmp/.gemini,", env: needs, restart: false},
-		"sign-in missing":       {inspect: "true /workspace,/vapula-ctl,", env: needs, restart: true},
-		"container not running": {inspect: "false /workspace,", restart: true},
+		"no sign-in needed":     {inspect: "true /workspace,/vapula-ctl,", runtime: "antigravity", restart: false},
+		"sign-in already there": {inspect: "true /workspace,/tmp/.gemini,", runtime: "antigravity", env: needs, restart: false},
+		"sign-in missing":       {inspect: "true /workspace,/vapula-ctl,", runtime: "antigravity", env: needs, restart: true},
+		"container not running": {inspect: "false /workspace,", runtime: "claude-code", restart: true},
+		// A reattached Claude or local turn is never killed by a restart,
+		// although its job carries the sign-in for a later Gemini review.
+		"other runtime keeps its container": {inspect: "true /workspace,/vapula-ctl,", runtime: "opencode", env: needs, restart: false},
 	} {
 		bin, calls := fakeInspectDocker(t, tc.inspect)
-		err := EnsureWorkerContainer(context.Background(), bin, RunSpec{WorkerName: "fleet-worker-t", WorkspaceDir: t.TempDir(), Env: tc.env})
+		err := EnsureWorkerContainer(context.Background(), bin, RunSpec{WorkerName: "fleet-worker-t", Runtime: tc.runtime, WorkspaceDir: t.TempDir(), Env: tc.env})
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
