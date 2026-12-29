@@ -455,6 +455,10 @@ func TestReviewCommentNamesProvider(t *testing.T) {
 	if !strings.Contains(got, "(reviewer: frontier on local, commit 0123456789ab)") {
 		t.Fatalf("comment = %q", got)
 	}
+	got = reviewComment(&reviewState{SHA: "0123456789abcdef", Reviewer: "frontier", Provider: "antigravity", Model: "gemini-4-neon-medium", Verdict: v})
+	if !strings.Contains(got, "(reviewer: frontier on antigravity (gemini-4-neon-medium), commit 0123456789ab)") {
+		t.Fatalf("comment with model = %q", got)
+	}
 	got = reviewComment(&reviewState{SHA: "0123456789abcdef", Reviewer: "local", Verdict: v})
 	if !strings.Contains(got, "(reviewer: local, commit 0123456789ab)") {
 		t.Fatalf("comment without provider = %q", got)

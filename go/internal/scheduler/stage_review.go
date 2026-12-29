@@ -257,9 +257,13 @@ func reviewComment(rs *reviewState) string {
 	}
 	// The provider is named beside the agent: an agent that picks its
 	// provider (Nova) may have reviewed on its local fallback (vap-mglj).
+	// The model too, since reviews run on review models (vap-52rg).
 	reviewer := rs.Reviewer
 	if p := strings.TrimSpace(rs.Provider); p != "" {
 		reviewer += " on " + p
+		if m := strings.TrimSpace(rs.Model); m != "" {
+			reviewer += " (" + m + ")"
+		}
 	}
 	text := fmt.Sprintf("%s (reviewer: %s, commit %s)\n\n%s", head, reviewer, short, reviewFindingsText(*v))
 	if f := followUpsText(*v, rs.FollowUps); f != "" {
