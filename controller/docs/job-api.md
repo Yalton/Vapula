@@ -58,12 +58,12 @@ The vapula-mail tools (`list_agents`, `send`, `inbox`, `ack`, `ask_owner`, `chec
 
 1. Give the client a bearer token: put the SHA-256 hex of a random token under `api_clients` in `~/.config/vapula/config.json` on the host and restart `vapula.service`.
 
-2. Add the server, for example `claude mcp add --transport http vapula http://192.168.50.154:8800/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`. Inside the session, `/mcp` should list `vapula` as connected with eight tools.
+2. Add the server, for example `claude mcp add --transport http vapula http://192.0.2.10:8800/mcp --header "Authorization: Bearer $VAPULA_TOKEN"`. Inside the session, `/mcp` should list `vapula` as connected with eight tools.
 
 3. Check the endpoint by hand:
 
    ```bash
-   curl -sS http://192.168.50.154:8800/mcp -H "Authorization: Bearer $VAPULA_TOKEN" \
+   curl -sS http://192.0.2.10:8800/mcp -H "Authorization: Bearer $VAPULA_TOKEN" \
      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
      -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
    ```
