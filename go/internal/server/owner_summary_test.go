@@ -51,11 +51,11 @@ func TestAnInboxEntryLeadsWithAPlainSummary(t *testing.T) {
 	if item == nil {
 		t.Fatal("the blocked job is not in the Inbox")
 	}
-	want := "The job “Run the smoke test” in a stopped without changing anything, because the agent decided no change is needed. Read its answer under Details, then dismiss it or say what to change."
-	if item["summary"] != want || item["why"] != reason {
+	want := "The job “Run the smoke test” in a changed nothing: the agent says no change is needed. Check its answer under Details; if it is right, delete the job, otherwise reply with what to change."
+	if item["summary"] != want || item["why"] != reason || item["cue"] != "Needs you" {
 		t.Fatalf("with the model down: summary %q why %q, want the fixed sentence and the full report", item["summary"], item["why"])
 	}
-	if th, _ := item["thread"].(map[string]any); th["summary"] != want {
+	if th, _ := item["thread"].(map[string]any); th["summary"] != want || th["summary_cue"] != "Needs you" {
 		t.Fatalf("job page summary = %v", th["summary"])
 	}
 }

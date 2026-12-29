@@ -26,10 +26,13 @@ type LocalModel struct {
 const maxDetailChars = 4000
 
 const systemPrompt = `You write the first lines the owner of a software agent fleet reads about a job that stopped.
-Write at most three short sentences in plain English, each under 25 words, as one paragraph:
-1. what the job was for, 2. what happened, 3. what the owner must do, or "Nothing for you to do."
+Write one or two short sentences in plain English, each under 22 words, as one paragraph:
+first what happened, then what the owner should do.
+Use only facts the report states. Do not repeat what the job was asked to do, and do not add plans, causes or steps the report does not name.
+The owner's controls are: Retry, Stop, Delete, and a reply box to answer or say what to change. Name only those.
+The job needs the owner, so never say there is nothing to do. Vapula's own reading is given; do not contradict it.
 Never write ids, ticket or bead names, hashes, commit or pull request numbers, process numbers, commands, file names, paths, links, code or markdown.
-Do not quote the report. Do not add anything the report does not say. Reply with the sentences only.`
+Do not start with a label such as "Needs you". Reply with the sentences only.`
 
 // Write asks the model for a draft.
 func (m LocalModel) Write(ctx context.Context, f Facts) (string, error) {
@@ -49,8 +52,8 @@ func (m LocalModel) Write(ctx context.Context, f Facts) (string, error) {
 	if len(instruction) > 1200 {
 		instruction = strings.ToValidUTF8(instruction[:1200], "") + " …"
 	}
-	user := fmt.Sprintf("Project: %s\nJob title: %s\nWhat the job was asked to do: %s\nState: %s\nReport:\n%s",
-		f.Repo, f.Title, instruction, f.State, detail)
+	user := fmt.Sprintf("Project: %s\nJob title: %s\nWhat the job was asked to do: %s\nState: %s\nVapula's reading: %s\nReport:\n%s",
+		f.Repo, f.Title, instruction, f.State, Fallback(f), detail)
 	body, err := json.Marshal(map[string]any{
 		"model": model,
 		"messages": []map[string]string{

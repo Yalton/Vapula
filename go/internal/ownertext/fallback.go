@@ -5,9 +5,10 @@ import (
 	"strings"
 )
 
-// Kinds of stop, each with its fixed sentences.
+// Kinds of stop, each with its fixed sentence.
 const (
 	KindNoChange      = "no_change"
+	KindBlocked       = "blocked"
 	KindConflict      = "conflict"
 	KindChecks        = "checks"
 	KindReview        = "review"
@@ -20,8 +21,20 @@ const (
 	KindOther         = "other"
 )
 
-// Kind is the kind of stop f describes, from its phase and error kind, and
-// from the opening words Vapula itself writes when the phase is unknown.
+// Cues lead every summary, matching the job's state badge: a stop the
+// owner must act on, or one Vapula moves on from by itself.
+const (
+	CueNeedsYou = "Needs you"
+	CueFYI      = "For your information"
+)
+
+// stoppedOnBlocker matches an agent's report that it stopped because
+// something was missing, not because it found nothing to change. Vapula
+// gives both the same phase (no_change_needed), so the report decides.
+var stoppedOnBlocker = regexp.MustCompile(`(?i)\bblocked\b|\bblockers?\b|cannot be implemented|can'?t (reach|verify|access|proceed)|cannot (reach|verify|access|proceed)|unreachable|out of reach|\bunauthori[sz]ed\b|\b40[13]\b|login required|no credentials|no (bearer |access )?token|what i need to proceed|until the (operator|owner) says yes`)
+
+// Kind is the kind of stop f describes, from its state, phase and error
+// kind, and from the report when the phase alone does not tell.
 func Kind(f Facts) string {
 	phase, detail := f.Phase, strings.ToLower(strings.TrimSpace(f.Detail))
 	switch {
@@ -29,7 +42,12 @@ func Kind(f Facts) string {
 		return KindUsageWait
 	case f.State == "stalled":
 		return KindStalled
+	case strings.HasPrefix(phase, "preflight") || strings.HasPrefix(detail, "vapula did not start this job"):
+		return KindNoAccess
 	case phase == "no_change_needed" || strings.HasPrefix(detail, "no change made"):
+		if stoppedOnBlocker.MatchString(detail) {
+			return KindBlocked
+		}
 		return KindNoChange
 	case phase == "rebase_conflict" || phase == "merge_failed" || phase == "ci_repair_push" ||
 		(strings.Contains(detail, "rebase") && strings.Contains(detail, "conflict")):
@@ -39,8 +57,6 @@ func Kind(f Facts) string {
 	case phase == "verify_failed" || phase == "smoke_failed" || phase == "verify_failed_pr_open" || phase == "ci_failed" ||
 		phase == "ci_wait_failed" || strings.HasSuffix(phase, "_repair_failed"):
 		return KindChecks
-	case strings.HasPrefix(phase, "preflight") || strings.HasPrefix(detail, "vapula did not start this job"):
-		return KindNoAccess
 	case phase == "env_blocked" || phase == "launch_failed_exhausted" || phase == "worker_oom" ||
 		strings.HasPrefix(detail, "harness startup environment error"):
 		return KindCannotStart
@@ -60,29 +76,106 @@ func NothingForOwner(f Facts) bool {
 	return Kind(f) == KindUsageWait
 }
 
-var kindText = map[string][2]string{
-	KindNoChange:      {"stopped without changing anything, because the agent decided no change is needed.", "Read its answer under Details, then dismiss it or say what to change."},
-	KindConflict:      {"made a change that clashes with newer work on the main branch.", "Have an agent resolve the clash, or dismiss the job if the work is no longer wanted."},
-	KindChecks:        {"made a change whose tests or checks do not pass.", "See what failed under Details, then retry it or hand it to an agent."},
-	KindReview:        {"made a change the reviewer did not accept after every repair round.", "Read the review under Details and decide whether to merge, fix or drop it."},
-	KindNoAccess:      {"was not started, because the worker lacks access the task needs.", "Give it to an agent that has that access, or dismiss it."},
-	KindCannotStart:   {"could not start, because Vapula could not set up a worker for it.", "Retry it once the cause under Details is fixed."},
-	KindProviders:     {"stopped because every provider failed or was out of usage.", "Retry it later, or check the providers on the settings page."},
-	KindUsageWait:     {"is waiting for provider usage and starts again by itself.", "Nothing for you to do."},
-	KindStalled:       {"stopped making progress.", "Look under Details, then stop or retry it."},
-	KindOwnerQuestion: {"is waiting for your answer before it goes on.", "Read the question under Details and answer it."},
-	KindOther:         {"stopped and needs a look.", "Read what the agent reported under Details."},
+// Cue is the label that leads f's summary.
+func Cue(f Facts) string {
+	if NothingForOwner(f) {
+		return CueFYI
+	}
+	return CueNeedsYou
 }
 
-// Fallback is the fixed summary for f's kind of stop: what the job was for,
-// what happened, and what to do. It always passes Check.
-func Fallback(f Facts) string {
-	t := kindText[Kind(f)]
-	text := subject(f) + " " + t[0] + " " + t[1]
-	if Check(text) != nil {
-		text = "This job " + t[0] + " " + t[1]
+// What a blocked job can be missing, named from the words of its report.
+var missingThings = []struct {
+	re   *regexp.Regexp
+	name string
+}{
+	{regexp.MustCompile(`(?i)approv|says yes|go-ahead`), "an approval"},
+	{regexp.MustCompile(`(?i)\btokens?\b|credential|\b401\b|unauthori[sz]ed|login required|bearer|password`), "a token or login"},
+	{regexp.MustCompile(`(?i)unreachable|out of reach|can'?t reach|cannot reach|could not resolve|does(n'?t| not) resolve|\b403\b|private repo|\bssh\b|port \d+|host`), "access to a host or repository"},
+}
+
+// missing names what the report says the job lacked, "" when it names none.
+func missing(detail string) string {
+	var names []string
+	for _, m := range missingThings {
+		if m.re.MatchString(detail) {
+			names = append(names, m.name)
+		}
 	}
-	return text
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	}
+	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+}
+
+// happened is what the fixed sentence says the job did, after its subject.
+func happened(f Facts, kind string) string {
+	switch kind {
+	case KindNoChange:
+		return "changed nothing: the agent says no change is needed"
+	case KindBlocked:
+		if m := missing(f.Detail); m != "" {
+			return "changed nothing, because it is missing " + m
+		}
+		return "changed nothing, because the agent was blocked"
+	case KindNoAccess:
+		if m := missing(f.Detail); m != "" {
+			return "was not started, because its worker is missing " + m
+		}
+		return "was not started, because its worker lacks access the task needs"
+	case KindConflict:
+		return "made a change that clashes with newer work on the main branch"
+	case KindChecks:
+		return "made a change whose tests or checks fail"
+	case KindReview:
+		return "made a change the reviewer still rejects after every repair round"
+	case KindCannotStart:
+		if strings.Contains(strings.ToLower(f.Detail), "already in use by container") {
+			return "could not start, because a leftover worker container still holds its name"
+		}
+		return "could not start, because Vapula could not set up a worker for it"
+	case KindProviders:
+		return "stopped, because every provider failed or ran out of usage"
+	case KindUsageWait:
+		return "is waiting for provider usage and will start again by itself"
+	case KindStalled:
+		return "stopped making progress"
+	case KindOwnerQuestion:
+		return "is waiting for your answer before it goes on"
+	}
+	return "stopped before it finished"
+}
+
+// action is what the fixed sentence asks the owner to do, in the words of
+// the job page's own controls: Retry, Stop, Delete and the reply box.
+var action = map[string]string{
+	KindNoChange:      "Check its answer under Details; if it is right, delete the job, otherwise reply with what to change.",
+	KindBlocked:       "Details says what it needs; provide that, then press Retry.",
+	KindNoAccess:      "Grant that access and press Retry, or reply with a narrower task.",
+	KindConflict:      "Press Retry to redo it, or delete the job if the work is no longer wanted.",
+	KindChecks:        "Details shows what failed; press Retry, or reply with what to change.",
+	KindReview:        "Details has the review; decide whether to merge, fix or drop the change.",
+	KindCannotStart:   "Fix the cause shown under Details, then press Retry.",
+	KindProviders:     "Press Retry later, or check the providers on the settings page.",
+	KindUsageWait:     "",
+	KindStalled:       "Press Stop to end it, or Retry to start it again.",
+	KindOwnerQuestion: "Reply with your answer to the question under Details.",
+	KindOther:         "Details has the agent's report; press Retry or reply with what to change.",
+}
+
+// Fallback is the fixed summary for f's kind of stop, without its cue: what
+// happened, and what the owner should do. It always passes Check.
+func Fallback(f Facts) string {
+	kind := Kind(f)
+	what, act := happened(f, kind)+".", action[kind]
+	join := func(subj string) string { return strings.TrimSpace(subj + " " + what + " " + act) }
+	if text := join(subject(f)); Check(text) == nil {
+		return text
+	}
+	return join("This job")
 }
 
 var (

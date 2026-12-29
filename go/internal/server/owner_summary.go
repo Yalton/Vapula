@@ -53,19 +53,20 @@ func (s *Server) threadFacts(ctx context.Context, th store.Thread) ownertext.Fac
 	return f
 }
 
-// ownerSummary is th's summary and whether it needs nothing from the owner;
-// "" for a thread that has not stopped.
-func (s *Server) ownerSummary(ctx context.Context, th store.Thread) (string, bool) {
+// ownerSummary is th's summary and the cue that leads it; ownertext.CueFYI
+// marks a stop that needs nothing from the owner. Both are "" for a thread
+// that has not stopped.
+func (s *Server) ownerSummary(ctx context.Context, th store.Thread) (string, string) {
 	if !summaryStates[th.State] {
-		return "", false
+		return "", ""
 	}
 	f := s.threadFacts(ctx, th)
-	return s.summaries.Summary(ownertext.Key(th.ID, f), f), ownertext.NothingForOwner(f)
+	return s.summaries.Summary(ownertext.Key(th.ID, f), f), ownertext.Cue(f)
 }
 
 // JobSummary is the summary of a job's end for the outcome feed, drafted
-// within feedSummaryWait (notify.Signals.Summary).
+// within feedSummaryWait (notify.Signals.Summary), led by its cue.
 func (s *Server) JobSummary(ctx context.Context, e notify.JobEnd) string {
 	f := ownertext.Facts{Repo: e.Repo, Title: e.Title, State: e.FinalState, Phase: e.Phase, ErrorKind: e.ErrorKind, Detail: e.ErrorDetail}
-	return s.summaries.Now(ctx, ownertext.Key(fmt.Sprintf("%s:%d", e.ItemID, e.Attempts), f), f, feedSummaryWait)
+	return ownertext.Cue(f) + ": " + s.summaries.Now(ctx, ownertext.Key(fmt.Sprintf("%s:%d", e.ItemID, e.Attempts), f), f, feedSummaryWait)
 }

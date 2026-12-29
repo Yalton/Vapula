@@ -1,8 +1,8 @@
 // Package ownertext writes the few plain sentences the owner reads first
 // about a job that stopped (vap-xw46): in the Inbox, on the job page banner
-// and in the outcome feed. At most three short sentences say what the job
-// was for, what happened, and what the owner must do, or that there is
-// nothing to do. They carry no ids, hashes, commands, file names or process
+// and in the outcome feed. A cue (Needs you, or For your information) leads
+// one or two short sentences that say what happened and what the owner
+// should do. They carry no ids, hashes, commands, file names or process
 // numbers; the agent's full report stays behind Details.
 //
 // A Writer drafts the text. LocalModel is the one implemented: the fleet's
@@ -40,10 +40,10 @@ type Writer interface {
 }
 
 // MaxSentences bounds a summary.
-const MaxSentences = 3
+const MaxSentences = 2
 
 const (
-	maxChars         = 420
+	maxChars         = 300
 	maxSentenceWords = 32
 )
 
@@ -100,6 +100,21 @@ func Check(text string) error {
 		if f.re.MatchString(t) {
 			return errors.New("has " + f.what)
 		}
+	}
+	return nil
+}
+
+// saysNothingToDo matches a draft telling the owner there is nothing to do.
+var saysNothingToDo = regexp.MustCompile(`(?i)nothing (more |else )?(for you )?to do|nothing (you need|needed from you|is needed from you)|no (further )?action (is )?(needed|required)|no need (for you )?to`)
+
+// CheckFor is Check for a summary of f: a stop the owner must act on may
+// not tell them there is nothing to do.
+func CheckFor(f Facts, text string) error {
+	if err := Check(text); err != nil {
+		return err
+	}
+	if !NothingForOwner(f) && saysNothingToDo.MatchString(text) {
+		return errors.New("says there is nothing to do, but the owner must act")
 	}
 	return nil
 }

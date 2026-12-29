@@ -55,9 +55,10 @@ func Key(id string, f Facts) string {
 }
 
 // Summary is the summary for f under key: the checked draft when there is
-// one, else the fallback, asking for a draft in the background.
+// one, else the fallback, asking for a draft in the background. A stop that
+// needs nothing from the owner keeps its fixed sentence.
 func (s *Summaries) Summary(key string, f Facts) string {
-	if s == nil {
+	if s == nil || NothingForOwner(f) {
 		return Fallback(f)
 	}
 	s.mu.Lock()
@@ -86,7 +87,7 @@ func (s *Summaries) Summary(key string, f Facts) string {
 // Now drafts f's summary within wait, for a message sent once (the feed),
 // and keeps it; past wait, or with no usable draft, it is the fallback.
 func (s *Summaries) Now(ctx context.Context, key string, f Facts, wait time.Duration) string {
-	if s == nil || s.writer == nil {
+	if s == nil || s.writer == nil || NothingForOwner(f) {
 		return Fallback(f)
 	}
 	s.mu.Lock()
@@ -132,7 +133,7 @@ func (s *Summaries) draft(ctx context.Context, f Facts) (string, bool) {
 		return Fallback(f), false
 	}
 	text = Tidy(text)
-	if err := Check(text); err != nil {
+	if err := CheckFor(f, text); err != nil {
 		s.log("ownertext: model draft rejected (%v), using the fixed sentence", err)
 		return Fallback(f), true
 	}

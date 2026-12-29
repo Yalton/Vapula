@@ -12,9 +12,9 @@ import (
 )
 
 // A summary the owner reads has no ids, hashes, paths, commands or process
-// numbers, and at most three sentences (vap-xw46).
+// numbers, and at most two sentences (vap-xw46).
 func TestCheckRejectsWhatTheOwnerShouldNotRead(t *testing.T) {
-	good := "The job to add a review button in Vapula found the work already done. Nothing was changed. Nothing for you to do."
+	good := "The agent changed nothing, because it found the review button already merged. Delete the job if that is right."
 	if err := Check(good); err != nil {
 		t.Fatalf("plain summary rejected: %v", err)
 	}
@@ -28,7 +28,7 @@ func TestCheckRejectsWhatTheOwnerShouldNotRead(t *testing.T) {
 		"file":      "The change to settings.go does not build. Retry it.",
 		"backticks": "Run `go test` again.",
 		"pr number": "Pull request #895 conflicts. Resolve it.",
-		"too long":  "One. Two. Three. Four.",
+		"too long":  "One. Two. Three.",
 		"markdown":  "- The job stopped.",
 		"empty":     "  ",
 	} {
@@ -54,9 +54,45 @@ func TestTheFallbackAlwaysPassesTheCheck(t *testing.T) {
 		}
 	}
 	got := Fallback(Facts{Repo: "agents/Vapula", Title: "CIT-609 leg 1: Review again reruns only the review", State: "blocked", Detail: "No change made: it is already there"})
-	want := "The job “Review again reruns only the review” in Vapula stopped without changing anything, because the agent decided no change is needed. Read its answer under Details, then dismiss it or say what to change."
+	want := "The job “Review again reruns only the review” in Vapula changed nothing: the agent says no change is needed. Check its answer under Details; if it is right, delete the job, otherwise reply with what to change."
 	if got != want {
 		t.Fatalf("fallback = %q, want %q", got, want)
+	}
+}
+
+// A job that changed nothing because it was blocked is not read as one that
+// found nothing to change, and its fallback names what it is missing.
+func TestABlockedJobSaysWhatItIsMissing(t *testing.T) {
+	for _, c := range []struct{ detail, want string }{
+		{"No change made: I stopped — two hard blockers. I can't verify approval; the API returns 401; the private repo gives 403.",
+			"This job changed nothing, because it is missing an approval, a token or login and access to a host or repository. Details says what it needs; provide that, then press Retry."},
+		{"No change made: the bug is already fixed. The live service needs a bearer token and this sandbox has none (unauthenticated, 401).",
+			"This job changed nothing, because it is missing a token or login. Details says what it needs; provide that, then press Retry."},
+		{"Vapula did not start this job: the worker cannot reach deploycheck@x port 22 (ssh: Could not resolve hostname x).",
+			"This job was not started, because its worker is missing access to a host or repository. Grant that access and press Retry, or reply with a narrower task."},
+		{"No change made: all four commands finished, the feature is already merged and works.",
+			"This job changed nothing: the agent says no change is needed. Check its answer under Details; if it is right, delete the job, otherwise reply with what to change."},
+	} {
+		if got := Fallback(Facts{State: "blocked", Phase: "no_change_needed", Detail: c.detail}); got != c.want {
+			t.Errorf("fallback for %q\n got %q\nwant %q", c.detail, got, c.want)
+		}
+	}
+}
+
+// Every summary that needs the owner leads with "Needs you" and names an
+// action; only a job waiting for usage is for information.
+func TestEveryStopTheOwnerMustActOnNamesTheAction(t *testing.T) {
+	if Cue(Facts{State: "usage-wait"}) != CueFYI {
+		t.Fatal("a job waiting for usage does not read as for information")
+	}
+	for _, f := range []Facts{{State: "blocked", Detail: "No change made"}, {State: "stalled"}, {State: "failed", Phase: "verify_failed"}, {State: "blocked", Phase: "env_blocked"}} {
+		text := Fallback(f)
+		if Cue(f) != CueNeedsYou || CheckFor(f, text) != nil || len(Sentences(text)) != 2 {
+			t.Errorf("%+v: cue %q, fallback %q (%v)", f, Cue(f), text, CheckFor(f, text))
+		}
+	}
+	if CheckFor(Facts{State: "blocked"}, "The agent finished every check. Nothing for you to do.") == nil {
+		t.Fatal("a draft telling the owner of a blocked job there is nothing to do passed")
 	}
 }
 
@@ -95,7 +131,7 @@ func TestASummaryIsDraftedOnceInTheBackground(t *testing.T) {
 	s := NewSummaries(writerFunc(func(context.Context, Facts) (string, error) {
 		calls.Add(1)
 		<-release
-		return "\"The job found its work already merged. Nothing was changed. Nothing for you to do.\"", nil
+		return "\"The agent found its work already merged and changed nothing. Delete the job if that is right.\"", nil
 	}), nil)
 	f := Facts{Repo: "a/b", Title: "Add a button", State: "blocked", Detail: "No change made: already merged"}
 	key := Key("d-1", f)
@@ -104,7 +140,7 @@ func TestASummaryIsDraftedOnceInTheBackground(t *testing.T) {
 	}
 	s.Summary(key, f)
 	close(release)
-	want := "The job found its work already merged. Nothing was changed. Nothing for you to do."
+	want := "The agent found its work already merged and changed nothing. Delete the job if that is right."
 	waitFor(t, func() bool { return s.Summary(key, f) == want })
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("model asked %d times, want 1", n)

@@ -679,7 +679,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
       {chatActionError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{chatActionError}</div>}
       {gateNote && <div className="px-5 py-2 text-xs text-slate-400" role="status" data-testid="usage-gate-note">{gateNote}</div>}
-      {thread.reason && <ReasonBanner reason={thread.reason} summary={thread.summary} />}
+      {thread.reason && <ReasonBanner reason={thread.reason} summary={thread.summary} cue={thread.summary_cue} />}
       {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) &&
         <div className="border-b border-white/8 bg-(--surface-panel) px-6 py-3 text-center text-sm text-slate-400">
           {thread.state === "stopping" ? "Stopping workers and closing open piece PRs…" : "This job was stopped. Start a new job to continue."}

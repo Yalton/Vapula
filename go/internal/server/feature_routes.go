@@ -446,8 +446,8 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"stage":           stage,
 		"verify_command":  verifyCommand,
 	}
-	if summary, _ := s.ownerSummary(context.Background(), th); summary != "" {
-		out["summary"] = summary
+	if summary, cue := s.ownerSummary(context.Background(), th); summary != "" {
+		out["summary"], out["summary_cue"] = summary, cue
 	}
 	if th.Kind == "team" {
 		teamObj, pieces := s.buildTeamUI(th)
