@@ -28,6 +28,9 @@ type GitPipelineExecutor struct {
 	DefaultModel string
 	CoordURL     string
 	BrokerURL    string
+	// CatalogURL is where a worker reaches vapulad's read-only forge
+	// catalog; empty when the catalog is off (vap-y6sk, jobCatalogURL).
+	CatalogURL   string
 	ResolveAgent func(agentID string) harnesses.AgentEngine
 	Driver       harnesses.Driver
 	// Containers runs the job's worker container; nil means docker.

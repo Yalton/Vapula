@@ -443,3 +443,55 @@ func TestKeepAliveConnectionOutlivesTheClientTimeout(t *testing.T) {
 		t.Fatalf("vendor saw Accept-Encoding %q", encodings)
 	}
 }
+
+// A Codex request from OpenCode carries its session only as
+// prompt_cache_key and x-session-id; the broker sends it on as the session
+// headers the Codex CLI uses, so the backend keeps the conversation where its
+// prompt cache is. A worker's own session-id, or a value that is not a plain
+// token, is left alone (vap-lgmp).
+func TestCodexRequestsCarryTheirSessionUpstream(t *testing.T) {
+	worker := func(kv ...string) http.Header {
+		h := http.Header{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			h.Set(kv[i], kv[i+1])
+		}
+		return h
+	}
+	for _, c := range []struct {
+		name          string
+		upstream      http.Header
+		worker        http.Header
+		body, session string
+	}{
+		{"from the cache key", http.Header{}, worker(), `{"prompt_cache_key":"ses_abc123"}`, "ses_abc123"},
+		{"from x-session-id", http.Header{}, worker("x-session-id", "ses_header"), `{"prompt_cache_key":"ses_body"}`, "ses_header"},
+		{"the worker's own", worker("session-id", "mine"), worker(), `{"prompt_cache_key":"ses_body"}`, "mine"},
+		{"not a token", http.Header{}, worker(), `{"prompt_cache_key":"a b\r\nX-Evil: 1"}`, ""},
+		{"none", http.Header{}, worker(), `{}`, ""},
+	} {
+		codexSession(c.upstream, c.worker, []byte(c.body))
+		if got := c.upstream.Get("session-id"); got != c.session {
+			t.Errorf("%s: session-id %q, want %q", c.name, got, c.session)
+		}
+		if c.session != "" && c.name != "the worker's own" &&
+			(c.upstream.Get("thread-id") != c.session || c.upstream.Get("x-client-request-id") != c.session) {
+			t.Errorf("%s: thread headers %v", c.name, c.upstream)
+		}
+	}
+}
+
+// The meter reads how much of a reply's input came from the vendor's prompt
+// cache, so the broker log shows whether caching works (vap-lgmp).
+func TestTheMeterReadsTheCachedInput(t *testing.T) {
+	codex := NewMeter("codex", true, 0, 10)
+	codex.Feed([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":" +
+		"{\"input_tokens\":1000,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":900}}}}\n\n"))
+	if in, _ := codex.Finish(); in != 1000 || codex.Cached() != 900 {
+		t.Fatalf("codex: input %d, cached %d", in, codex.Cached())
+	}
+	claude := NewMeter("claude", true, 10, 10)
+	claude.Feed([]byte(sseReply))
+	if in, _ := claude.Finish(); in != 35 || claude.Cached() != 5 {
+		t.Fatalf("claude: input %d, cached %d", in, claude.Cached())
+	}
+}

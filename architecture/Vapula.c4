@@ -20,7 +20,7 @@ model {
     }
     go_core = component 'Go core packages' {
       summary 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, broker, runner, coord, jobs, teams, …'
-      description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench).'
+      description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench, catalog).'
     }
     go_cmd = component 'Go binary entrypoints' {
       description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
@@ -31,7 +31,7 @@ model {
   }
 
   Vapula.go_cmd -[uses]-> Vapula.go_core {
-    description 'imports (33)'
+    description 'imports (36)'
   }
 }
 

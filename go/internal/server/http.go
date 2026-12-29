@@ -49,8 +49,8 @@ type Server struct {
 	signInAlerts signInAlerts
 	// ownerAlert pages the owner (SetOwnerAlert); nil pages nothing.
 	ownerAlert OwnerAlerter
-	// faultWatch remembers which waiting fault beads were paged
-	// (fault_watch.go).
+	// faultWatch remembers which causes of waiting fault beads the owner
+	// was told about (fault_watch.go).
 	faultWatch faultWatch
 	// defaultBranch remembers, per watched repository, the head already
 	// handled there — filed or noted red, or green noted (default_branch_watch.go).

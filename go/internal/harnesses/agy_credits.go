@@ -34,13 +34,19 @@ const AgyNoCreditsSettings = `{"useG1Credits":false}`
 const agyCreditsTimeout = 90 * time.Second
 
 // AgyAuthDir is the master Antigravity sign-in the fleet's workers mount, or ""
-// when the host has none.
+// when the host has none. Its home is FLEET_ANTIGRAVITY_HOME, else
+// ~/agent-fleet/antigravity, as for controller/scripts/antigravity-login.sh
+// and the broker's sign-in (broker.AntigravityHome).
 func AgyAuthDir() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
+	base := os.Getenv("FLEET_ANTIGRAVITY_HOME")
+	if base == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		base = filepath.Join(home, "agent-fleet", "antigravity")
 	}
-	dir := filepath.Join(home, "agent-fleet", "antigravity", ".gemini")
+	dir := filepath.Join(base, ".gemini")
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return ""
 	}

@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -450,4 +451,87 @@ func TestReviewCommentNamesProvider(t *testing.T) {
 	if !strings.Contains(got, "(reviewer: local, commit 0123456789ab)") {
 		t.Fatalf("comment without provider = %q", got)
 	}
+}
+
+// noGrants is a broker with no grants to give: a review that needs one never
+// runs.
+type noGrants struct{ fakeGrants }
+
+func (g *noGrants) Register(string, string, int) (string, error) {
+	return "", errors.New("the broker has none")
+}
+
+// A review that could not finish carries its stable cause into the fault it
+// files (vap-i6ch): every provider the reviewer may use refused is a refusal
+// with the provider it last ended on named, Vapula's own machinery stopping
+// the review before or after it ran is its own, and a reviewer that ran but
+// left no usable verdict is its own. The phone keys one cause across pull
+// requests and repositories by these (server.faultCause), so two causes of
+// one phase never suppress each other.
+func TestReviewFaultsCarryTheirCause(t *testing.T) {
+	capture := func(f *restartFixture, faults *[]AgentFault) {
+		f.beforeRestart = func(s *Scheduler) {
+			s.FileAgentFault = func(_ context.Context, fl AgentFault) error {
+				*faults = append(*faults, fl)
+				return nil
+			}
+		}
+	}
+	work := map[string]map[string]string{"": {"work.txt": "x\n"}}
+
+	t.Run("no verdict", func(t *testing.T) {
+		d := &reviewDriver{ciDriver: ciDriver{files: work}, verdicts: map[string]string{"review1": `{"nonce": "NONCE", "verdict": "lgtm"}`}}
+		f, _ := newReviewFixture(t, "agent", d)
+		var faults []AgentFault
+		capture(f, &faults)
+		f.restart(t)
+		if len(faults) != 1 || faults[0].Phase != PhaseReviewFailed || faults[0].Cause != reviewCauseNoVerdict {
+			t.Fatalf("faults = %+v; want the reviewer's own no-verdict failure", faults)
+		}
+	})
+
+	t.Run("refused by every provider", func(t *testing.T) {
+		// claude refused, codex refused and local refused: the review ends
+		// as a refusal carrying the provider it last ended on.
+		f, _, _ := novaFixture(t, harnesses.OutcomeUsageLimit, harnesses.OutcomeUsageLimit, harnesses.OutcomeUsageLimit)
+		var faults []AgentFault
+		capture(f, &faults)
+		f.restart(t)
+		if len(faults) != 1 || faults[0].Cause != reviewCauseRefused || faults[0].Provider != "local" {
+			t.Fatalf("faults = %+v; want the refusal with its last provider named", faults)
+		}
+	})
+
+	t.Run("refused on the reviewer's own run", func(t *testing.T) {
+		d := &reviewDriver{ciDriver: ciDriver{files: work}, verdicts: map[string]string{"review1": approve},
+			outcome: harnesses.OutcomeUsageLimit}
+		f, _ := newReviewFixture(t, "agent", d)
+		var faults []AgentFault
+		capture(f, &faults)
+		f.restart(t)
+		if len(faults) != 1 || faults[0].Cause != reviewCauseRefused {
+			t.Fatalf("faults = %+v; want a refusal the reviewer never moved off", faults)
+		}
+	})
+
+	t.Run("Vapula's own machinery", func(t *testing.T) {
+		// The broker has no grant for the reviewer: the review never ran,
+		// and its failure is Vapula's own, not a refusal.
+		d := &reviewDriver{ciDriver: ciDriver{files: work}, verdicts: map[string]string{"review1": approve}}
+		f, _ := newReviewFixture(t, "agent", d)
+		f.g.ReviewBroker = &noGrants{}
+		f.g.ReviewAgent = func(string) string { return "codex" }
+		f.g.ResolveAgent = func(id string) harnesses.AgentEngine {
+			if id == "codex" {
+				return harnesses.AgentEngine{AgentID: "codex", Name: "Codex", Runtime: "opencode", Provider: "codex", Model: "gpt-x"}
+			}
+			return harnesses.AgentEngine{}
+		}
+		var faults []AgentFault
+		capture(f, &faults)
+		f.restart(t)
+		if len(faults) != 1 || faults[0].Cause != reviewCauseInfrastructure {
+			t.Fatalf("faults = %+v; want Vapula's own machinery stopping the review", faults)
+		}
+	})
 }

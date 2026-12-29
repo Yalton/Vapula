@@ -54,6 +54,9 @@ func TestASignedOutProviderPagesOnceUntilItIsSignedInAgain(t *testing.T) {
 	claude = "ok"
 	srv.usage.at = time.Time{}
 	srv.checkSignIns(ctx, alert)
+	if alerts, err := srv.store.ListAlerts(ctx); err != nil || len(alerts) != 0 {
+		t.Fatalf("alerts panel after the sign-in = %+v, %v; want the sign-in alert cleared", alerts, err)
+	}
 	claude = "needs-login"
 	srv.usage.at = time.Time{}
 	srv.checkSignIns(ctx, alert)
@@ -189,5 +192,22 @@ func TestAnAgentBeadSaysWhatToDoForItsKind(t *testing.T) {
 		if !strings.Contains(disk, want) {
 			t.Fatalf("disk bead lacks %q:\n%s", want, disk)
 		}
+	}
+}
+
+// vap-v7mf: a verify failure names a long command first; the bead must still
+// show the end of the output, where the cause is.
+func TestAnAgentBeadShowsTheEndOfALongFailure(t *testing.T) {
+	cmd := strings.Repeat("python3 -m unittest discover -s Somewhere -p 'test_*.py'; ", 20)
+	detail := "The verify command `" + cmd + "` still fails after 2 repair turns; PR #126 is open and will not be merged: " +
+		strings.Repeat("ok line\n", 200) + "dial unix /var/run/docker.sock: connect: no such file or directory"
+	body := agentFaultBody(scheduler.AgentFault{Repo: "org/app", Phase: "verify_failed_pr_open", Detail: detail})
+	for _, want := range []string{"The verify command", "dial unix /var/run/docker.sock: connect: no such file or directory", " … "} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("bead lacks %q:\n%s", want, body)
+		}
+	}
+	if n := len([]rune(body)); n > 2500 {
+		t.Fatalf("bead is %d runes long", n)
 	}
 }

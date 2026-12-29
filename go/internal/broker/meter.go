@@ -26,6 +26,7 @@ type Meter struct {
 	requestMax      int64
 	inputFloor      int64
 	input, output   int64
+	cached          int64 // input the vendor read from its prompt cache
 	complete        bool
 	buf             []byte
 	captureExceeded bool
@@ -119,6 +120,7 @@ func (m *Meter) event(raw []byte) {
 func (m *Meter) claudeUsage(u map[string]any) {
 	if _, ok := u["input_tokens"]; ok {
 		m.input = nonNegInt(u["input_tokens"]) + nonNegInt(u["cache_creation_input_tokens"]) + nonNegInt(u["cache_read_input_tokens"])
+		m.cached = nonNegInt(u["cache_read_input_tokens"])
 	}
 	if _, ok := u["output_tokens"]; ok {
 		m.output = nonNegInt(u["output_tokens"])
@@ -128,8 +130,16 @@ func (m *Meter) claudeUsage(u map[string]any) {
 func (m *Meter) openAIUsage(u map[string]any) {
 	m.input = nonNegInt(u["input_tokens"])
 	m.output = nonNegInt(u["output_tokens"])
+	if d, ok := u["input_tokens_details"].(map[string]any); ok {
+		m.cached = nonNegInt(d["cached_tokens"])
+	}
 	m.complete = true
 }
+
+// Cached is the part of the input the vendor reported reading from its prompt
+// cache, 0 when it reported none. It is logged, never charged differently:
+// it shows whether caching works (vap-lgmp).
+func (m *Meter) Cached() int64 { return m.cached }
 
 // Finish returns the tokens to charge: what the vendor reported, or the
 // worst case when the response ended before reporting it.

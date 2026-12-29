@@ -43,7 +43,7 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 	e := s.jobEnd(item, outcome)
 	if s.FileAgentFault != nil && s.Signals.ForAgent(e) {
 		f := AgentFault{Title: notify.FaultTitle(e), Repo: e.Repo, JobTitle: e.Title, Phase: e.Phase,
-			Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL}
+			Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL, Cause: outcome.Cause, Provider: outcome.Provider}
 		if err := s.FileAgentFault(ctx, f); err != nil {
 			fmt.Printf("vapulad agent fault not filed item=%s err=%v\n", item.ID, err)
 		}
@@ -89,10 +89,15 @@ func (s *Scheduler) jobEnd(item *store.WorkItem, outcome ExecutionOutcome) notif
 
 // AgentFault is a job that stopped for trouble an agent can look into.
 // Title is the bead's (notify.FaultTitle): jobs stopped by one cause outside
-// them share it.
+// them share it. Cause and Provider say what kind of failure it was when
+// the phase alone does not — a review that could not finish: a refusal,
+// Vapula's own machinery or no verdict, and the provider a refusal ended on
+// — so the bead and the owner's paging key one cause across repositories as
+// one trouble, and never take two causes for one (vap-i6ch).
 type AgentFault struct {
 	Title, Repo, JobTitle, Phase, Detail string
 	PRURL, JobURL                        string
+	Cause, Provider                      string
 	// Failures are plain lines listing what failed, as they go on the bead
 	// (a red default branch files one per failing check, with its run link,
 	// vap-5d5n). They are kept as written; Detail is cleaned for a page.

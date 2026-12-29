@@ -81,6 +81,24 @@ RUN curl -fsSL -o /tmp/docker.tgz https://download.docker.com/linux/static/stabl
         | sha256sum -c - \
     && chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose \
     && docker compose version
+# Java and Groovy, so a repository whose tests run Groovy scripts (Jenkins
+# pipeline tests in homelab-ops, for example) can verify offline: those tests
+# fall back to `docker run groovy`, and a worker has no Docker daemon. The
+# Groovy archive comes from Maven Central, which keeps every release; its hash
+# matches the .sha256 Apache publishes for the same release. groovy finds Java
+# only through JAVA_HOME or javac, and the headless JRE has no javac.
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openjdk-21-jre-headless \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL -o /tmp/groovy.zip \
+        https://repo1.maven.org/maven2/org/apache/groovy/groovy-binary/4.0.34/groovy-binary-4.0.34.zip \
+    && echo "38c7fd08165b8e9fd756ce6301813de1a99b06dff32086fb55a56eb72c7472fa  /tmp/groovy.zip" \
+        | sha256sum -c - \
+    && unzip -q /tmp/groovy.zip -d /opt \
+    && ln -s /opt/groovy-4.0.34/bin/groovy /usr/local/bin/groovy \
+    && rm /tmp/groovy.zip \
+    && groovy --version
 # OpenCode 2.x from the upstream release (anomalyco/opencode), checked by
 # SHA-256. `opencode acp` in 1.18.29 and 1.19.6 (the newest on npm) spins a
 # CPU and grows its heap from the moment it starts, with no input at all, and
@@ -165,6 +183,19 @@ RUN if curl -fsSL --retry 2 -o /tmp/agy.tar.gz \
     then echo "agy installed"; \
     else rm -f /usr/local/bin/agy; echo "warning: agy not installed; Antigravity is unavailable in this image" >&2; fi \
     && rm -rf /tmp/agy /tmp/agy.tar.gz
+# A newer official agy for the page's Gemini sign-in only (vap-mcxm): the jobs'
+# agy above has no `login` command, and `agy-login login --no-browser` prints
+# the Google sign-in link and reads the code back. Jobs never run it. Same
+# manifest, same rules; optional the same way.
+RUN if curl -fsSL --retry 2 -o /tmp/agy-login.tar.gz \
+        https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.5-6320729260687360/linux-x64/cli_linux_x64.tar.gz \
+    && echo "3b9749fb83e1b10b22aa168449467d417b216a1dac595d574453f86c7f8022c46004381f9d5bf8898b44dd5bbc6cbacc9abc3c4b338dbcafb02f4962f36bb1f8  /tmp/agy-login.tar.gz" \
+        | sha512sum -c - \
+    && mkdir /tmp/agy-login && tar -xzf /tmp/agy-login.tar.gz -C /tmp/agy-login \
+    && install -m 0755 "$(find /tmp/agy-login -type f -name antigravity | head -n 1)" /usr/local/bin/agy-login; \
+    then echo "agy-login installed"; \
+    else rm -f /usr/local/bin/agy-login; echo "warning: agy-login not installed; the page cannot sign Gemini in" >&2; fi \
+    && rm -rf /tmp/agy-login /tmp/agy-login.tar.gz
 # Playwright MCP (installed with the agent CLIs above): its headless Chromium
 # and system libraries, installed by the Playwright copy it bundles so the
 # browser build matches.

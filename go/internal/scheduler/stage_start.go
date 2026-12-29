@@ -330,6 +330,9 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 		"VAPULA_AGENT_ID":  eng.Name,
 		"VAPULA_COORD_URL": g.CoordURL,
 	}
+	if catalog := g.jobCatalogURL(provName); catalog != "" {
+		env["FLEET_CATALOG_URL"] = catalog
+	}
 	// The PR reviewer runs in this container too, so the Antigravity login
 	// is mounted when the reviewer may run on Antigravity (vap-isog).
 	if rtName == "antigravity" || g.reviewerMayUseAntigravity(item.AgentID) {
@@ -347,6 +350,16 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 		modelName: modelName, brokerURL: brokerURL, brokerToken: brokerToken, workerEnv: env,
 		idleTimeout: idleTimeout,
 	}, cleanup, nil
+}
+
+// jobCatalogURL is the catalog a job on provider is given as
+// FLEET_CATALOG_URL, or "" for none. Every job gets it while the catalog is
+// on. Rule for later (docs/design.md, Backends): a job on a pay-per-use API
+// provider must get no catalog, or one limited to the owner's allow list;
+// no provider is billed per use today, so none is left out yet.
+func (g GitPipelineExecutor) jobCatalogURL(provider string) string {
+	_ = provider
+	return g.CatalogURL
 }
 
 // reviewerMayUseAntigravity reports whether the agent that reviews author's

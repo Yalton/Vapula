@@ -27,15 +27,23 @@ type NtfyMessage struct {
 	Click    string
 }
 
-const ntfyMessageMax = 4000 // ntfy turns a longer message into an attachment
+// NtfyMessageMax is the largest message ntfy delivers as it stands; it
+// turns a longer message into an attachment. Pages are written to fit (the
+// waiting-fault page budgets its lines), and Push still keeps one to this.
+const NtfyMessageMax = 4000
+
+// ellipsis marks a page cut back to whole lines or whole sentences.
+const ellipsis = "…"
+
+// tooLongPage replaces a page whose first sentence alone is longer than the
+// pager's limit: cutting it would end mid-sentence, which no page does
+// (vap-i6ch). It stands in for the whole message, complete and short.
+const tooLongPage = "This page from Vapula is too long to read on a phone. Open Vapula to read all of it."
 
 // Push sends m, retrying once on a network error or a 5xx answer. Header
 // values are kept to one line of ASCII: net/http refuses anything else.
 func (c NtfyClient) Push(ctx context.Context, m NtfyMessage) error {
-	msg := m.Message
-	if len(msg) > ntfyMessageMax {
-		msg = msg[:ntfyMessageMax]
-	}
+	msg := wholeLines(m.Message, NtfyMessageMax)
 	build := func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.URL, "/"), strings.NewReader(msg))
 		if err != nil {
@@ -67,6 +75,30 @@ func (c NtfyClient) client() *http.Client {
 		return c.HTTP
 	}
 	return NewHTTPClient(10 * time.Second)
+}
+
+// wholeLines is s kept to at most max bytes without cutting a sentence off:
+// a message longer than the limit ends at its last whole line before the
+// limit, or — when no whole line fits — at the end of its last whole
+// sentence, and never inside a character. The cut is marked with "…" so the
+// owner knows the page went on (vap-i6ch: pages are written one sentence per
+// line). A first sentence longer than the whole limit has no place on the
+// phone undivided: tooLongPage replaces it rather than ending mid-sentence.
+func wholeLines(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	limit := max - len(ellipsis)
+	if i := strings.LastIndexByte(s[:limit], '\n'); i > 0 {
+		return strings.TrimRight(s[:i], " \t\r") + ellipsis
+	}
+	// No whole line fits: the first line runs past the page. Keep as much of
+	// its whole sentences as fits; a sentence with no end within the page is
+	// not kept at all, for the fallback to stand in for the cut.
+	if i := strings.LastIndex(s[:limit], ". "); i > 0 {
+		return s[:i+1] + ellipsis
+	}
+	return tooLongPage
 }
 
 // asciiLine is text on one line of printable ASCII, at most max bytes.

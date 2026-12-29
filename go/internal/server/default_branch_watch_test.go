@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/scheduler"
 )
 
 // vap-5d5n: a red default branch is filed like other failures. A fake forge
@@ -393,5 +394,14 @@ func TestTheDefaultBranchWatchParsesItsConfig(t *testing.T) {
 	title := defaultBranchRedTitle("Vapula")
 	if title != "In Vapula, the checks fail on the default branch" {
 		t.Fatalf("title = %q", title)
+	}
+}
+
+// The waiting page reads a red branch's project off its bead like a job's,
+// so its line names the project.
+func TestARedBranchBeadNamesItsProject(t *testing.T) {
+	body := agentFaultBody(scheduler.AgentFault{Title: "x", Repo: "org/app", Phase: defaultBranchPhase, Detail: "ci / unit failed"})
+	if got := faultBeadRepo(body); got != "org/app" {
+		t.Fatalf("faultBeadRepo = %q from:\n%s", got, body)
 	}
 }
