@@ -98,6 +98,7 @@ func main() {
 		CatalogURL:      startCatalog(ctx, cfg), // vap-y6sk
 		ResolveAgent:    srv.ResolveAgent,
 		ReviewAgent:     srv.ReviewAgent,
+		UsageHandover:   srv.UsageHandover, // vap-lgmp
 		HeldReviewLabel: srv.HeldReviewLabel,
 		FileFollowUp:    srv.FileFollowUp,
 		Driver:          driver,
