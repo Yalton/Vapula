@@ -374,6 +374,17 @@ Design; the built router is far smaller (see the status at the top and
    (labels no host has, or a size above every host's limits) is not queued:
    it is answered at once, also 75.
 
+The Go router (`go/internal/server/compute_capacity.go`) applies steps 1
+and 2: enabled, live, not busy, the labels, the size of one run, the free
+cores and the number of runs (vap-lia4). A run counts on its host from its
+lease until its result is in: while its runner lists it in `running_runs`,
+and, before the runner first lists it, for five and a half minutes, the life
+of its ticket and one heartbeat more, so a lease nobody took up does not hold
+a place for good. A full or busy host makes the answer "no host free", so
+the client waits. The idle-core, pressure, exclusive-label and warm-slot
+rules and the queue are not in the Go router yet: a client waits and asks
+again instead of queueing.
+
 A host label may be marked exclusive in configuration (for example `gpu`,
 in `compute.exclusive_labels` on the controller): a run that requires it
 takes the whole host. It is given only a host with no run on it, and while
