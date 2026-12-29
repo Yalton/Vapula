@@ -397,6 +397,8 @@ export class ApiError extends Error {
 /** A provider's sign-in state and the agents it affects (vap-c4f8). */
 export type ProviderSignIn = {
   provider: string; label: string; state: string; signed_out: boolean; can_sign_in: boolean; steps?: string; agents: string[];
+  /** While signed out: agents whose jobs wait for the sign-in, and agents that use another provider meanwhile. */
+  waiting?: string[]; switching?: string[];
 };
 
 /** A sign-in from the page: the vendor's own sign-in page, any one-time code it shows, and a plain message. */

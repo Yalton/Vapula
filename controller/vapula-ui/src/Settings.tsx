@@ -389,7 +389,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       </div>
     </header>
     <p className="border-b border-white/8 px-5 py-3 text-xs text-slate-400">
-      Agent, fleet and default team changes save here for later work. They can also affect pending work in existing jobs. Host services, access and credentials are managed separately under Other configuration.
+      Agent, fleet and default team changes save here for later work. They can also affect pending work in existing jobs. Provider sign-ins are under Providers. Host services and access are under Other configuration.
     </p>
     {conflict && <div role="alert" className="flex items-center gap-3 border-b border-amber-300/20 bg-amber-300/10 px-5 py-3 text-sm text-amber-200">
       <span className="flex-1">{CONFLICT}</span>

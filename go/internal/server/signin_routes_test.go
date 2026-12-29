@@ -30,7 +30,8 @@ printf '{"claudeAiOauth":{"accessToken":"ACCESS-MARKER","refreshToken":"REFRESH-
 func signInFixture(t *testing.T) (*Server, string) {
 	t.Helper()
 	srv, ts, _ := newTestServer(t)
-	settings := `{"version":1,"agents":[{"id":"clio","name":"Clio","engine":{"runtime":"claude-code","provider":"claude","model":"opus"}}]}`
+	settings := `{"version":1,"agents":[{"id":"clio","name":"Clio","engine":{"runtime":"claude-code","provider":"claude","model":"opus"}},
+		{"id":"nova","name":"Nova","engine":{"runtime":"auto","models":{"claude":"opus","codex":"gpt-6.3-astra"}}}]}`
 	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +59,14 @@ func signInFixture(t *testing.T) (*Server, string) {
 		t.Fatal(err)
 	}
 	srv.broker = harnesses.BrokerAdminClient{SocketPath: sock}
+	// Claude's state is the real broker's; Codex is signed in.
+	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+		st, err := srv.broker.Status()
+		if st != nil {
+			st["codex"] = harnesses.BrokerProviderStatus{State: "ok"}
+		}
+		return st, err
+	}
 	return srv, ts.URL
 }
 
@@ -117,8 +126,10 @@ func TestSignInAgainFromThePageLetsWaitingJobsGo(t *testing.T) {
 	}
 	var list struct{ Providers []ProviderSignIn }
 	signInCall(t, "GET", url+"/api/provider-sign-ins", "", &list)
-	if len(list.Providers) != 1 || list.Providers[0].Provider != "claude" || !list.Providers[0].SignedOut ||
-		!list.Providers[0].CanSignIn || list.Providers[0].Agents[0] != "Clio" {
+	// Codex has a usable login here, so Nova switches; Clio has only Claude.
+	claude := list.Providers[0]
+	if claude.Provider != "claude" || !claude.SignedOut || !claude.CanSignIn ||
+		strings.Join(claude.Waiting, ",") != "Clio" || strings.Join(claude.Switching, ",") != "Nova" {
 		t.Fatalf("providers = %+v", list.Providers)
 	}
 

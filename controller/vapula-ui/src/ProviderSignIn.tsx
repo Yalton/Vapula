@@ -16,8 +16,10 @@ const affects = (row: ProviderSignIn) => row.agents.length
 /** Sign a provider in again from the page (vap-c4f8): the provider's own sign-in page opens in a new
  * tab, the page shows any one-time code, takes back the code the sign-in page shows, then says whether
  * it worked. The new sign-in replaces the old one only once it works. */
-export function SignInAgain({ row, onDone, onLive, onAuthLost }: {
-  row: ProviderSignIn; onDone: () => void; onLive?: (live: boolean) => void; onAuthLost: () => void }) {
+export function SignInAgain({ row, onDone, onLive, onAuthLost, showAffects = false }: {
+  row: ProviderSignIn; onDone: () => void; onLive?: (live: boolean) => void; onAuthLost: () => void;
+  /** Say who the sign-in affects (on an agent's page; the Providers tab lists them already). */
+  showAffects?: boolean }) {
   const [attempt, setAttempt] = useState<SignIn | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -91,7 +93,7 @@ export function SignInAgain({ row, onDone, onLive, onAuthLost }: {
       {until && <span className="text-xs text-slate-300">The old sign-in stays until this one works. This attempt stops at {until}.</span>}
     </div>}
     {!live && <div className="space-y-1.5">
-      {attempt?.state !== "done" && <p className="text-sm text-slate-300">{affects(row)}</p>}
+      {showAffects && attempt?.state !== "done" && <p className="text-sm text-slate-300">{affects(row)}</p>}
       <button type="button" className={row.signed_out || attempt?.state === "failed" || attempt?.state === "expired" ? primary : quiet}
         onClick={start} disabled={busy}>
         <LogIn size={14} aria-hidden="true" />{busy ? "Starting…" : retryLabel}</button>
@@ -103,6 +105,18 @@ export function SignInAgain({ row, onDone, onLive, onAuthLost }: {
 const stateText = (row: ProviderSignIn, live: boolean) => live ? "Signing in again" : row.signed_out ? "Sign-in expired"
   : row.state === "ok" ? "Signed in" : row.state === "unknown" ? "State not known" : row.state === "usage_limit" ? "Out of usage" : "Not working";
 
+const names = (list: string[]) => list.length < 2 ? list.join("") : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+const possessive = (list: string[]) => list.length === 1 ? `${list[0]}'s` : `${names(list)}'s`;
+
+/** Which agents wait for the sign-in and which use another provider meanwhile. */
+function waitText(row: ProviderSignIn) {
+  const waiting = row.waiting ?? [], switching = row.switching ?? [];
+  const parts = [];
+  if (waiting.length) parts.push(`${possessive(waiting)} jobs wait until you sign in again.`);
+  if (switching.length) parts.push(`${names(switching)} ${switching.length === 1 ? "uses" : "use"} another provider meanwhile.`);
+  return parts.length ? ` ${parts.join(" ")}` : "";
+}
+
 function ProviderCard({ row, onChanged, onAuthLost }: { row: ProviderSignIn; onChanged: () => void; onAuthLost: () => void }) {
   const [live, setLive] = useState(false);
   return <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.02] p-4">
@@ -113,7 +127,7 @@ function ProviderCard({ row, onChanged, onAuthLost }: { row: ProviderSignIn; onC
         {stateText(row, live)}</span>
     </div>
     <p className="text-sm text-slate-300">{row.agents.length ? `Used by ${row.agents.join(", ")}.` : "No agent uses it now."}
-      {row.signed_out && row.agents.length > 0 && " Their jobs on this provider wait until it is signed in again."}</p>
+      {row.signed_out && waitText(row)}</p>
     {row.can_sign_in ? <SignInAgain row={row} onDone={onChanged} onLive={setLive} onAuthLost={onAuthLost} />
       : <p className="rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-sm text-slate-300">{row.steps}</p>}
   </div>;
@@ -134,7 +148,7 @@ export function ProviderSignIns({ rows, onChanged, onAuthLost }: { rows: Provide
 export function SignedOutNotice({ row, agent, onDone, onAuthLost }: { row: ProviderSignIn; agent: string; onDone: () => void; onAuthLost: () => void }) {
   return <div className="mt-2 space-y-2 rounded-xl border border-amber-300/25 bg-amber-300/8 p-3" data-testid={`signed-out-${row.provider}`}>
     <p className="text-sm text-amber-100">The {row.label} sign-in has expired, so {agent || "this agent"} cannot use {row.label} until it is signed in again.</p>
-    {row.can_sign_in ? <SignInAgain row={row} onDone={onDone} onAuthLost={onAuthLost} />
+    {row.can_sign_in ? <SignInAgain row={row} onDone={onDone} onAuthLost={onAuthLost} showAffects />
       : <p className="text-sm text-slate-300">{row.steps}</p>}
   </div>;
 }

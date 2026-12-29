@@ -110,6 +110,7 @@ SIGNIN_TEXT = {
     "done": "Signed in. Jobs waiting for this provider will continue by themselves.",
     "failed": "The provider did not accept that sign-in. The old sign-in is unchanged. Start again for a new sign-in page.",
     "cancelled": "The sign-in was cancelled. The old sign-in is unchanged.",
+    "expired": "The sign-in was not finished in time and was stopped. The old sign-in is unchanged. Start again.",
 }
 
 
@@ -132,13 +133,16 @@ def signin_reply(request, attempts):
     if op == "signin-code":
         if attempt["state"] != "waiting" or not attempt["needs_code"]:
             return {"ok": False, "error": "this sign-in is not waiting for a code"}
-        attempt.update(state="checking", message=SIGNIN_TEXT["checking"], code_ok=request.get("code") == "good#code")
+        # "late#code" stands for an attempt that ran out of time.
+        code = request.get("code")
+        attempt.update(state="checking", message=SIGNIN_TEXT["checking"],
+                       end="done" if code == "good#code" else "expired" if code == "late#code" else "failed")
     elif op == "signin-status" and attempt["state"] == "checking":
-        end = "done" if attempt.pop("code_ok") else "failed"
+        end = attempt.pop("end")
         attempt.update(state=end, message=SIGNIN_TEXT[end], link="", device_code="")
     elif op == "signin-cancel" and attempt["state"] in ("waiting", "checking"):
         attempt.update(state="cancelled", message=SIGNIN_TEXT["cancelled"], link="", device_code="")
-    view = {k: v for k, v in attempt.items() if k != "code_ok"}
+    view = {k: v for k, v in attempt.items() if k != "end"}
     return {"ok": True, "signin": view}
 
 

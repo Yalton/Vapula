@@ -37,6 +37,11 @@ type ProviderSignIn struct {
 	CanSignIn bool     `json:"can_sign_in"`
 	Steps     string   `json:"steps,omitempty"`
 	Agents    []string `json:"agents"`
+	// While the provider is signed out, Waiting are the agents whose jobs
+	// wait for the sign-in and Switching those that use another provider
+	// meanwhile.
+	Waiting   []string `json:"waiting"`
+	Switching []string `json:"switching"`
 }
 
 // ownerSession rejects a request that is not the owner's web session.
@@ -68,7 +73,7 @@ func (s *Server) handleProviderSignIns(w http.ResponseWriter, r *http.Request) {
 func (s *Server) providerSignIns() []ProviderSignIn {
 	can, _ := s.broker.SignInProviders()
 	statuses, statusErr := s.providerStatuses()
-	agents := map[string][]string{}
+	agents, waiting, switching := map[string][]string{}, map[string][]string{}, map[string][]string{}
 	if cfg, err := s.settings.Load(); err == nil {
 		for _, a := range cfg.Agents {
 			if a.Archived {
@@ -78,8 +83,23 @@ func (s *Server) providerSignIns() []ProviderSignIn {
 			if name == "" {
 				name = a.ID
 			}
-			for _, p := range s.agentProviders(a.ID) {
+			provs := s.agentProviders(a.ID)
+			// An agent with a provider still signed in moves its jobs there.
+			other := func(p string) bool {
+				for _, q := range provs {
+					if q != p && statusErr == nil && statuses[q].State == "ok" {
+						return true
+					}
+				}
+				return false
+			}
+			for _, p := range provs {
 				agents[p] = append(agents[p], name)
+				if other(p) {
+					switching[p] = append(switching[p], name)
+				} else {
+					waiting[p] = append(waiting[p], name)
+				}
 			}
 		}
 	}
@@ -105,6 +125,7 @@ func (s *Server) providerSignIns() []ProviderSignIn {
 		if row.Agents == nil {
 			row.Agents = []string{}
 		}
+		row.Waiting, row.Switching = []string{}, []string{}
 		if st, ok := statuses[p]; ok && statusErr == nil {
 			row.State = st.State
 		}
@@ -112,6 +133,9 @@ func (s *Server) providerSignIns() []ProviderSignIn {
 			row.State = "unknown"
 		}
 		row.SignedOut = row.State == signedOutState
+		if row.SignedOut {
+			row.Waiting, row.Switching = orEmpty(waiting[p]), orEmpty(switching[p])
+		}
 		if !row.CanSignIn {
 			row.Steps = noButtonSteps
 		}
