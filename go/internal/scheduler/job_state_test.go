@@ -26,6 +26,9 @@ type restartFixture struct {
 	item      *store.WorkItem
 	js        *jobState
 	dir       string
+	// beforeRestart, when set, configures the Scheduler restart builds —
+	// a test captures the agent faults it files with it.
+	beforeRestart func(*Scheduler)
 }
 
 func newRestartFixture(t *testing.T, verifyCmd string, d *turnDriver) *restartFixture {
@@ -99,6 +102,9 @@ func hostGitCommand(repo string, args ...string) *exec.Cmd {
 func (f *restartFixture) restart(t *testing.T) []string {
 	t.Helper()
 	sched := &Scheduler{OwnerID: "vapulad", Store: f.st, Executor: f.g, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute}
+	if f.beforeRestart != nil {
+		f.beforeRestart(sched)
+	}
 	workers, err := sched.ReattachInterrupted(context.Background())
 	if err != nil {
 		t.Fatalf("ReattachInterrupted: %v", err)

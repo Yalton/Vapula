@@ -260,14 +260,6 @@ func (s *Signals) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-// systemic reports a phase whose cause is outside the job: the forge, the
-// model server, the credential broker, worker launches or the providers
-// kept failing, or something Vapula needs to run jobs is missing. One agent
-// bead covers every job it stops (FaultTitle).
-func systemic(phase string) bool {
-	return phase == "env_blocked" || strings.HasSuffix(phase, "_exhausted")
-}
-
 // broken reports a phase where Vapula's own tooling kept a job from running.
 func broken(phase string) bool {
 	switch phase {

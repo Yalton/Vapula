@@ -149,7 +149,7 @@ func (c Canary) check(ctx context.Context, b adapters.SourceBead, started, now t
 	reason := "canary passed"
 	if kind != "" {
 		reason = "canary found a factory fault: " + kind
-		fault, err := c.fileFault(ctx, b.ID, kind, detail)
+		fault, err := c.fileFault(ctx, b.ID, kind, detail, item.PRURL)
 		if err != nil {
 			return false, err
 		}
@@ -191,8 +191,12 @@ func canaryVerdict(item store.WorkItem, found bool, started, now time.Time, limi
 }
 
 // fileFault files one bead per fault kind; a repeat while it is open adds
-// a note instead of a second bead.
-func (c Canary) fileFault(ctx context.Context, canaryID, kind, detail string) (string, error) {
+// a note instead of a second bead. The bead's description leads with its
+// fault data section — the pull request the canary's job opened, when it
+// opened one — because the waiting page reads only that section: the error
+// detail below it is the job's own output verbatim, and a line in it that
+// looks like an address is not Vapula's to vouch for (vap-i6ch).
+func (c Canary) fileFault(ctx context.Context, canaryID, kind, detail, prURL string) (string, error) {
 	label := canaryFaultLabel + ":" + kind
 	open, err := c.Beads.WithLabel(ctx, c.Cfg.FaultDatabase, label, false)
 	if err != nil {
@@ -206,14 +210,18 @@ func (c Canary) fileFault(ctx context.Context, canaryID, kind, detail string) (s
 		return open[0].ID, nil
 	}
 	p := 1
+	desc := line + "\n\nThe canary (vap-yk2y.10) hands the fleet a small fixed bead in " + c.Cfg.Repo +
+		" on a schedule. This failure is the factory's (error kind " + kind + "), not the model's. " +
+		"A repeat adds a note here while this bead is open."
+	if section := adapters.FaultDataSection(adapters.FaultData{PRURL: prURL}); section != "" {
+		desc = section + "\n" + desc
+	}
 	id, err := c.Beads.Create(ctx, c.Cfg.FaultDatabase, adapters.NewBead{
-		Title: fmt.Sprintf("Canary: the factory failed with %s", kind),
-		Description: line + "\n\nThe canary (vap-yk2y.10) hands the fleet a small fixed bead in " + c.Cfg.Repo +
-			" on a schedule. This failure is the factory's (error kind " + kind + "), not the model's. " +
-			"A repeat adds a note here while this bead is open.",
-		IssueType: "bug",
-		Priority:  &p,
-		Labels:    []string{"bug", canaryFaultLabel, label},
+		Title:       fmt.Sprintf("Canary: the factory failed with %s", kind),
+		Description: desc,
+		IssueType:   "bug",
+		Priority:    &p,
+		Labels:      []string{"bug", canaryFaultLabel, label},
 	})
 	if err != nil {
 		return "", fmt.Errorf("file canary fault: %w", err)
