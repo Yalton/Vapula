@@ -21,6 +21,10 @@ var AgyKnownModels = []ModelInfo{
 	{ID: "gemini-3.8-flash-medium", Name: "gemini-3.8-flash-medium"},
 }
 
+// ErrAgyNotSignedIn is why `agy models` cannot be read when the fleet has no
+// Antigravity sign-in or agy asks for one.
+var ErrAgyNotSignedIn = errors.New("Gemini (Google Antigravity) is not signed in on the computer that runs the fleet")
+
 // agyModelsTimeout bounds one model list read: the container start and
 // agy's call to Google.
 const agyModelsTimeout = 90 * time.Second
@@ -33,7 +37,7 @@ const agyModelsTimeout = 90 * time.Second
 // lists no Gemini model.
 func ListAgyModels(ctx context.Context, dockerBin, image, authDir string) ([]ModelInfo, error) {
 	if authDir == "" {
-		return nil, errors.New("Gemini (Google Antigravity) is not signed in on the computer that runs the fleet")
+		return nil, ErrAgyNotSignedIn
 	}
 	if image == "" {
 		image = "fleet-worker:latest"
@@ -67,7 +71,11 @@ func ParseAgyModels(out []byte) ([]ModelInfo, error) {
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if rest, ok := strings.CutPrefix(line, "Error:"); ok {
-			return nil, fmt.Errorf("agy models: %s", strings.TrimSpace(rest))
+			rest = strings.TrimSpace(rest)
+			if strings.Contains(strings.ToLower(rest), "sign in") {
+				return nil, fmt.Errorf("%w (agy: %s)", ErrAgyNotSignedIn, rest)
+			}
+			return nil, fmt.Errorf("agy models: %s", rest)
 		}
 		id, _, ok := strings.Cut(line, "\t")
 		id = strings.TrimSpace(id)

@@ -1,8 +1,8 @@
 import { expect, Page, test } from "./fixtures";
 
 // vap-xkla: Nova's Gemini (Google Antigravity) model. The test backend has no Antigravity sign-in, so
-// vapulad offers the known Gemini models with the reason; a list that cannot be loaded opens a text
-// field, and a signed-out provider shows its sign-in button beside it. Nova is put back as it was.
+// vapulad offers the known Gemini models and says it is signed out, and the page shows the sign-in
+// button; a list that cannot be loaded opens a text field. Nova is put back as it was.
 test.describe.configure({ mode: "serial" });
 
 const FIELD = "Gemini (Google Antigravity) model (optional)";
@@ -42,7 +42,8 @@ test("Nova picks gemini-3.8-flash-medium from the list, and it stays after a rel
   await openNova(page);
   const field = page.getByLabel(FIELD);
   await expect(field.locator("option[value='gemini-3.8-flash-medium']")).toHaveText("gemini-3.8-flash-medium");
-  await expect(page.getByText("Vapula could not read the full Gemini model list: Gemini (Google Antigravity) is not signed in on the computer that runs the fleet. The models known to work are listed; choose Other… to type another name.")).toBeVisible();
+  // The backend's own reply (no stand-in): no sign-in, so the sign-in button shows with the known models.
+  await expect(page.getByTestId("signed-out-antigravity").getByRole("button", { name: "Sign in again" })).toBeVisible();
   await field.selectOption("gemini-3.8-flash-medium");
   await expect(page.getByLabel(TYPED)).toHaveCount(0);
   await save(page);
@@ -70,7 +71,7 @@ test("a Gemini list that cannot be loaded opens a text field, and a typed model 
 
 test("signed out, the field still takes a typed model and shows the sign-in button", async ({ page }) => {
   await page.route((url) => url.pathname === "/api/models" && url.searchParams.get("provider") === "antigravity",
-    (route) => route.fulfill({ json: { models: [], error: "Vapula could not read the full Gemini model list: agy models: Please sign in to view available models." } }));
+    (route) => route.fulfill({ json: { models: [], error: "Vapula could not read the full Gemini model list: Gemini (Google Antigravity) is not signed in on the computer that runs the fleet.", signed_out: true } }));
   await page.route("**/api/provider-sign-ins", (route) => route.fulfill({ json: { providers: [
     { provider: "antigravity", label: "Gemini (Google Antigravity)", state: "needs-login", signed_out: true, can_sign_in: true,
       agents: ["Gem", "Nova"], waiting: ["Gem"], switching: ["Nova"] },
@@ -80,6 +81,7 @@ test("signed out, the field still takes a typed model and shows the sign-in butt
   await expect(notice).toContainText("The Gemini (Google Antigravity) sign-in has expired, so Nova cannot use Gemini (Google Antigravity) until it is signed in again.");
   await expect(notice.getByRole("button", { name: "Sign in again" })).toBeVisible();
   await expect(page.getByLabel(TYPED)).toHaveValue("gemini-4-neon-medium");
+  await expect(page.getByText("Its models cannot be listed until it is signed in, so type the model name above. It is saved with the agent.")).toBeVisible();
   await capture(page, "gemini-signed-out");
 });
 

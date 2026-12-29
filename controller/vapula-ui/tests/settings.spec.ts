@@ -203,7 +203,8 @@ test("a model list that fails opens the text field with the current value, and a
   await expect(page.getByRole("status")).toHaveText("Saved Anvil Prime");
   await page.reload();
   await page.getByRole("main").getByRole("button", { name: /Anvil[^@]* avatar/ }).click();
-  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("claude-sonnet-9-1");
+  // The list still fails, so the saved id is back in the text field.
+  await expect(page.getByLabel("Custom model ID")).toHaveValue("claude-sonnet-9-1");
 });
 
 test("the alias opus saves as the alias", async ({ page }) => {

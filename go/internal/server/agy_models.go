@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -50,10 +51,19 @@ func (a *agyModels) list(ctx context.Context) ([]harnesses.ModelInfo, error) {
 	if a.at.IsZero() || now.Sub(a.at) >= keep {
 		// One page closing must not cut the read short for the next one.
 		a.models, a.err = a.read(context.WithoutCancel(ctx))
-		a.at = now
+		// Stamped after the read, which can take its whole timeout: a hung
+		// agy is then not started again by every page until it is due.
+		a.at = time.Now()
+		if a.now != nil {
+			a.at = a.now()
+		}
 	}
 	models := harnesses.WithAgyKnownModels(a.models)
-	if a.err != nil {
+	switch {
+	case errors.Is(a.err, harnesses.ErrAgyNotSignedIn):
+		return models, fmt.Errorf("Vapula could not read the full Gemini model list: %w. "+
+			"The models known to work are listed; choose Other… to type another name.", harnesses.ErrAgyNotSignedIn)
+	case a.err != nil:
 		return models, fmt.Errorf("Vapula could not read the full Gemini model list: %v. The models known to work are listed; choose Other… to type another name.", a.err)
 	}
 	return models, nil

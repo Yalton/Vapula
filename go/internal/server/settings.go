@@ -478,6 +478,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		reply["error"] = err.Error()
+		// Settings shows the provider's sign-in button with the field.
+		reply["signed_out"] = errors.Is(err, harnesses.ErrAgyNotSignedIn)
 	}
 	writeJSON(w, http.StatusOK, reply)
 }

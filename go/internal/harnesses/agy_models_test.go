@@ -1,6 +1,7 @@
 package harnesses
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,8 @@ func TestParseAgyModels(t *testing.T) {
 	} {
 		if got, err := ParseAgyModels([]byte(out)); err == nil {
 			t.Errorf("%s: ParseAgyModels = %v, nil; want an error", name, got)
+		} else if (name == "signed out") != errors.Is(err, ErrAgyNotSignedIn) {
+			t.Errorf("%s: err = %v; ErrAgyNotSignedIn only for the sign-in", name, err)
 		}
 	}
 }
@@ -53,7 +56,7 @@ func TestWithAgyKnownModels(t *testing.T) {
 // worker container with the sign-in mounted, and reads only its stdout (agy
 // 1.4.12 logs to stderr); without a sign-in it runs nothing.
 func TestListAgyModelsRunsAgyWithCreditsOff(t *testing.T) {
-	if _, err := ListAgyModels(t.Context(), "/nonexistent/docker", "img", ""); err == nil || !strings.Contains(err.Error(), "is not signed in") {
+	if _, err := ListAgyModels(t.Context(), "/nonexistent/docker", "img", ""); !errors.Is(err, ErrAgyNotSignedIn) {
 		t.Fatalf("no sign-in: err = %v", err)
 	}
 	dir := t.TempDir()

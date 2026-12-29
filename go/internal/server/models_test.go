@@ -111,13 +111,18 @@ func TestModelsListsAgysGeminiModelsAndTheKnownOnes(t *testing.T) {
 
 	// Once the list is old it is read again; a failed read still offers the known models.
 	now = now.Add(agyModelsFresh)
-	readErr = errors.New("no Antigravity sign-in on this host")
+	readErr = harnesses.ErrAgyNotSignedIn
 	reply := getModels(t, ts.URL, "antigravity")
 	if ids(reply) != "gemini-3.8-flash-medium=gemini-3.8-flash-medium" {
 		t.Fatalf("agy unreadable: models = %q; want the known models", ids(reply))
 	}
-	if msg, _ := reply["error"].(string); !strings.Contains(msg, "no Antigravity sign-in on this host") || !strings.Contains(msg, "choose Other… to type another name") {
+	if msg, _ := reply["error"].(string); !strings.Contains(msg, "is not signed in on the computer that runs the fleet.") || !strings.Contains(msg, "choose Other… to type another name") || reply["signed_out"] != true {
 		t.Fatalf("agy unreadable: error = %q; want the reason and that a name can be typed", msg)
+	}
+	readErr = errors.New("agy models failed: exit status 1")
+	now = now.Add(agyModelsRetry)
+	if reply := getModels(t, ts.URL, "antigravity"); !strings.Contains(reply["error"].(string), "list: agy models failed: exit status 1. The models known") || reply["signed_out"] != false {
+		t.Fatalf("agy failed: %+v; want agy's reason, not a sign-in", reply)
 	}
 	// A failure is retried sooner, and a new sign-in reads at once.
 	readErr = nil
@@ -127,8 +132,8 @@ func TestModelsListsAgysGeminiModelsAndTheKnownOnes(t *testing.T) {
 	}
 	srv.signedIn("antigravity")
 	_ = getModels(t, ts.URL, "antigravity")
-	if reads != 4 {
-		t.Fatalf("agy reads = %d; want 4 (first, stale, retry, after a sign-in)", reads)
+	if reads != 5 {
+		t.Fatalf("agy reads = %d; want 5 (first, stale, two retries, after a sign-in)", reads)
 	}
 }
 

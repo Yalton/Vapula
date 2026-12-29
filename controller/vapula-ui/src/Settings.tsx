@@ -158,7 +158,8 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
   const [wanted, setWanted] = useState(wants);
   const [wasUnlisted, setWasUnlisted] = useState(unlisted);
   if (wants !== wanted) { setWanted(wants); setTyped(wants || unlisted); }
-  if (unlisted !== wasUnlisted) { setWasUnlisted(unlisted); if (unlisted) setTyped(true); }
+  // When a list arrives after all (as after a sign-in), the select takes over again.
+  if (unlisted !== wasUnlisted) { setWasUnlisted(unlisted); setTyped(unlisted || wants); }
   const typing = typed || wants;
   const options = usable ? known : value ? [{ id: value, name: value }] : [];
   const text = (m: { id: string; name: string }) =>
@@ -175,6 +176,7 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
     </select>
     {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)}
       placeholder={optional ? "Not set (off): type a model name to turn it on" : "Type the model name"} />}
+    {signedOut && typing && unlisted && <p className="mt-1 text-xs text-slate-300">Its models cannot be listed until it is signed in, so type the model name above. It is saved with the agent.</p>}
     {signedOut ?? (listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>)}
     {/* A signed-out provider runs no model at all: the sign-in notice says so alone, and the
         substitute note comes back once it is signed in. */}
@@ -246,7 +248,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
     setModelsAsked((n) => n + 1);
   };
   const signedOut = (provider: string) => {
-    const row = signIns?.find((r) => r.provider === provider && r.signed_out);
+    // The broker's state, or the model list that could not be read for want of a sign-in.
+    const row = signIns?.find((r) => r.provider === provider && (r.signed_out || models[provider]?.signed_out));
     return row && <SignedOutNotice row={row} agent={draft?.name ?? ""} onDone={() => signedIn(provider)} onAuthLost={onAuthLost} />;
   };
   const reloadOther = () => {
