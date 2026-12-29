@@ -51,6 +51,10 @@ func TestADiskFillingUpGoesToAnAgentThenPagesOnce(t *testing.T) {
 	if len(pages) != 1 || pages[0] != want {
 		t.Fatalf("pages = %+v, want\n%+v", pages, want)
 	}
+	if alerts, err := st.ListAlerts(ctx); err != nil || len(alerts) != 1 || alerts[0].Count != 6 ||
+		alerts[0].Text != "Disk usage at /state is 99% (11 GiB free, alert threshold 80%)" {
+		t.Fatalf("alerts = %+v %v, want one row with the newest reading", alerts, err)
+	}
 	w.check(ctx, 91, 20e9)
 	w.check(ctx, 97, 3.5e9)
 	if len(faults) != 2 || len(pages) != 2 || pages[1].text[:39] != "The disk is 97 % full, with 3.5 GB left" {
