@@ -175,6 +175,22 @@ func TestThePhoneLineNamesNoId(t *testing.T) {
 	}
 }
 
+// A review that could not finish blocks its pull request from merging:
+// the phone hears what that means for the work, in plain words, after the
+// failure and before what to do — and only the phase that means it says
+// so (vap-i6ch).
+func TestTheReviewImpactIsPlainAndOnlyForReviews(t *testing.T) {
+	if got := FaultImpact("review_failed"); got != "The pull request cannot be merged until the review succeeds." {
+		t.Fatalf("FaultImpact(review_failed) = %q", got)
+	}
+	for _, phase := range []string{"", "verify_failed", "review_changes_requested", "merge_failed", "ci_repair_push",
+		"disk_full", "forge_unavailable_exhausted", "env_blocked"} {
+		if got := FaultImpact(phase); got != "" {
+			t.Fatalf("FaultImpact(%q) = %q, want nothing beyond the fault's own line", phase, got)
+		}
+	}
+}
+
 func TestDoneJobsPostOnlyPullRequests(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()

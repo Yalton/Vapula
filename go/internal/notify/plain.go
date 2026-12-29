@@ -170,6 +170,19 @@ func FaultPhone(repo, phase string) string {
 	return "In " + shortRepo(repo) + ", " + what + "."
 }
 
+// FaultImpact says what a fault means for the owner's work, in plain
+// words, or "" when the phase needs nothing said beyond its own line: a
+// review that could not finish blocks its pull request from merging until
+// the review succeeds, and the owner hears that after the failure and
+// before what to do (vap-i6ch). It is written for the phone like
+// FaultPhone: whole sentences, no ids or raw error text.
+func FaultImpact(phase string) string {
+	if phase == "review_failed" {
+		return "The pull request cannot be merged until the review succeeds."
+	}
+	return ""
+}
+
 // Systemic reports a phase whose cause is outside the job: the forge, the
 // model server, the credential broker, worker launches or the providers
 // kept failing, or something Vapula needs to run jobs is missing. One agent

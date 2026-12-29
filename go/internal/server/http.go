@@ -49,8 +49,8 @@ type Server struct {
 	signInAlerts signInAlerts
 	// ownerAlert pages the owner (SetOwnerAlert); nil pages nothing.
 	ownerAlert OwnerAlerter
-	// faultWatch remembers which waiting fault beads were paged
-	// (fault_watch.go).
+	// faultWatch remembers which causes of waiting fault beads the owner
+	// was told about (fault_watch.go).
 	faultWatch  faultWatch
 	forgeToken  string
 	githubToken string

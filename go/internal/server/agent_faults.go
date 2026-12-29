@@ -21,15 +21,13 @@ import (
 // after a colon.
 const agentFaultLabel = "agent-fault"
 
-// The opening words of the lines a filed bead's description carries, one
-// per fact: the project and phase the job stopped in, and where to look.
-// The waiting page reads them back off the bead (fault_watch.go), so the
-// body is written from these names alone.
-const (
-	faultJobLine     = "A job in "      // "A job in <repo> stopped (<phase>). …"
-	faultPRLine      = "Pull request: " // the pull request's address, when there is one
-	faultJobPageLine = "Job page: "     // the job's page on Vapula's web site
-)
+// The opening words of the line a filed bead's description carries: the
+// project and phase the job stopped in. The waiting page reads it back off
+// the bead (fault_watch.go), so the body is written from this name alone.
+// What the bead carries for the watch to read beyond that — its cause and
+// the addresses of its work — goes in the fault data section (adapters.
+// FaultDataSection), which only the watch parses.
+const faultJobLine = "A job in " // "A job in <repo> stopped (<phase>). …"
 
 // faultBeads is what FileAgentFault needs of a beads client.
 type faultBeads interface {
@@ -69,7 +67,8 @@ func (s *Server) threadURL(th store.Thread) string {
 // page links the pull request, or the job's page when the trouble has no
 // pull request, so the owner can open it from the phone. Its plain line
 // names the project and the trouble, never a pull request number or the
-// job's words, which stay in the job. The page is deduplicated by the
+// job's words, which stay in the job; what a review failure means for the
+// work follows it, before what to do. The page is deduplicated by the
 // fault's cause, not by its bead title: several failures with one cause —
 // two pull requests one reviewer refusal stopped, say — page once.
 func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) error {
@@ -79,24 +78,59 @@ func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 		if link == "" {
 			link = f.JobURL
 		}
+		text := notify.FaultPhone(f.Repo, f.Phase)
+		if impact := notify.FaultImpact(f.Phase); impact != "" {
+			text += "\n" + impact
+		}
 		s.ownerAlert(ctx, faultAlertKey(f), "Vapula: a problem needs a look",
-			notify.FaultPhone(f.Repo, f.Phase)+"\nVapula could not hand it to an agent, so no one is looking at it yet.\n"+
+			text+"\nVapula could not hand it to an agent, so no one is looking at it yet.\n"+
 				"Ask "+s.SignalsConfig().Helper()+" to look at it.", link)
 	}
 	return err
 }
 
-// faultAlertKey names the condition an unfiled fault pages for: a cause
-// outside any job is one condition whatever the repository, and a job's
-// trouble is one condition per project and phase, never per pull request.
-// The key names the cause, not its current numbers, so the pager's dedup
-// window holds a repeat of one condition back however its text changes; it
-// never reaches the phone.
+// faultAlertKey names the condition an unfiled fault pages for: its cause
+// (faultCause), on the pager's channel. The key names the cause, not its
+// current numbers, so the pager's dedup window holds a repeat of one
+// condition back however its text changes; it never reaches the phone.
 func faultAlertKey(f scheduler.AgentFault) string {
-	if f.Repo == "" || notify.Systemic(f.Phase) {
-		return "fault-unfiled:" + f.Phase
+	return "fault-unfiled:" + faultCause(f)
+}
+
+// faultCause is the stable name of the condition f stands for on the
+// phone and on its bead, shared by every failure of one cause: a cause
+// outside any job is one whatever the repository; a review that could not
+// finish is one per its stable category — a refusal, Vapula's own machinery
+// or no usable verdict — and the provider a refusal ended on when it names
+// one, so one reviewer refusal pages once across repositories while a
+// checkout that could not be put back is never held back as a refusal; any
+// other job's trouble is one per project and phase, never per pull request.
+func faultCause(f scheduler.AgentFault) string {
+	switch {
+	case f.Repo == "" || notify.Systemic(f.Phase):
+		return f.Phase
+	case f.Cause != "":
+		if f.Provider != "" {
+			return f.Phase + ":" + f.Cause + "@" + f.Provider
+		}
+		return f.Phase + ":" + f.Cause
+	default:
+		return f.Phase + "@" + f.Repo
 	}
-	return "fault-unfiled:" + f.Phase + "@" + f.Repo
+}
+
+// faultBeadCause is the cause a filed bead carries in its fault data
+// section for the waiting watch to hold repeats of one trouble back across
+// checks (fault_watch.go): faultCause when the cause is shared beyond the
+// bead itself — a review failure by its category, or a cause outside any
+// job — and "" otherwise, where each of a project's own troubles holds its
+// repeat back by the bead's id alone. Beads that come due together share
+// one page however their causes key.
+func faultBeadCause(f scheduler.AgentFault) string {
+	if f.Cause != "" || notify.Systemic(f.Phase) {
+		return faultCause(f)
+	}
+	return ""
 }
 
 // SetOwnerAlert sets how the server pages the owner: the fallback for a
@@ -142,8 +176,10 @@ func (s *Server) fileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 }
 
 // agentFaultBody says which job stopped, where to look and what to do. Its
-// first line and its two address lines are read back off the bead by the
-// waiting page (faultBeadRepo, beadField), from the names above.
+// first line and its fault data section are read back off the bead by the
+// waiting page (faultBeadRepo, adapters.ParseFaultData), from those names
+// alone; the section is all the watch reads of the addresses, so error
+// output around it can never hand the owner a click target (vap-i6ch).
 func agentFaultBody(f scheduler.AgentFault) string {
 	var body strings.Builder
 	if f.Repo == "" {
@@ -153,14 +189,11 @@ func agentFaultBody(f scheduler.AgentFault) string {
 	}
 	if f.JobTitle != "" {
 		// One line whatever the job's title holds: the body's lines are read
-		// back off the bead (beadField, faultBeadRepo), structure and all.
+		// back off the bead (faultBeadRepo), structure and all.
 		fmt.Fprintf(&body, "Job: %s\n", strings.Join(strings.Fields(f.JobTitle), " "))
 	}
-	if f.JobURL != "" {
-		fmt.Fprintf(&body, "%s%s\n", faultJobPageLine, f.JobURL)
-	}
-	if f.PRURL != "" {
-		fmt.Fprintf(&body, "%s%s\n", faultPRLine, f.PRURL)
+	if section := adapters.FaultDataSection(adapters.FaultData{Cause: faultBeadCause(f), PRURL: f.PRURL, JobPage: f.JobURL}); section != "" {
+		body.WriteString("\n" + section + "\n")
 	}
 	label := "Error"
 	if f.Phase == "review_changes_requested" {
@@ -180,18 +213,6 @@ func agentFaultBody(f scheduler.AgentFault) string {
 		"only when no one did, ask the owner in the Vapula Inbox with ask_owner. Say on this bead what you asked. " +
 		"Repeats add notes here while the bead is open.")
 	return body.String()
-}
-
-// beadField is the value of a "Label: value" line in a filed bead's
-// description — its pull request or job page address, say — or "" when the
-// bead carries no such line.
-func beadField(desc, label string) string {
-	for _, line := range strings.Split(desc, "\n") {
-		if v, ok := strings.CutPrefix(line, label); ok {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
 }
 
 // faultBeadRepo is the project a filed bead's description names on its
