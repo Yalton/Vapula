@@ -189,7 +189,7 @@ func (b DockerCLIBackend) followTurn(ctx context.Context, bin, name string, run 
 	}
 	defer out.Close()
 
-	var lastLine string
+	var lastLine, result string
 	var tail []string
 	sc := bufio.NewScanner(out)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -201,6 +201,9 @@ func (b DockerCLIBackend) followTurn(ctx context.Context, bin, name string, run 
 	for !degenerate && sc.Scan() {
 		line := sc.Text()
 		lastLine = line
+		if r, ok := streamResultText(line); ok {
+			result = r
+		}
 		tail = append(tail, line)
 		if len(tail) > 20 {
 			tail = tail[1:]
@@ -237,7 +240,28 @@ func (b DockerCLIBackend) followTurn(ctx context.Context, bin, name string, run 
 		}
 		return logTail, workerExitError(cause, agentExit{code: code, known: known}, bin, name, logTail, run.oomBaseline())
 	}
+	if result != "" {
+		return result, nil
+	}
 	return lastLine, nil
+}
+
+// streamResultText is the answer text of a stream-json "result" event, the
+// CLI's final message. A turn's last line is that whole event, so callers
+// that read the final message (the review verdict, vap-wvlb) need its text.
+func streamResultText(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", false
+	}
+	var msg struct {
+		Type   string `json:"type"`
+		Result string `json:"result"`
+	}
+	if json.Unmarshal([]byte(trimmed), &msg) != nil || msg.Type != "result" || strings.TrimSpace(msg.Result) == "" {
+		return "", false
+	}
+	return msg.Result, true
 }
 
 // agentExit is an agent process's exit code, if it recorded one.
