@@ -162,7 +162,7 @@ func postToken(do HTTPDoer, url, clientID, refreshToken string) (map[string]any,
 		return nil, refreshFailed("token endpoint: %v", err)
 	}
 	if status == http.StatusBadRequest || status == http.StatusUnauthorized {
-		return nil, needsLogin("token endpoint returned %d%s", status, oauthErrorCode(raw))
+		return nil, needsLogin("token endpoint returned %d", status)
 	}
 	if status != http.StatusOK {
 		return nil, refreshFailed("token endpoint returned %d", status)
@@ -244,24 +244,4 @@ func parseRFC3339(s string) time.Time {
 		return time.Time{}
 	}
 	return t
-}
-
-// oauthErrorCode is the OAuth error code of a token endpoint's refusal
-// (" (invalid_grant)"), or "": the code says why the vendor refused, and
-// carries no secret. Anything else in the body is not kept.
-func oauthErrorCode(raw []byte) string {
-	var reply struct {
-		Error any `json:"error"`
-	}
-	if json.Unmarshal(raw, &reply) != nil {
-		return ""
-	}
-	code, _ := reply.Error.(string)
-	if m, ok := reply.Error.(map[string]any); ok { // {"error":{"type":"invalid_grant",...}}
-		code, _ = m["type"].(string)
-	}
-	if code == "" || len(code) > 64 || strings.ContainsAny(code, " \n\"") {
-		return ""
-	}
-	return " (" + code + ")"
 }

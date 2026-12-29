@@ -260,7 +260,7 @@ func TestAReviewerThatFailsSendsThePRToTheOwner(t *testing.T) {
 	f, _ := newReviewFixture(t, "agent", d)
 	f.restart(t)
 	got := f.state(t)
-	if got.State != store.WorkStateNeedsOwner || got.Phase != PhaseReviewFailed || !strings.Contains(got.ErrorDetail, "out of usage") || len(f.forge.mergeReqs) != 0 {
+	if got.State != store.WorkStateNeedsOwner || got.Phase != PhaseReviewFailed || !strings.Contains(got.ErrorDetail, "usage_limit") || len(f.forge.mergeReqs) != 0 {
 		t.Fatalf("item = %s/%s %s, merges %d", got.State, got.Phase, got.ErrorDetail, len(f.forge.mergeReqs))
 	}
 }
@@ -428,9 +428,8 @@ func TestAReviewerOutOfUsageEverywhereFallsBackToLocal(t *testing.T) {
 
 	f, d, _ = novaFixture(t, harnesses.OutcomeUsageLimit, harnesses.OutcomeUsageLimit, harnesses.OutcomeUsageLimit, harnesses.OutcomeCompleted)
 	f.restart(t)
-	if got := f.state(t); got.State != store.WorkStateNeedsOwner || got.Phase != PhaseReviewFailed ||
-		!strings.Contains(got.ErrorDetail, "claude (opus): out of usage") || !strings.Contains(got.ErrorDetail, "codex (gpt-x): out of usage") {
-		t.Fatalf("item = %s/%s %s; want the owner after local refused too, with what each provider said", got.State, got.Phase, got.ErrorDetail)
+	if got := f.state(t); got.State != store.WorkStateNeedsOwner || got.Phase != PhaseReviewFailed || !strings.Contains(got.ErrorDetail, "usage_limit") {
+		t.Fatalf("item = %s/%s %s; want the owner after local refused too", got.State, got.Phase, got.ErrorDetail)
 	}
 	if got := d.reviewModels(); got != "opus,gpt-x,deep" {
 		t.Fatalf("review runs on %s", got)

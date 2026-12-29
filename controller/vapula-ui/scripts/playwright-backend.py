@@ -9,7 +9,7 @@ VAPULA_UI_TEST_PORT (default 8899); its broker and runner take free ports of the
 
 Standard library only: the Python controller this used to import is gone (vap-hkuw).
 """
-import datetime, hashlib, json, os, shutil, socket, subprocess, sys
+import hashlib, json, os, shutil, socket, subprocess, sys
 from pathlib import Path
 
 here = Path(__file__).resolve().parent.parent          # controller/vapula-ui
@@ -98,54 +98,7 @@ env.update({
 os.chdir(root)
 # A stand-in for the credential broker's admin socket, which vapulad dials at
 # $HOME/agent-fleet/broker/admin.sock. It answers the read-only 'models' and
-# 'usage' ops the UI shows, and the 'signin-*' ops of a sign-in from the page
-# (vap-c4f8: the code "good#code" signs in), until vapulad (our exec'd self)
-# exits. Its messages are go/internal/broker/signin.go's.
-SIGNIN_LINKS = {"claude": "https://claude.com/cai/oauth/authorize?code=true&state=fixture",
-                "codex": "https://auth.openai.com/codex/device"}
-SIGNIN_TEXT = {
-    "claude": "Open the sign-in page, sign in, then paste the code it shows here.",
-    "codex": "Open the sign-in page, sign in, and enter the code shown here. This page notices by itself when you are done.",
-    "checking": "Checking the new sign-in.",
-    "done": "Signed in. Jobs waiting for this provider will continue by themselves.",
-    "failed": "That code was not accepted. It may be mistyped or too old. The old sign-in is unchanged. Start again for a new sign-in page and a new code.",
-    "cancelled": "The sign-in was cancelled. The old sign-in is unchanged.",
-    "expired": "The sign-in was not finished in time and was stopped. The old sign-in is unchanged. Start again.",
-}
-
-
-def signin_reply(request, attempts):
-    op, provider, ident = request.get("op"), request.get("provider"), request.get("id")
-    if op == "signin-providers":
-        return {"ok": True, "providers": sorted(SIGNIN_LINKS)}
-    if op == "signin-start":
-        if provider not in SIGNIN_LINKS:
-            return {"ok": False, "error": "this provider cannot be signed in from the page"}
-        ident = f"si-{len(attempts) + 1}"
-        attempts[ident] = {"id": ident, "provider": provider, "state": "waiting", "link": SIGNIN_LINKS[provider],
-                           "device_code": "ABCD-12345" if provider == "codex" else "", "needs_code": provider == "claude",
-                           "message": SIGNIN_TEXT[provider],
-                           "expires_at": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=15)).isoformat()}
-        return {"ok": True, "signin": attempts[ident]}
-    attempt = attempts.get(ident)
-    if attempt is None:
-        return {"ok": False, "error": "no such sign-in in progress"}
-    if op == "signin-code":
-        if attempt["state"] != "waiting" or not attempt["needs_code"]:
-            return {"ok": False, "error": "this sign-in is not waiting for a code"}
-        # "late#code" stands for an attempt that ran out of time.
-        code = request.get("code")
-        attempt.update(state="checking", message=SIGNIN_TEXT["checking"],
-                       end="done" if code == "good#code" else "expired" if code == "late#code" else "failed")
-    elif op == "signin-status" and attempt["state"] == "checking":
-        end = attempt.pop("end")
-        attempt.update(state=end, message=SIGNIN_TEXT[end], link="", device_code="")
-    elif op == "signin-cancel" and attempt["state"] in ("waiting", "checking"):
-        attempt.update(state="cancelled", message=SIGNIN_TEXT["cancelled"], link="", device_code="")
-    view = {k: v for k, v in attempt.items() if k != "end"}
-    return {"ok": True, "signin": view}
-
-
+# 'usage' ops the UI shows, until vapulad (our exec'd self) exits.
 LIVE_WORKER = "fleet-worker-live"
 broker_socket = home / "agent-fleet" / "broker" / "admin.sock"
 broker_socket.parent.mkdir(parents=True, exist_ok=True)
@@ -156,7 +109,6 @@ parent = os.getpid()
 if os.fork() == 0:
     listener.settimeout(1)
     calls = 0
-    attempts = {}
     while os.getppid() == parent:
         try:
             client, _ = listener.accept()
@@ -170,8 +122,6 @@ if os.fork() == 0:
                 reply = {"ok": True, "grants": {LIVE_WORKER: {
                     "worker": LIVE_WORKER, "provider": "claude", "input_tokens": 12000 * calls,
                     "output_tokens": 3400, "requests": 9, "denied": 0, "budget": 500000, "active": 1}}}
-            elif str(op).startswith("signin-"):
-                reply = signin_reply(request, attempts)
             elif op == "models" and provider in FIXTURE["broker_models"]:
                 reply = {"ok": True, "models": FIXTURE["broker_models"][provider]}
             else:

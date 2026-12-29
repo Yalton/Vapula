@@ -31,10 +31,6 @@ type ACPBackend struct {
 	// retry is reported as activity, so it should be shorter than the idle
 	// stop.
 	ModelRetryWindow time.Duration
-	// FrontierRetryWindow is the same for a provider reached through the
-	// credential broker: another provider can take the job, so an outage
-	// is retried only briefly (vap-m8ue). Zero means ModelRetryWindow.
-	FrontierRetryWindow time.Duration
 }
 
 // SessionRegistry tracks live ACP sessions keyed by thread/run ID so the HTTP
@@ -284,9 +280,6 @@ func (b ACPBackend) runCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 	if b.ModelRetryWindow > 0 {
 		sess.modelRetryWindow = b.ModelRetryWindow
 	}
-	if spec.BrokerURL != "" && b.FrontierRetryWindow > 0 {
-		sess.modelRetryWindow = b.FrontierRetryWindow
-	}
 	sess.sent = readSentRequests(run.host("in"))
 	regKey := spec.Env["VAPULA_THREAD_ID"]
 	if regKey == "" {
@@ -417,11 +410,8 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			// The model server failed the turn (restart, overload, malformed
 			// history). The session and the work in it are intact: wait and
 			// ask the model to carry on, as a person would in a live session.
-			rpcErr, kind := turnFailure(err)
-			if kind == rpcModelRefused || kind == rpcSignIn {
-				return lastMsg, rpcErr.failedTurnError(kind)
-			}
-			if kind == rpcTransient {
+			var rpcErr *acpRPCError
+			if errors.As(err, &rpcErr) && !rpcErr.permanent() {
 				if retryStart.IsZero() {
 					retryStart = time.Now()
 				}

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net"
 	"os"
-	"strings"
 )
 
 // AdminRequest is one line-delimited JSON control command over admin.sock.
@@ -16,27 +15,11 @@ type AdminRequest struct {
 	Provider        string `json:"provider"`
 	TokenBudget     *int64 `json:"token_budget"`
 	DeadlineSeconds int64  `json:"deadline_seconds"`
-	// ID and Code are a page sign-in's attempt and the code the owner
-	// pasted (the signin-* ops).
-	ID   string `json:"id,omitempty"`
-	Code string `json:"code,omitempty"`
-}
-
-// Admin is what the admin socket serves.
-type Admin struct {
-	Grants   *GrantTable
-	Creds    *CredentialStore
-	SignIns  *SignIns
-	Upstream string
 }
 
 // HandleAdmin executes one control operation and returns the JSON reply map.
-// Upstream is the proxy's upstream, which claude's model list comes through.
-func (ad Admin) HandleAdmin(ctx context.Context, req AdminRequest) map[string]any {
-	grants, creds, upstream := ad.Grants, ad.Creds, ad.Upstream
-	if strings.HasPrefix(req.Op, "signin-") {
-		return ad.handleSignIn(req)
-	}
+// upstream is the proxy's upstream, which claude's model list comes through.
+func HandleAdmin(ctx context.Context, req AdminRequest, grants *GrantTable, creds *CredentialStore, upstream string) map[string]any {
 	switch req.Op {
 	case "register":
 		if creds.State(req.Provider) == "needs-login" {
@@ -67,36 +50,8 @@ func (ad Admin) HandleAdmin(ctx context.Context, req AdminRequest) map[string]an
 	}
 }
 
-// handleSignIn runs the page sign-in ops. A reply carries the attempt's
-// view only: never CLI output or a credential.
-func (ad Admin) handleSignIn(req AdminRequest) map[string]any {
-	if ad.SignIns == nil {
-		return map[string]any{"ok": false, "error": "sign-in from the page is not set up"}
-	}
-	var view SignInView
-	var err error
-	switch req.Op {
-	case "signin-providers":
-		return map[string]any{"ok": true, "providers": ad.SignIns.Providers()}
-	case "signin-start":
-		view, err = ad.SignIns.Start(req.Provider)
-	case "signin-code":
-		view, err = ad.SignIns.Code(req.ID, req.Code)
-	case "signin-status":
-		view, err = ad.SignIns.Status(req.ID)
-	case "signin-cancel":
-		view, err = ad.SignIns.Cancel(req.ID)
-	default:
-		return map[string]any{"ok": false, "error": "unknown op"}
-	}
-	if err != nil {
-		return map[string]any{"ok": false, "error": err.Error()}
-	}
-	return map[string]any{"ok": true, "signin": view}
-}
-
 // ServeAdmin listens on a mode-0600 Unix stream socket until ctx is cancelled.
-func (ad Admin) ServeAdmin(ctx context.Context, sockPath string) (net.Listener, error) {
+func ServeAdmin(ctx context.Context, sockPath string, grants *GrantTable, creds *CredentialStore, upstream string) (net.Listener, error) {
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -116,13 +71,13 @@ func (ad Admin) ServeAdmin(ctx context.Context, sockPath string) (net.Listener, 
 			if err != nil {
 				return
 			}
-			go ad.serveAdminConn(ctx, conn)
+			go serveAdminConn(ctx, conn, grants, creds, upstream)
 		}
 	}()
 	return ln, nil
 }
 
-func (ad Admin) serveAdminConn(ctx context.Context, conn net.Conn) {
+func serveAdminConn(ctx context.Context, conn net.Conn, grants *GrantTable, creds *CredentialStore, upstream string) {
 	defer conn.Close()
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 0, 8192), 256*1024)
@@ -133,6 +88,6 @@ func (ad Admin) serveAdminConn(ctx context.Context, conn net.Conn) {
 			_ = enc.Encode(map[string]any{"ok": false, "error": "invalid JSON"})
 			continue
 		}
-		_ = enc.Encode(ad.HandleAdmin(ctx, req))
+		_ = enc.Encode(HandleAdmin(ctx, req, grants, creds, upstream))
 	}
 }

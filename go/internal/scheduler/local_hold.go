@@ -44,7 +44,7 @@ func isFrontierProvider(provider string) bool {
 // lets Vapula merge it: its agent ran on the local model and no frontier
 // reviewer approved it. "" when it may merge.
 func localHoldReason(js *jobState) string {
-	if wp, _ := js.writer(); isFrontierProvider(wp) {
+	if isFrontierProvider(js.Provider) {
 		return ""
 	}
 	// At the merge the review gate has passed: the PR's head (or the head

@@ -10,8 +10,16 @@ import (
 	"vapula.dev/vapula/internal/config"
 )
 
+// The vendor CLIs that handle a login are pinned: npx would otherwise fetch
+// whatever is latest at login time. Claude Code matches
+// controller/worker-image/Dockerfile.
+const (
+	claudeLoginCLI = "@anthropic-ai/claude-code@2.1.289"
+	codexLoginCLI  = "@openai/codex@0.160.0"
+)
+
 // workerHome is the worker image's home directory.
-const workerHome = broker.WorkerHome
+const workerHome = "/home/worker"
 
 // loginCommand runs the vendor CLI interactively in a throwaway worker-image
 // container whose home is scratch, so the broker is the only holder and
@@ -22,9 +30,9 @@ func loginCommand(provider, scratch, image string) []string {
 		"--env", "HOME=" + workerHome, "--workdir", workerHome}
 	if provider == "claude" {
 		// Interactive session: run /login, finish it in a browser, then /exit.
-		return append(base, "--env", "CLAUDE_CONFIG_DIR="+workerHome+"/.claude", "--entrypoint", "npx", image, "-y", broker.ClaudeLoginCLI)
+		return append(base, "--env", "CLAUDE_CONFIG_DIR="+workerHome+"/.claude", "--entrypoint", "npx", image, "-y", claudeLoginCLI)
 	}
-	return append(base, "--env", "CODEX_HOME="+workerHome+"/.codex", "--entrypoint", "npx", image, "-y", broker.CodexLoginCLI, "login", "--device-auth")
+	return append(base, "--env", "CODEX_HOME="+workerHome+"/.codex", "--entrypoint", "npx", image, "-y", codexLoginCLI, "login", "--device-auth")
 }
 
 // runLogin is `vapula-broker login claude|codex`: it logs the provider in

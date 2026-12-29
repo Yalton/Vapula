@@ -132,9 +132,6 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if errors.Is(err, errNoFrontier) {
 		return nil, ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseNoFrontier, ErrorKind: PhaseNoFrontier, ErrorDetail: err.Error()}, false
 	}
-	if errors.Is(err, errAllProvidersFailed) {
-		return nil, ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: PhaseProviderFailed + "_exhausted", ErrorKind: PhaseProviderFailed, ErrorDetail: err.Error()}, false
-	}
 	if err != nil {
 		return envBlocked(err.Error())
 	}
@@ -271,11 +268,6 @@ const PhaseNoFrontier = "no_frontier"
 // local model.
 var errNoFrontier = errors.New("this job is not safe for the local model and waits for a frontier provider")
 
-// errAllProvidersFailed is prepareAgentRuntime's refusal of a job every
-// frontier provider of its agent has failed: it goes to the owner with what
-// each one said.
-var errAllProvidersFailed = errors.New("no provider could run the job")
-
 // brokerGrantDeadlineSeconds is 30 days: workers have no wall-clock limit.
 const brokerGrantDeadlineSeconds = 30 * 24 * 60 * 60
 
@@ -290,17 +282,11 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 			picks = rt == "" || rt == "auto" || strings.TrimSpace(eng.Provider) == "frontier"
 		}
 	}
-	// The providers that already failed this job are left out (vap-m8ue).
-	named := len(eng.Models)
-	eng = eng.WithoutFailed(providerFailures(item.PayloadJSON), time.Now())
 	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
 	// The usage holds keep an unsafe job off an agent whose frontier
 	// providers are all out; this catches the rest (the broker unreadable,
 	// a provider that went out since the claim).
 	if picks && provName == "local" && g.Store != nil && !g.Store.WorkItemSafeForLocal(ctx, item) {
-		if named > 0 && len(eng.Models) == 0 {
-			return preparedRuntime{}, func() {}, fmt.Errorf("%w: %s", errAllProvidersFailed, allProvidersFailedDetail(item.AgentID, item.PayloadJSON, "no provider is left"))
-		}
 		return preparedRuntime{}, func() {}, fmt.Errorf("%w: %s has no frontier provider with usage now", errNoFrontier, item.AgentID)
 	}
 	if ok, smokeErr := verify.CheckRepoWorkerSmoke(ctx, g.SmokeExecutor, g.Store, item.Repo, rtName, image, repoDir); !ok {

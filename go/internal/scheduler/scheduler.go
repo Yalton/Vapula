@@ -30,10 +30,9 @@ type ExecutionOutcome struct {
 	ErrorDetail string
 	PRNumber    int
 	PRURL       string
-	// Provider and Model are what a provider failure's agent ran on
-	// (a usage limit, PhaseProviderFailed), "" for any other outcome.
+	// Provider is the provider a usage-limit outcome's agent ran on, ""
+	// for any other outcome.
 	Provider string `json:",omitempty"`
-	Model    string `json:",omitempty"`
 	// Walk is a journey walk's judged result (stage_walk.go), nil for
 	// every other job.
 	Walk *intake.WalkResult `json:",omitempty"`
@@ -85,14 +84,6 @@ type Scheduler struct {
 	// for a usage limit, so it counts as out for a while (Server.
 	// ProviderRefused); nil records nothing.
 	ProviderRefused func(provider string)
-	// ProviderSignedOut is told the provider of each job its provider
-	// refused for its sign-in, so it counts as out until it is signed in
-	// again (Server.ProviderSignedOut); nil records nothing.
-	ProviderSignedOut func(provider string)
-	// WaitsForSignIn reports whether every frontier provider of an agent is
-	// out because its sign-in is missing or refused: its jobs wait for the
-	// owner to sign in again instead of going to the owner (vap-m8ue).
-	WaitsForSignIn func(agentID string) bool
 
 	// Stops lets the operator stop a running job by its thread (POST
 	// /api/threads/{id}/stop).
@@ -275,7 +266,6 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	outcome := s.Executor.ExecuteWorkItem(jobCtx, item)
 	untrack()
 	hbCancel()
-	executorState := outcome.FinalState
 
 	maxLaunch := s.MaxLaunchFailures
 	if maxLaunch <= 0 {
@@ -334,8 +324,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if outcome.ErrorKind == string(harnesses.OutcomeUsageLimit) && outcome.Provider != "" && s.ProviderRefused != nil {
 		s.ProviderRefused(outcome.Provider)
 	}
-	if outcome.Phase == PhaseUsageLimit || outcome.Phase == PhaseProviderFailed {
-		s.recordProviderFailure(ctx, item, &outcome, nowFn())
+	if outcome.Phase == PhaseUsageLimit {
 		s.fallBack(ctx, item, &outcome, nowFn())
 	}
 
@@ -367,14 +356,6 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	// If vapulad stops in between, the restart finds no job and starts it
 	// afresh, as the requeue would have. Any other outcome is recorded
 	// first, so a restart never runs a finished job again.
-	if outcome.FinalState != executorState && outcome.PRNumber == 0 {
-		// The job page shows the thread's state: one the executor recorded
-		// as queued that went to the owner here must not still say queued
-		// (vap-rsir).
-		if threadID := itemThreadID(item); threadID != "" {
-			_ = s.Store.UpdateThreadResult(ctx, threadID, outcome.FinalState, outcome.ErrorDetail, 0, "")
-		}
-	}
 	requeue := outcome.FinalState == store.WorkStateQueued
 	if requeue && outcome.Cleanup != nil {
 		outcome.Cleanup()

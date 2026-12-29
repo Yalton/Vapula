@@ -26,9 +26,6 @@ type Limits struct {
 	MaxInfraRequeues int
 	// ModelRetryWindow is how long a turn retries a failing model server.
 	ModelRetryWindow time.Duration
-	// FrontierRetryWindow is how long a turn retries a failing frontier
-	// provider before the job moves to the next provider.
-	FrontierRetryWindow time.Duration
 	// MaxRepairs is how many repair turns a failing verify command gets.
 	MaxRepairs int
 	// IdleTimeout stops a worker with no activity for this long, unless the
@@ -57,22 +54,21 @@ type Limits struct {
 // DefaultLimits returns the limits vapulad uses when config.json sets none.
 func DefaultLimits() Limits {
 	return Limits{
-		LeaseTTL:            5 * time.Minute,
-		MaxBatch:            4,
-		MaxLaunchFailures:   3,
-		MaxInfraRequeues:    3,
-		ModelRetryWindow:    20 * time.Minute,
-		FrontierRetryWindow: 3 * time.Minute,
-		MaxRepairs:          2,
-		IdleTimeout:         30 * time.Minute,
-		CIPollInterval:      15 * time.Second,
-		CIWaitTimeout:       15 * time.Minute,
-		MaxRebases:          2,
-		MaxCIRepairs:        3,
-		MaxReviewRepairs:    2,
-		ForgeRetryWindow:    2 * time.Minute,
-		PublishRetryWindow:  15 * time.Minute,
-		CheckinInterval:     30 * time.Minute,
+		LeaseTTL:           5 * time.Minute,
+		MaxBatch:           4,
+		MaxLaunchFailures:  3,
+		MaxInfraRequeues:   3,
+		ModelRetryWindow:   20 * time.Minute,
+		MaxRepairs:         2,
+		IdleTimeout:        30 * time.Minute,
+		CIPollInterval:     15 * time.Second,
+		CIWaitTimeout:      15 * time.Minute,
+		MaxRebases:         2,
+		MaxCIRepairs:       3,
+		MaxReviewRepairs:   2,
+		ForgeRetryWindow:   2 * time.Minute,
+		PublishRetryWindow: 15 * time.Minute,
+		CheckinInterval:    30 * time.Minute,
 	}
 }
 
@@ -130,7 +126,6 @@ func LimitFields() []LimitField {
 		countField("max_launch_failures", "failed worker launches before the item goes to the owner", func(l *Limits) *int { return &l.MaxLaunchFailures }),
 		countField("max_infra_requeues", "requeues for a model server or forge that stays down before the owner is told", func(l *Limits) *int { return &l.MaxInfraRequeues }),
 		durationField("model_retry_window", "how long a turn retries a failing model server", false, func(l *Limits) *time.Duration { return &l.ModelRetryWindow }),
-		durationField("frontier_retry_window", "how long a turn retries a failing frontier provider before the job moves to the next one", false, func(l *Limits) *time.Duration { return &l.FrontierRetryWindow }),
 		countField("max_repairs", "repair turns for a failing verify command", func(l *Limits) *int { return &l.MaxRepairs }),
 		durationField("idle_timeout", "stop a worker idle this long, unless its agent sets idle_minutes (0s: never)", true, func(l *Limits) *time.Duration { return &l.IdleTimeout }),
 		durationField("ci_poll_interval", "how often a PR's CI is checked", false, func(l *Limits) *time.Duration { return &l.CIPollInterval }),

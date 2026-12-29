@@ -479,20 +479,15 @@ for the keys and an example file. Without them they fall back to
 Claude and Codex agents use the owner's Claude and ChatGPT subscriptions. The
 logins live only in the credential broker (`vapula-broker.service`, on
 `docker0` port 8790); workers get a short-lived per-worker grant, never the
-login itself. The simplest way to sign one in, or in again after its sign-in
-expired, is **Settings → Providers → Sign in again** (or the same button on an
-agent whose provider is signed out): the page opens the provider's sign-in
-page, shows any one-time code, takes back the code that page shows, and says
-whether it worked. The broker runs the same pinned vendor CLI as below, with no
-terminal, and keeps the old login until the new one works. Without the page, on
-the host as the fleet account, in an interactive SSH session (`ssh -t`):
+login itself. To add one, on the host as the fleet account, in an interactive
+SSH session (`ssh -t`):
 
 ```bash
 ~/agent-fleet/current/bin/vapula-broker login claude    # or: ... login codex
 ```
 
 The command runs the vendor CLI (versions pinned in
-`go/internal/broker/signin_drivers.go`) in a
+`go/cmd/vapula-broker/login.go`) in a
 throwaway `fleet-worker:latest` container, so run it after the first deploy.
 For `claude`, run `/login` in the session, finish it in your browser, then
 `/exit`; for `codex`, follow the device code it prints. Only the resulting

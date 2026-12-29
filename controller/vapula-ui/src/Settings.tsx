@@ -1,7 +1,6 @@
 import { ChangeEvent, useEffect, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowLeft, ArrowUp, GripVertical, Plus, Trash2, Upload } from "lucide-react";
-import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, EffectiveConfig, OperatorConfigReply, ProviderSignIn, Team } from "./api";
-import { ProviderSignIns, SignedOutNotice } from "./ProviderSignIn";
+import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, EngineOption, EngineOptions, EngineSettings, FleetLimits, FleetSettings, FrontierProviderOption, isAuthLost, LocalProvider, ModelsReply, EffectiveConfig, OperatorConfigReply, Team } from "./api";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 import { ScannerTrustSettings } from "./ScannerTrustSettings";
@@ -25,7 +24,7 @@ const wholeIn = (value: unknown, low: number, high: number) =>
   typeof value === "number" && Number.isInteger(value) && value >= low && value <= high;
 const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint"];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
-const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", providers: "Providers", record: "Track record", other: "Other configuration" } as const;
+const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", record: "Track record", other: "Other configuration" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
 const AVATAR_SIZE = 256;
 const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
@@ -116,11 +115,9 @@ type ModelProvider = string;
 const OTHER = "__other__";
 
 /** A model select over one provider's list, ending in "Other…" for a typed id. */
-function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false, signedOut }: {
+function ModelField({ id, title, textLabel, value, listing, error, onChange, optional = false }: {
   id: string; title: string; textLabel: string; value: string; listing: ModelsReply | undefined;
-  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean;
-  /** Shown in place of the model-list error when the provider is signed out. */
-  signedOut?: React.ReactNode }) {
+  error: React.ReactNode; onChange: (value: string) => void; optional?: boolean }) {
   const known = listing?.models ?? [];
   // With no list (loading, failed, empty) the select holds just the current value.
   const usable = known.length > 0;
@@ -148,7 +145,7 @@ function ModelField({ id, title, textLabel, value, listing, error, onChange, opt
       <option value={OTHER}>Other…</option>
     </select>
     {typing && <input aria-label={textLabel} className={input} value={value} onChange={(e) => onChange(e.target.value)} />}
-    {signedOut ?? (listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>)}
+    {listing?.error && <p id={`${id}-error`} className="mt-1 text-xs text-amber-300">{listing.error}</p>}
     {error}
   </div>;
 }
@@ -164,8 +161,6 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [hostConfig, setHostConfig] = useState<EffectiveConfig | null>(null);
   const [credentialStatus, setCredentialStatus] = useState<CredentialStatus | null>(null);
   const [tab, setTab] = useState<keyof typeof TABS>("agents");
-  const [signIns, setSignIns] = useState<ProviderSignIn[] | null>(null);
-  const [modelsAsked, setModelsAsked] = useState(0);
   // Each local engine's own server lists its models, fetched once per page.
   const [models, setModels] = useState<Partial<Record<ModelProvider, ModelsReply>>>({});
   const [picture, setPicture] = useState("");
@@ -195,20 +190,6 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   useEffect(() => { load(null); }, []);
-  // Sign-in state per provider (vap-c4f8): the Providers tab, and each agent's model fields.
-  const loadSignIns = () => api.providerSignIns().then((r) => setSignIns(r.providers)).catch((err) => {
-    if (isAuthLost(err)) onAuthLost(); else setSignIns((known) => known ?? []);
-  });
-  useEffect(() => { loadSignIns(); }, [tab]);
-  const signedIn = (provider: string) => {
-    loadSignIns();
-    setModels((known) => { const next = { ...known }; delete next[provider]; return next; });
-    setModelsAsked((n) => n + 1);
-  };
-  const signedOut = (provider: string) => {
-    const row = signIns?.find((r) => r.provider === provider && r.signed_out);
-    return row && <SignedOutNotice row={row} agent={draft?.name ?? ""} onDone={() => signedIn(provider)} onAuthLost={onAuthLost} />;
-  };
   const reloadOther = () => {
     begin();
     Promise.all([api.operatorConfig(), api.effectiveConfig(), api.credentialStatus()])
@@ -238,7 +219,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       const keep = (reply: ModelsReply) => setModels((known) => ({ ...known, [provider]: reply }));
       api.models(provider).then(keep).catch(() => keep({ models: [], error: "could not list models" }));
     });
-  }, [wantedKey, modelsAsked]);
+  }, [wantedKey]);
 
   const begin = () => { setBusy(true); setError(null); setNotice(""); setWarnings([]); };
 
@@ -381,15 +362,15 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
     <header className="flex flex-wrap items-center gap-3 border-b border-white/8 bg-(--surface-panel) px-5 py-4">
       <button onClick={onBack} aria-label="Back to conversations" className="rounded-lg p-2 text-slate-400 hover:bg-white/5"><ArrowLeft size={19} /></button>
       <h1 className="text-lg font-semibold tracking-tight text-white">Fleet settings</h1>
-      <div role="tablist" aria-label="Settings sections" className="ml-auto flex flex-wrap gap-1 rounded-xl bg-white/5 p-1">
+      <div role="tablist" aria-label="Settings sections" className="ml-auto flex gap-1 rounded-xl bg-white/5 p-1">
         {(Object.keys(TABS) as (keyof typeof TABS)[]).map((name) =>
           <button key={name} role="tab" aria-selected={tab === name} onClick={() => { setTab(name); setError(null); setNotice(""); setWarnings([]); }}
-            className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-medium ${tab === name ? "bg-violet-400 text-slate-950" : "text-slate-300 hover:bg-white/5"}`}>
+            className={`rounded-lg px-3 py-1.5 text-xs font-medium ${tab === name ? "bg-violet-400 text-slate-950" : "text-slate-300 hover:bg-white/5"}`}>
             {TABS[name]}</button>)}
       </div>
     </header>
     <p className="border-b border-white/8 px-5 py-3 text-xs text-slate-400">
-      Agent, fleet and default team changes save here for later work. They can also affect pending work in existing jobs. Provider sign-ins are under Providers. Host services and access are under Other configuration.
+      Agent, fleet and default team changes save here for later work. They can also affect pending work in existing jobs. Host services, access and credentials are managed separately under Other configuration.
     </p>
     {conflict && <div role="alert" className="flex items-center gap-3 border-b border-amber-300/20 bg-amber-300/10 px-5 py-3 text-sm text-amber-200">
       <span className="flex-1">{CONFLICT}</span>
@@ -471,7 +452,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <ModelField key={`${draft.id}:${provider.id}`} id={`agent-model-${provider.id}`}
             title={provider.required ? `${provider.label} model` : `${provider.label} model (optional)`}
             textLabel={`Custom model ID (${provider.id})`} value={draft.engine.models?.[provider.id] ?? ""} listing={models[provider.id]}
-            optional={!provider.required} signedOut={signedOut(provider.id)}
+            optional={!provider.required}
             error={<FieldMessage error={error} field={at(`engine.models.${provider.id}`)} name={`model-${provider.id}`} />}
             onChange={(value) => {
               const next: Record<string, string> = {
@@ -493,7 +474,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
             onChange={(value) => update({ engine: { ...draft.engine, fallback_model: value } })} />}
         </>
         : <ModelField key={`${draft.id}:${draft.engine.provider}`} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
-            listing={models[draft.engine.provider as ModelProvider]} signedOut={signedOut(draft.engine.provider)}
+            listing={models[draft.engine.provider as ModelProvider]}
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
         <div>
@@ -549,8 +530,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <TeamForm agents={contacts} value={shownTeam} onChange={setTeam} error={error} limits={limits} />
       <button onClick={() => saveTeam(shownTeam)} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
-    </section> : tab === "providers" ? <ProviderSignIns rows={signIns} onChanged={loadSignIns} onAuthLost={onAuthLost} />
-    : tab === "record" ? <TrackRecordPanel onError={fail} /> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
+    </section> : tab === "record" ? <TrackRecordPanel onError={fail} /> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
       <p>Host and owner settings are shown here as Vapula read them. They are changed on the host, then Vapula is restarted.</p>
       <button type="button" onClick={reloadOther} disabled={busy}
         className="rounded-xl border border-white/20 px-3 py-2 text-xs font-semibold text-white hover:border-violet-300/50 disabled:opacity-50">

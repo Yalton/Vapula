@@ -34,7 +34,7 @@ func TestAdminUnixSocketRegisterUsageRevoke(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := (Admin{Grants: grants, Creds: creds}).ServeAdmin(ctx, sockPath); err != nil {
+	if _, err := ServeAdmin(ctx, sockPath, grants, creds, ""); err != nil {
 		t.Fatalf("ServeAdmin: %v", err)
 	}
 

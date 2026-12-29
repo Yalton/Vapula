@@ -37,7 +37,7 @@ func main() {
 }
 
 func seed(ctx context.Context, st *store.Store) error {
-	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedBlockedJob, seedReviewFailedJob, seedCreatedRepo, seedTickets, seedSubagent, seedAlerts} {
+	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedBlockedJob, seedCreatedRepo, seedTickets, seedSubagent, seedAlerts} {
 		if err := step(ctx, st); err != nil {
 			return err
 		}
@@ -181,28 +181,6 @@ func seedBlockedJob(ctx context.Context, st *store.Store) error {
 		return err
 	}
 	return st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateBlocked, "no_change_needed", "", reason, at)
-}
-
-// seedReviewFailedJob: a job whose pull request is open but whose review
-// did not finish, so the job waits for the owner. Its page offers Review
-// again beside Retry (vap-iu4c).
-func seedReviewFailedJob(ctx context.Context, st *store.Store) error {
-	const id = "d-seeded-review"
-	const reason = "The reviewer did not finish, so the pull request is not merged unreviewed."
-	const prURL = "https://forge.invalid/acme/agent-integration-lab/pulls/7"
-	if err := st.CreateThread(ctx, store.Thread{ID: id, Kind: "direct", Contact: "local", Repo: repo,
-		Title: "Seeded review task", Instruction: "Seeded review task", State: "pr", Reason: reason,
-		PRNumber: 7, PRURL: prURL, CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)}); err != nil {
-		return err
-	}
-	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:" + id, SourceKind: "direct", Repo: repo,
-		ExternalID: id, AgentID: "local", PayloadJSON: `{"thread_id":"` + id + `","instruction":"Seeded review task"}`}, at); err != nil {
-		return err
-	}
-	if err := st.SetWorkItemPR(ctx, "direct:"+id, 7, prURL, at); err != nil {
-		return err
-	}
-	return st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateNeedsOwner, "review_failed", "review_failed", reason, at)
 }
 
 // seedCreatedRepo: a merged job that created its own repository, which the

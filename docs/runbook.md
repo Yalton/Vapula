@@ -97,7 +97,7 @@ systemctl --user list-timers agent-fleet-scan.timer agent-fleet-watchdog.timer
 journalctl --user -u agent-fleet-scan -f             # one scan per run
 systemctl --user status vapula vapula-broker fleet-catalog
 docker ps --filter name=fleet-worker-                # running workers
-~/agent-fleet/current/bin/vapula-broker login claude   # or codex; needs ssh -t (or Settings -> Providers -> Sign in again)
+~/agent-fleet/current/bin/vapula-broker login claude   # or codex; needs ssh -t
 
 # a dry-run scan by hand
 cd ~/agent-fleet/controller
@@ -320,7 +320,6 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `max_launch_failures` | `3` | failed worker launches before the item goes to the owner |
 | `max_infra_requeues` | `3` | requeues for a model server or forge that stays down before the owner is told |
 | `model_retry_window` | `20m` | how long a turn retries a failing model server; keep it below `idle_timeout` |
-| `frontier_retry_window` | `3m` | how long a turn retries a failing frontier provider before the job moves to the next provider (vap-m8ue) |
 | `max_repairs` | `2` | repair turns for a failing verify command |
 | `idle_timeout` | `30m` | stop a worker idle this long, unless its agent sets `idle_minutes`; `0s` never stops |
 | `checkin_interval` | `30m` | how often a running job's record gets a line saying what its agent did since the last one (the job API's `checkin`); `0s` never. Only `idle_timeout` stops a job; there is no total-time cap |
@@ -524,15 +523,14 @@ lists them). Nothing a worker sends is passed to Gitea as a path, header or
 method. A skill such as `search-first` can use it to look in your own Gitea
 before package registries.
 
-It reads with `~/.config/agent-fleet/catalog-token`: a token of a read-only
-service account (for example `vapula-catalog`), not the owner's own account.
-That account is granted read on the owner's repositories and organisations,
-and its token has only the **Repository: Read** scope, so it can write
-nothing. A repository the account was not granted read on is not in the
-catalog. Only owners in `FLEET_CATALOG_OWNERS` (install configuration) are
-listed or served. To create or rotate the token: signed in to Gitea as the
-service account, Settings, Applications, Generate New Token, Repository: Read
-and nothing else. Then, from your workstation:
+It reads with `~/.config/agent-fleet/catalog-token`: a token of the owner's
+account with only the **Repository: Read** scope, so every repository of
+yours, including ones created later, is in the catalog with no setup, and the
+token can write nothing. Only owners in `FLEET_CATALOG_OWNERS` (install
+configuration) are listed or served, which matters if the token's account is
+a site admin that can read other users' repositories. To create or rotate the
+token: Gitea, Settings, Applications, Generate New Token, Repository: Read and
+nothing else. Then, from your workstation:
 
 ```bash
 ssh -t $HOST 'umask 077; cat > ~/.config/agent-fleet/catalog-token'   # paste, Enter, Ctrl-D
@@ -869,17 +867,6 @@ collaborators and the bot cannot add itself, so this step uses a separate
 (`VAPULA_OWNER_FORGE_TOKEN_FILE` overrides the path). vapulad reads it on each
 pass, so a replaced token needs no restart. It does nothing else.
 
-**The owner token is an owner-held exception** (decided by the owner on
-2026-12-13). Every other agent and service uses its own non-admin forge
-account; this file alone is a token of the owner's admin account. The owner
-holds it: only the owner creates or replaces it, and it lives only on the
-Vapula host, in a file with mode 600. Its only use is the bot-access pass in
-`go/internal/maintenance/bot_access.go`, which adds the bot as a collaborator
-on the owner's new personal repositories, because Gitea personal
-repositories share only through per-repository collaborators. Nothing else
-in Vapula may read or use it; new code that needs forge access gets its own
-account.
-
 What it does:
 
 - Reads the owner's login (`GET /user`) with the owner token and the bot's
@@ -1201,42 +1188,15 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   by the next review. Before this, such a request sent the author into repair
   rounds it could never pass, and the leg stalled as a `Stalled:` bead for
   the owner (homelab-xqmw).
-- **Review again.** A job whose PR passed its checks but whose review did
-  not finish (`review_failed`) shows **Review again** on its page beside
-  **Retry** (`POST /api/threads/{id}/review-again`). It reruns only the
-  review of the PR as it stands: the job starts from a fresh checkout of the
-  PR's branch, skips the agent, and goes through CI, the review and the
-  merge. The review still skips the model that wrote the PR, read from the
-  job's last run. Red CI or requested changes go to the author as usual.
-  **Retry** still reruns the whole job, and a message or a hand-off after a
-  Review again runs the agent (vap-iu4c).
 - **No verdict is not approval.** A verdict that cannot be used (no file,
   wrong nonce, not approve or request_changes) gets one more turn to fix it.
   A reviewer that does not finish, or still leaves no valid verdict, sends
   the PR to the owner as `review_failed`, unmerged.
-- **A provider fails.** A reviewer whose provider stops it (usage limit,
-  refused model, expired sign-in, or an outage that outlasts
-  `frontier_retry_window`) reviews again on the next provider the reviewer
-  agent names (Nova: in `fleet.fallback_order`), with a grant of its own
-  there, and on its local fallback model when none is left. The provider and
-  model that wrote the PR never review it. A failure on local, or a fourth
-  one, sends the PR to the owner as `review_failed`, naming what each
-  provider said (vap-m8ue).
-- **The author's provider fails.** The same failures move a writing job to
-  the next provider its agent may use; the failures are kept on the job, and
-  when every provider has failed the job goes to the owner with what each
-  one said. When every provider the agent may use needs a fresh sign-in, the
-  job waits and starts by itself after the sign-in.
-- **A sign-in expired.** Settings → Providers lists each provider's sign-in
-  state and the agents it affects; an agent on a signed-out provider says so
-  where its model list would be. **Sign in again** runs the provider's own
-  sign-in tool through the broker with no terminal: open the sign-in page it
-  links, sign in, then paste the code that page shows (Claude) or enter the
-  code the button shows (Codex). The old login stays until the new one
-  works, an unfinished attempt stops after 15 minutes, and jobs waiting for
-  the sign-in start by themselves once it works (vap-c4f8). Gemini has no
-  button yet: agy has no login command it can run without a terminal
-  (vap-mcxm).
+- **Out of usage.** A reviewer that its provider stops with a usage limit
+  reviews again on the next provider the reviewer agent names (Nova: in
+  `fleet.fallback_order`), with a grant of its own there, and on its local fallback
+  model when none is left. A usage limit on local, or a fourth one, sends the
+  PR to the owner as `review_failed`.
 - A rebase onto the base after a merge conflict is not reviewed again; it
   brings in only the base's commits, and at most a commit regenerating arc's
   architecture blocks.
@@ -1476,8 +1436,8 @@ builder's own model, and the piece's note, the review attempt's detail and the
 job's timeline say it was a same-model review. If a piece's reviewer fails and
 no other reviewer can replace it, the retry falls back once to the builder's
 own local agent, unless the failed review already ran on its model; a second
-failure waits for you. To avoid same-model reviews, add a local agent on
-another model in Fleet settings. A leftover `review_models` key in
+failure sticks the piece (see States). To avoid same-model reviews, add a local
+agent on another model in Fleet settings. A leftover `review_models` key in
 `config.json` is ignored.
 
 ### States
@@ -1505,9 +1465,16 @@ final-round counters to zero. A removed builder is milder: its pending pieces
 get a note and wait for the lead to reassign them.
 
 A piece goes `pending`, `building`, `reviewing`, `publishing`, `awaiting-ci`,
-`merged`; or ends `stuck` or `cancelled`. A builder or reviewer that fails once
-is retried once; a second failure sticks the piece. If the piece reviewer fails
-twice in a round, the piece is approved without review and its note says so.
+`merged`; or ends `stuck` or `cancelled`. A leftover from the legacy store may
+also be in state `done`: that value is kept for compatibility and its exact
+semantics are unverified — do not read it as "work finished, merge pending". A
+builder that fails once is retried once; a second failure sticks the piece. A
+failed piece reviewer follows the fallback under *The team*; when those runs are
+exhausted, or its verdicts keep failing validation, the piece sticks with a note
+saying so and the lead wakes on it. A piece is never approved without a review
+verdict on record: as in a direct job's PR review, a failed reviewer or a
+missing valid verdict is not an approval, and the job parks in `needs-you` once
+nothing else can run.
 
 ### Limits
 
@@ -1610,8 +1577,10 @@ If the lead leaves it, the job parks in `needs-you` once nothing else is left to
 To see why it stuck, read in this order:
 
 1. The piece's note: the reason (the builder ended with a bad status, the
-   reviewer still asked for changes after the allowed rounds, CI failed, no CI
-   checks after 30 minutes, the PR was closed unmerged, or a second conflict).
+   reviewer still asked for changes after the allowed rounds, the piece
+   reviewer's runs were exhausted or kept writing unusable verdicts, CI failed,
+   no CI checks after 30 minutes, the PR was closed unmerged, or a second
+   conflict).
 2. Its last review: the piece reviewer's verdict and notes are listed under the
    piece in the job.
 3. Its PR, linked from the piece. A stuck piece has its open PR closed with the

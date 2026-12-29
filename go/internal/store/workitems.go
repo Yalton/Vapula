@@ -108,10 +108,7 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE work_items
 		SET state = ?, phase = 'requeued', error_kind = '', error_detail = '',
-		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?,
-		    -- a retry reruns the whole job, also after Review again (review_again.go)
-		    payload_json = CASE WHEN json_valid(payload_json)
-		                        THEN json_remove(payload_json, '$.`+ReviewOnlyKey+`') ELSE payload_json END
+		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?
 		WHERE state IN (?, ?, ?, ?)
 		  AND (
 		    external_id = ?
@@ -609,7 +606,7 @@ func queuedWorkItemsTx(ctx context.Context, tx *sql.Tx) ([]WorkItem, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, source_kind, repo, external_id, epic_id, agent_id, tier, priority,
 			state, phase, attempts, infra_attempts, depends_on_json, lock_keys_json,
-			payload_json, pr_number, pr_url, created_at, updated_at
+			payload_json, pr_number, created_at, updated_at
 		FROM work_items
 		WHERE state = ?
 		ORDER BY priority ASC, created_at ASC, id ASC
@@ -624,7 +621,7 @@ func queuedWorkItemsTx(ctx context.Context, tx *sql.Tx) ([]WorkItem, error) {
 		var depRaw, lockRaw string
 		if err := rows.Scan(&it.ID, &it.SourceKind, &it.Repo, &it.ExternalID, &it.EpicID,
 			&it.AgentID, &it.Tier, &it.Priority, &it.State, &it.Phase, &it.Attempts,
-			&it.InfraAttempts, &depRaw, &lockRaw, &it.PayloadJSON, &it.PRNumber, &it.PRURL, &it.CreatedAt, &it.UpdatedAt); err != nil {
+			&it.InfraAttempts, &depRaw, &lockRaw, &it.PayloadJSON, &it.PRNumber, &it.CreatedAt, &it.UpdatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(depRaw), &it.DependsOn)

@@ -52,22 +52,16 @@ type jobState struct {
 	Prompt            string `json:"prompt"`
 	// TryIt is the try-it step appended to the first run's prompt (tryit.go);
 	// Prompt stays the task alone.
-	TryIt    string                `json:"try_it,omitempty"`
-	Engine   harnesses.AgentEngine `json:"engine"`
-	Runtime  string                `json:"runtime"`
-	Provider string                `json:"provider"`
-	Model    string                `json:"model"`
-	// WriterProvider and WriterModel are who wrote the PR when this run did
-	// not: a Review again run (review_again.go) resolves a runtime of its
-	// own for any repair turn, but the review and the merge rules go by the
-	// writer. "" means this run's Provider and Model wrote it.
-	WriterProvider string            `json:"writer_provider,omitempty"`
-	WriterModel    string            `json:"writer_model,omitempty"`
-	BrokerURL      string            `json:"broker_url,omitempty"`
-	BrokerToken    string            `json:"broker_token,omitempty"`
-	Env            map[string]string `json:"env"`
-	IdleTimeout    time.Duration     `json:"idle_timeout"`
-	Stage          string            `json:"stage"`
+	TryIt       string                `json:"try_it,omitempty"`
+	Engine      harnesses.AgentEngine `json:"engine"`
+	Runtime     string                `json:"runtime"`
+	Provider    string                `json:"provider"`
+	Model       string                `json:"model"`
+	BrokerURL   string                `json:"broker_url,omitempty"`
+	BrokerToken string                `json:"broker_token,omitempty"`
+	Env         map[string]string     `json:"env"`
+	IdleTimeout time.Duration         `json:"idle_timeout"`
+	Stage       string                `json:"stage"`
 	// AttemptID is this run's row in vap_attempts (attempts.go), kept so a
 	// restart goes on recording the same run.
 	AttemptID int64 `json:"attempt_id,omitempty"`

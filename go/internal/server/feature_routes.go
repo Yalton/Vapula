@@ -99,7 +99,6 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 		}
 		if th.PRNumber > 0 {
 			out["pr_state"] = s.prState(r.Context(), *th)
-			out["review_again"] = s.reviewAgainOffered(r.Context(), *th) // vap-iu4c
 		}
 		if u := s.liveUsage(r.Context(), *th); u != nil {
 			out["live_usage"] = u
@@ -150,7 +149,6 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 
 	s.mux.Handle("POST /api/threads/{id}/release", s.requireAuth(http.HandlerFunc(s.handleThreadRelease)))
 	s.mux.Handle("POST /api/threads/{id}/retry", s.requireAuth(http.HandlerFunc(s.handleThreadRetry)))
-	s.mux.Handle("POST /api/threads/{id}/review-again", s.requireAuth(http.HandlerFunc(s.handleThreadReviewAgain)))
 	s.mux.Handle("POST /api/threads/{id}/handoff", s.requireAuth(http.HandlerFunc(s.handleThreadHandoff)))
 
 	s.mux.Handle("POST /api/threads/{id}/messages", s.requireAuth(http.HandlerFunc(s.handleThreadMessage)))
