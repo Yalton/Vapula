@@ -25,7 +25,6 @@ test("Gemini model ids read as names", async ({ page }) => {
   const gemini = reviews.getByLabel("Gemini reviews on");
   await expect(gemini.locator("option").first()).toHaveText("Gemini 4 Neon Medium (default)");
   await expect(gemini.locator(`option[value="gemini-3.8-flash-medium"]`)).toHaveText("Gemini 3.8 Flash Medium");
-  await expect(reviews.getByText("The default is Gemini 4 Neon Medium, Gemini's medium model.")).toBeVisible();
 });
 
 test("the reviewer and each provider's review model save and survive a reload", async ({ page }) => {
@@ -36,17 +35,21 @@ test("the reviewer and each provider's review model save and survive a reload", 
   await expect(claude).toHaveValue("");
   await expect(claude.locator("option").first()).toHaveText(/sonnet.* \(default\)$/i);
   await expect(codex.locator("option").first()).toHaveText(/sol.* \(default\)$/i);
-  await expect(reviews.getByTestId("reviews-save-note")).toHaveText("This saves all fleet settings on this page.");
-  await expect(reviews.getByText(/^The default is .*sonnet.*, Claude's medium model\.$/i)).toBeVisible();
+  await expect(reviews.getByTestId("reviews-save-status")).toHaveText("All saved");
+  await expect(reviews.getByTestId("reviewer-line")).toContainText("the agent that did it");
   await expect(claude.locator(`option[value="claude-haiku-4-5-20251001"]`)).toHaveText("Claude Haiku 4.5");
   const labels = await reviews.locator("label").allTextContents();
   expect(labels.filter((l) => l.endsWith("reviews on"))).toEqual(["Claude reviews on", "Gemini reviews on", "Codex reviews on"]);
 
   await reviews.getByLabel("Who reviews").selectOption({ label: "Nova" });
   await claude.selectOption("claude-haiku-4-5-20251001");
-  await expect(reviews.getByTestId("reviews-save-note")).toHaveText(/^Unsaved changes\./);
-  await reviews.getByRole("button", { name: "Save fleet settings" }).click();
-  await expect(reviews.getByTestId("reviews-save-note")).toHaveText("This saves all fleet settings on this page.");
+  await expect(reviews.getByTestId("reviews-save-status")).toHaveText("Unsaved changes");
+  await expect(reviews.getByTestId("reviewer-line")).toHaveText("Nova reviews every job's pull request.");
+  await expect(reviews.locator("label", { hasText: "Claude reviews on" })).toContainText("changed");
+  await expect(reviews.locator("label", { hasText: "Codex reviews on" })).not.toContainText("changed");
+  await reviews.getByRole("button", { name: "Save changes" }).click();
+  await expect(reviews.getByTestId("reviews-save-status")).toHaveText("All saved");
+  await expect(reviews.locator("label", { hasText: "Claude reviews on" })).not.toContainText("changed");
   await expect(page.getByText("Saved fleet settings")).toBeVisible();
   const saved = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
   expect(saved.review_agents).toEqual({ "*": "frontier" });
@@ -61,7 +64,7 @@ test("the reviewer and each provider's review model save and survive a reload", 
   // Back to the defaults, which saves no review model at all.
   await reviews.getByLabel("Who reviews").selectOption("");
   await reviews.getByLabel("Claude reviews on").selectOption("");
-  await reviews.getByRole("button", { name: "Save fleet settings" }).click();
+  await reviews.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Saved fleet settings")).toBeVisible();
   const cleared = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
   expect(cleared.review_models ?? {}).toEqual({});

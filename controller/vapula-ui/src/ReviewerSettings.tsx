@@ -40,7 +40,13 @@ export function ReviewerSettings({ fleet, saved, agents, defaults, error, busy, 
   const reviewer = fleet.review_agents?.["*"] ?? "";
   const knownReviewer = reviewer === "" || active.some((a) => a.id === reviewer || a.handle === reviewer);
   const ownChoices = Object.keys(fleet.review_agents ?? {}).filter((k) => k !== "*").length;
+  const agentChanged = (fleet.review_agents?.["*"] ?? "") !== (saved.review_agents?.["*"] ?? "");
+  const modelChanged = (id: string) => (fleet.review_models?.[id] ?? "") !== (saved.review_models?.[id] ?? "");
   const unsaved = !sameChoice(fleet.review_agents, saved.review_agents) || !sameChoice(fleet.review_models, saved.review_models);
+  const reviewerName = active.find((a) => a.id === reviewer || a.handle === reviewer)?.name;
+  const reviewerLine = reviewer === "" || !reviewerName
+    ? "Each job is reviewed by the agent that did it, in a new session that has not seen the work."
+    : `${reviewerName} reviews every job's pull request${ownChoices > 0 ? ", except for agents with their own reviewer" : ""}.`;
   const setReviewer = (value: string) => {
     const next = { ...(fleet.review_agents ?? {}) };
     if (value) next["*"] = value; else delete next["*"];
@@ -60,12 +66,13 @@ export function ReviewerSettings({ fleet, saved, agents, defaults, error, busy, 
       <p className="text-xs text-slate-400">Pull requests are reviewed on the models below. Each agent still codes on its own model.</p>
     </div>
     <div>
-      <label htmlFor="review-agent" className={labelClass}>Who reviews</label>
+      <label htmlFor="review-agent" className={labelClass}>Who reviews{agentChanged && <Changed />}</label>
       <select id="review-agent" className={field} value={reviewer} onChange={(e) => setReviewer(e.target.value)}>
         <option value="">The agent that did the work</option>
         {active.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
         {!knownReviewer && <option value={reviewer}>{reviewer} (not an active agent; the author reviews)</option>}
       </select>
+      <p className="mt-1 text-xs text-slate-400" data-testid="reviewer-line">{reviewerLine}</p>
       {ownChoices > 0 && <p className="mt-1 text-xs text-slate-400">{ownChoices === 1 ? "One agent has" : `${ownChoices} agents have`} its own reviewer set in the settings file; that stays as it is.</p>}
       <FieldMessage error={error} field="fleet.review_agents" name="review_agents" />
     </div>
@@ -76,7 +83,7 @@ export function ReviewerSettings({ fleet, saved, agents, defaults, error, busy, 
       const offered = list?.models ?? [];
       const defaultText = fallback ? `${nameOf(id, fallback)} (default)` : `The reviewer's own ${name} model (default)`;
       return <div key={id}>
-        <label htmlFor={`review-model-${id}`} className={labelClass}>{name} reviews on</label>
+        <label htmlFor={`review-model-${id}`} className={labelClass}>{name} reviews on{modelChanged(id) && <Changed />}</label>
         {list && offered.length === 0
           ? <input id={`review-model-${id}`} className={field} value={chosen} placeholder={defaultText}
               onChange={(e) => setModel(id, e.target.value.trim())} />
@@ -86,7 +93,6 @@ export function ReviewerSettings({ fleet, saved, agents, defaults, error, busy, 
               {offered.map((m) => <option key={m.id} value={m.id}>{readableModelName(m.id, m.name)}</option>)}
               {chosen && !offered.some((m) => m.id === chosen) && <option value={chosen}>{chosen} (not on {name}'s list now)</option>}
             </select>}
-        {fallback && <p className="mt-1 text-xs text-slate-400">The default is {nameOf(id, fallback)}, {name}'s medium model.</p>}
         {list && offered.length === 0 && <p className="mt-1 text-xs text-slate-400">{name}'s model list cannot be read now: type a model name, or leave it empty for the default.</p>}
         <FieldMessage error={error} field={`fleet.review_models.${id}`} name={`review-model-${id}`} />
       </div>;
@@ -98,12 +104,23 @@ export function ReviewerSettings({ fleet, saved, agents, defaults, error, busy, 
         <li>A review by the local model never merges on its own: Claude, Gemini, Codex or you check the work first.</li>
       </ul>
     </details>
-    <div className="flex flex-wrap items-center gap-3 border-t border-white/10 pt-3">
-      <button type="button" onClick={onSave} disabled={busy}
-        className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>
-      <p className="text-xs text-slate-400" data-testid="reviews-save-note">
-        {unsaved ? "Unsaved changes. This saves all fleet settings on this page." : "This saves all fleet settings on this page."}
-      </p>
+    {/* While there are changes the save row stays in view at the bottom of the window. */}
+    <div className={`-mx-4 -mb-4 space-y-1 rounded-b-2xl border-t border-white/10 px-4 py-3 ${unsaved ? "sticky bottom-0 z-10 bg-(--surface-card)/95 backdrop-blur" : ""}`}>
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" onClick={onSave} disabled={busy} className={unsaved
+          ? "rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50"
+          : "rounded-xl border border-white/15 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-white/5 disabled:opacity-50"}>
+          {unsaved ? "Save changes" : "Save fleet settings"}
+        </button>
+        <p role="status" data-testid="reviews-save-status" className={unsaved ? "text-sm font-medium text-amber-200" : "text-xs text-slate-400"}>
+          {unsaved ? "Unsaved changes" : "All saved"}
+        </p>
+      </div>
+      <p className="text-[11px] text-slate-500">Saving here saves every fleet setting on this page.</p>
     </div>
   </div>;
+}
+
+function Changed() {
+  return <span className="ml-2 rounded-full bg-amber-300/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">changed</span>;
 }
