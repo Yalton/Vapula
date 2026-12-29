@@ -105,20 +105,43 @@ var missingThings = []struct {
 	{regexp.MustCompile(`(?i)unreachable|out of reach|can'?t reach|cannot reach|could not resolve|does(n'?t| not) resolve|\b403\b|private repo|\bssh\b|port \d+|host`), LackHost},
 }
 
+// What decides who hears about a blocked job (notify.StopRouteOf). These are
+// stricter than missingThings, which only words the sentence: a report that
+// merely mentions a token or a host is no missing grant, and a stop these do
+// not match stays with the owner.
+var (
+	// ownerDecisionRE is a report asking for the owner's yes or decision.
+	ownerDecisionRE = regexp.MustCompile(`(?i)approv|says yes|go-ahead|owner'?s? (yes|ok|decision|call|choice|say)|` +
+		`(wait(ing)? for|ask|asks|need|needs) the (owner|operator)|(owner|operator) (to|must|should|has to) (decide|choose|confirm|pick)|your (call|decision)`)
+	routeLoginRE = regexp.MustCompile(`(?i)\b401\b|\bunauthori[sz]ed\b|login required|no credentials|` +
+		`\b(no|missing|without|lacks?|lacking|expired|invalid|revoked|needs?)\s+(an?\s+|the\s+)?(\S+\s+){0,2}?(tokens?|credentials?|login|password|api key)\b`)
+	routeHostRE = regexp.MustCompile(`(?i)\bunreachable\b|can'?t reach|cannot reach|could not resolve|does(n'?t| not) resolve|\b403\b|` +
+		`private repo|no access to|connection refused|connection timed out|no route to host|permission denied \(publickey`)
+)
+
 // Lacking is what f's report says the job lacked (LackApproval, LackLogin,
 // LackHost, in that order), for a stop of KindBlocked or KindNoAccess; nil
-// for any other kind, or when the report names nothing.
+// for any other kind, or when the report names nothing it plainly lacks.
 func Lacking(f Facts) []string {
 	if k := Kind(f); k != KindBlocked && k != KindNoAccess {
 		return nil
 	}
-	return lacking(f.Detail)
+	var names []string
+	for _, m := range []struct {
+		re   *regexp.Regexp
+		name string
+	}{{ownerDecisionRE, LackApproval}, {routeLoginRE, LackLogin}, {routeHostRE, LackHost}} {
+		if m.re.MatchString(f.Detail) {
+			names = append(names, m.name)
+		}
+	}
+	return names
 }
 
-// AsksApproval reports whether a report asks for an approval, the owner's
-// yes, whatever kind of stop it is: such a stop stays with the owner.
-func AsksApproval(detail string) bool {
-	return approvalRE.MatchString(detail)
+// AsksOwner reports whether a report asks for the owner's yes or decision,
+// whatever kind of stop it is: such a stop stays with the owner.
+func AsksOwner(detail string) bool {
+	return ownerDecisionRE.MatchString(detail)
 }
 
 func lacking(detail string) []string {
