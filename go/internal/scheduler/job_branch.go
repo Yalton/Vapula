@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"strings"
+
+	"vapula.dev/vapula/internal/store"
 )
 
 // continuedBranchNote tells the agent that its branch already holds this job's earlier work.
@@ -34,4 +37,31 @@ func checkoutJobBranch(ctx context.Context, repoDir, askpass, branch string, fre
 	}
 	out, err = runGit(ctx, repoDir, askpass, "checkout", "-b", branch)
 	return false, out, err
+}
+
+// branchAt reports whether the checkout's HEAD is commit sha.
+func branchAt(ctx context.Context, repoDir, askpass, sha string) bool {
+	head, err := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD")
+	return err == nil && sha != "" && strings.TrimSpace(head) == sha
+}
+
+// restartFromBase puts the job's branch back on the base branch, for a job
+// that must start over.
+func restartFromBase(ctx context.Context, repoDir, askpass, branch, baseBranch string) error {
+	return gitOp(runGit(ctx, repoDir, askpass, "checkout", "-q", "-B", branch, "origin/"+baseBranch))
+}
+
+// checkoutItemBranch is checkoutJobBranch for item: a job continues its
+// branch when it has a pull request, or when an earlier attempt saved its
+// unfinished work there (keep_work.go) and the branch still points at that
+// commit; a benchmark never does.
+func checkoutItemBranch(ctx context.Context, item *store.WorkItem, repoDir, askpass, branch, baseBranch string) (bool, string, error) {
+	saved := store.SavedWork(item.PayloadJSON)
+	continued, out, err := checkoutJobBranch(ctx, repoDir, askpass, branch, itemBench(item) != nil || (item.PRNumber <= 0 && saved == ""))
+	if err == nil && continued && item.PRNumber <= 0 && !branchAt(ctx, repoDir, askpass, saved) {
+		// The branch moved since the work was saved: start over from the
+		// base rather than continue from someone else's commit.
+		return false, "", restartFromBase(ctx, repoDir, askpass, branch, baseBranch)
+	}
+	return continued, out, err
 }

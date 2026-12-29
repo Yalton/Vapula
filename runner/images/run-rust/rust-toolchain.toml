@@ -1,0 +1,6 @@
+# The toolchain of a run whose repository has no rust-toolchain.toml of its
+# own (see the Dockerfile). rustup installs it on first use.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
