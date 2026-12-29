@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/coord"
+	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
@@ -75,6 +76,9 @@ func (s *Server) registerCoordRoutes() {
 				}
 				if th.State == "needs_owner" || th.State == "needs-you" || th.State == "stalled" || th.State == "usage-wait" || th.State == "blocked" {
 					summary, cue := s.ownerSummary(r.Context(), th)
+					if rt, ok := routes[th.ID]; ok && store.RouteFailedNow(&rt, th) {
+						summary, cue = notify.RouteFailedLine(rt.Lacking)+" "+summary, ownertext.CueNeedsYou
+					}
 					if cue == ownertext.CueFYI {
 						continue // Vapula moves on from it by itself (vap-xw46)
 					}

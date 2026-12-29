@@ -28,6 +28,8 @@ const (
 	RouteOwner  = "owner"
 	RouteAgent  = "agent"
 	RouteSender = "sender"
+	// RouteFailed: handing it to an agent failed, so the owner has it.
+	RouteFailed = store.StopRouteFailed
 )
 
 // StopRoute is where a job's end goes, and what it was missing when an
@@ -85,4 +87,10 @@ func RouteLine(route, sender, lacking string) string {
 		return "Sent back to " + sender + ", which sent this job. It reads the outcome through Vapula's API."
 	}
 	return ""
+}
+
+// RouteFailedLine leads the owner's Inbox entry for a blocked job Vapula
+// could not hand to an agent, so the owner knows no one else has it.
+func RouteFailedLine(lacking string) string {
+	return "Vapula could not hand this to an agent, so no one else is on it. It is missing " + lackingPhrase(lacking) + "."
 }

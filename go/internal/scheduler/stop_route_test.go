@@ -136,8 +136,9 @@ func TestBlockedJobNeedingApprovalStaysWithTheOwner(t *testing.T) {
 // a scheduler with no way to file one.
 func TestBlockedJobStaysWithTheOwnerWhenNoBeadIsFiled(t *testing.T) {
 	fx := newStopRouteFixture(t, "", nil, errors.New("no fault database is set"))
-	if r := fx.end(t, store.WorkStateBlocked, PhaseNoChangeNeeded, missingToken); r != nil {
-		t.Fatalf("route = %+v, want the owner's after a failed filing", r)
+	if r := fx.end(t, store.WorkStateBlocked, PhaseNoChangeNeeded, missingToken); r == nil || r.Route != notify.RouteFailed ||
+		r.Lacking != "a token or login" || store.RoutedNow(r, store.Thread{State: store.WorkStateBlocked}) {
+		t.Fatalf("route = %+v, want a failed hand-off the owner's Inbox shows", r)
 	}
 	fx = newStopRouteFixture(t, "", nil, nil)
 	fx.sched.FileAgentFault = nil

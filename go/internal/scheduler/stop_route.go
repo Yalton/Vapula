@@ -23,10 +23,10 @@ func (s *Scheduler) routeStop(ctx context.Context, item *store.WorkItem, e *noti
 		}
 	}
 	r := notify.StopRouteOf(*e)
-	routed := false
+	routed, failed := false, false
 	switch r.To {
 	case notify.RouteAgent:
-		routed = s.sendStopToAgent(ctx, item, *e, r)
+		routed, failed = s.sendStopToAgent(ctx, item, *e, r)
 	case notify.RouteSender:
 		routed = true // the sender reads the job's state and reason through the API
 		if s.TellSender != nil {
@@ -39,10 +39,14 @@ func (s *Scheduler) routeStop(ctx context.Context, item *store.WorkItem, e *noti
 		return
 	}
 	var err error
-	if routed {
+	switch {
+	case routed:
 		err = s.Store.SetThreadStopRoute(ctx, threadID, store.ThreadStopRoute{Route: r.To, Target: e.Sender, Lacking: r.Lacking,
 			State: store.WorkStateBlocked}, time.Now())
-	} else {
+	case failed:
+		err = s.Store.SetThreadStopRoute(ctx, threadID, store.ThreadStopRoute{Route: notify.RouteFailed, Lacking: r.Lacking,
+			State: store.WorkStateBlocked}, time.Now())
+	default:
 		err = s.Store.ClearThreadStopRoute(ctx, threadID)
 	}
 	if err != nil {
@@ -51,16 +55,19 @@ func (s *Scheduler) routeStop(ctx context.Context, item *store.WorkItem, e *noti
 }
 
 // sendStopToAgent files the agent bead for a job blocked for missing
-// access, and reports whether it was filed.
-func (s *Scheduler) sendStopToAgent(ctx context.Context, item *store.WorkItem, e notify.JobEnd, r notify.StopRoute) bool {
+// access. It reports whether the bead was filed, and whether filing it
+// failed; with no fault filer set there is no agent route, and neither is
+// true. A failed filing leaves the job in the owner's Inbox, which says so,
+// rather than paging the owner (InboxOnFail).
+func (s *Scheduler) sendStopToAgent(ctx context.Context, item *store.WorkItem, e notify.JobEnd, r notify.StopRoute) (filed, failed bool) {
 	if s.FileAgentFault == nil {
-		return false
+		return false, false
 	}
 	f := AgentFault{Title: notify.FaultTitle(e), Repo: e.Repo, JobTitle: e.Title, Phase: e.Phase,
-		Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL, Lacking: r.Lacking}
+		Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL, Lacking: r.Lacking, InboxOnFail: true}
 	if err := s.FileAgentFault(ctx, f); err != nil {
 		fmt.Printf("vapulad blocked job not sent to an agent item=%s err=%v\n", item.ID, err)
-		return false
+		return false, true
 	}
-	return true
+	return true, false
 }

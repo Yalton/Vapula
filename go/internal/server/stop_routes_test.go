@@ -142,7 +142,11 @@ func TestBlockedStopsGoToAnAgentOrTheSenderNotTheInbox(t *testing.T) {
 		t.Fatalf("d-approval page = %v, want no route", th["stop_route"])
 	}
 
-	// No fault database: the bead cannot be filed, so the job is the owner's.
+	// No fault database: the bead cannot be filed, so the job is the owner's,
+	// and its Inbox entry says the hand-off failed. The owner is not paged:
+	// the Inbox already shows it.
+	var pages []string
+	srv.SetOwnerAlert(func(_ context.Context, key, _, _, _ string) { pages = append(pages, key) })
 	srv.vapulaCfg.Canary.FaultDatabase = ""
 	seedJob(t, st, "d-token2", "")
 	reports["d-token2"] = reports["d-token"]
@@ -152,6 +156,24 @@ func TestBlockedStopsGoToAnAgentOrTheSenderNotTheInbox(t *testing.T) {
 	sched.Wait()
 	if !inboxThreads(t, ts.URL)["d-token2"] {
 		t.Fatal("d-token2 is not in the Inbox after its bead could not be filed")
+	}
+	var reply struct {
+		Items []struct {
+			Thread  map[string]any `json:"thread"`
+			Summary string         `json:"summary"`
+			Cue     string         `json:"cue"`
+		} `json:"items"`
+	}
+	getJSON(t, ts.URL+"/api/inbox", &reply)
+	found := false
+	for _, it := range reply.Items {
+		found = found || it.Thread["id"] == "d-token2"
+		if it.Thread["id"] == "d-token2" && (!strings.HasPrefix(it.Summary, notify.RouteFailedLine("a token or login")) || it.Cue != ownertext.CueNeedsYou) {
+			t.Fatalf("d-token2 entry = %q (%s), want it to say the hand-off failed", it.Summary, it.Cue)
+		}
+	}
+	if !found || len(pages) != 0 {
+		t.Fatalf("found %v, pages = %v, want none for a blocked job the Inbox shows", found, pages)
 	}
 }
 

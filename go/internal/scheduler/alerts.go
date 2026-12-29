@@ -102,6 +102,9 @@ type AgentFault struct {
 	// Lacking is what a blocked job is missing ("a token or login"), for
 	// a job sent to an agent for missing access (vap-wulp).
 	Lacking string
+	// InboxOnFail: when the bead cannot be filed, the owner's Inbox already
+	// shows the trouble, so the owner is not paged (vap-wulp).
+	InboxOnFail bool
 	// Failures are plain lines listing what failed, as they go on the bead
 	// (a red default branch files one per failing check, with its run link,
 	// vap-5d5n). They are kept as written; Detail is cleaned for a page.

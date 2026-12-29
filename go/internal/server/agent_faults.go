@@ -77,7 +77,7 @@ func (s *Server) threadURL(th store.Thread) string {
 // two pull requests one reviewer refusal stopped, say — page once.
 func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) error {
 	err := s.fileAgentFault(ctx, f)
-	if err != nil && s.ownerAlert != nil {
+	if err != nil && s.ownerAlert != nil && !f.InboxOnFail {
 		link := f.PRURL
 		if link == "" {
 			link = f.JobURL

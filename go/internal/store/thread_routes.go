@@ -67,9 +67,20 @@ func (s *Store) ThreadStopRouteOf(ctx context.Context, threadID string) (*Thread
 	return &r, nil
 }
 
+// StopRouteFailed is the route a blocked end records when handing it to an
+// agent failed: the owner's Inbox shows it and says so (vap-wulp).
+const StopRouteFailed = "failed"
+
 // RoutedNow reports whether th is still in the state its end was routed
 // at, so it stays out of the owner's Inbox. A retried thread that stops
-// again in another state is the owner's until it is routed again.
+// again in another state is the owner's until it is routed again. A failed
+// hand-off is never routed: the owner has it.
 func RoutedNow(r *ThreadStopRoute, th Thread) bool {
-	return r != nil && r.Route != "" && r.State == th.State
+	return r != nil && r.Route != "" && r.Route != StopRouteFailed && r.State == th.State
+}
+
+// RouteFailedNow reports whether th's current end could not be handed to an
+// agent, so the owner's Inbox entry says so.
+func RouteFailedNow(r *ThreadStopRoute, th Thread) bool {
+	return r != nil && r.Route == StopRouteFailed && r.State == th.State
 }
