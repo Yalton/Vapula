@@ -10,7 +10,8 @@ const PROVIDERS = [
   { id: "antigravity", name: "Gemini" },
   { id: "codex", name: "Codex" },
 ] as const;
-const field = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-sm text-slate-100 outline-none focus:border-violet-300/50";
+// Smaller text on a phone, so a whole model id shows in its select.
+const field = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input) px-3 py-2 text-xs sm:text-sm text-slate-100 outline-none focus:border-violet-300/50";
 const labelClass = "block text-xs font-medium text-slate-300";
 
 type Props = {
@@ -46,6 +47,7 @@ export function ReviewerSettings({ fleet, agents, defaults, error, onChange }: P
     <div>
       <h3 id="reviews-title" className="text-sm font-semibold text-white">Reviews</h3>
       <p className="text-xs text-slate-400">Every pull request a job opens is reviewed before it merges. A review does not need the strongest model, so each provider reviews on the model chosen here. The agents keep their own models for coding. An agent that reviews its own work does so in a fresh session.</p>
+      <p className="mt-1 text-xs text-slate-300">These choices are saved with the Save fleet settings button at the bottom of this page.</p>
     </div>
     <div>
       <label htmlFor="review-agent" className={labelClass}>Who reviews</label>
@@ -62,7 +64,7 @@ export function ReviewerSettings({ fleet, agents, defaults, error, onChange }: P
       const fallback = defaults[id];
       const list = lists[id];
       const offered = list?.models ?? [];
-      const defaultText = fallback ? `Default: ${nameOf(id, fallback)}` : `Default: the reviewer's own ${name} model`;
+      const defaultText = fallback ? `${nameOf(id, fallback)} (default)` : `The reviewer's own ${name} model (default)`;
       return <div key={id}>
         <label htmlFor={`review-model-${id}`} className={labelClass}>{name} reviews on</label>
         {list && offered.length === 0

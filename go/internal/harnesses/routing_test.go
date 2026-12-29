@@ -99,3 +99,18 @@ func TestResolveRuntimeFollowsTheProviderOrder(t *testing.T) {
 		}
 	}
 }
+
+// A picking agent left with Antigravity runs its Gemini model as named:
+// the resolved model reaches agy's --model unchanged (vap-52rg).
+func TestAPickingAgentsGeminiModelReachesAgy(t *testing.T) {
+	nova := AgentEngine{AgentID: "nova", Runtime: "auto", Provider: "frontier",
+		Models: map[string]string{"antigravity": "gemini-4-neon-medium"}, FallbackModel: "deep"}
+	rt, prov, model := ResolveRuntime(nova, "deep", false)
+	if rt != "antigravity" || prov != "antigravity" || model != "gemini-4-neon-medium" {
+		t.Fatalf("resolved %s/%s/%s", rt, prov, model)
+	}
+	got := BuildRuntimeCommand(rt, model, "fix")
+	if got[len(got)-2] != "--model" || got[len(got)-1] != "gemini-4-neon-medium" {
+		t.Fatalf("agy cmd: %#v", got)
+	}
+}

@@ -21,8 +21,9 @@ test("the reviewer and each provider's review model save and survive a reload", 
   const codex = reviews.getByLabel("Codex reviews on");
   await expect(reviews.getByLabel("Who reviews")).toHaveValue("");
   await expect(claude).toHaveValue("");
-  await expect(claude.locator("option").first()).toHaveText(/^Default: .*sonnet/i);
-  await expect(codex.locator("option").first()).toHaveText(/^Default: .*sol/i);
+  await expect(claude.locator("option").first()).toHaveText(/sonnet.* \(default\)$/i);
+  await expect(codex.locator("option").first()).toHaveText(/sol.* \(default\)$/i);
+  await expect(reviews.getByText("saved with the Save fleet settings button", { exact: false })).toBeVisible();
   await expect(reviews.getByText(/^The default is .*sonnet.*, Claude's medium model\.$/i)).toBeVisible();
   await expect(claude.locator(`option[value="claude-haiku-4-5-20251001"]`)).toHaveText("Claude Haiku 4.5");
   const labels = await reviews.locator("label").allTextContents();
