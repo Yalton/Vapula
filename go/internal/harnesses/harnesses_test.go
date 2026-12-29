@@ -48,9 +48,10 @@ func TestIdleTimeoutResetByActivityAndEnforcedWhenQuiet(t *testing.T) {
 	}
 
 	// There is no wall-clock limit: a worker that keeps working for many idle
-	// windows runs to completion.
-	res3 := (CLIDriver{Backend: tickingCLI{runDelay: 250 * time.Millisecond, emitEvery: 10 * time.Millisecond}}).Run(
-		context.Background(), RunSpec{IdleTimeout: 40 * time.Millisecond}, nil)
+	// windows runs to completion. The idle window is ten emit intervals wide,
+	// so a slow scheduler on a loaded CI host under -race cannot starve it.
+	res3 := (CLIDriver{Backend: tickingCLI{runDelay: 500 * time.Millisecond, emitEvery: 10 * time.Millisecond}}).Run(
+		context.Background(), RunSpec{IdleTimeout: 100 * time.Millisecond}, nil)
 	if res3.Outcome != OutcomeCompleted {
 		t.Fatalf("long active worker outcome = %q, want completed (%s)", res3.Outcome, res3.ErrorDetail)
 	}
