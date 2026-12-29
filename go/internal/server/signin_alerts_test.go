@@ -54,6 +54,9 @@ func TestASignedOutProviderPagesOnceUntilItIsSignedInAgain(t *testing.T) {
 	claude = "ok"
 	srv.usage.at = time.Time{}
 	srv.checkSignIns(ctx, alert)
+	if alerts, err := srv.store.ListAlerts(ctx); err != nil || len(alerts) != 0 {
+		t.Fatalf("alerts panel after the sign-in = %+v, %v; want the sign-in alert cleared", alerts, err)
+	}
 	claude = "needs-login"
 	srv.usage.at = time.Time{}
 	srv.checkSignIns(ctx, alert)

@@ -107,6 +107,16 @@ func (s *Store) DismissAlert(ctx context.Context, text, at string) (bool, error)
 	return n > 0, nil
 }
 
+// DismissAlertsStartingWith removes every alert whose text starts with
+// prefix, such as a provider's sign-in alert once it is signed in again.
+func (s *Store) DismissAlertsStartingWith(ctx context.Context, prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_alerts WHERE substr(text, 1, ?) = ?`, len(prefix), prefix)
+	return err
+}
+
 // DismissAllAlerts removes every alert.
 func (s *Store) DismissAllAlerts(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM vap_alerts`)
