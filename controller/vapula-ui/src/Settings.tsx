@@ -5,8 +5,7 @@ import { ProviderSignIns, SignedOutNotice } from "./ProviderSignIn";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
 import { ScannerTrustSettings } from "./ScannerTrustSettings";
-import { OwnerConfigSettings } from "./OwnerConfigSettings";
-import { InstallSettings } from "./InstallSettings";
+import { OtherConfigOverview, TechnicalDetails } from "./OtherConfiguration";
 import { CredentialSettings } from "./CredentialSettings";
 import { TrackRecordPanel } from "./TrackRecord";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
@@ -586,18 +585,21 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       <button onClick={() => saveTeam(shownTeam)} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save default team</button>
     </section> : tab === "providers" ? <ProviderSignIns rows={signIns} onChanged={loadSignIns} onAuthLost={onAuthLost} />
-    : tab === "record" ? <TrackRecordPanel onError={fail} /> : tab === "other" ? <section aria-label="Other configuration" className="max-w-3xl space-y-5 p-5 text-sm text-slate-300">
-      <p>Host and owner settings are shown here as Vapula read them. They are changed on the host, then Vapula is restarted.</p>
-      <button type="button" onClick={reloadOther} disabled={busy}
-        className="rounded-xl border border-white/20 px-3 py-2 text-xs font-semibold text-white hover:border-violet-300/50 disabled:opacity-50">
-        Reload other configuration
-      </button>
-      {hostConfig ? <InstallSettings config={hostConfig} /> : <p role="status">Loading host settings…</p>}
-      {ownerConfig ? <OwnerConfigSettings reply={ownerConfig} /> : <p role="status">Loading owner settings…</p>}
+    : tab === "record" ? <TrackRecordPanel onError={fail} /> : tab === "other" ? <section aria-label="Other configuration" className="max-w-5xl space-y-4 p-5 text-sm text-slate-300">
+      <div className="flex flex-wrap items-center gap-3">
+        <p className="flex-1">How Vapula is set up on its host, in plain words. Most of it never needs changing.</p>
+        <button type="button" onClick={reloadOther} disabled={busy}
+          className="rounded-xl border border-white/20 px-3 py-1.5 text-xs font-semibold text-white hover:border-violet-300/50 disabled:opacity-50">
+          Reload
+        </button>
+      </div>
+      {hostConfig && ownerConfig ? <OtherConfigOverview host={hostConfig} owner={ownerConfig} credentials={credentialStatus}
+        nameOf={(id) => contacts.find((c) => c.id === id || c.handle === id)?.name || id}
+        onOpenTab={(name) => { setTab(name); setNotice(""); }} /> : <p role="status">Loading…</p>}
       <ScannerTrustSettings key={settings.version} fleet={fleet} busy={busy}
         onSave={(updated) => saveFleet(updated, "Saved scanner trust rules")} />
       {credentialStatus && <CredentialSettings status={credentialStatus} onStatus={setCredentialStatus} />}
-      <p className="text-xs text-slate-400">For the full key list and install steps, see <code>controller/README.md</code> in the deployment checkout. Keep secrets out of <code>install.env</code>.</p>
+      {hostConfig && ownerConfig && <TechnicalDetails host={hostConfig} owner={ownerConfig} />}
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
       <p className="text-sm text-slate-400">These values are saved in <code>settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
       <div>
@@ -676,6 +678,21 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
         })}
         <FieldMessage error={error} field="fleet.cli_providers" name="cli_providers" />
       </div>
+      <fieldset className="space-y-1.5">
+        <legend className={label}>Usage drill</legend>
+        <p className="text-xs text-slate-400">For a practice run: Vapula treats the providers ticked here as out of usage, so jobs move on as they would for real. Leave all unticked normally.</p>
+        {[["claude", "Claude"], ["antigravity", "Gemini"], ["codex", "Codex"]].map(([id, name]) => {
+          const drilled = fleet.drill_frontier_out ?? [];
+          const on = drilled.includes(id) || drilled.includes("*");
+          return <label key={id} className="mr-4 inline-flex items-center gap-2 text-sm text-slate-200">
+            <input type="checkbox" checked={on} onChange={(e) => {
+              const rest = (drilled.includes("*") ? ["claude", "antigravity", "codex"] : drilled).filter((p) => p !== id);
+              const next = e.target.checked ? [...rest, id] : rest;
+              setFleet({ ...fleet, drill_frontier_out: next.length ? next : undefined });
+            }} />{name}</label>;
+        })}
+        <FieldMessage error={error} field="fleet.drill_frontier_out" name="drill_frontier_out" />
+      </fieldset>
       <button onClick={() => saveFleet()} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>
     </section>}

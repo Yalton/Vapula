@@ -285,8 +285,8 @@ test("settings explains which changes save now and which need a deploy or restar
   await expect(page.getByText("Later worker launches and capacity decisions", { exact: false })).toBeVisible();
   await page.getByRole("tab", { name: "Other configuration" }).click();
   const other = page.getByRole("region", { name: "Other configuration" });
-  await expect(other.getByText("Read from Vapula's environment file on the host", { exact: false })).toBeVisible();
-  await expect(other.getByText("config.json", { exact: false }).first()).toBeVisible();
+  await expect(other.getByText("How Vapula is set up on its host, in plain words.", { exact: false })).toBeVisible();
+  await expect(other.getByText("Not changed from this page yet", { exact: false }).first()).toBeVisible();
   await expect(other.getByLabel("Organisation owners")).toBeVisible();
   await expect(other.getByLabel("Trusted labelers")).toHaveCount(0);
   await expect(other.getByRole("button", { name: "Save scanner trust rules" })).toBeVisible();
@@ -298,11 +298,10 @@ test("host and owner settings are shown as Vapula read them, with no Save button
   await openSettings(page);
   await page.getByRole("tab", { name: "Other configuration" }).click();
   const other = page.getByRole("region", { name: "Other configuration" });
-  const host = other.getByRole("definition").filter({ hasText: /\(/ });
-  await expect(other.getByLabel("Host and service settings", { exact: true })).toContainText("forge_url");
-  await expect(other.getByLabel("Host and service settings", { exact: true })).toContainText("model_base_url");
-  await expect(host.first()).toBeVisible();
-  await expect(other.getByRole("heading", { name: "Owner access" })).toBeVisible();
+  await expect(other.getByRole("region", { name: "Connections" })).toContainText("Code forge");
+  await other.getByText("Technical details", { exact: true }).click();
+  await expect(other.getByLabel("Service values", { exact: true })).toContainText("forge_url");
+  await expect(other.getByLabel("Service values", { exact: true })).toContainText("model_base_url");
   await expect(other.getByRole("button", { name: /Save (host|owner) settings/ })).toHaveCount(0);
   await expect(other.getByRole("textbox", { name: /Repositories offered|API clients/ })).toHaveCount(0);
   const reply = await page.evaluate(async () => await (await fetch("/api/operator-config")).text());

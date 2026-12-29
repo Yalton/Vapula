@@ -70,7 +70,7 @@ export function CredentialSettings({ status, onStatus }: { status: CredentialSta
         onChange={(e) => setCurrent(e.target.value)} />
     </div>
     {status.pending_restart && !notice && <p className="rounded-xl border border-amber-300/30 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
-      config.json has changes Vapula has not loaded yet; restart Vapula to apply them.</p>}
+      Access changes are saved but not loaded yet; restart Vapula to apply them.</p>}
     {error && <p role="alert" className="rounded-xl border border-rose-300/30 bg-rose-500/10 px-3 py-2 text-rose-200">{error}</p>}
     {notice && <p role="status" className="rounded-xl border border-emerald-300/30 bg-emerald-400/10 px-3 py-2 font-medium text-emerald-100">{notice}</p>}
     {revealed && <div className="space-y-1 rounded-xl border border-amber-300/40 bg-amber-400/10 p-3">
@@ -91,8 +91,8 @@ export function CredentialSettings({ status, onStatus }: { status: CredentialSta
 
     {(["forge", "owner_forge"] as const).map((kind) => <Part key={kind} title={kind === "forge" ? "Fleet forge token" : "Owner forge token"}
       state={status[kind].configured ? "set" : "not set"} ok={status[kind].configured}>
-      {!status[kind].file ? <p className="text-xs text-slate-400">Not used: to use one, name a file in vapulad&apos;s environment as <code>{kind === "forge" ? "VAPULA_FORGE_TOKEN_FILE" : "VAPULA_OWNER_FORGE_TOKEN_FILE"}</code>, restart Vapula, then set the token here.</p>
-        : !status.forge_checkable ? <p className="text-xs text-slate-400">vapulad has no forge URL to check a new token with (VAPULA_FORGE_URL).</p>
+      {!status[kind].file ? <p className="text-xs text-slate-400">Not set up on this install. It is turned on through the deploy (Technical details, below, names the setting); then the token is set here.</p>
+        : !status.forge_checkable ? <p className="text-xs text-slate-400">Vapula has no forge address to check a new token with.</p>
         : <>
           <label className="block text-xs">New token (checked with the forge before it is saved)
             <input type="password" autoComplete="off" className={field} value={forgeToken[kind]} onChange={(e) => setForgeToken({ ...forgeToken, [kind]: e.target.value })} /></label>
