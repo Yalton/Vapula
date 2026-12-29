@@ -115,6 +115,23 @@ func TestARefusedModelRunsAsTheMediumTierModel(t *testing.T) {
 	}
 }
 
+// A model still refused when it is tried again a day later is out for
+// another day, counted from the new refusal, even when nothing looked it up
+// between the day running out and that refusal.
+func TestARefusalAfterTheDayRanOutStartsANewDay(t *testing.T) {
+	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	m := &ModelSubstitutes{Tiers: testTiers(), Now: func() time.Time { return now }}
+	m.Refused("codex", "gpt-5.6-terra", "")
+	now = now.Add(25 * time.Hour)
+	m.Refused("codex", "gpt-5.6-terra", "")
+	if got := m.Apply(nova, "", "").Models["codex"]; got != "gpt-6.2-sol" {
+		t.Fatalf("after the second refusal codex runs %s, want the medium model", got)
+	}
+	if e := m.Entries(); len(e) != 1 || !e[0].Since.Equal(now) {
+		t.Fatalf("entries = %+v, want one since the second refusal", e)
+	}
+}
+
 // A provider with no medium tier (or whose medium models are not on its
 // list) has no substitute: it is left out and the next provider runs.
 func TestAProviderWithNoMediumTierIsLeftOut(t *testing.T) {

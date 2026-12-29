@@ -1,5 +1,8 @@
 import { expect, test } from "./fixtures";
 
+// The note's dates are in the browser's zone; pin it so the expected days hold on any host.
+test.use({ timezoneId: "America/Chicago" });
+
 // vap-m8ue: a named model the provider refused runs as the provider's medium-tier model. The
 // owner's setting stays, and the agent's model field says what runs instead. The list is given
 // here; vapulad fills it from refusals and its periodic check of the providers' model lists.

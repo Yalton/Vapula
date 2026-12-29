@@ -125,9 +125,9 @@ function SubstituteNote({ id, sub, provider, pinned, others, nameOf }: { id: str
   const named = nameOf(sub.named);
   const headline = sub.use
     ? <>Runs for now: <code className="font-mono">{nameOf(sub.use)}</code>, a similar {provider} model.</>
-    : pinned ? <>No similar model is known, so this agent keeps trying {named}.</>
-      : others.length > 0 ? <>{others.join(" and ")} {others.length > 1 ? "run" : "runs"} this agent's jobs for now.</>
-        : <>No other provider is set for this agent. Pick another model above.</>;
+    : pinned ? <>No similar model is known, so this agent's jobs still use {named}.</>
+      : others.length > 0 ? <>This agent's jobs go to {others.join(" and ")} for now.</>
+        : <>No other provider is on, so this agent's jobs cannot run for now.</>;
   return <div id={id} data-testid="model-substitute" className="mt-1 space-y-0.5 rounded-lg border border-sky-300/20 bg-sky-300/5 px-2 py-1.5 text-xs text-slate-300">
     <p className="text-sm font-semibold text-sky-100">{headline}</p>
     <p>{sub.reason === "missing" ? `${provider} no longer lists ${named}. Vapula checks for ${named} again every few hours.`
@@ -504,6 +504,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
         </>
         : <ModelField key={`${draft.id}:${draft.engine.provider}`} id="agent-model" title="Model" textLabel="Custom model ID" value={draft.engine.model ?? ""}
             listing={models[draft.engine.provider as ModelProvider]} substitute={substituteFor(draft.engine.provider, draft.engine.model)} pinned
+            providerLabel={frontierProviders.find((p) => p.id === draft.engine.provider)?.label}
             error={<FieldMessage error={error} field={at("engine.model")} name="model" />}
             onChange={(value) => update({ engine: { ...draft.engine, model: value } })} />}
         <div>

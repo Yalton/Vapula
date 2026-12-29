@@ -106,8 +106,11 @@ func (m *ModelSubstitutes) note(provider, model, reason, detail string) {
 	}
 	k := modelKey{provider, model}
 	old, had := m.entries[k]
-	e := ModelSubstitute{Provider: provider, Named: model, Reason: reason, Detail: tailRunes(strings.TrimSpace(detail), 300), Since: m.now().UTC()}
-	if had && old.Reason == reason {
+	now := m.now().UTC()
+	e := ModelSubstitute{Provider: provider, Named: model, Reason: reason, Detail: tailRunes(strings.TrimSpace(detail), 300), Since: now}
+	// A repeat keeps the first time, except a refusal after the old one's
+	// memory ran out: that refusal starts a new day.
+	if had && old.Reason == reason && !(reason == ModelRefused && now.Sub(old.Since) >= refusedModelMemory) {
 		e.Since = old.Since
 	}
 	m.entries[k] = e
