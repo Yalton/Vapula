@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -155,6 +156,7 @@ type admitted struct {
 	free        bool
 	outputLimit int64
 	reservation int64
+	cached      int64 // input read from the vendor's prompt cache, logged
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -185,7 +187,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.grants.Finish(g, req.reservation)
 		if req.body != nil {
 			p.log(map[string]any{"worker": g.Worker, "provider": g.Provider, "path": r.URL.Path, "status": status,
-				"input_tokens": charged[0], "output_tokens": charged[1], "seconds": time.Since(started).Round(time.Millisecond).Seconds()})
+				"input_tokens": charged[0], "cached_input_tokens": req.cached, "output_tokens": charged[1], "seconds": time.Since(started).Round(time.Millisecond).Seconds()})
 		}
 	}()
 	if !p.admit(w, r, req) {
@@ -284,10 +286,44 @@ func (p *proxy) admit(w http.ResponseWriter, r *http.Request, req *admitted) boo
 	return true
 }
 
+// codexSession gives a Codex request the session headers the Codex CLI
+// sends (session-id, thread-id, x-client-request-id) when the worker's
+// client sent none. The ChatGPT backend keeps a conversation on the machine
+// that holds its prompt cache by these; OpenCode sends its session id only
+// as prompt_cache_key and in x-session-id, which the allow-list drops, so
+// without this nearly every turn paid for its whole prompt again
+// (vap-lgmp). A header the worker did send is left as it is.
+var sessionToken = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+
+func codexSession(h, worker http.Header, body []byte) {
+	if h.Get("session-id") != "" {
+		return
+	}
+	id := worker.Get("x-session-id")
+	if id == "" {
+		var b struct {
+			PromptCacheKey string `json:"prompt_cache_key"`
+		}
+		_ = json.Unmarshal(body, &b)
+		id = b.PromptCacheKey
+	}
+	// The value goes upstream as a header: only a plain token.
+	if !sessionToken.MatchString(id) {
+		return
+	}
+	h.Set("session-id", id)
+	if h.Get("thread-id") == "" {
+		h.Set("thread-id", id)
+	}
+	if h.Get("x-client-request-id") == "" {
+		h.Set("x-client-request-id", id)
+	}
+}
+
 // upstreamHeaders are the worker's allowed headers plus the provider's
 // login, which always wins over a worker header of the same name, and the
 // token sent, so a 401 refreshes only if no one else already has.
-func (p *proxy) upstreamHeaders(r *http.Request, provider string) (http.Header, string, error) {
+func (p *proxy) upstreamHeaders(r *http.Request, provider string, body []byte) (http.Header, string, error) {
 	injected, err := p.creds.Headers(provider)
 	if err != nil {
 		return nil, "", err
@@ -301,6 +337,9 @@ func (p *proxy) upstreamHeaders(r *http.Request, provider string) (http.Header, 
 	for name, val := range injected {
 		h.Set(name, val)
 	}
+	if provider == "codex" {
+		codexSession(h, r.Header, body)
+	}
 	if provider == "claude" {
 		if beta := h.Get("anthropic-beta"); beta == "" {
 			h.Set("anthropic-beta", oauthBeta)
@@ -312,7 +351,7 @@ func (p *proxy) upstreamHeaders(r *http.Request, provider string) (http.Header, 
 }
 
 func (p *proxy) send(ctx context.Context, r *http.Request, req *admitted) (*http.Response, string, error) {
-	headers, sent, err := p.upstreamHeaders(r, req.grant.Provider)
+	headers, sent, err := p.upstreamHeaders(r, req.grant.Provider, req.body)
 	if err != nil {
 		return nil, "", err
 	}
@@ -409,6 +448,7 @@ func (p *proxy) stream(w http.ResponseWriter, resp *http.Response, req *admitted
 		return [2]int64{}
 	}
 	in, out := meter.Finish()
+	req.cached = meter.Cached()
 	p.grants.Charge(req.grant, in, out)
 	return [2]int64{in, out}
 }
