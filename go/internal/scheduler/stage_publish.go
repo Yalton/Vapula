@@ -109,6 +109,14 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 // steps.
 func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.WorkItem, vs *verifySession,
 	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID string, pr adapters.PullRequest) ExecutionOutcome {
+	if vs.envMissing != "" {
+		// Short, with no output: the PR body has it (vap-i355).
+		return ExecutionOutcome{
+			FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed_pr_open", ErrorKind: "code_fail",
+			ErrorDetail: fmt.Sprintf("%s. PR #%d is open and will not be merged.", vs.failureSummary(), pr.Number),
+			PRNumber:    pr.Number, PRURL: pr.URL,
+		}
+	}
 	if vs.state == verifyFailing || vs.state == verifyIncomplete {
 		return ExecutionOutcome{
 			FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed_pr_open", ErrorKind: "code_fail",
