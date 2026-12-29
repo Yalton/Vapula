@@ -289,6 +289,7 @@ are open to change once step 1 has been measured.
 |---|---|---|
 | `default_image` | none | Used when a request names no image; must be in `images`. |
 | `docker_network` | `bridge` | The Docker network a run with network access is attached to. `host` is refused. `install.sh` sets it to `vapula-run`, the network its fence covers ("Installing on a pool host"); on the default `bridge` nothing keeps a run off the home network. |
+| `gpus` | none | The GPUs a run that asks for them gets: `"all"`, a count (`1` to `99`), or `device=N[,N...]`. Passed to `docker run --gpus`. Empty means runs get no GPU, and a request with `"gpus": true` is refused with 403. The host needs the NVIDIA Container Toolkit. |
 | `max_runs` | 2 | Runs at once, counted from the accepted upload until the run's directory is gone. Registered with the controller, which sends no run to a host that has this many. |
 | `max_connections` | 32 | Connections at once; one more is closed at once. Must be above `max_runs`. |
 | `max_connections_per_address` | 8 (mine) | Connections at once from one source address; one more is closed at once. At most `max_connections`. Machines behind one address translation share it. |
@@ -702,6 +703,7 @@ The run request. Only `command` is required; any other key is refused.
 | `caches` | object | Name to path, as `[cache]` in `.vapula/run.toml`: `{"nuget": "/home/worker/.nuget/packages"}`. The name (a lower-case letter or digit, then up to 40 of `a-z 0-9 _ . -`) becomes the volume `vrun-cache-<scope>-<name>` (scoped to the ticket's `repo` via `ticket.cache_scope`, or `vrun-cache-<name>` when unscoped); the path must be below `/home/worker`. |
 | `outputs` | list of strings | Paths to pack after the run (see "Outputs"). |
 | `warm` | object | Build directories to keep for the next run of the same tree (see "Warm slots"): `{"paths": ["obj", "tests/Core.Tests/obj"], "repo": "example-owner/example-app", "tree": "9f2c...", "clean": false}`. `paths`, `repo` and `tree` are required. |
+| `gpus` | boolean | Give the run the runner's `gpus`. Refused with 403 when the runner offers none. A request cannot name devices. |
 | `detach` | boolean | Keep running when this connection closes. |
 
 A request cannot supply docker flags, mounts, volumes, a user, or a

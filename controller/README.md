@@ -479,15 +479,20 @@ for the keys and an example file. Without them they fall back to
 Claude and Codex agents use the owner's Claude and ChatGPT subscriptions. The
 logins live only in the credential broker (`vapula-broker.service`, on
 `docker0` port 8790); workers get a short-lived per-worker grant, never the
-login itself. To add one, on the host as the fleet account, in an interactive
-SSH session (`ssh -t`):
+login itself. The simplest way to sign one in, or in again after its sign-in
+expired, is **Settings → Providers → Sign in again** (or the same button on an
+agent whose provider is signed out): the page opens the provider's sign-in
+page, shows any one-time code, takes back the code that page shows, and says
+whether it worked. The broker runs the same pinned vendor CLI as below, with no
+terminal, and keeps the old login until the new one works. Without the page, on
+the host as the fleet account, in an interactive SSH session (`ssh -t`):
 
 ```bash
 ~/agent-fleet/current/bin/vapula-broker login claude    # or: ... login codex
 ```
 
 The command runs the vendor CLI (versions pinned in
-`go/cmd/vapula-broker/login.go`) in a
+`go/internal/broker/signin_drivers.go`) in a
 throwaway `fleet-worker:latest` container, so run it after the first deploy.
 For `claude`, run `/login` in the session, finish it in your browser, then
 `/exit`; for `codex`, follow the device code it prints. Only the resulting
@@ -536,12 +541,14 @@ interactive SSH session (`ssh -t`):
 The script runs `agy` interactively in the worker image with
 `~/agent-fleet/antigravity` (mode 0700) as its home. Sign in with the Google
 account whose plan the fleet should use, then leave `agy` (`/quit`). The script
-then sets `useG1Credits: false` in that home's `settings.json`, and each
-worker starts `agy` with the same setting from a read-only file. That guards
+then sets `useG1Credits: false` in that home's `settings.json`, and vapulad
+starts every `agy` with `--settings {"useG1Credits":false}`. That guards
 against an accident only: a worker holds the token, so an agent could start its
 own `agy` without the setting. **Also turn off AI-credit overage on the Google
 account and keep no AI-credit balance there.** Only the account setting stops
-paid spend. Then check what the fleet will gate on:
+paid spend. vapulad reads the balance every 10 minutes and gives Antigravity no
+job unless it reads 0 (docs/design.md, "Never paid credits"). Then check what
+the fleet will gate on:
 
 ```bash
 ~/agent-fleet/controller/scripts/antigravity-login.sh check
@@ -590,6 +597,14 @@ beads for repositories you enroll one by one. To set it up:
    [docs/beads.md](../docs/beads.md#step-6-owner-enroll-a-repo-for-fleet-intake).
 
 ### Upgrade, backup, and restore
+
+On the owner's install, a Jenkins job (`vapula-deploy`, run from the Homelab
+repository's `Jenkins/scripts/vapula-deploy.sh`) runs `controller/deploy.sh` on
+the host for every push to the default branch, so merging a pull request
+deploys it, usually within two minutes, and posts a `deploy/<host>` commit
+status. Running jobs keep running across the vapulad restart and are
+reattached. Another install wires its own CD to the same script, or runs it by
+hand as below.
 
 Keep the install configuration under operator control and use a clean checkout
 of the new revision for each upgrade. From its root, run

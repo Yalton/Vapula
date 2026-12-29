@@ -58,7 +58,7 @@ const maxReviewFailures = 8
 
 // Phases of a job the review stopped.
 const (
-	PhaseReviewFailed           = "review_failed"
+	PhaseReviewFailed           = store.PhaseReviewFailed
 	PhaseReviewChangesRequested = "review_changes_requested"
 )
 
@@ -415,7 +415,12 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 			delete(eng.Models, p)
 		}
 		// The model that wrote the work does not review it.
-		if eng.Picks() && js.Provider != "" && strings.TrimSpace(eng.Models[js.Provider]) == js.Model {
+		if wp, wm := js.writer(); eng.Picks() && wp != "" && strings.TrimSpace(eng.Models[wp]) == wm {
+			delete(eng.Models, wp)
+		}
+		// In a Review again run a repair turn writes on this run's runtime:
+		// once one has, that model does not review its own fix either.
+		if js.WriterProvider != "" && js.CIRounds > 0 && eng.Picks() && strings.TrimSpace(eng.Models[js.Provider]) == js.Model {
 			delete(eng.Models, js.Provider)
 		}
 	}

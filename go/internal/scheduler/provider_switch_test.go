@@ -211,3 +211,56 @@ func TestAJobThatGoesToTheOwnerDoesNotStillSayQueued(t *testing.T) {
 		t.Fatalf("item %s, thread %s; want both needs_owner", item.State, th.State)
 	}
 }
+
+// pinnedUsageRun runs a job on clio, pinned to one provider with no agent to
+// move to, once, failed with outcome, and returns the item and the agent
+// faults filed.
+func pinnedUsageRun(t *testing.T, outcome harnesses.RunOutcome, providersOut bool) (store.WorkItem, []AgentFault) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "w-1", SourceKind: "bead", ExternalID: "b-1", Repo: "org/r",
+		AgentID: "clio", Priority: 1, PayloadJSON: `{"title":"Fix it"}`}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	res := harnesses.RunResult{Outcome: outcome, ErrorDetail: "the provider said no"}
+	exec := &stubWorkExecutor{fn: func(_ *store.WorkItem) ExecutionOutcome { return providerFailureOutcome(res, "claude", "opus") }}
+	var faults []AgentFault
+	sched := &Scheduler{OwnerID: "v", Store: st, Executor: exec, AgentSlots: map[string]int{"*": 1}, LeaseTTL: time.Minute,
+		NextAgent:         func(string, bool) string { return "" },
+		WaitsForProviders: func(string) bool { return providersOut },
+		FileAgentFault:    func(_ context.Context, f AgentFault) error { faults = append(faults, f); return nil }}
+	if _, err := sched.Tick(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	sched.Wait()
+	got, ok, err := st.WorkItemByID(ctx, "w-1")
+	if err != nil || !ok {
+		t.Fatalf("item: %v", err)
+	}
+	return got, faults
+}
+
+// vap-i6ch: a job whose every provider is out of usage waits queued and
+// starts by itself, with no page and no agent bead. When the providers are
+// not all out, it goes to an agent, named for its cause: a usage limit, or
+// a provider failure such as a refused model.
+func TestAJobWaitsForUsageAndOtherwiseGoesToAnAgent(t *testing.T) {
+	item, faults := pinnedUsageRun(t, harnesses.OutcomeUsageLimit, true)
+	if item.State != store.WorkStateQueued || len(faults) != 0 {
+		t.Fatalf("every provider out: item %s/%s, faults %+v; want queued and none", item.State, item.Phase, faults)
+	}
+	for o, phase := range map[harnesses.RunOutcome]string{
+		harnesses.OutcomeUsageLimit:   "usage_limit_exhausted",
+		harnesses.OutcomeModelRefused: "provider_failed_exhausted",
+	} {
+		item, faults := pinnedUsageRun(t, o, false)
+		if item.State != store.WorkStateNeedsOwner || item.Phase != phase || len(faults) != 1 || faults[0].Phase != phase {
+			t.Fatalf("%s: item %s/%s, faults %+v; want %s for an agent", o, item.State, item.Phase, faults, phase)
+		}
+	}
+}

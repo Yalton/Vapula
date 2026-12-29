@@ -888,17 +888,24 @@ agy 1.4.12 replies on a Google AI Pro account (2026-11-03 and 2026-11-07,
 vap-oq1a). Its buckets sit in `command.data.groups[].buckets[]`, each with
 `remaining_fraction` and `reset_time`.
 
-**Never paid credits.** `useG1Credits` is false in the master's settings, in
-each worker copy's settings and in the session settings file every run passes
-with `--settings`. That file (mode 0440) sits beside the copied `.gemini` on the
-read-only mount, so the agent cannot edit it, and the `agy` process already
-running keeps its argv. This guards against an accident, not an agent: one
-holding the token can start its own `agy`. Whether an explicit false beats the
-account's server-side `use_ai_credits` setting is unverified: the account holds
-no credits, so no run could spend any. Only the account is authoritative, so
-the owner turns off AI-credit overage there and keeps no credit balance. The
-usage poll reads that balance with `agy -p /credits` and keeps Antigravity gated
-while it is above zero.
+**Never paid credits** (the owner, 2026-12-28; vap-j235). Every `agy` the
+fleet starts, worker or reviewer, gets `--settings {"useG1Credits":false}`
+(`harnesses.AgyNoCreditsSettings`). That setting lives in the process's argv,
+which the agent cannot edit; agy writes `useG1Credits` with omitempty, so a
+false in `settings.json` never persists. agy 1.4.12 refuses an unknown setting
+key, so a renamed key fails loudly. This guards against an accident, not an
+agent: one holding the token can start its own `agy`. Only the account's own
+setting is authoritative, so vapulad also reads the account's AI credit
+balance with `agy -p /credits` in a throwaway worker container, at most every
+10 minutes (`server/agy_credits_gate.go`). Antigravity takes work only while
+that balance reads 0. Above 0, it is out: frontier agents leave it out of their
+models, an agent pinned to it holds its jobs (they move to the next agent on
+the fallback order where one exists), and no held PR is given to it. When the
+balance cannot be read, a reading of 0 from the last 24 hours still counts; it
+is kept in `agy-credits.json` in the state directory, so a restart does not lose
+it. After that, Antigravity is out with the reason, and one bead labelled
+`agy-credits-unreadable` is filed in Vapula's own beads for an agent to fix the
+reading.
 
 **Worker output.** Each stream-json line is `{"event": KIND, KIND: {...}}`, for
 `init`, `step_update` and `result` (checked on real runs, vap-oq1a).
@@ -963,6 +970,19 @@ the message, since a rerun would redo it. A rerun of a job that opened a pull
 request continues from its branch on the forge, so the earlier work stays in
 the pull request; with no new edit it verifies and publishes that work again
 (vap-ygek.36).
+
+**Work kept across a provider switch.** A job whose agent ran and that then
+goes back to the queue (its provider ran out of usage, refused the model or
+the sign-in, or the model server kept failing) keeps the agent's edits. Before
+the job directory is removed, vapulad commits them with its own git directory
+as a `WIP:` commit, after the same credential and tamper guards a publish
+runs, and force-pushes it to the job's branch. The commit is recorded on the
+work item (`saved_work` in its payload), so the next attempt, on any provider
+or agent, continues from it even with no pull request and is told so. If the
+branch no longer points at that commit, the attempt starts over from the base.
+When a guard stops the edits or the push fails, nothing is pushed and the
+checkout is kept on the host under `held-checkouts/` instead. The WIP commit
+is squashed into the job's one commit when it publishes (vap-ozfn).
 
 **Owner messages.** Headless `agy` takes no input mid-turn, so a message waits
 for the turn to end. The finished turn then continues the same conversation

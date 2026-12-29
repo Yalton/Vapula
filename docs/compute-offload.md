@@ -124,6 +124,7 @@ vapula run [options] -- COMMAND [ARGS...]
   --status ID                check a detached run's status and output tail on its runner
   --fetch ID                 fetch a detached run's declared outputs from its runner
   --cancel ID                cancel a detached run on its runner
+  --gpus                     give the run the host's GPUs (the runner must offer them)
   --dry-run                  print the chosen host, image and snapshot size; run nothing
 ```
 
@@ -224,6 +225,8 @@ POSTGRES_PASSWORD = "test"
 POSTGRES_DB = "test"
 ```
 
+Top-level `gpus = true` asks for the host's GPUs, as `--gpus` does.
+
 Without the file, `vapula run` needs `--requires` and uses the default
 image. Nothing is copied back unless `outputs` names it. Top-level
 `network` is accepted; unknown keys are refused. `[snapshot] exclude`
@@ -254,7 +257,8 @@ default file; a name is lower-case letters, digits, `-` and `_` (64 otherwise).
 Vapula keeps a small set of general run images, one per toolchain, built
 from Dockerfiles under `runner/images/` (owner decision, 2026-11-13). The
 first are `run-dotnet8`, `run-godot47` (Godot 4.7 mono, headless, with the
-.NET 8 SDK), `run-python` and `run-go` (Go 1.26, with gcc for `go test -race`). A repository names one of them; it does not
+.NET 8 SDK), `run-python`, `run-go` (Go 1.26, with gcc for `go test -race`) and
+`run-rust` (rustup, gcc and the Linux -dev packages of GUI and game crates). A repository names one of them; it does not
 supply its own Dockerfile. The repository file still takes any image on
 the controller's allowlist, so per-repository images can be allowed later
 without changing the format.
@@ -370,6 +374,17 @@ Design; the built router is far smaller (see the status at the top and
    (labels no host has, or a size above every host's limits) is not queued:
    it is answered at once, also 75.
 
+The Go router (`go/internal/server/compute_capacity.go`) applies steps 1
+and 2: enabled, live, not busy, the labels, the size of one run, the free
+cores and the number of runs (vap-lia4). A run counts on its host from its
+lease until its result is in: while its runner lists it in `running_runs`,
+and, before the runner first lists it, for five and a half minutes, the life
+of its ticket and one heartbeat more, so a lease nobody took up does not hold
+a place for good. A full or busy host makes the answer "no host free", so
+the client waits. The idle-core, pressure, exclusive-label and warm-slot
+rules and the queue are not in the Go router yet: a client waits and asks
+again instead of queueing.
+
 A host label may be marked exclusive in configuration (for example `gpu`,
 in `compute.exclusive_labels` on the controller): a run that requires it
 takes the whole host. It is given only a host with no run on it, and while
@@ -391,6 +406,27 @@ restricted yet.
 
 The rule is the router's. A runner does not know which labels are
 exclusive, and a runner standing alone has no such rule.
+
+### GPU runs
+
+A run gets no GPU unless it asks for one and its runner offers one. The
+runner's `gpus` setting (`"all"`, a count such as `1`, or
+`device=0[,1...]`) names what it gives; it is empty by default, and then a
+request asking for a GPU is refused with 403. Give it at install with
+`runner/install.sh ... --set gpus=all`: the installer writes the whole
+configuration from its arguments, so a key added to the file by hand is
+lost when the runner is installed again. A request asks with
+`"gpus": true` (`vapula run --gpus`, or `gpus = true` in the repository
+file); the runner adds `--gpus <its setting>` to the container and nothing
+else. The request never names devices. Routing to a GPU host is the label's
+job: label the host `gpu`, mark the label exclusive, and run
+
+```
+vapula run --requires gpu --gpus -- nvidia-smi
+```
+
+The host needs the NVIDIA driver and the NVIDIA Container Toolkit; when
+Docker cannot find a GPU driver the runner says so in its error.
 
 ### Staying out of the way of other work
 
@@ -563,7 +599,11 @@ For each run it:
 3. Starts one container with the same hardening the fleet uses today
    (`controller/fleet/isolation.py`, `_hardening_args`): unprivileged user,
    all capabilities dropped, `no-new-privileges`, a process limit, a memory
-   limit, `--cpus` set to the request, a tmpfs home, `--rm`. The workspace
+   limit, `--cpus` set to the request, a tmpfs home, `--rm`. `/dev/shm` is
+   as large as the memory limit rather than Docker's 64 MB: .NET backs
+   anonymous memory-mapped files with it, and `dotnet format` of a large
+   solution filled 64 MB and crashed (vap-9vwy). Its pages count against the
+   memory limit, so this adds no memory. The workspace
    is the only host path mounted. Declared caches are named Docker volumes.
 4. Streams the container's output to the client.
 5. On exit, packs the declared outputs for the client, reports the result

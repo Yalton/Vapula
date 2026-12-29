@@ -52,6 +52,14 @@ func (r *providerRefusals) noteFor(provider string, now time.Time, signIn bool) 
 	r.signIn[provider] = signIn
 }
 
+// clear forgets provider's refusal: it was signed in again.
+func (r *providerRefusals) clear(provider string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.until, provider)
+	delete(r.signIn, provider)
+}
+
 // apply is statuses with each provider still in its cooldown at now marked
 // out. When the broker could not be read (err), the refusals alone are
 // returned with no error if there are any, so a refused provider stays out
@@ -131,6 +139,39 @@ func (s *Server) WaitsForSignIn(agentID string) bool {
 	}
 	for _, p := range provs {
 		if statuses[p].State != signedOutState {
+			return false
+		}
+	}
+	return true
+}
+
+// WaitsForProviders reports whether every frontier provider agentID may
+// use is out for a reason that passes by itself or by the owner's sign-in:
+// out of usage (measured, or a job refused for it), signed out, or out for
+// a drill. Its jobs then wait queued and start by themselves, rather than
+// going to the owner or an agent (vap-i6ch). A provider in any other state,
+// or a broker that cannot be read, does not count as waiting.
+func (s *Server) WaitsForProviders(agentID string) bool {
+	provs := s.agentProviders(agentID)
+	if len(provs) == 0 {
+		return false
+	}
+	statuses, err := s.providerStatuses()
+	if err != nil {
+		return false
+	}
+	threshold := 0.0
+	if cfg, err := s.settings.Load(); err == nil {
+		threshold = cfg.Fleet.UsageThreshold
+	}
+	for _, p := range provs {
+		switch st := statuses[p]; st.State {
+		case refusedState, signedOutState, drillState:
+		case "ok":
+			if !overUsage(statuses, p, threshold) {
+				return false
+			}
+		default:
 			return false
 		}
 	}

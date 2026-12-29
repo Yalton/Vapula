@@ -190,3 +190,48 @@ func TestResolveBeadsDirFollowsTheDatabaseFleetJSONNames(t *testing.T) {
 		t.Fatalf("name match: %q", got)
 	}
 }
+
+// A leftover stub named after the repository (an old embedded <owner>-<name>
+// database) does not shadow the database .fleet.json declares: beads filed
+// through Vapula go where intake reads them (vap-aabg).
+func TestADeclaredDatabaseWinsOverAStaleStubNamedAfterTheRepository(t *testing.T) {
+	root, _ := serverBeads(t)
+	declaredDBCache.Lock()
+	declaredDBCache.repos = nil
+	declaredDBCache.Unlock()
+	stale := filepath.Join(root, "yalt-TaxTool", ".beads")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"embedded","dolt_database":"taxtool"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(root, "server-localirs", ".beads")
+	if err := os.MkdirAll(live, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(live, "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"server","dolt_database":"LocalIRS"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fleet := base64.StdEncoding.EncodeToString([]byte(`{"beads":{"database":"LocalIRS"}}`))
+	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repos/yalt/TaxTool/contents":
+			_, _ = w.Write([]byte(`[{"name":".fleet.json"}]`))
+		case "/api/v1/repos/yalt/TaxTool/contents/.fleet.json":
+			_, _ = w.Write([]byte(`{"content":"` + fleet + `","encoding":"base64"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer forge.Close()
+	srv := &Server{cfg: config.Config{ForgeURL: forge.URL}, forgeToken: "tok"}
+
+	if got := srv.BeadsDirFor("yalt/TaxTool"); got != filepath.Dir(live) {
+		t.Fatalf("BeadsDirFor = %q, want the declared database's stub %q", got, filepath.Dir(live))
+	}
+	// With nothing declared the name-based stub is still found.
+	if got := resolveBeadsDir("yalt/TaxTool"); got != filepath.Dir(stale) {
+		t.Fatalf("resolveBeadsDir without a declaration = %q, want %q", got, filepath.Dir(stale))
+	}
+}

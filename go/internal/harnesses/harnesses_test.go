@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -32,29 +33,33 @@ func (f tickingCLI) RunCLI(ctx context.Context, _ RunSpec, onEvent func(Event)) 
 	}
 }
 
+// The idle limit runs on a fake clock (testing/synctest), so the test
+// checks the rule itself and cannot fail because a busy machine delayed a
+// goroutine past a limit of a few milliseconds.
 func TestIdleTimeoutResetByActivityAndEnforcedWhenQuiet(t *testing.T) {
-	// Active worker emitting every 15ms survives 180ms run despite 120ms idle timeout.
-	res := (CLIDriver{Backend: tickingCLI{runDelay: 180 * time.Millisecond, emitEvery: 15 * time.Millisecond}}).Run(
-		context.Background(), RunSpec{IdleTimeout: 120 * time.Millisecond}, nil)
-	if res.Outcome != OutcomeCompleted {
-		t.Fatalf("active worker outcome = %q, want completed (%s)", res.Outcome, res.ErrorDetail)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// Active worker emitting every 15ms survives 180ms run despite 120ms idle timeout.
+		res := (CLIDriver{Backend: tickingCLI{runDelay: 180 * time.Millisecond, emitEvery: 15 * time.Millisecond}}).Run(
+			context.Background(), RunSpec{IdleTimeout: 120 * time.Millisecond}, nil)
+		if res.Outcome != OutcomeCompleted {
+			t.Fatalf("active worker outcome = %q, want completed (%s)", res.Outcome, res.ErrorDetail)
+		}
 
-	// Quiet worker stops at idle timeout.
-	res2 := (CLIDriver{Backend: tickingCLI{runDelay: 250 * time.Millisecond}}).Run(
-		context.Background(), RunSpec{IdleTimeout: 30 * time.Millisecond}, nil)
-	if res2.Outcome != OutcomeIdleTimeout {
-		t.Fatalf("quiet worker outcome = %q, want idle_timeout", res2.Outcome)
-	}
+		// Quiet worker stops at idle timeout.
+		res2 := (CLIDriver{Backend: tickingCLI{runDelay: 250 * time.Millisecond}}).Run(
+			context.Background(), RunSpec{IdleTimeout: 30 * time.Millisecond}, nil)
+		if res2.Outcome != OutcomeIdleTimeout {
+			t.Fatalf("quiet worker outcome = %q, want idle_timeout", res2.Outcome)
+		}
 
-	// There is no wall-clock limit: a worker that keeps working for many idle
-	// windows runs to completion. The idle window is ten emit intervals wide,
-	// so a slow scheduler on a loaded CI host under -race cannot starve it.
-	res3 := (CLIDriver{Backend: tickingCLI{runDelay: 500 * time.Millisecond, emitEvery: 10 * time.Millisecond}}).Run(
-		context.Background(), RunSpec{IdleTimeout: 100 * time.Millisecond}, nil)
-	if res3.Outcome != OutcomeCompleted {
-		t.Fatalf("long active worker outcome = %q, want completed (%s)", res3.Outcome, res3.ErrorDetail)
-	}
+		// There is no wall-clock limit: a worker that keeps working for many idle
+		// windows runs to completion.
+		res3 := (CLIDriver{Backend: tickingCLI{runDelay: 250 * time.Millisecond, emitEvery: 10 * time.Millisecond}}).Run(
+			context.Background(), RunSpec{IdleTimeout: 40 * time.Millisecond}, nil)
+		if res3.Outcome != OutcomeCompleted {
+			t.Fatalf("long active worker outcome = %q, want completed (%s)", res3.Outcome, res3.ErrorDetail)
+		}
+	})
 }
 
 type fakeCLI struct{ err error }

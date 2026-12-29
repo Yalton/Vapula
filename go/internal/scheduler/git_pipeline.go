@@ -124,6 +124,11 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	g.finishAttempt(ctx, js, out)
 	g.noteFleetPull(ctx, item, js, dir, out)
 	hold := g.holdsCheckout(out, dir)
+	if keepsWork(item, js, out) && !stopped(ctx) {
+		note, keep := g.keepWork(ctx, item, js, dir, target)
+		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
+		hold = hold || (keep && g.heldCheckoutsDir() != "")
+	}
 	if hold {
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.heldCheckoutNote(dir))
 	}
@@ -160,7 +165,7 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 	vs.ctlDir = filepath.Join(dir, "ctl")
 	if js.Stage != "" {
 		vs.restore(js.Verify)
-	} else {
+	} else if !g.reviewOnlyStart(ctx, item, js, vs, dir) {
 		js.Stage = stageAgent
 	}
 	g.startAttempt(ctx, item, js, dir)
@@ -273,7 +278,9 @@ func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, o
 	switch {
 	case out.Phase == PhaseStopped:
 		st = "stopped"
-	case out.PRNumber > 0:
+	case out.PRNumber > 0 && out.FinalState != store.WorkStateNeedsOwner:
+		// A PR that waits for the owner (a review that did not finish) says
+		// so on the job page, not "done" (vap-iu4c).
 		st = "pr"
 	}
 	// A stopped job's context is cancelled; its record must still be written.

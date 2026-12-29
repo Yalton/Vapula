@@ -418,7 +418,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			// history). The session and the work in it are intact: wait and
 			// ask the model to carry on, as a person would in a live session.
 			rpcErr, kind := turnFailure(err)
-			if kind == rpcModelRefused || kind == rpcSignIn {
+			if kind == rpcModelRefused || kind == rpcSignIn || kind == rpcUsageLimit {
 				return lastMsg, rpcErr.failedTurnError(kind)
 			}
 			if kind == rpcTransient {

@@ -19,10 +19,11 @@ import (
 //
 // A frontier agent such as Nova is never held: it moves to a provider with
 // usage left, else to its local fallback (withUsageLeft; the owner's
-// decision of 2026-12-12). Local agents are never held. Nothing is held
-// when the broker cannot be read, or reports a provider without usage
-// (needs login, for one): such a job starts and fails visibly instead of
-// waiting forever.
+// decision of 2026-12-12). Local agents are never held. A pinned agent
+// whose provider refused a job for its usage, or needs the owner to sign
+// in again, is held whatever the threshold: its jobs wait and start by
+// themselves (vap-i6ch); the sign-in alert tells the owner. Nothing is held
+// when the broker cannot be read.
 
 // windowNames are how a usage window is named to the owner.
 var windowNames = map[string]string{"five_hour": "five-hour", "seven_day": "seven-day"}
@@ -48,7 +49,13 @@ func (s *Server) UsageHolds() store.UsageHolds {
 			prov = drillPinnedProvider(a.Engine)
 		}
 		picks := picksProvider(a.Engine)
-		if a.Archived || (prov == "" && !picks) || (!picks && !gated && !drilling) {
+		// An agent pinned to Antigravity is held while its credits gate is shut,
+		// whatever the threshold (agy_credits_gate.go).
+		credits := !picks && s.agyCredits != nil && pinnedToAntigravity(a.Engine)
+		if credits {
+			prov = "antigravity"
+		}
+		if a.Archived || (prov == "" && !picks) {
 			continue
 		}
 		if !read {
@@ -63,9 +70,18 @@ func (s *Server) UsageHolds() store.UsageHolds {
 			}
 			continue
 		}
+		if st := statuses[prov]; st.State == creditsState {
+			holds[a.ID] = store.UsageHold{AtLimit: true, Reason: "Antigravity is out: " + st.Detail +
+				". The job waits, or moves to the next agent on the fallback order"}
+			continue
+		}
 		if statuses[prov].State == drillState {
 			holds[a.ID] = store.UsageHold{AtLimit: true, Reason: fmt.Sprintf(
 				"%s is out of usage for a drill (settings fleet.drill_frontier_out); the job waits until the drill is cleared", prov)}
+			continue
+		}
+		if hold, ok := providerOutHold(statuses[prov], prov); ok {
+			holds[a.ID] = hold
 			continue
 		}
 		if !gated {
@@ -77,6 +93,20 @@ func (s *Server) UsageHolds() store.UsageHolds {
 		}
 	}
 	return holds
+}
+
+// providerOutHold is the hold of an agent pinned to a provider that is out
+// until its usage comes back or the owner signs it in again: its jobs wait
+// queued and start by themselves, rather than starting only to be refused
+// (vap-i6ch).
+func providerOutHold(st harnesses.BrokerProviderStatus, provider string) (store.UsageHold, bool) {
+	switch st.State {
+	case refusedState:
+		return store.UsageHold{AtLimit: true, Reason: provider + " refused a job for its usage limit; the job waits and starts by itself when it has usage again"}, true
+	case signedOutState:
+		return store.UsageHold{AtLimit: true, Reason: provider + " needs the owner to sign in again; the job waits and starts by itself afterwards"}, true
+	}
+	return store.UsageHold{}, false
 }
 
 // picksProvider reports whether an agent picks its frontier provider by
@@ -119,6 +149,12 @@ func pinnedFrontierProvider(e EngineSettings) string {
 		return prov
 	}
 	return ""
+}
+
+// pinnedToAntigravity reports whether an agent always runs on Antigravity.
+func pinnedToAntigravity(e EngineSettings) bool {
+	rt, prov := strings.TrimSpace(e.Runtime), strings.TrimSpace(e.Provider)
+	return rt == "antigravity" || (prov == "antigravity" && rt != "" && rt != "auto")
 }
 
 // usageHold is the hold for a provider whose most-used window is at or over
