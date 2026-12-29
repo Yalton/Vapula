@@ -555,8 +555,10 @@ func (s *Server) resolveBeadsDir(repo string) string {
 }
 
 // resolveBeadsDirDeclared finds repo's beads stub. declared, when not nil, returns the
-// database the repository's .fleet.json names (beads.database), or "": a repository whose
-// database is not named after it is then found without a stub made by hand.
+// database the repository's .fleet.json names (beads.database), or "". A declared
+// database is resolved first; the stubs named after the repository count only when
+// nothing is declared, so a repository whose database is not named after it is found
+// without a stub made by hand, and a stale name-based stub never shadows it.
 func resolveBeadsDirDeclared(repo string, declared func(repo string) string) string {
 	trimmed := strings.TrimSpace(repo)
 	if strings.HasPrefix(strings.ToLower(trimmed), "github.com/") {
@@ -571,6 +573,19 @@ func resolveBeadsDirDeclared(repo string, declared func(repo string) string) str
 		return name
 	}
 	root := filepath.Join(home, "agent-fleet", "beads")
+	// The declared database wins over a stub named after the repository: a
+	// leftover <owner>-<name> stub would otherwise take beads intake never
+	// reads (vap-aabg).
+	if declared != nil && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(repo)), "github.com/") {
+		if db := declared(owner + "/" + name); db != "" {
+			if dir := stubForDatabase(root, db); dir != "" {
+				return dir
+			}
+			if dir := beadsDirForDatabase(root, name, db); dir != "" {
+				return dir
+			}
+		}
+	}
 	candidates := []string{
 		owner + "-" + name,
 		"server-" + name,
@@ -580,16 +595,6 @@ func resolveBeadsDirDeclared(repo string, declared func(repo string) string) str
 		p := filepath.Join(root, c)
 		if st, err := os.Stat(filepath.Join(p, ".beads")); err == nil && st.IsDir() {
 			return p
-		}
-	}
-	if declared != nil && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(repo)), "github.com/") {
-		if db := declared(owner + "/" + name); db != "" {
-			if dir := stubForDatabase(root, db); dir != "" {
-				return dir
-			}
-			if dir := beadsDirForDatabase(root, name, db); dir != "" {
-				return dir
-			}
 		}
 	}
 	want := normRepoKey(name)

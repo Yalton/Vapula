@@ -222,6 +222,8 @@ var usageLimitMarkers = []string{
 	"rate_limit_error",
 	"resource_exhausted",
 	"quota exceeded",
+	"individual quota reached",     // Antigravity's plan quota
+	"credits balance is too low",   // Antigravity with no credits to fall back on
 	"usage limit has been reached", // Codex through OpenCode
 	"provider.quota",
 }

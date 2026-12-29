@@ -31,6 +31,7 @@ import pytest
 
 from test_execute import FAKE_DOCKER, IMAGE, needs_run_image
 from vapula_runner import execute as ex
+from vapula_runner import request as rq
 from vapula_runner import server as srv
 from vapula_runner import ticket
 
@@ -417,6 +418,8 @@ def test_the_configuration_file_is_read(tmp_path):
     (dict(images=["--privileged"]), "image references"),
     (dict(default_image="other:latest"), "one of images"),
     (dict(docker_network="host"), "other than host"),
+    (dict(gpus="all --privileged"), "gpus must be"),
+    (dict(gpus=True), "gpus must be"),
     (dict(work_root="relative"), "absolute"),
     (dict(max_runs=0), "max_runs"),
     (dict(max_runs=True), "max_runs"),
@@ -688,12 +691,30 @@ def test_defaults_come_from_the_configuration_and_the_network_is_never_named_by_
     ({"workdir": "/etc"}, 400, "working directory"),
     ({"workdir": "missing"}, 400, "working directory"),
     ({"detach": "yes"}, 400, "detach"),
+    ({"gpus": True}, 403, "gives runs no GPU"),
+    ({"gpus": "all"}, 400, "gpus must be true or false"),
 ])
 def test_a_request_outside_what_the_runner_allows_is_refused_and_starts_nothing(port, docker, request_fields,
                                                                                status, reason):
     found, data = port.run("r2", request_fields)
     assert found == status and reason in data["error"], data
     assert docker.calls() == [] and port.left_behind() == []
+
+
+def test_a_run_asking_for_a_gpu_gets_the_ones_the_runner_offers_and_others_get_none(make_port, docker):
+    # vap-xm42: the runner's configuration says which GPUs a run may have; the request only
+    # asks for them, and a run that does not ask is given none.
+    port = make_port(gpus="device=0")
+    assert port.run("r1", {"gpus": True})[0] == 200 and port.run("r2")[0] == 200
+    first, second = [call for call in docker.calls() if call[0] == "create"]
+    assert first[first.index("--gpus") + 1] == "device=0"
+    assert "--gpus" not in second
+    assert "--cap-drop" in first and "no-new-privileges" in first
+
+
+def test_a_gpu_error_from_docker_tells_the_client_the_host_lacks_gpu_support():
+    error = ex.RunnerError('docker create failed: could not select device driver "" with capabilities: [[gpu]]')
+    assert "NVIDIA Container Toolkit" in srv._public_error(error)
 
 
 def test_a_request_that_is_not_a_json_object_is_refused(port):
@@ -781,7 +802,7 @@ def test_another_clients_ticket_for_the_same_run_id_sees_nothing(port):
 
 APPROVED = {"command": ["pytest", "-q"], "image": "run-python:local", "workdir": "src", "cpus": 1, "memory": "1g",
             "timeout": 60, "network": "none", "caches": {"pip": "/home/worker/.cache/pip"},
-            "outputs": ["results/**"], "detach": False,
+            "outputs": ["results/**"], "detach": False, "gpus": False,
             "warm": {"paths": ["obj"], "repo": "fleet/demo", "tree": "t1"},
             "env": {"FOO": "bar"},
             "services": {"db": {"image": "postgres:16-alpine"}}}
@@ -799,14 +820,15 @@ APPROVED = {"command": ["pytest", "-q"], "image": "run-python:local", "workdir":
     {"env": {"FOO": "baz"}}, {"env": None},
     {"services": {"db": {"image": "redis:7-alpine"}}}, {"services": None},
     {"image": None}, {"workdir": None}, {"cpus": None}, {"memory": None}, {"timeout": None}, {"network": None},
-    {"caches": None}, {"outputs": None}, {"detach": None},             # the key left out
+    {"gpus": True},
+    {"caches": None}, {"outputs": None}, {"detach": None}, {"gpus": None},             # the key left out
     {"extra": 1},
 ])
 def test_a_ticket_signed_for_one_request_does_not_start_another(make_port, docker, change):
     port = make_port(images=["run-python:local", "run-dotnet8:local"],
                      service_images=["postgres:16-alpine", "redis:7-alpine"],
-                     default_image="run-python:local")
-    assert set(APPROVED) == srv._REQUEST_KEYS, "a request field the ticket test does not vary"
+                     default_image="run-python:local", gpus="all")
+    assert set(APPROVED) == rq._REQUEST_KEYS, "a request field the ticket test does not vary"
     other = {key: value for key, value in {**APPROVED, **change}.items() if value is not None}
     text = port.ticket("r1", request=APPROVED)
     status, data = port.call("POST", "/v1/runs/r1", ticket=text, body=SMALL, request=other)
@@ -1257,7 +1279,7 @@ def test_a_directory_that_could_not_be_removed_is_never_reported_clean(port, doc
         raise RecursionError("maximum recursion depth exceeded")
 
     with monkeypatch.context() as patched:
-        patched.setattr(ex.shutil, "rmtree", too_deep)      # older Pythons, on a tree a run left very deep
+        patched.setattr(shutil, "rmtree", too_deep)      # older Pythons, on a tree a run left very deep
         status, data = port.run("r1")
     final = json.loads(frames(data)[-1][1])
     assert (final["state"], final["exit_status"], final["clean"]) == ("finished", 0, False)
