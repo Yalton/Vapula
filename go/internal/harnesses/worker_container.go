@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,13 @@ const verifyPIDFile = "/tmp/.vapula-verify.pid"
 // exit status is not trusted: a client stopped by SIGTERM (vapulad's service
 // being stopped) exits 0 although the command never finished.
 const verifyExitFile = "/tmp/.vapula-verify.exit"
+
+// AgyAuthEnv names the RunSpec.Env entry holding the host's Antigravity
+// sign-in directory (AgyAuthDir); it is mounted, never passed as a variable.
+const AgyAuthEnv = "VAPULA_AGY_AUTH_DIR"
+
+// agyAuthMount is where agy (HOME=/tmp) finds its sign-in in a worker.
+const agyAuthMount = "/tmp/.gemini"
 
 // WorkerContainerArgs builds the hardened `docker run` arguments for a job's
 // worker container. Its command only idles; work arrives through docker exec.
@@ -64,13 +72,14 @@ func WorkerContainerArgs(spec RunSpec) []string {
 			"--env", "OPENCODE_DISABLE_AUTOUPDATE=1",
 		)
 	}
-	if spec.Runtime == "antigravity" {
-		if authSrc := spec.Env["VAPULA_AGY_AUTH_DIR"]; authSrc != "" {
-			args = append(args, "--mount", fmt.Sprintf("type=bind,src=%s,dst=/tmp/.gemini", authSrc))
-		}
+	// The Antigravity sign-in is mounted whenever the job may run agy, not
+	// only when its first runtime is agy: a review that moves to Gemini runs
+	// in the author's container (vap-tbsm).
+	if authSrc := spec.Env[AgyAuthEnv]; authSrc != "" {
+		args = append(args, "--mount", fmt.Sprintf("type=bind,src=%s,dst=%s", authSrc, agyAuthMount))
 	}
 	for k, v := range spec.Env {
-		if k != "" && k != "VAPULA_AGY_AUTH_DIR" && !strings.Contains(k, "=") {
+		if k != "" && k != AgyAuthEnv && !strings.Contains(k, "=") {
 			args = append(args, "--env", k+"="+v)
 		}
 	}
@@ -131,11 +140,20 @@ func containerExists(ctx context.Context, dockerBin, name string) bool {
 
 // EnsureWorkerContainer starts the job's container unless it is already
 // running. The pipeline normally starts it; a backend used alone starts it here.
+//
+// A running container that lacks the Antigravity sign-in this run needs is
+// started again with it: a review that moves to Gemini runs in a container
+// started for Claude or Codex (vap-tbsm). The checkout and the control
+// directory are bind mounts, so nothing of the job is lost.
 func EnsureWorkerContainer(ctx context.Context, dockerBin string, spec RunSpec) error {
 	dockerBin = dockerOrDefault(dockerBin)
-	out, err := exec.CommandContext(ctx, dockerBin, "inspect", "-f", "{{.State.Running}}", spec.WorkerName).Output()
-	if err == nil && strings.TrimSpace(string(out)) == "true" {
-		return nil
+	out, err := exec.CommandContext(ctx, dockerBin, "inspect", "-f",
+		"{{.State.Running}} {{range .Mounts}}{{.Destination}},{{end}}", spec.WorkerName).Output()
+	if err == nil {
+		running, mounts, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+		if running == "true" && (spec.Env[AgyAuthEnv] == "" || slices.Contains(strings.Split(mounts, ","), agyAuthMount)) {
+			return nil
+		}
 	}
 	return StartWorkerContainer(ctx, dockerBin, spec)
 }

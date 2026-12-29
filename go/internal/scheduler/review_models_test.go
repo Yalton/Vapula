@@ -1,6 +1,8 @@
 package scheduler
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"vapula.dev/vapula/internal/harnesses"
@@ -99,5 +101,35 @@ func TestALocalReviewKeepsTheLocalModel(t *testing.T) {
 	}
 	if spec.Model != "inkling" || rs.Model != "" {
 		t.Fatalf("local own review runs %s (state %q), want the job's model", spec.Model, rs.Model)
+	}
+}
+
+// A review that lands on Gemini carries the host's Antigravity sign-in, so
+// the job's container, started for Claude, is started again with it
+// mounted; one on Claude does not (vap-tbsm).
+func TestAReviewOnGeminiCarriesTheAntigravitySignIn(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".gemini"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_ANTIGRAVITY_HOME", home)
+	nova := harnesses.AgentEngine{AgentID: "nova", Name: "Nova", Runtime: "auto", Provider: "frontier",
+		Models: map[string]string{"claude": "opus", "antigravity": "gemini-3-pro"}, FallbackModel: "deep"}
+	for _, c := range []struct {
+		refused []string
+		want    string
+	}{{nil, ""}, {[]string{"claude"}, filepath.Join(home, ".gemini")}} {
+		g := GitPipelineExecutor{ReviewBroker: &fakeGrants{}, DefaultModel: "deep",
+			ResolveAgent: func(string) harnesses.AgentEngine { return nova }}
+		run := &jobRun{item: &store.WorkItem{AgentID: "nova"}, vs: &verifySession{}, dir: t.TempDir(),
+			js: &jobState{Engine: nova, Provider: "codex", Model: "gpt-6.3-astra"}}
+		rs := &reviewState{Reviewer: "nova", Refused: c.refused}
+		spec, _, err := g.reviewerSpec(run, rs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := spec.Env[harnesses.AgyAuthEnv]; got != c.want {
+			t.Errorf("review on %s: sign-in %q, want %q", rs.Provider, got, c.want)
+		}
 	}
 }

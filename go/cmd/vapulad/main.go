@@ -87,27 +87,28 @@ func main() {
 	_ = st.ReconcileInterruptedThreads(ctx)
 
 	pipeline := scheduler.GitPipelineExecutor{
-		ForgeURL:        cfg.ForgeURL,
-		ForgeToken:      forgeToken,
-		GitHubToken:     ghToken,
-		WorkerImage:     cfg.WorkerImage,
-		DefaultModel:    cfg.ModelID,
-		CoordURL:        workerCoordURL(cfg.ListenAddr),
-		BrokerURL:       cfg.BrokerListen,
-		CatalogURL:      startCatalog(ctx, cfg), // vap-y6sk
-		ResolveAgent:    srv.ResolveAgent,
-		ReviewAgent:     srv.ReviewAgent,
-		ReviewModels:    srv.ReviewModels,  // vap-52rg
-		UsageHandover:   srv.UsageHandover, // vap-lgmp
-		HeldReviewLabel: srv.HeldReviewLabel,
-		FileFollowUp:    srv.FileFollowUp,
-		Driver:          driver,
-		SmokeExecutor:   smokeExec,
-		Forge:           forge,
-		Store:           st,
-		OnPublish:       srv.PublishEvent,
-		JobsDir:         filepath.Join(cfg.StateDir, "jobs"),
-		Models:          srv.Models(), // vap-m8ue
+		ForgeURL:          cfg.ForgeURL,
+		ForgeToken:        forgeToken,
+		GitHubToken:       ghToken,
+		WorkerImage:       cfg.WorkerImage,
+		DefaultModel:      cfg.ModelID,
+		CoordURL:          workerCoordURL(cfg.ListenAddr),
+		BrokerURL:         cfg.BrokerListen,
+		CatalogURL:        startCatalog(ctx, cfg), // vap-y6sk
+		ResolveAgent:      srv.ResolveAgent,
+		ReviewAgent:       srv.ReviewAgent,
+		ReviewModels:      srv.ReviewModels,      // vap-52rg
+		ProviderSignedOut: srv.ProviderSignedOut, // vap-tbsm
+		UsageHandover:     srv.UsageHandover,     // vap-lgmp
+		HeldReviewLabel:   srv.HeldReviewLabel,
+		FileFollowUp:      srv.FileFollowUp,
+		Driver:            driver,
+		SmokeExecutor:     smokeExec,
+		Forge:             forge,
+		Store:             st,
+		OnPublish:         srv.PublishEvent,
+		JobsDir:           filepath.Join(cfg.StateDir, "jobs"),
+		Models:            srv.Models(), // vap-m8ue
 	}
 	// The release route pushes a stopped job's held checkout (vap-dqju.5).
 	srv.SetThreadReleaser(pipeline)

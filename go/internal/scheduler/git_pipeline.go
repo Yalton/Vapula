@@ -62,6 +62,10 @@ type GitPipelineExecutor struct {
 	// ReviewAgent names the agent that reviews a PR the author agent opened
 	// (Server.ReviewAgent); nil turns the review off (tests only).
 	ReviewAgent func(author string) string
+	// ProviderSignedOut is told the provider of a review that refused its
+	// sign-in, so the fleet counts it out and the page offers a sign-in
+	// (Server.ProviderSignedOut, vap-tbsm); nil records nothing.
+	ProviderSignedOut func(provider string)
 	// ReviewModels is, per frontier provider, the model reviews run on
 	// (Server.ReviewModels, vap-52rg); nil keeps each reviewer's model.
 	ReviewModels func() map[string]string

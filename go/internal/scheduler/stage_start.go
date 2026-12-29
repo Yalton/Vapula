@@ -329,7 +329,7 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 	// is mounted when the reviewer may run on Antigravity (vap-isog).
 	if rtName == "antigravity" || g.reviewerMayUseAntigravity(item.AgentID) {
 		if agyAuth := harnesses.AgyAuthDir(); agyAuth != "" {
-			env["VAPULA_AGY_AUTH_DIR"] = agyAuth
+			env[harnesses.AgyAuthEnv] = agyAuth
 		}
 	}
 	defaultIdle := config.DefaultLimits().IdleTimeout

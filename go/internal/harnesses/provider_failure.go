@@ -151,6 +151,9 @@ var signInMarkers = []string{
 	"please run /login",
 	"authentication expired",
 	"needs login", // the broker has no usable login for the provider
+	// agy with no usable Google sign-in waits for a browser login, then
+	// ends with this (vap-tbsm).
+	"authentication failed or timed out",
 }
 
 // modelRefusalMarkers are what providers answer for a model they do not

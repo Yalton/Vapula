@@ -27,6 +27,7 @@ func TestATurnsFinalMessageIsTheResultText(t *testing.T) {
 		"stream-json":         {lines: []string{`{"type":"assistant","message":{"content":[{"type":"text","text":"Reading."}]}}`, result}, want: answer},
 		"result then trailer": {lines: []string{result, `{"type":"system","subtype":"done"}`}, want: answer},
 		"plain output":        {lines: []string{"working", "done: all good"}, want: "done: all good"},
+		"antigravity":         {lines: []string{`{"event":"result","result":{"status":"OK","response":` + jsonString(answer) + `,"num_turns":3}}`}, want: answer},
 	} {
 		run := agentRun{hostDir: dir, name: "turn-" + strings.ReplaceAll(name, " ", "-")}
 		if err := os.WriteFile(run.host("out"), []byte(strings.Join(tc.lines, "\n")+"\n"), 0o644); err != nil {

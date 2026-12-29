@@ -486,6 +486,13 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 		spec.Env = map[string]string{}
 	}
 	spec.Env["VAPULA_AGENT_ID"] = eng.Name
+	if rt == "antigravity" || prov == "antigravity" {
+		// The worker container is restarted with the sign-in mounted when
+		// it was started without it (vap-tbsm).
+		if dir := harnesses.AgyAuthDir(); dir != "" {
+			spec.Env[harnesses.AgyAuthEnv] = dir
+		}
+	}
 	if prov != "claude" && prov != "codex" {
 		return spec, func() {}, nil
 	}
@@ -628,6 +635,11 @@ func (g GitPipelineExecutor) reviewerProviderFailed(ctx context.Context, run *jo
 	}
 	rs.Failures = append(rs.Failures, harnesses.ProviderFailure{Provider: rs.Provider, Model: rs.Model, Outcome: hRes.Outcome,
 		Detail: tailText(hRes.ErrorDetail, 500), At: time.Now().UTC()})
+	if hRes.Outcome == harnesses.OutcomeSignInFailed && g.ProviderSignedOut != nil {
+		// Counted out for the fleet: the next review or job leaves it out
+		// without spending a turn on it (vap-tbsm).
+		g.ProviderSignedOut(rs.Provider)
+	}
 	if len(rs.Refused) >= maxReviewSwitches || len(rs.Failures) > maxReviewFailures {
 		return false
 	}
