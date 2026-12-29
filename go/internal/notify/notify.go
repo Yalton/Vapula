@@ -1,6 +1,6 @@
 // Package notify sends Vapula's outward signals (vap-yk2y.3): a page to the
-// owner's phone when a job needs the owner or a priority-1 job fails, or when
-// vapulad raises an owner alert, and one feed post for each job outcome worth
+// owner's phone when vapulad raises an owner alert, such as a provider's
+// sign-in running out, and one feed post for each job outcome worth
 // reporting (a pull request opened or merged, a job failed or handed to the
 // owner). Pages are for severe problems: each has a dedup window and an
 // hourly limit, kept in the store so a restart does not page twice.
@@ -96,37 +96,33 @@ type JobEnd struct {
 	ErrorDetail string
 	PRNumber    int
 	PRURL       string
+	// JobURL opens the job in Vapula's web page, for the agent bead about
+	// it. "" when vapulad has no public URL.
+	JobURL string
 }
 
-// JobEnded sends what a job's end calls for: a page when the job needs the
-// owner or a priority-1 bead failed, and a feed post for an opened or merged
+// JobEnded sends what a job's end calls for: a feed post for an opened or merged
 // pull request, a failure, or a hand-off to the owner. Retries (queued),
 // holds and jobs that changed nothing are silent.
 func (s *Signals) JobEnded(ctx context.Context, e JobEnd) {
 	if s == nil {
 		return
 	}
-	if key, page, ok := s.jobPage(e); ok {
-		s.page(ctx, key, page)
-	}
 	if key, post, ok := s.jobPost(e); ok {
 		s.post(ctx, key, post)
 	}
 }
 
-// Alert pages an owner alert vapulad raised outside a job, such as its disk
-// filling up. key names the condition, not its current numbers ("disk:" and
-// the directory), so the same condition pages once per dedup window however
-// its text changes.
-func (s *Signals) Alert(ctx context.Context, key, text string) {
-	if s == nil {
+// OwnerAlert pages an owner alert vapulad raised outside a job, with its
+// own title and link: a provider whose sign-in ran out, or its disk almost
+// full (vap-i6ch). key names the condition, not its current numbers, so the
+// same condition pages once per dedup window however its text changes. Its
+// text is written for the phone already: whole sentences with no ids.
+func (s *Signals) OwnerAlert(ctx context.Context, key, title, text, link string) {
+	if s == nil || key == "" || strings.TrimSpace(text) == "" {
 		return
 	}
-	text = store.CleanAlertText(text)
-	if text == "" || key == "" {
-		return
-	}
-	s.page(ctx, "alert:"+key, Page{Title: "Vapula alert", Message: text, Tags: []string{"warning"}})
+	s.page(ctx, "alert:"+key, Page{Title: title, Message: text, Link: link, Tags: []string{"warning"}})
 }
 
 // Test sends one test page and one test post, at most once a day, so a new
@@ -138,7 +134,7 @@ func (s *Signals) Test(ctx context.Context) {
 	day := s.now().UTC().Format("2006-01-02")
 	s.page(ctx, "test:"+day, Page{
 		Title:   "Vapula test page",
-		Message: "Vapula can page you. This is a one-off test; real pages come only when a job needs you or a priority-1 job fails.",
+		Message: "This is a test page from Vapula. Nothing needs doing.",
 		Tags:    []string{"test_tube"},
 	})
 	s.post(ctx, "test:"+day, Post{
@@ -149,25 +145,19 @@ func (s *Signals) Test(ctx context.Context) {
 	})
 }
 
-func (s *Signals) jobPage(e JobEnd) (string, Page, bool) {
-	var title string
-	switch {
-	case e.FinalState == store.WorkStateNeedsOwner && !s.QuietPhases[e.Phase]:
-		title = "Vapula: needs you - " + e.Repo
-	case e.FinalState == store.WorkStateFailed && e.SourceKind == "bead" && e.Priority <= 1:
-		title = fmt.Sprintf("Vapula: P%d job failed - %s", e.Priority, e.Repo)
-	default:
-		return "", Page{}, false
+// ForAgent reports whether e goes to an agent as a bead (the package
+// ForAgent), with these signals' quiet phases. A nil *Signals still knows
+// the operator's own stop is quiet.
+func (s *Signals) ForAgent(e JobEnd) bool {
+	quiet := defaultQuiet
+	if s != nil && len(s.QuietPhases) > 0 {
+		quiet = s.QuietPhases
 	}
-	// A cause outside the work (the forge, the model server, usage) hits
-	// every job at once: one page for it, not one per job.
-	key := "job:" + e.ItemID + ":" + e.Phase
-	if systemic(e.Phase) {
-		key = "phase:" + e.Phase
-	}
-	msg := what(e) + "\n" + reason(e)
-	return key, Page{Title: title, Message: msg, Link: e.PRURL, Tags: []string{"rotating_light"}}, true
+	return ForAgent(e, quiet)
 }
+
+// defaultQuiet are the quiet phases with none configured.
+var defaultQuiet = map[string]bool{"stopped": true}
 
 func (s *Signals) jobPost(e JobEnd) (string, Post, bool) {
 	var verb, key string
@@ -271,9 +261,11 @@ func (s *Signals) logf(format string, args ...any) {
 }
 
 // systemic reports a phase whose cause is outside the job: the forge, the
-// model server, the credential broker or provider usage kept failing.
+// model server, the credential broker, worker launches or the providers
+// kept failing, or something Vapula needs to run jobs is missing. One agent
+// bead covers every job it stops (FaultTitle).
 func systemic(phase string) bool {
-	return strings.HasSuffix(phase, "_exhausted")
+	return phase == "env_blocked" || strings.HasSuffix(phase, "_exhausted")
 }
 
 // broken reports a phase where Vapula's own tooling kept a job from running.

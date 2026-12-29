@@ -145,6 +145,39 @@ func (s *Server) WaitsForSignIn(agentID string) bool {
 	return true
 }
 
+// WaitsForProviders reports whether every frontier provider agentID may
+// use is out for a reason that passes by itself or by the owner's sign-in:
+// out of usage (measured, or a job refused for it), signed out, or out for
+// a drill. Its jobs then wait queued and start by themselves, rather than
+// going to the owner or an agent (vap-i6ch). A provider in any other state,
+// or a broker that cannot be read, does not count as waiting.
+func (s *Server) WaitsForProviders(agentID string) bool {
+	provs := s.agentProviders(agentID)
+	if len(provs) == 0 {
+		return false
+	}
+	statuses, err := s.providerStatuses()
+	if err != nil {
+		return false
+	}
+	threshold := 0.0
+	if cfg, err := s.settings.Load(); err == nil {
+		threshold = cfg.Fleet.UsageThreshold
+	}
+	for _, p := range provs {
+		switch st := statuses[p]; st.State {
+		case refusedState, signedOutState, drillState:
+		case "ok":
+			if !overUsage(statuses, p, threshold) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // agentProviders is the frontier providers agentID's engine names, as set
 // (before any provider out of usage is dropped).
 func (s *Server) agentProviders(agentID string) []string {

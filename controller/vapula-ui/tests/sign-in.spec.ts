@@ -94,3 +94,13 @@ test("an agent on a signed-out provider says so in plain words, with the button"
   await expect(notice).toContainText("This signs Claude in for the whole fleet: Clio, Nova.");
   await expect(notice.getByRole("button", { name: "Sign in again" })).toBeVisible();
 });
+
+// vap-i6ch: the sign-in alert's link opens Settings on the Providers tab, through the login.
+test("the sign-in alert's link opens the Providers tab", async ({ page }) => {
+  await signedOutClaude(page);
+  await page.goto("/settings?tab=providers");
+  await page.getByLabel("Password").fill("pw");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("tab", { name: "Providers" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("sign-in-claude").getByRole("button", { name: "Sign in again" })).toBeVisible();
+});

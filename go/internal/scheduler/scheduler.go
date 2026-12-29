@@ -81,6 +81,14 @@ type Scheduler struct {
 	// now, to review PRs the local model wrote (ReviewHeldPRs); "" when
 	// none can. nil: held PRs wait for the owner.
 	HeldReviewAgent func() string
+	// JobLink is the web page address of a job's thread for the owner's
+	// page, or "" (Server.JobLink); nil links no job.
+	JobLink func(threadID string) string
+	// FileAgentFault files a bead for an agent about a job that stopped for
+	// Vapula's own trouble, such as a review that could not finish, so the
+	// owner is not paged for it (vap-i6ch; Server.FileAgentFault). nil
+	// files nothing.
+	FileAgentFault FaultFiler
 	// ProviderRefused is told the provider of each job its provider refused
 	// for a usage limit, so it counts as out for a while (Server.
 	// ProviderRefused); nil records nothing.
@@ -93,6 +101,10 @@ type Scheduler struct {
 	// out because its sign-in is missing or refused: its jobs wait for the
 	// owner to sign in again instead of going to the owner (vap-m8ue).
 	WaitsForSignIn func(agentID string) bool
+	// WaitsForProviders reports whether every frontier provider of an agent
+	// is out of usage or signed out, so its jobs wait queued and start by
+	// themselves (Server.WaitsForProviders, vap-i6ch); nil: never.
+	WaitsForProviders func(agentID string) bool
 
 	// Stops lets the operator stop a running job by its thread (POST
 	// /api/threads/{id}/stop).
