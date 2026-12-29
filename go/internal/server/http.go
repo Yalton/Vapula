@@ -51,10 +51,13 @@ type Server struct {
 	ownerAlert OwnerAlerter
 	// faultWatch remembers which waiting fault beads were paged
 	// (fault_watch.go).
-	faultWatch  faultWatch
-	forgeToken  string
-	githubToken string
-	mux         *http.ServeMux
+	faultWatch faultWatch
+	// defaultBranch remembers the red default-branch heads already reported,
+	// per watched repository (default_branch_watch.go).
+	defaultBranch defaultBranchWatch
+	forgeToken    string
+	githubToken   string
+	mux           *http.ServeMux
 	// limits are the limits vapulad loaded (WithLimits); nil in tests.
 	limits *config.LoadedLimits
 	// broker is the credential broker's admin socket, which lists the

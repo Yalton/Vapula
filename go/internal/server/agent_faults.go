@@ -111,9 +111,12 @@ func (s *Server) fileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 // agentFaultBody says which job stopped, where to look and what to do.
 func agentFaultBody(f scheduler.AgentFault) string {
 	var body strings.Builder
-	if f.Repo == "" {
+	switch {
+	case f.Repo == "":
 		fmt.Fprintf(&body, "Vapula found this outside any job (%s). An agent can deal with it, so the owner was not paged; this bead is for an agent.\n\n", f.Phase)
-	} else {
+	case f.Phase == "default_branch_red":
+		fmt.Fprintf(&body, "The checks fail on the head of %s's default branch (%s). An agent can look into this, so the owner was not paged; this bead is for an agent.\n\n", f.Repo, f.Phase)
+	default:
 		fmt.Fprintf(&body, "A job in %s stopped (%s). An agent can look into this, so the owner was not paged; this bead is for an agent.\n\n", f.Repo, f.Phase)
 	}
 	if f.JobTitle != "" {
@@ -129,13 +132,23 @@ func agentFaultBody(f scheduler.AgentFault) string {
 	if f.Phase == "review_changes_requested" {
 		label = "Open review points"
 	}
-	fmt.Fprintf(&body, "\n%s: %s\n\n", label, store.CleanAlertText(f.Detail))
+	fmt.Fprintf(&body, "\n%s: %s\n", label, store.CleanAlertText(f.Detail))
+	if len(f.Failures) > 0 {
+		body.WriteString("\nChecks failing:\n")
+		for _, line := range f.Failures {
+			fmt.Fprintf(&body, "- %s\n", line)
+		}
+	}
+	body.WriteString("\n")
 	switch f.Phase {
 	case "review_changes_requested":
 		body.WriteString("The reviewer still asks for changes after every repair round. In a fresh session, on another provider than the author's where possible, " +
 			"fix the open review points on the pull request, or show on it why they are wrong. ")
 	case "disk_full":
 		body.WriteString("Free space on the disk that holds Vapula's state: old job checkouts, worker images and caches first. Delete nothing that has no backup. ")
+	case "default_branch_red":
+		body.WriteString("Find out why these checks fail on the default branch's head commit and fix the cause there. Vapula adds a note when the branch is red at a new " +
+			"commit, and notes here when it is green again; whoever fixes it closes this bead. ")
 	default:
 		body.WriteString("Find out why it stopped and fix the cause, in Vapula or in the job's repository. Then rerun the job, or press Review again on a review. ")
 	}

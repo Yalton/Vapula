@@ -93,6 +93,10 @@ func (s *Scheduler) jobEnd(item *store.WorkItem, outcome ExecutionOutcome) notif
 type AgentFault struct {
 	Title, Repo, JobTitle, Phase, Detail string
 	PRURL, JobURL                        string
+	// Failures are plain lines listing what failed, as they go on the bead
+	// (a red default branch files one per failing check, with its run link,
+	// vap-5d5n). They are kept as written; Detail is cleaned for a page.
+	Failures []string
 }
 
 // FaultFiler files one bead for an agent about f; a repeat of an open one
