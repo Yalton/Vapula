@@ -27,8 +27,9 @@ func listOf(ids ...string) []ModelInfo {
 var nova = AgentEngine{AgentID: "nova", Runtime: "auto", Provider: "frontier",
 	Models: map[string]string{"codex": "gpt-5.6-terra", "claude": "claude-opus-5-6"}}
 
-// The tier table Vapula ships parses and names a medium model for Claude and
-// Codex, and none for Antigravity (behind its credits guard, vap-j235).
+// The tier table Vapula ships parses and names a medium model for Claude,
+// Codex and Antigravity; every agy run keeps paid credits off whatever the
+// model (agy_credits.go, vap-j235), and reviews run on these (vap-52rg).
 func TestTheShippedTierTableHasMediumModels(t *testing.T) {
 	data, err := config.Config{}.ModelTiersYAML()
 	if err != nil {
@@ -38,7 +39,7 @@ func TestTheShippedTierTableHasMediumModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tiers.Medium("codex")) == 0 || len(tiers.Medium("claude")) == 0 || len(tiers.Medium("antigravity")) != 0 {
+	if len(tiers.Medium("codex")) == 0 || len(tiers.Medium("claude")) == 0 || len(tiers.Medium("antigravity")) == 0 {
 		t.Fatalf("medium tiers = %v / %v / %v", tiers.Medium("codex"), tiers.Medium("claude"), tiers.Medium("antigravity"))
 	}
 }

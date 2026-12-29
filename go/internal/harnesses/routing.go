@@ -106,7 +106,9 @@ func BuildRuntimeCommand(runtime, model, prompt string) []string {
 		// Credits stay off for this session whatever the home's settings say (agy_credits.go).
 		args := []string{"agy", "--dangerously-skip-permissions", "--print-timeout", "0s", "--output-format", "stream-json",
 			"--settings", AgyNoCreditsSettings, "-p", prompt}
-		if strings.HasPrefix(model, "Gemini ") || strings.HasPrefix(model, "Claude ") {
+		// A model id from `agy models` (gemini-4-neon-medium) or an older
+		// display name ("Gemini 3 Pro"); anything else keeps agy's default.
+		if strings.HasPrefix(model, "gemini-") || strings.HasPrefix(model, "Gemini ") || strings.HasPrefix(model, "Claude ") {
 			args = append(args, "--model", model)
 		}
 		return args

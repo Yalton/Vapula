@@ -8,6 +8,7 @@ import { ScannerTrustSettings } from "./ScannerTrustSettings";
 import { DEFAULT_ORDER, OtherConfigOverview, TechnicalDetails } from "./OtherConfiguration";
 import { CredentialSettings } from "./CredentialSettings";
 import { TrackRecordPanel } from "./TrackRecord";
+import { ReviewerSettings } from "./ReviewerSettings";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 
 const LOCAL_PROVIDERS: string[] = ["local"];
@@ -22,7 +23,8 @@ const DEFAULT_IDLE_MINUTES = 30;
 const idleOf = (agent: AgentSettings) => agent.idle_minutes ?? DEFAULT_IDLE_MINUTES;
 const wholeIn = (value: unknown, low: number, high: number) =>
   typeof value === "number" && Number.isInteger(value) && value >= low && value <= high;
-const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint"];
+const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint", "fleet.review_agents",
+  ...["claude", "antigravity", "codex"].map((p) => `fleet.review_models.${p}`)];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", providers: "Providers", record: "Track record", other: "Other configuration" } as const;
 const CONFLICT = "settings changed elsewhere; reload and reapply";
@@ -190,6 +192,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   const [settings, setSettings] = useState<FleetSettings | null>(null);
   const [engineOptions, setEngineOptions] = useState<EngineOptions | null>(null);
   const [fleet, setFleet] = useState<FleetLimits | null>(null);
+  const [reviewDefaults, setReviewDefaults] = useState<Record<string, string>>({});
   const [draft, setDraft] = useState<AgentSettings | null>(null);
   const [team, setTeam] = useState<Team | null>(null);
   const [ownerConfig, setOwnerConfig] = useState<OperatorConfigReply | null>(null);
@@ -227,8 +230,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   };
 
   const load = (keep: string | null) => {
-    api.settingsDetail().then(({ settings: loaded, engine_options: options }) => {
-      setSettings(loaded); setEngineOptions(options ?? null); setFleet(loaded.fleet); setTeam(loaded.team ?? null);
+    api.settingsDetail().then(({ settings: loaded, engine_options: options, review_model_defaults: reviews }) => {
+      setReviewDefaults(reviews ?? {}); setSettings(loaded); setEngineOptions(options ?? null); setFleet(loaded.fleet); setTeam(loaded.team ?? null);
       setConflict(false); setError(null); setPicture("");
       setDraft(keep && options ? loaded.agents.find((a) => a.id === keep) ?? null : null);
     }).catch(fail);
@@ -612,7 +615,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       {credentialStatus && <CredentialSettings status={credentialStatus} onStatus={setCredentialStatus} />}
       {hostConfig && ownerConfig && <TechnicalDetails host={hostConfig} owner={ownerConfig} />}
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
-      <p className="text-sm text-slate-400">These values are saved in <code>settings.json</code> without a restart. Later worker launches and capacity decisions can use them in existing jobs too.</p>
+      <p className="text-sm text-slate-400">These settings take effect without a restart. Later worker launches and capacity decisions use them, in jobs already running too.</p>
       <div>
         <label htmlFor="fleet-threshold" className={label}>Usage threshold (%)</label>
         <input id="fleet-threshold" type="number" min={1} max={100} className={input} value={fleet.usage_threshold}
@@ -625,6 +628,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           onChange={(e) => setFleet({ ...fleet, local_endpoint: e.target.value })} />
         <FieldMessage error={error} field="fleet.local_endpoint" name="local_endpoint" />
       </div>
+      <ReviewerSettings fleet={fleet} saved={settings.fleet} agents={settings.agents} defaults={reviewDefaults} error={error}
+        busy={busy} onChange={setFleet} onSave={() => saveFleet()} />
       <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.02] p-4">
         <div className="flex items-center justify-between gap-2">
           <div>

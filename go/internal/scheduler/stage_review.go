@@ -426,6 +426,9 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 	// wrote the work: it reviews on another of its providers (vap-m8ue).
 	if rs.Reviewer == "" || (rs.Reviewer == run.item.AgentID && len(rs.Refused) == 0 && !js.Engine.Picks()) {
 		rs.Provider = js.Provider
+		if m := g.ownReviewModel(js.Provider); m != "" {
+			spec.Model, rs.Model = m, m
+		}
 		return spec, func() {}, nil
 	}
 	eng := harnesses.AgentEngine{AgentID: rs.Reviewer, Name: rs.Reviewer}
@@ -452,6 +455,9 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 			delete(eng.Models, js.Provider)
 		}
 	}
+	// Reviews run on the review models, chosen after the writer's provider
+	// is left out above (vap-52rg).
+	eng = g.withReviewModels(eng)
 	// A named model that does not work reviews as its medium-tier
 	// substitute, never the model that wrote the work (vap-m8ue).
 	eng = g.Models.Apply(eng, js.Provider, js.Model)
