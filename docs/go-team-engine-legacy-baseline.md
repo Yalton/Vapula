@@ -95,7 +95,7 @@ guessed.
 |---|---|---|---|
 | Builder run fails | retried once; a second failure sticks the piece (States) | stage 2 runs builders through `GitPipelineExecutor` with `stage_start/agent/check` (which owns verify repair and launch/infra requeue limits) | same shape; the exact builder failure retry count before sticking a piece is not stated in the design — **needs source** to confirm "once" before the builder bead fixes it |
 | Piece reviewer run fails | another fleet agent may replace it; failing that, one fallback to the builder's own local agent unless the failed review already ran on its model (The team) | stage 3: reuse `stage_review` runtime and grants, "prefer a different model"; every invocation including swaps is recorded; exhaustion sticks the piece and wakes the lead | resolved rule agrees with the design; the legacy fallback-to-builder-agent order is not carried into the design text — keep it as a recorded swap or drop it deliberately when the reviewer bead is filed (**owner decision**) |
-| Reviewer leaves no usable verdict | runbook conflicted (see below); verdict files "fail only for structural errors" with truncation rules (`vap-vu7x`) | stage 3: "repeated invalid output sticks the piece and wakes the lead"; approval bound to candidate tree and base | intentional difference D1/D2; `stage_review.go` fails immediately on invalid verdict without retrying, so the retry count for "repeated invalid output" and whether legacy truncated notes the same way are open (**needs source**) |
+| Reviewer leaves no usable verdict | runbook conflicted (see below); verdict files "fail only for structural errors" with truncation rules (`vap-vu7x`) | stage 3: "repeated invalid output sticks the piece and wakes the lead"; approval bound to candidate tree and base | intentional difference D1/D2; `stage_review.go` gives one extra turn (`AfterTurn`) for an unusable verdict before failing, so whether piece review matches that single-retry limit and whether legacy truncated notes the same way are open (**needs source**) |
 | Reviewer asks for changes | `changes` notes go back; `review_rounds` (default 2) before the piece sticks (Limits) | stage 3: "`changes` returns notes to the builder for repair, verify and another review"; exhaustion sticks and wakes the lead | same |
 | PR merge conflict | close the PR, rebuild once on the new integration branch; a second conflict sticks (Pieces and pull requests) | stage 4: "allow one conflict retry"; repair and rebase pushes go through the candidate gate; `rebases` counter persisted | same count; the design additionally re-reviews after a rebase (D2) |
 | Restart / crash mid-flight | merged pieces kept, workers reattached, an interrupted lead run is run again (Known gaps) | keep `job.json` reattachment and cleanup; reconcile an already-merged PR on restart; persist the PR before waiting; commit each outcome and its next wakeup once, guarded by the active run ID and revision; reject stale revisions | intentional difference D3: legacy's plain re-run had no documented exactly-once guard |
@@ -133,10 +133,12 @@ as an approval.
 The decision rests on more than the design's say-so:
 
 - The Go PR gate this repository already runs does exactly this: a reviewer
-  stopped by usage limits reviews again on another provider and then on local,
-  and "a reviewer that fails otherwise, or leaves no valid verdict, never
-  counts as approval: the PR goes to the owner" (`stage_review.go`); its tests
-  pin that "a verdict file the author planted, or none at all, is not an
+  stopped by a provider failure (usage limit, refused model, expired sign-in,
+  or an outage outlasting `frontier_retry_window`) reviews again on another
+  allowed provider and then on local, an unusable verdict gets one extra turn
+  to fix it, and "a reviewer that fails otherwise, or leaves no valid verdict,
+  never counts as approval: the PR goes to the owner" (`stage_review.go`); its
+  tests pin that "a verdict file the author planted, or none at all, is not an
   approval" (`review_test.go`).
 - The fleet-wide failure philosophy escalates to a person instead of passing
   work through: two failed attempts move a bead up the tier ladder, and failing

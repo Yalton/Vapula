@@ -166,3 +166,34 @@ func TestAProviderThatRefusedAJobIsOutForAWhile(t *testing.T) {
 		t.Error("after the cooldown, Nova still leaves Antigravity out")
 	}
 }
+
+// A provider that refused a job's sign-in is out like a refused usage
+// limit, and an agent whose every provider is signed out waits for the
+// owner's sign-in (WaitsForSignIn); one with a provider left does not
+// (vap-m8ue).
+func TestAJobWaitsWhenEveryProviderIsSignedOut(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	settings := `{"version":1,"agents":[
+		{"id":"nova","engine":{"runtime":"auto","models":{"claude":"opus","codex":"gpt-6.3-astra"}}},
+		{"id":"clio","engine":{"runtime":"claude-code","provider":"claude","model":"opus"}}]}`
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
+		return map[string]harnesses.BrokerProviderStatus{"claude": {State: "needs-login"}, "codex": {State: "ok"}}, nil
+	}
+	if srv.WaitsForSignIn("nova") {
+		t.Fatal("Nova waits for a sign-in with Codex still signed in")
+	}
+	if !srv.WaitsForSignIn("clio") {
+		t.Fatal("Clio, signed out of its only provider, does not wait for the sign-in")
+	}
+	srv.ProviderSignedOut("codex")
+	srv.usage = usageCache{}
+	if _, ok := srv.ResolveAgent("nova").Models["codex"]; ok {
+		t.Error("Nova still has Codex after it refused a job's sign-in")
+	}
+	if !srv.WaitsForSignIn("nova") {
+		t.Error("with both providers signed out, Nova's jobs do not wait for the sign-in")
+	}
+}

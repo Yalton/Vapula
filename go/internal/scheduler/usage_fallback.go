@@ -39,19 +39,19 @@ func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome 
 	if next == "" {
 		outcome.FinalState = store.WorkStateNeedsOwner
 		outcome.Phase = PhaseUsageLimit + "_exhausted"
-		outcome.ErrorDetail = fmt.Sprintf("%s is out of usage and no other agent can take the job: %s", item.AgentID, outcome.ErrorDetail)
+		outcome.ErrorDetail = fmt.Sprintf("%s's provider %s and no other agent can take the job: %s", item.AgentID, failureReason(*outcome), outcome.ErrorDetail)
 		s.usageNotice(ctx, threadID, item, now, outcome.ErrorDetail)
 		return
 	}
 	if err := s.Store.SetWorkItemAgent(ctx, item.ID, next, now); err != nil {
 		outcome.FinalState = store.WorkStateNeedsOwner
-		outcome.ErrorDetail = fmt.Sprintf("%s is out of usage; moving the job to %s failed: %v", item.AgentID, next, err)
+		outcome.ErrorDetail = fmt.Sprintf("%s's provider %s; moving the job to %s failed: %v", item.AgentID, failureReason(*outcome), next, err)
 		return
 	}
 	if threadID != "" {
 		_ = s.Store.ReassignThread(ctx, threadID, next, "queued", "")
 	}
-	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s is out of usage; the job moves to %s and starts again.", item.AgentID, next))
+	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s's provider %s; the job moves to %s and starts again.", item.AgentID, failureReason(*outcome), next))
 }
 
 // maxProviderSwitches bounds how often an agent that picks its provider
@@ -73,7 +73,7 @@ func (s *Scheduler) runAgainOnAnotherProvider(ctx context.Context, item *store.W
 		}
 		outcome.FinalState = store.WorkStateNeedsOwner
 		outcome.Phase = PhaseUsageLimit + "_exhausted"
-		outcome.ErrorDetail = fmt.Sprintf("%s's providers refused the job for usage %d times: %s", item.AgentID, n, outcome.ErrorDetail)
+		outcome.ErrorDetail = allProvidersFailedDetail(item.AgentID, item.PayloadJSON, outcome.ErrorDetail)
 		s.usageNotice(ctx, threadID, item, now, outcome.ErrorDetail)
 		return
 	}
@@ -81,7 +81,7 @@ func (s *Scheduler) runAgainOnAnotherProvider(ctx context.Context, item *store.W
 	if who == "" {
 		who = "its provider"
 	}
-	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s is out of usage; %s runs the job again on another provider.", who, item.AgentID))
+	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s %s; %s runs the job again on its next provider.", who, failureReason(*outcome), item.AgentID))
 }
 
 // waitForFrontier handles a job its agent would not run on the local model
@@ -92,11 +92,17 @@ func (s *Scheduler) waitForFrontier(ctx context.Context, item *store.WorkItem, o
 		s.backToHeld(ctx, item, outcome, now)
 		return
 	}
+	if s.WaitsForSignIn != nil && s.WaitsForSignIn(item.AgentID) {
+		// Only the owner signing in again helps: the job waits for that,
+		// uncounted, and starts by itself afterwards.
+		s.usageNotice(ctx, itemThreadID(item), item, now, "Every provider this job may use needs the owner to sign in again; the job waits and starts by itself afterwards.")
+		return
+	}
 	n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
 	if err == nil && n >= maxProviderSwitches {
 		outcome.FinalState = store.WorkStateNeedsOwner
 		outcome.Phase = PhaseNoFrontier + "_exhausted"
-		outcome.ErrorDetail = fmt.Sprintf("no frontier provider had usage across %d starts: %s", n, outcome.ErrorDetail)
+		outcome.ErrorDetail = allProvidersFailedDetail(item.AgentID, item.PayloadJSON, fmt.Sprintf("no frontier provider could take it across %d starts: %s", n, outcome.ErrorDetail))
 	}
 	s.usageNotice(ctx, itemThreadID(item), item, now, outcome.ErrorDetail)
 }

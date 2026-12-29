@@ -108,13 +108,6 @@ type Driver interface {
 
 // RunWithLimits executes fn under an idle-activity bound. There is no
 // wall-clock limit: a worker that keeps working runs until it finishes.
-//
-// The bound means silence, not a scheduling deadline: the watchdog decides
-// from how long ago the worker last showed activity, so a host busy enough
-// to leave the watchdog goroutine unscheduled past the limit never stops a
-// worker whose events kept arriving (or arrived while it waited). Picking
-// the timer over a pending activity signal on wake would read that delay as
-// idleness and could stop an active worker.
 func RunWithLimits(
 	parent context.Context,
 	idleTimeout time.Duration,
@@ -125,14 +118,9 @@ func RunWithLimits(
 	defer cancel()
 
 	var idleFired atomic.Bool
-	// lastAct is the monotonic nanoseconds since start of the worker's last
-	// activity; zero means none yet. A decision measures the silence from it,
-	// so late wakeups never read as idleness while events keep arriving.
-	var lastAct atomic.Int64
 
 	activityCh := make(chan struct{}, 1)
 	touch := func() {
-		lastAct.Store(time.Since(start).Nanoseconds())
 		select {
 		case activityCh <- struct{}{}:
 		default:
@@ -149,22 +137,18 @@ func RunWithLimits(
 				case <-doneCh:
 					return
 				case <-activityCh:
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(idleTimeout)
 				case <-timer.C:
-				}
-				// Fire only on real silence: how long it has been since the
-				// worker last showed activity, not how long the watchdog ran.
-				if time.Since(start).Nanoseconds()-lastAct.Load() >= idleTimeout.Nanoseconds() {
 					idleFired.Store(true)
 					cancel()
 					return
 				}
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(idleTimeout)
 			}
 		}()
 	}
@@ -202,8 +186,16 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeOOM, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrModelDegenerate):
 		return RunResult{Outcome: OutcomeModelDegenerate, ErrorDetail: err.Error()}
+	case errors.Is(err, ErrModelRefused):
+		return RunResult{Outcome: OutcomeModelRefused, ErrorDetail: err.Error()}
+	case errors.Is(err, ErrSignInFailed):
+		return RunResult{Outcome: OutcomeSignInFailed, ErrorDetail: err.Error()}
 	case errors.Is(err, ErrModelUnavailable):
 		return RunResult{Outcome: OutcomeModelUnavailable, ErrorDetail: err.Error()}
+	case IsSignInFailure(err.Error()):
+		// Before the broker's refusals: its "needs login" is the
+		// provider's sign-in, not a stale grant.
+		return RunResult{Outcome: OutcomeSignInFailed, ErrorDetail: err.Error()}
 	case brokerRefusal(err.Error()) == OutcomeBrokerPolicy:
 		return RunResult{Outcome: OutcomeBrokerPolicy, ErrorDetail: err.Error()}
 	case brokerRefusal(err.Error()) == OutcomeBrokerRefused:
@@ -211,6 +203,8 @@ func failedRunResult(err error) RunResult {
 		return RunResult{Outcome: OutcomeBrokerRefused, ErrorDetail: err.Error()}
 	case IsUsageLimit(err.Error()):
 		return RunResult{Outcome: OutcomeUsageLimit, ErrorDetail: err.Error()}
+	case IsModelRefusal(err.Error()):
+		return RunResult{Outcome: OutcomeModelRefused, ErrorDetail: err.Error()}
 	default:
 		return RunResult{Outcome: OutcomeFailed, ErrorDetail: err.Error()}
 	}
