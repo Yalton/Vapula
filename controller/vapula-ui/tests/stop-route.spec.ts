@@ -28,5 +28,9 @@ for (const view of [{ name: "desktop", width: 1440, height: 900 }, { name: "mobi
     await page.goto("/?contact=local&thread=d-seeded-to-sender");
     await expect(page.getByTestId("stop-route")).toHaveText("Sent back to cibot, which sent this job. It reads the outcome through Vapula's API.");
     if (shots) await page.screenshot({ path: `${shots}/to-sender-${view.name}.png` });
+    // The line stays readable in the light theme, which remaps the pale text colours.
+    await page.emulateMedia({ colorScheme: "light" });
+    await expect(page.getByTestId("stop-route")).toHaveCSS("color", "rgb(7, 89, 133)");
+    if (shots) await page.screenshot({ path: `${shots}/to-sender-${view.name}-light.png` });
   });
 }

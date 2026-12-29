@@ -109,6 +109,20 @@ func TestBlockedStopsGoToAnAgentOrTheSenderNotTheInbox(t *testing.T) {
 		t.Fatalf("cibot-desk mail = %+v (%v), want one about d-api", mail, err)
 	}
 
+	// A rerun starts its attempts again; its stop is mailed when its report
+	// is new, and once when it repeats.
+	e := notify.JobEnd{ItemID: "direct:d-api", ExternalID: "d-api", Repo: "acme/app", FinalState: store.WorkStateBlocked,
+		Phase: scheduler.PhaseNoChangeNeeded}
+	for _, detail := range []string{"No change made: blocked again, a new report.", "No change made: blocked again, a new report."} {
+		e.ErrorDetail = detail
+		if err := srv.TellSender(ctx, "cibot", e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mail, _ = st.ListInboxMail(ctx, store.StandingMailboxKey("cibot-desk"), 0, time.Now()); len(mail) != 2 {
+		t.Fatalf("cibot-desk has %d mails after a rerun's stop, want 2", len(mail))
+	}
+
 	var th map[string]any
 	getJSON(t, ts.URL+"/api/threads/d-token", &th)
 	route, _ := th["stop_route"].(map[string]any)

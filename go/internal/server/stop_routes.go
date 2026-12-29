@@ -2,8 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -32,7 +33,9 @@ func (s *Server) StopSender(client string) string {
 }
 
 // TellSender mails sender's first standing mailbox about its blocked job,
-// once per attempt (scheduler.Scheduler.TellSender). A sender with no
+// once per job and report (scheduler.Scheduler.TellSender): a rerun resets
+// the job's attempts, so the key is the report itself, and a rerun that
+// stops with the same report is not mailed twice. A sender with no
 // standing mailbox reads the job through the API, and is sent nothing.
 func (s *Server) TellSender(ctx context.Context, sender string, e notify.JobEnd) error {
 	c := s.apiClient(sender)
@@ -48,11 +51,13 @@ func (s *Server) TellSender(ctx context.Context, sender string, e notify.JobEnd)
 	if jobID == "" {
 		jobID = e.ItemID
 	}
+	body := stopMailBody(e, jobID)
+	sum := sha256.Sum256([]byte(body))
 	_, _, err := s.store.SendCoordMailOnce(ctx, store.CoordMail{
 		ID: "cm-" + randomMailID(), SenderPrincipal: stopMailSender, RecipientKey: store.StandingMailboxKey(box),
-		Body: stopMailBody(e, jobID), Priority: "normal", State: "queued", CreatedAt: now.Unix(),
+		Body: body, Priority: "normal", State: "queued", CreatedAt: now.Unix(),
 		ExpiresAt: now.Add(HeldMailWindow).Unix(),
-	}, box, "stop:"+e.ItemID+":"+strconv.Itoa(e.Attempts))
+	}, box, "stop:"+e.ItemID+":"+hex.EncodeToString(sum[:8]))
 	return err
 }
 
