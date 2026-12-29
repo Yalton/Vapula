@@ -63,6 +63,10 @@ func FaultTitle(e JobEnd) string {
 	}
 	if e.FinalState == store.WorkStateBlocked {
 		// A job blocked for missing access (StopRouteOf, vap-wulp).
+		// The job's id keeps two jobs with one title on beads of their own.
+		if e.ExternalID != "" {
+			what += " (job " + e.ExternalID + ")"
+		}
 		return "In " + repo + ", " + what + " is missing " + lackingPhrase(StopRouteOf(e).Lacking)
 	}
 	switch phase := e.Phase; {

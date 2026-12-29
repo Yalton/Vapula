@@ -100,7 +100,7 @@ func TestBlockedStopsGoToAnAgentOrTheSenderNotTheInbox(t *testing.T) {
 	if inbox["d-token"] || inbox["d-api"] || !inbox["d-asowner"] || !inbox["d-approval"] {
 		t.Fatalf("inbox = %v, want d-asowner and d-approval only", inbox)
 	}
-	if len(fb.created) != 1 || fb.created[0].Title != "In app, “Job d-token” is missing a token or login" ||
+	if len(fb.created) != 1 || fb.created[0].Title != "In app, “Job d-token” (job d-token) is missing a token or login" ||
 		!strings.Contains(fb.created[0].Description, "it is missing a token or login") {
 		t.Fatalf("beads = %+v, want one naming the missing token", fb.created)
 	}
@@ -261,5 +261,17 @@ func TestStopRoutesFollowWhoCanStillRead(t *testing.T) {
 	getJSON(t, ts.URL+"/api/threads/d-sent", &th)
 	if th["stop_route"] != nil {
 		t.Fatalf("d-sent page still names its removed sender: %v", th["stop_route"])
+	}
+}
+
+// "vapula" signs Vapula's own stop mail, so no client may hold a mailbox of
+// that name and send mail that looks like Vapula's.
+func TestNoClientHoldsVapulasMailboxName(t *testing.T) {
+	srv, _, _ := newTestServer(t, WithAPIClients(
+		VapulaAPIClient{Name: "sly", TokenSHA256: tokenHash("tok-s"), Repos: []string{"acme/*"}, Mailboxes: []string{stopMailSender, "sly-desk"}},
+	))
+	boxes := srv.standingMailboxes()
+	if _, ok := boxes[stopMailSender]; ok || boxes["sly-desk"] != "sly" {
+		t.Fatalf("standing mailboxes = %v, want sly-desk only", boxes)
 	}
 }

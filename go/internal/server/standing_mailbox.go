@@ -43,7 +43,8 @@ func (s *Server) standingMailboxes() map[string]string {
 			continue
 		}
 		for _, b := range c.Mailboxes {
-			if _, taken := out[b]; !taken && standingMailboxName.MatchString(b) {
+			// "vapula" signs Vapula's own mail (stopMailSender), so no client may hold it.
+			if _, taken := out[b]; !taken && standingMailboxName.MatchString(b) && b != stopMailSender {
 				out[b] = c.Name
 			}
 		}

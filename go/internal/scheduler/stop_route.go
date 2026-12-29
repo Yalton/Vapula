@@ -16,6 +16,13 @@ import (
 // worked, so the owner's Inbox skips it; any other end, or a hand-off that
 // failed, clears the record and leaves the job with the owner.
 func (s *Scheduler) routeStop(ctx context.Context, item *store.WorkItem, e *notify.JobEnd) {
+	if e.FinalState == store.WorkStateBlocked {
+		// The owner wrote while this attempt ran: the job runs again with the
+		// message, so this end is not one to hand on.
+		if pending, err := s.Store.FollowUpPending(ctx, item.ID); err != nil || pending {
+			return
+		}
+	}
 	threadID := itemThreadID(item)
 	if e.FinalState == store.WorkStateBlocked && s.SenderOf != nil && threadID != "" {
 		if th, err := s.Store.GetThread(ctx, threadID); err == nil && th != nil && th.Client != "" {
@@ -30,8 +37,11 @@ func (s *Scheduler) routeStop(ctx context.Context, item *store.WorkItem, e *noti
 	case notify.RouteSender:
 		routed = true // the sender reads the job's state and reason through the API
 		if s.TellSender != nil {
+			// A mail that could not go (a full mailbox, say) leaves the job
+			// with the owner: a sender waiting on its mail would never hear.
 			if err := s.TellSender(ctx, e.Sender, *e); err != nil {
 				fmt.Printf("vapulad sender not told item=%s sender=%s err=%v\n", item.ID, e.Sender, err)
+				routed = false
 			}
 		}
 	}

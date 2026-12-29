@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/store"
@@ -113,7 +114,7 @@ func TestBlockedJobMissingAccessGoesToAnAgent(t *testing.T) {
 		if r == nil || r.Route != notify.RouteAgent || r.Lacking != c.lacking {
 			t.Fatalf("%s: route = %+v, want an agent, lacking %q", c.detail, r, c.lacking)
 		}
-		if len(fx.faults) != 1 || fx.faults[0].Title != "In app, “Ship it” is missing "+c.lacking ||
+		if len(fx.faults) != 1 || fx.faults[0].Title != "In app, “Ship it” (job d-job) is missing "+c.lacking ||
 			fx.faults[0].Lacking != c.lacking || fx.faults[0].Phase != PhaseNoChangeNeeded || fx.faults[0].Detail != c.detail {
 			t.Fatalf("%s: faults = %+v", c.detail, fx.faults)
 		}
@@ -167,5 +168,25 @@ func TestALaterOwnerStopClearsTheRoute(t *testing.T) {
 	th := store.Thread{ID: "d-job", State: "queued"}
 	if store.RoutedNow(&store.ThreadStopRoute{Route: notify.RouteAgent, State: store.WorkStateBlocked}, th) {
 		t.Fatal("a requeued thread is not routed")
+	}
+}
+
+// A sender whose stop mail could not go (a full mailbox) never hears of the
+// job, so the job stays with the owner; and an attempt the owner wrote to
+// while it ran runs again with the message, so its end is not handed on.
+func TestBlockedJobStaysWithTheOwnerWhenTheSenderIsNotToldOrItRunsAgain(t *testing.T) {
+	fx := newStopRouteFixture(t, "cibot", map[string]bool{"cibot": true}, nil)
+	fx.sched.TellSender = func(context.Context, string, notify.JobEnd) error { return errors.New("mailbox full") }
+	if r := fx.end(t, store.WorkStateBlocked, PhaseNoChangeNeeded, statusReport); r != nil {
+		t.Fatalf("route = %+v, want the owner's when the sender's mail failed", r)
+	}
+
+	fx = newStopRouteFixture(t, "", nil, nil)
+	fx.item.PayloadJSON = `{"thread_id":"d-job","instruction":"Ship it","follow_up_pending":true}`
+	if err := fx.st.EnqueueWorkItem(context.Background(), *fx.item, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if r := fx.end(t, store.WorkStateBlocked, PhaseNoChangeNeeded, missingToken); r != nil || len(fx.faults) != 0 {
+		t.Fatalf("route = %+v, faults %d: want nothing handed on for an attempt that runs again", r, len(fx.faults))
 	}
 }
