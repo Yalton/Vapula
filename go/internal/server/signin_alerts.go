@@ -61,7 +61,7 @@ func (s *Server) checkSignIns(ctx context.Context, alert OwnerAlerter) {
 	if s.signInAlerts.sent == nil {
 		s.signInAlerts.sent = map[string]bool{}
 	}
-	var due []ProviderSignIn
+	var due, back []ProviderSignIn
 	for _, row := range rows {
 		switch {
 		case row.SignedOut && len(row.Agents) > 0 && !s.signInAlerts.sent[row.Provider]:
@@ -69,9 +69,15 @@ func (s *Server) checkSignIns(ctx context.Context, alert OwnerAlerter) {
 			due = append(due, row)
 		case !row.SignedOut && row.State != "unknown":
 			delete(s.signInAlerts.sent, row.Provider)
+			back = append(back, row)
 		}
 	}
 	s.signInAlerts.mu.Unlock()
+	// A provider signed in again no longer needs the owner: its alert leaves
+	// the alerts panel (it was still listed after the sign-in, 2026-12-29).
+	for _, row := range back {
+		_ = s.store.DismissAlertsStartingWith(ctx, signInAlertHappened(row))
+	}
 	for _, row := range due {
 		title, text := signInAlertText(row, s.otherJobsRun(row.Provider, statuses), s.SignalsConfig().Helper())
 		link := ""
@@ -113,7 +119,7 @@ func (s *Server) otherJobsRun(provider string, statuses map[string]harnesses.Bro
 // who helps with a provider that has no button yet.
 func signInAlertText(row ProviderSignIn, othersRun bool, helper string) (title, text string) {
 	name := shortProviderName(row)
-	happened := name + "'s sign-in for Vapula has run out."
+	happened := signInAlertHappened(row)
 	means := "Jobs that need " + name + " wait until you sign in."
 	if othersRun {
 		means += " Other jobs carry on."
@@ -123,6 +129,12 @@ func signInAlertText(row ProviderSignIn, othersRun bool, helper string) (title, 
 		do = "There is no button for " + name + " yet. Ask " + helper + " to help you sign in."
 	}
 	return "Vapula: sign in to " + name + " again", happened + "\n" + means + "\n" + do
+}
+
+// signInAlertHappened is the first sentence of a provider's sign-in alert,
+// which also finds the alert to clear once the provider is signed in again.
+func signInAlertHappened(row ProviderSignIn) string {
+	return shortProviderName(row) + "'s sign-in for Vapula has run out."
 }
 
 // shortProviderName is the provider's label without its maker in brackets:
