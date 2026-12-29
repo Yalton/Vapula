@@ -194,3 +194,20 @@ func TestAnAgentBeadSaysWhatToDoForItsKind(t *testing.T) {
 		}
 	}
 }
+
+// vap-v7mf: a verify failure names a long command first; the bead must still
+// show the end of the output, where the cause is.
+func TestAnAgentBeadShowsTheEndOfALongFailure(t *testing.T) {
+	cmd := strings.Repeat("python3 -m unittest discover -s Somewhere -p 'test_*.py'; ", 20)
+	detail := "The verify command `" + cmd + "` still fails after 2 repair turns; PR #126 is open and will not be merged: " +
+		strings.Repeat("ok line\n", 200) + "dial unix /var/run/docker.sock: connect: no such file or directory"
+	body := agentFaultBody(scheduler.AgentFault{Repo: "org/app", Phase: "verify_failed_pr_open", Detail: detail})
+	for _, want := range []string{"The verify command", "dial unix /var/run/docker.sock: connect: no such file or directory", " … "} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("bead lacks %q:\n%s", want, body)
+		}
+	}
+	if n := len([]rune(body)); n > 2500 {
+		t.Fatalf("bead is %d runes long", n)
+	}
+}

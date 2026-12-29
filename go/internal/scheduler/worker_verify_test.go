@@ -352,3 +352,14 @@ func TestVerifyCommandAddedByTheWorkerIsUsed(t *testing.T) {
 		t.Fatalf("outcome = %+v prompts = %q", out, d.prompts)
 	}
 }
+
+func TestShortCommandKeepsASummaryToOneShortLine(t *testing.T) {
+	long := "set -e;\n" + strings.Repeat("bash -n x.sh; ", 30)
+	got := shortCommand(long)
+	if n := len([]rune(got)); n != 80 || !strings.HasPrefix(got, "set -e; bash -n") || !strings.HasSuffix(got, "…") {
+		t.Fatalf("got %d runes: %q", n, got)
+	}
+	if got := shortCommand("go test ./..."); got != "go test ./..." {
+		t.Fatalf("short = %q", got)
+	}
+}
