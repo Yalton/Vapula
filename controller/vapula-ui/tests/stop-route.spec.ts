@@ -20,13 +20,13 @@ for (const view of [{ name: "desktop", width: 1440, height: 900 }, { name: "mobi
     await expect(inbox.getByTestId("inbox-item").filter({ hasText: "Seeded job from an API client" })).toHaveCount(0);
 
     await page.goto("/?contact=local&thread=d-seeded-to-agent");
-    await expect(page.getByTestId("stop-route")).toHaveText("No action needed. An agent has it: the job is missing a token or login. You will hear about it only if no agent can provide that.");
+    await expect(page.getByTestId("stop-route")).toHaveText("No action needed. A helper agent will get the job a token or login it is missing. You hear about it only if none can.");
     await expect(page.getByTestId("thread-summary")).toHaveCount(0);
     await expect(page.getByTestId("thread-reason")).not.toContainText("Retry");
     if (shots) await page.screenshot({ path: `${shots}/to-agent-${view.name}.png` });
 
     await page.goto("/?contact=local&thread=d-seeded-to-sender");
-    await expect(page.getByTestId("stop-route")).toHaveText("No action needed. cibot has it: it sent this job, and reads the outcome through Vapula's API.");
+    await expect(page.getByTestId("stop-route")).toHaveText("No action needed. cibot, the program that sent this job, has the outcome and handles it.");
     if (shots) await page.screenshot({ path: `${shots}/to-sender-${view.name}.png` });
     // The note and its Details toggle stay readable in both themes.
     for (const scheme of ["dark", "light"] as const) {

@@ -82,9 +82,12 @@ func lackingPhrase(lacking string) string {
 func RouteLine(route, sender, lacking string) string {
 	switch route {
 	case RouteAgent:
-		return "An agent has it: the job is missing " + lackingPhrase(lacking) + ". You will hear about it only if no agent can provide that."
+		if lacking == "" {
+			return "A helper agent will get the job the access it needs. You hear about it only if none can."
+		}
+		return "A helper agent will get the job " + lacking + " it is missing. You hear about it only if none can."
 	case RouteSender:
-		return sender + " has it: it sent this job, and reads the outcome through Vapula's API."
+		return sender + ", the program that sent this job, has the outcome and handles it."
 	}
 	return ""
 }
