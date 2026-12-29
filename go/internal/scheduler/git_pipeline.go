@@ -62,6 +62,10 @@ type GitPipelineExecutor struct {
 	// ReviewAgent names the agent that reviews a PR the author agent opened
 	// (Server.ReviewAgent); nil turns the review off (tests only).
 	ReviewAgent func(author string) string
+	// UsageHandover is why a running job should move to another provider
+	// now, or "" to keep running (Server.UsageHandover, usage_handover.go);
+	// nil never hands a job over.
+	UsageHandover func(ctx context.Context, item *store.WorkItem, provider string) string
 	// HeldReviewLabel is the label a PR held for review gets (local_hold.go);
 	// nil means DefaultHeldReviewLabel, "" no label.
 	HeldReviewLabel func() string

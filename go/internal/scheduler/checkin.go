@@ -190,10 +190,18 @@ func (g GitPipelineExecutor) checkinInterval() time.Duration {
 // runAgent runs one agent session for the job, storing its events and
 // posting a check-in line on the job every check-in interval until it ends.
 func (g GitPipelineExecutor) runAgent(ctx context.Context, threadID, runTag string, spec harnesses.RunSpec) harnesses.RunResult {
+	return g.runAgentWatched(ctx, threadID, runTag, spec, nil)
+}
+
+// runAgentWatched is runAgent that also passes each event to watch.
+func (g GitPipelineExecutor) runAgentWatched(ctx context.Context, threadID, runTag string, spec harnesses.RunSpec, watch func(harnesses.Event)) harnesses.RunResult {
 	c := newCheckins()
 	stop := g.startCheckins(ctx, threadID, runTag, c)
 	defer stop()
 	return g.Driver.Run(ctx, spec, func(ev harnesses.Event) {
+		if watch != nil {
+			watch(ev)
+		}
 		if payload := g.recordWorkerEvent(ctx, threadID, runTag, ev); payload != nil {
 			at := ev.Timestamp
 			if at.IsZero() {
