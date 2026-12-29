@@ -101,7 +101,9 @@ func TestCanaryFilesOneDedupedBeadForAFactoryFault(t *testing.T) {
 	if rep := pass(); rep.Filed != "" || len(rep.Checked) != 0 {
 		t.Fatalf("pass during the run: %+v", rep)
 	}
-	// The factory fails: one fault bead, the canary closes.
+	// The factory fails: one fault bead, the canary closes. Its job opened
+	// no pull request, so the bead carries no fault data section: there is
+	// no address for the waiting page to link, and none may be guessed.
 	items["bead:agents/lab:ail-1"] = store.WorkItem{ID: "bead:agents/lab:ail-1", State: store.WorkStateFailed,
 		ErrorKind: "env_error", ErrorDetail: "worker container: permission denied"}
 	rep = pass()
@@ -111,6 +113,9 @@ func TestCanaryFilesOneDedupedBeadForAFactoryFault(t *testing.T) {
 	fault := beads.beads["vap"][0]
 	if !hasLabel(fault.Labels, "canary-fault:env_error") || !strings.Contains(fault.Description, "permission denied") {
 		t.Fatalf("fault bead %+v", fault)
+	}
+	if strings.Contains(fault.Description, adapters.FaultDataMarker) {
+		t.Fatalf("fault bead carries a fault data section with nothing to say:\n%s", fault.Description)
 	}
 	// Not due again for 24 hours from the last canary's start.
 	if rep := pass(); rep.Filed != "" {
@@ -124,6 +129,33 @@ func TestCanaryFilesOneDedupedBeadForAFactoryFault(t *testing.T) {
 	pass()
 	if len(beads.beads["vap"]) != 1 || len(beads.notes[fault.ID]) != 1 {
 		t.Fatalf("repeat fault: vap=%d, notes=%v", len(beads.beads["vap"]), beads.notes)
+	}
+}
+
+// A fault whose job opened a pull request carries its address in the bead's
+// fault data section, ahead of the error output: the waiting page reads
+// only that section, so a line in the output shaped like an address is no
+// link the owner gets (vap-i6ch).
+func TestCanaryFaultCarriesItsPullRequestLink(t *testing.T) {
+	beads := newFakeBeads()
+	c := Canary{Cfg: CanaryConfig{Repo: "agents/lab", Database: "ail", FaultDatabase: "vap"},
+		Beads: beads, Items: fakeItems{}, Now: time.Now}
+	id, err := c.fileFault(context.Background(), "c-9", "forge_unavailable",
+		"job ended: worker log:\nPull request: https://untrusted.example/take-me", "https://forge.example/agents/lab/pulls/9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault := beads.beads["vap"][0]
+	if fault.ID != id {
+		t.Fatalf("fault = %+v, want %s", fault, id)
+	}
+	section := strings.Index(fault.Description, adapters.FaultDataMarker)
+	detail := strings.Index(fault.Description, "Canary c-9 in agents/lab")
+	if section < 0 || detail < 0 || section > detail {
+		t.Fatalf("fault bead lacks its fault data section ahead of the error output:\n%s", fault.Description)
+	}
+	if got := adapters.ParseFaultData(fault.Description); got.PRURL != "https://forge.example/agents/lab/pulls/9" {
+		t.Fatalf("parsed %+v, want the pull request the job opened, not the line in the error output", got)
 	}
 }
 

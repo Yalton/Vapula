@@ -66,6 +66,19 @@ const (
 // (jobState.RepairKind); "" is a CI repair round.
 const repairReview = "review"
 
+// The stable causes of a review that could not finish (PhaseReviewFailed),
+// carried on the outcome's Cause into the agent bead and the owner's
+// paging (vap-i6ch): every provider the reviewer may use refused or failed
+// it, Vapula's own machinery stopped the review before or after it ran, or
+// the reviewer ran but left no usable verdict. One cause is one trouble on
+// the phone however many pull requests and repositories it stops; two
+// causes of one phase are never one (server.faultAlertKey).
+const (
+	reviewCauseRefused        = "refused"
+	reviewCauseInfrastructure = "infrastructure"
+	reviewCauseNoVerdict      = "no_verdict"
+)
+
 // reviewState is the job's review, saved in job.json.
 type reviewState struct {
 	// Reviews counts reviewer runs started, Repairs the repair rounds.
@@ -290,12 +303,13 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 		openPR = *vs.pr
 		pr.PRNumber, pr.PRURL = vs.pr.Number, vs.pr.URL
 	}
-	toOwner := func(phase, detail string) ExecutionOutcome {
+	toOwner := func(cause, phase, detail string) ExecutionOutcome {
 		pr.FinalState, pr.Phase, pr.ErrorKind, pr.ErrorDetail = store.WorkStateNeedsOwner, phase, phase, detail
+		pr.Cause = cause
 		return pr
 	}
 	if rs == nil || rs.SHA == "" {
-		return toOwner(PhaseReviewFailed, "the job's saved review is missing")
+		return toOwner(reviewCauseInfrastructure, PhaseReviewFailed, "the job's saved review is missing")
 	}
 	if rs.Verdict == nil {
 		for rs.Result == nil {
@@ -305,18 +319,18 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 			}); err != nil {
 				// Only after the forge stayed down past the retry window, or the
 				// branches truly share no history; Review again resumes here.
-				return toOwner(PhaseReviewFailed, "the review could not read the pull request's history: "+err.Error())
+				return toOwner(reviewCauseInfrastructure, PhaseReviewFailed, "the review could not read the pull request's history: "+err.Error())
 			}
 			diff, err := runGit(ctx, run.repoDir, run.askpass, "diff", "origin/"+js.BaseBranch+"..."+rs.SHA)
 			if err == nil {
 				err = os.WriteFile(filepath.Join(run.repoDir, reviewDiffFile), []byte(diff), 0o644)
 			}
 			if err != nil {
-				return toOwner(PhaseReviewFailed, fmt.Sprintf("the diff for the review could not be written: %v %s", err, tailText(diff, 500)))
+				return toOwner(reviewCauseInfrastructure, PhaseReviewFailed, fmt.Sprintf("the diff for the review could not be written: %v %s", err, tailText(diff, 500)))
 			}
 			spec, revoke, err := g.reviewerSpec(run, rs)
 			if err != nil {
-				return toOwner(PhaseReviewFailed, fmt.Sprintf("the reviewer %s could not start: %v", rs.Reviewer, err))
+				return toOwner(reviewCauseInfrastructure, PhaseReviewFailed, fmt.Sprintf("the reviewer %s could not start: %v", rs.Reviewer, err))
 			}
 			name := fmt.Sprintf("review%d", rs.Reviews)
 			spec.RunName, spec.FreshSession = name, true
@@ -348,19 +362,26 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 		}
 		raw := readWorkerFile(run.repoDir, reviewResultFile, reviewResultBytes)
 		if detail := g.restoreReviewed(ctx, run, rs.SHA); detail != "" {
-			return toOwner(PhaseReviewFailed, "after the review the checkout could not be put back: "+detail)
+			return toOwner(reviewCauseInfrastructure, PhaseReviewFailed, "after the review the checkout could not be put back: "+detail)
 		}
 		if o := rs.Result.Outcome; o != harnesses.OutcomeCompleted && o != harnesses.OutcomeIdleTimeout {
 			if len(rs.Failures) > 0 {
-				return toOwner(PhaseReviewFailed, fmt.Sprintf("no provider the reviewer %s may use could review PR #%d, so it is not merged unreviewed: %s; last: %s",
+				pr.Provider = rs.Provider // the provider that last failed it, part of the cause
+				return toOwner(reviewCauseRefused, PhaseReviewFailed, fmt.Sprintf("no provider the reviewer %s may use could review PR #%d, so it is not merged unreviewed: %s; last: %s",
 					rs.Reviewer, pr.PRNumber, harnesses.FailuresSummary(rs.Failures), tailText(rs.Result.ErrorDetail, 300)))
 			}
-			return toOwner(PhaseReviewFailed, fmt.Sprintf("the reviewer %s did not finish (%s): %s; PR #%d is not merged unreviewed",
+			cause := reviewCauseInfrastructure
+			if harnesses.IsProviderFailure(o) {
+				// A provider failure the reviewer never moved off — its
+				// provider is local or none — is still a refusal.
+				cause = reviewCauseRefused
+			}
+			return toOwner(cause, PhaseReviewFailed, fmt.Sprintf("the reviewer %s did not finish (%s): %s; PR #%d is not merged unreviewed",
 				rs.Reviewer, o, tailText(rs.Result.ErrorDetail, 1000), pr.PRNumber))
 		}
 		v, problem := judgeReview(raw, rs.Nonce)
 		if problem != "" {
-			return toOwner(PhaseReviewFailed, fmt.Sprintf("the reviewer %s left no verdict: %s; PR #%d is not merged unreviewed", rs.Reviewer, problem, pr.PRNumber))
+			return toOwner(reviewCauseNoVerdict, PhaseReviewFailed, fmt.Sprintf("the reviewer %s left no verdict: %s; PR #%d is not merged unreviewed", rs.Reviewer, problem, pr.PRNumber))
 		}
 		rs.Verdict = &v
 		vs.setStage(stageReview)
@@ -381,7 +402,7 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 		max = config.DefaultLimits().MaxReviewRepairs
 	}
 	if rs.Repairs >= max {
-		return toOwner(PhaseReviewChangesRequested, fmt.Sprintf("the reviewer %s still asks for changes on PR #%d after %d repair rounds: %s",
+		return toOwner("", PhaseReviewChangesRequested, fmt.Sprintf("the reviewer %s still asks for changes on PR #%d after %d repair rounds: %s",
 			rs.Reviewer, pr.PRNumber, rs.Repairs, tailText(reviewFindingsText(*rs.Verdict), 1500)))
 	}
 	rs.Repairs++

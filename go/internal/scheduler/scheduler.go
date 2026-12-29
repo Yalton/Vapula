@@ -31,9 +31,16 @@ type ExecutionOutcome struct {
 	PRNumber    int
 	PRURL       string
 	// Provider and Model are what a provider failure's agent ran on
-	// (a usage limit, PhaseProviderFailed), "" for any other outcome.
+	// (a usage limit, PhaseProviderFailed) or which provider a review's
+	// refusal ended on (stage_review.go), "" for any other outcome.
 	Provider string `json:",omitempty"`
 	Model    string `json:",omitempty"`
+	// Cause is the stable category of why a review could not finish (a
+	// provider refusal, Vapula's own machinery, or no usable verdict;
+	// stage_review.go), so the agent bead and the owner's paging can tell
+	// one review failure's cause from another's rather than taking every
+	// review_failed alike. "" for every other outcome.
+	Cause string `json:",omitempty"`
 	// Walk is a journey walk's judged result (stage_walk.go), nil for
 	// every other job.
 	Walk *intake.WalkResult `json:",omitempty"`

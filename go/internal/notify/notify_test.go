@@ -152,6 +152,45 @@ func TestASystemicCauseSharesOneAgentBead(t *testing.T) {
 	}
 }
 
+// The phone line names the project and the trouble in plain words, never a
+// pull request number, a job id or the job's own words (vap-i6ch): those
+// stay in the job, on the agent's bead. A cause outside the job says what
+// stopped, as its shared bead does.
+func TestThePhoneLineNamesNoId(t *testing.T) {
+	for _, c := range []struct{ repo, phase, want string }{
+		{"org/app", "review_failed", "In app, a review could not finish."},
+		{"org/tally", "verify_failed", "In tally, the tests do not pass."},
+		{"org/r", "review_changes_requested", "In r, the reviewer still asks for changes after every repair round."},
+		{"org/r", "ci_repair_push", "In r, Vapula could not update or merge a change."},
+		{"org/r", "worker_oom", "In r, a job ran out of memory."},
+		{"org/r", "some_unknown_phase", "In r, a job stopped and needs a look."},
+		{"", "disk_full", "Vapula's state disk is almost full."},
+		{"org/app", "forge_unavailable_exhausted", "Vapula could not reach the code forge, and jobs stopped."},
+		{"", "env_blocked", "Jobs could not start: Vapula is missing something it needs."},
+		{"", "", "A job stopped and needs a look."},
+	} {
+		if got := FaultPhone(c.repo, c.phase); got != c.want {
+			t.Fatalf("FaultPhone(%q, %q) = %q, want %q", c.repo, c.phase, got, c.want)
+		}
+	}
+}
+
+// A review that could not finish blocks its pull request from merging:
+// the phone hears what that means for the work, in plain words, after the
+// failure and before what to do — and only the phase that means it says
+// so (vap-i6ch).
+func TestTheReviewImpactIsPlainAndOnlyForReviews(t *testing.T) {
+	if got := FaultImpact("review_failed"); got != "The pull request cannot be merged until the review succeeds." {
+		t.Fatalf("FaultImpact(review_failed) = %q", got)
+	}
+	for _, phase := range []string{"", "verify_failed", "review_changes_requested", "merge_failed", "ci_repair_push",
+		"disk_full", "forge_unavailable_exhausted", "env_blocked"} {
+		if got := FaultImpact(phase); got != "" {
+			t.Fatalf("FaultImpact(%q) = %q, want nothing beyond the fault's own line", phase, got)
+		}
+	}
+}
+
 func TestDoneJobsPostOnlyPullRequests(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
