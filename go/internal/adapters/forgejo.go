@@ -203,6 +203,43 @@ func (f *ForgejoClient) GetCIStatus(ctx context.Context, owner, repo, sha string
 	}
 }
 
+// BranchHead returns the SHA of branch's head commit.
+func (f *ForgejoClient) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
+	var raw struct {
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/branches/%s", owner, repo, url.PathEscape(branch)), nil, &raw); err != nil {
+		return "", err
+	}
+	return raw.Commit.SHA, nil
+}
+
+// CommitStatuses returns every check reported on sha by the combined status.
+func (f *ForgejoClient) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
+	var combined struct {
+		Statuses []struct {
+			Context   string `json:"context"`
+			Status    string `json:"status"`
+			State     string `json:"state"`
+			TargetURL string `json:"target_url"`
+		} `json:"statuses"`
+	}
+	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/status", owner, repo, sha), nil, &combined); err != nil {
+		return nil, err
+	}
+	out := make([]CommitStatus, 0, len(combined.Statuses))
+	for _, st := range combined.Statuses {
+		state := strings.ToLower(st.Status)
+		if state == "" {
+			state = strings.ToLower(st.State)
+		}
+		out = append(out, CommitStatus{Context: st.Context, State: state, TargetURL: st.TargetURL})
+	}
+	return out, nil
+}
+
 func (f *ForgejoClient) MergePR(ctx context.Context, owner, repo string, req MergeRequest) error {
 	if !req.Authority.CanMergePR(req.TargetBranch, req.IsDefaultBase) {
 		return ErrMergeUnauthorized

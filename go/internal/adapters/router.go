@@ -204,6 +204,32 @@ func (r *ForgeRouter) CanPush(ctx context.Context, owner, repo string) (bool, er
 	return pc.CanPush(ctx, realOwner, repo)
 }
 
+// BranchHead asks the forge that owns owner for a branch's head commit.
+func (r *ForgeRouter) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return "", err
+	}
+	bs, ok := f.(BranchStatusReader)
+	if !ok {
+		return "", fmt.Errorf("forge for %s cannot read branch heads", owner)
+	}
+	return bs.BranchHead(ctx, realOwner, repo, branch)
+}
+
+// CommitStatuses asks the forge that owns owner for a commit's checks.
+func (r *ForgeRouter) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return nil, err
+	}
+	bs, ok := f.(BranchStatusReader)
+	if !ok {
+		return nil, fmt.Errorf("forge for %s cannot read commit statuses", owner)
+	}
+	return bs.CommitStatuses(ctx, realOwner, repo, sha)
+}
+
 // CommentPR comments on a pull request on the forge that owns owner.
 func (r *ForgeRouter) CommentPR(ctx context.Context, owner, repo string, number int, body string) error {
 	f, realOwner, err := r.route(owner)
