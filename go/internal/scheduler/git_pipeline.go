@@ -121,6 +121,11 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	g.finishAttempt(ctx, js, out)
 	g.noteFleetPull(ctx, item, js, dir, out)
 	hold := g.holdsCheckout(out, dir)
+	if keepsWork(item, js, out) && !stopped(ctx) {
+		note, keep := g.keepWork(ctx, item, js, dir, target)
+		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
+		hold = hold || (keep && g.heldCheckoutsDir() != "")
+	}
 	if hold {
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.heldCheckoutNote(dir))
 	}

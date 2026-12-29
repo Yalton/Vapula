@@ -971,6 +971,19 @@ request continues from its branch on the forge, so the earlier work stays in
 the pull request; with no new edit it verifies and publishes that work again
 (vap-ygek.36).
 
+**Work kept across a provider switch.** A job whose agent ran and that then
+goes back to the queue (its provider ran out of usage, refused the model or
+the sign-in, or the model server kept failing) keeps the agent's edits. Before
+the job directory is removed, vapulad commits them with its own git directory
+as a `WIP:` commit, after the same credential and tamper guards a publish
+runs, and force-pushes it to the job's branch. The commit is recorded on the
+work item (`saved_work` in its payload), so the next attempt, on any provider
+or agent, continues from it even with no pull request and is told so. If the
+branch no longer points at that commit, the attempt starts over from the base.
+When a guard stops the edits or the push fails, nothing is pushed and the
+checkout is kept on the host under `held-checkouts/` instead. The WIP commit
+is squashed into the job's one commit when it publishes (vap-ozfn).
+
 **Owner messages.** Headless `agy` takes no input mid-turn, so a message waits
 for the turn to end. The finished turn then continues the same conversation
 with `agy --conversation <id>`, as a Claude Code session resumes. A writing
