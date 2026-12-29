@@ -135,7 +135,7 @@ func main() {
 		WaitsForProviders: srv.WaitsForProviders,
 		JobLink:           srv.JobLink,        // vap-i6ch
 		FileAgentFault:    srv.FileAgentFault, // vap-i6ch
-		Signals:           startSignals(ctx, srv.SignalsConfig(), st),
+		Signals:           startSignals(ctx, srv.SignalsConfig(), st, srv.JobSummary),
 	}
 	go srv.CheckModels(ctx)
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
@@ -189,11 +189,14 @@ func workerCoordURL(listenAddr string) string {
 // startSignals builds the pages and feed posts config.json "signals" sets up
 // (docs/signals.md). A broken set-up is logged and leaves them off, so
 // vapulad still runs jobs. test_on_start sends the daily test signal.
-func startSignals(ctx context.Context, cfg notify.Config, st *store.Store) *notify.Signals {
+func startSignals(ctx context.Context, cfg notify.Config, st *store.Store, summary func(context.Context, notify.JobEnd) string) *notify.Signals {
 	signals, err := notify.New(cfg, st)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vapulad: signals off: %v\n", err)
 		return nil
+	}
+	if signals != nil {
+		signals.Summary = summary // the owner's plain summary leads each post (vap-xw46)
 	}
 	if signals != nil && cfg.TestOnStart {
 		go signals.Test(ctx)

@@ -82,7 +82,7 @@ export function Inbox({ selected, onSelect, selectedRepo, onSelectRepo, onCount,
               <span className="shrink-0 text-[11px] text-slate-500">{relativeTime(when(item.updated_at))}</span>
             </span>
             <span className="block truncate text-xs text-slate-400">{KIND[t.kind]}{t.repo ? ` · ${t.repo}` : ""}{t.kind !== "ticket" ? ` · ${t.state}` : ""}</span>
-            {item.why && <span className="mt-1 line-clamp-2 block text-xs text-amber-200/90">{item.why}</span>}
+            {(item.summary || item.why) && <span data-testid="inbox-summary" className="mt-1 block text-xs text-amber-200/90">{item.summary && item.cue && <strong className="font-semibold text-amber-100">{item.cue}: </strong>}{item.summary || item.why}</span>}
           </button>
           {canDismiss && <button type="button" onClick={dismiss} aria-label={`Dismiss ${t.title || t.instruction || t.id}`}
             title="Dismiss from inbox" data-testid="inbox-dismiss"

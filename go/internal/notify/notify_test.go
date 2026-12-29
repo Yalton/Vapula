@@ -311,3 +311,17 @@ func TestAnOwnerAlertKeepsItsTitleTextAndLink(t *testing.T) {
 		t.Fatalf("page = %+v", p)
 	}
 }
+
+// A post about a job that did not finish leads with the owner's plain
+// summary when one is set up; the raw detail stays in the body (vap-xw46).
+func TestAPostLeadsWithTheOwnersSummary(t *testing.T) {
+	r := newRig(t)
+	r.sig.Summary = func(_ context.Context, e JobEnd) string { return "The job to fix the thing stopped. Read the review." }
+	r.sig.JobEnded(context.Background(), needsOwner("r-1", "review_changes_requested"))
+	if len(r.feed.posts) != 1 || r.feed.posts[0].Summary != "The job to fix the thing stopped. Read the review." {
+		t.Fatalf("posts = %+v, want one leading with the summary", r.feed.posts)
+	}
+	if !strings.Contains(r.feed.posts[0].Body, "verify failed") {
+		t.Fatalf("body lost the detail: %q", r.feed.posts[0].Body)
+	}
+}

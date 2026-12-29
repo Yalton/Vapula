@@ -1,4 +1,5 @@
 import { FormEvent, ReactNode, useEffect, useId, useMemo, useRef, useState } from "react";
+import { ReasonBanner } from "./ReasonBanner";
 import { EventMessage, shouldRenderEvent } from "#/components/conversation-events/chat";
 import { ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, CircleAlert, Clock, ExternalLink, Gauge, GitBranch, LoaderCircle, MessagesSquare, RotateCcw, Square, Trash2, UserRoundCog, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
@@ -678,7 +679,7 @@ export function ThreadView({ threadId, contact, contacts, onBack, onDeleted, onA
       {retryError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{retryError}</div>}
       {chatActionError && <div className="px-5 py-2 text-sm text-rose-300" role="alert">{chatActionError}</div>}
       {gateNote && <div className="px-5 py-2 text-xs text-slate-400" role="status" data-testid="usage-gate-note">{gateNote}</div>}
-      {thread.reason && <div data-testid="thread-reason" className="border-b border-amber-400/15 bg-amber-400/8 px-5 py-2 text-sm text-amber-200">{thread.reason}</div>}
+      {thread.reason && <ReasonBanner reason={thread.reason} summary={thread.summary} cue={thread.summary_cue} />}
       {thread.kind === "team" && ["stopping", "stopped"].includes(thread.state) &&
         <div className="border-b border-white/8 bg-(--surface-panel) px-6 py-3 text-center text-sm text-slate-400">
           {thread.state === "stopping" ? "Stopping workers and closing open piece PRs…" : "This job was stopped. Start a new job to continue."}

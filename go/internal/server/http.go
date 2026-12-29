@@ -14,6 +14,7 @@ import (
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -90,6 +91,9 @@ type Server struct {
 	projectStates *projectStatesCache
 	// now is the clock the orchestrator budget's day is read from.
 	now func() time.Time
+	// summaries are the owner's plain summaries of stopped jobs
+	// (owner_summary.go).
+	summaries *ownertext.Summaries
 }
 
 // New constructs a Server wired to cfg and st.
@@ -116,6 +120,9 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 	s.agyModels = newAgyModels(cfg.WorkerImage)
 	for _, opt := range opts {
 		opt(s)
+	}
+	if s.summaries == nil {
+		s.summaries = s.newSummaries()
 	}
 	s.models = s.newModelSubstitutes()
 	s.registerRoutes()

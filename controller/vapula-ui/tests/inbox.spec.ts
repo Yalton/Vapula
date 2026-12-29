@@ -14,8 +14,10 @@ test("the inbox lists the threads waiting on the owner and opens one", async ({ 
   await expect(page.getByTestId("inbox-count")).toBeVisible();
   await page.getByRole("button", { name: "Inbox" }).click();
   const inbox = page.getByRole("region", { name: "Inbox" });
-  const coop = inbox.getByTestId("inbox-item").filter({ hasText: "the lead used all 25 runs" });
+  // Each entry leads with a plain summary, not the raw report (vap-xw46).
+  const coop = inbox.getByTestId("inbox-item").filter({ hasText: /Team job · acme\/agent-integration-lab · needs-you/ }).first();
   await expect(coop).toBeVisible();
+  await expect(coop.getByTestId("inbox-summary")).not.toContainText("25 runs");
   await expect(coop.getByText(/Team job · acme\/agent-integration-lab · needs-you/)).toBeVisible();
   await coop.click();
   await expect(page.getByText(/Add co-op mode/).first()).toBeVisible();

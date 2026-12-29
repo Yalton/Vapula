@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/coord"
+	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -69,6 +70,10 @@ func (s *Server) registerCoordRoutes() {
 					continue // the owner dismissed it, and nothing has changed since (vap-dqju.4)
 				}
 				if th.State == "needs_owner" || th.State == "needs-you" || th.State == "stalled" || th.State == "usage-wait" || th.State == "blocked" {
+					summary, cue := s.ownerSummary(r.Context(), th)
+					if cue == ownertext.CueFYI {
+						continue // Vapula moves on from it by itself (vap-xw46)
+					}
 					why := th.Reason
 					if why == "" {
 						why = "Waiting on owner"
@@ -80,6 +85,8 @@ func (s *Server) registerCoordRoutes() {
 					items = append(items, map[string]any{
 						"thread":     s.threadToUI(th),
 						"why":        why,
+						"summary":    summary,
+						"cue":        cue,
 						"bead":       bead,
 						"updated_at": th.UpdatedAt,
 					})
