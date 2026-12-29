@@ -43,7 +43,7 @@ export function ScannerTrustSettings({ fleet, busy, onSave }: {
 
   return <details className="rounded-2xl border border-white/10">
     <summary className="cursor-pointer px-4 py-3"><span className="font-semibold text-white">Repository owners and bot access</span>
-      <span className="ml-2 text-xs text-slate-400">Who counts as the owner of an organisation's repositories, and which repositories the fleet's bot is kept out of.</span></summary>
+      <span className="mt-0.5 block pl-4 text-xs text-slate-400">Who counts as the owner of an organisation's repositories, and which repositories the fleet's bot is kept out of.</span></summary>
   <section aria-label="Repository owners and bot access" className="space-y-3 px-4 pb-4">
     <p>These take effect on the next repository scan. Put one entry on each line.</p>
     <label className="block text-xs font-medium text-slate-300" htmlFor="org-owners">Organisation owners</label>

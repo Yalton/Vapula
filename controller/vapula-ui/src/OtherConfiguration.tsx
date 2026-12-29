@@ -64,7 +64,7 @@ export const NAMES = {
   forge: "Fleet forge sign-in",
   ownerForge: "Owner forge sign-in",
   clients: "Programs that use Vapula",
-  principals: "Agent sessions that pass work along",
+  principals: "Agent sessions",
 } as const;
 
 const CHANGE_TEXT: Record<ChangeWhere, string> = {
@@ -86,16 +86,16 @@ export type Problem = { key: string; text: string };
 export function problems(host: EffectiveConfig, owner: OperatorConfigReply, credentials: CredentialStatus | null): Problem[] {
   const s = byKey(host.service);
   const out: Problem[] = [];
-  if (s.require_auth?.value === "false") out.push({ key: "require_auth", text: "This page does not ask for a password, so anyone who can reach it can use it." });
-  if (!owner.password_configured) out.push({ key: "password", text: `No owner password is set. Set one under ${NAMES.credentials}, below.` });
+  if (s.require_auth?.value === "false") out.push({ key: "require_auth", text: `${labelOf("require_auth").name} is off, so anyone who can reach this page can use it.` });
+  if (!owner.password_configured) out.push({ key: "password", text: `${NAMES.password} is not set. Set it under ${NAMES.credentials}, below.` });
   if (s.forge_token && shownValue(s.forge_token) !== "set")
-    out.push({ key: "forge_token", text: `The fleet has no forge sign-in, so jobs cannot open pull requests. Set it under ${NAMES.credentials}, below.` });
+    out.push({ key: "forge_token", text: `${NAMES.forge} is not set, so jobs cannot open pull requests. Set it under ${NAMES.credentials}, below.` });
   const drill = s.drill_frontier_out?.value;
-  if (drill === "unreadable") out.push({ key: "drill_frontier_out", text: "Vapula cannot read its agent settings file, so saved settings may not apply." });
+  if (drill === "unreadable") out.push({ key: "drill_frontier_out", text: `${labelOf("drill_frontier_out").name} is unknown: Vapula cannot read its agent settings file, so saved settings may not apply.` });
   else if (drill && drill !== "off") {
     const names = drill.replace(/^on:\s*/, "").split(",").map((p) => p.trim()).filter(Boolean)
       .map((p) => p === "*" ? "every frontier provider" : PROVIDER[p] ?? p);
-    out.push({ key: "drill_frontier_out", text: `A usage drill is on: Vapula treats ${names.join(", ")} as out of usage. Turn it off on the Fleet tab.` });
+    out.push({ key: "drill_frontier_out", text: `${labelOf("drill_frontier_out").name} is on: Vapula treats ${names.join(", ")} as out of usage. Turn it off on the Fleet tab.` });
   }
   if (credentials?.pending_restart) out.push({ key: "pending_restart", text: "Access changes are saved but Vapula has not restarted to load them yet." });
   return out;
@@ -128,9 +128,9 @@ const TONE: Record<Tone, string> = {
 
 function Row({ name, value, what, change, tone }: { name: string; value: string; what: string; change: ChangeWhere; tone: Tone }) {
   return <li className="py-1.5" data-tone={tone}>
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-      <span className="font-medium text-slate-100">{name}</span>
-      <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${TONE[tone]}`}>{value}</span>
+    <div className="flex items-start gap-2">
+      <span className="min-w-0 font-medium text-slate-100">{name}</span>
+      <span className={`mt-0.5 shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium ${TONE[tone]}`}>{value}</span>
     </div>
     <p className="text-xs text-slate-400">{what} {CHANGE_TEXT[change]}</p>
   </li>;

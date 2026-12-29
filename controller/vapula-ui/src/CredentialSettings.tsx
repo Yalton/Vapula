@@ -62,7 +62,7 @@ export function CredentialSettings({ status, onStatus }: { status: CredentialSta
 
   return <details className="rounded-2xl border border-white/10 text-sm text-slate-300">
     <summary className="cursor-pointer px-4 py-3"><span className="font-semibold text-white">{NAMES.credentials}</span>
-      <span className="ml-2 text-xs text-slate-400">Change the owner password, the forge sign-ins, and which programs and agent sessions may use Vapula.</span></summary>
+      <span className="mt-0.5 block pl-4 text-xs text-slate-400">Change the owner password, the forge sign-ins, and which programs and agent sessions may use Vapula.</span></summary>
   <section aria-label={NAMES.credentials} className="space-y-4 px-4 pb-4">
     <p>Passwords and tokens you saved are never shown again. A new token appears once, right after you create it. A new password, or a token you revoke or replace, works at once; a new token works after Vapula restarts.
       This page is not encrypted, so someone on your network could read what you type here; Technical details, below, names the commands that do the same on the host.</p>

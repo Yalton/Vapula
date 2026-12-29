@@ -58,7 +58,7 @@ test("the page opens with plain names and keeps raw keys, addresses and paths be
   await expect(other.getByRole("region", { name: "Agents" })).toContainText("Forge");
   // Only what the banner lists is marked for attention; optional items stay neutral.
   const banner = await other.getByLabel("Needs your attention").innerText();
-  await expect(other.locator('li[data-tone="attention"]')).toHaveCount(banner.includes("forge sign-in") ? 1 : 0);
+  await expect(other.locator('li[data-tone="attention"]')).toHaveCount(banner.includes("Fleet forge sign-in") ? 1 : 0);
   await expect(other.locator('li[data-tone]').filter({ hasText: "GitHub sign-in" })).toHaveAttribute("data-tone", "neutral");
   if (shots) await page.screenshot({ path: `${shots}/populated-desktop.png` });
   await fullShot(page, "populated-desktop-full", 1440, 900);
@@ -98,8 +98,8 @@ test("problems come first, in plain sentences, agree with the rows, and secrets 
   await page.setViewportSize({ width: 1440, height: 900 });
   const other = await openOther(page);
   const alert = other.getByRole("alert", { name: "Needs your attention" });
-  await expect(alert).toContainText("No owner password is set.");
-  await expect(alert).toContainText("no forge sign-in");
+  await expect(alert).toContainText("Owner password is not set.");
+  await expect(alert).toContainText("Fleet forge sign-in is not set");
   await expect(alert).toContainText("treats Codex as out of usage");
   const alertBox = await alert.boundingBox();
   const groupBox = await other.getByRole("region", { name: "Connections" }).boundingBox();
@@ -107,8 +107,15 @@ test("problems come first, in plain sentences, agree with the rows, and secrets 
   // Each listed problem marks its row, and nothing else is marked.
   const marked = other.locator('li[data-tone="attention"]');
   await expect(marked).toHaveCount(3);
-  for (const name of ["Owner password", "Fleet forge sign-in", "Usage drill"])
+  // The banner uses the rows' own names.
+  for (const name of ["Owner password", "Fleet forge sign-in", "Usage drill"]) {
     await expect(marked.filter({ hasText: name })).toHaveCount(1);
+    await expect(alert).toContainText(`${name} is`);
+  }
+  // A long name keeps its state on the same line.
+  const sessions = other.locator("li[data-tone]").filter({ hasText: "Agent sessions" });
+  const [title, pill] = [sessions.locator("span").first(), sessions.locator("span").nth(1)];
+  expect(Math.abs((await title.boundingBox())!.y - (await pill.boundingBox())!.y)).toBeLessThan(8);
   await fitsFirstScreen(page, other);
   if (shots) await page.screenshot({ path: `${shots}/problems-desktop.png` });
   await fullShot(page, "problems-mobile-full", 390, 844);
