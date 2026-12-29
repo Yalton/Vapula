@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -78,8 +79,61 @@ func TestModelsAsksTheBrokerForTheVendorsModels(t *testing.T) {
 	if reply := getModels(t, ts.URL, "claude"); ids(reply) != "" || reply["error"] != "claude needs login" {
 		t.Fatalf("claude = %+v; want the broker's reason", reply)
 	}
-	if reply := getModels(t, ts.URL, "antigravity"); reply["error"] == "" {
-		t.Fatalf("antigravity = %+v; want why it cannot be listed", reply)
+	if reply := getModels(t, ts.URL, "someother"); ids(reply) != "" || reply["error"] != "Vapula has no model list for someother, so type the model name." {
+		t.Fatalf("someother = %+v; want an empty list and why it cannot be listed", reply)
+	}
+}
+
+// vap-xkla: Antigravity's models are agy's Gemini models, cached, followed by
+// the known ones agy runs but does not list. When agy cannot be read the
+// known models are still offered, with the reason.
+func TestModelsListsAgysGeminiModelsAndTheKnownOnes(t *testing.T) {
+	srv, ts, _ := newTestServer(t)
+	reads := 0
+	var readErr error
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	srv.agyModels = &agyModels{now: func() time.Time { return now }, read: func(context.Context) ([]harnesses.ModelInfo, error) {
+		reads++
+		if readErr != nil {
+			return nil, readErr
+		}
+		return []harnesses.ModelInfo{{ID: "gemini-4-neon-medium", Name: "Gemini Neon (Medium)"}}, nil
+	}}
+	want := "gemini-4-neon-medium=Gemini Neon (Medium),gemini-3.8-flash-medium=gemini-3.8-flash-medium"
+	for range 2 {
+		if reply := getModels(t, ts.URL, "antigravity"); ids(reply) != want || reply["error"] != "" {
+			t.Fatalf("antigravity = %+v; want %s", reply, want)
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("agy was read %d times for two page loads; want once", reads)
+	}
+
+	// Once the list is old it is read again; a failed read still offers the known models.
+	now = now.Add(agyModelsFresh)
+	readErr = harnesses.ErrAgyNotSignedIn
+	reply := getModels(t, ts.URL, "antigravity")
+	if ids(reply) != "gemini-3.8-flash-medium=gemini-3.8-flash-medium" {
+		t.Fatalf("agy unreadable: models = %q; want the known models", ids(reply))
+	}
+	if msg, _ := reply["error"].(string); !strings.Contains(msg, "is not signed in on the computer that runs the fleet.") || !strings.Contains(msg, "choose Other… to type another name") || reply["signed_out"] != true {
+		t.Fatalf("agy unreadable: error = %q; want the reason and that a name can be typed", msg)
+	}
+	readErr = errors.New("agy models failed: exit status 1")
+	now = now.Add(agyModelsRetry)
+	if reply := getModels(t, ts.URL, "antigravity"); !strings.Contains(reply["error"].(string), "list: agy models failed: exit status 1. The models known") || reply["signed_out"] != false {
+		t.Fatalf("agy failed: %+v; want agy's reason, not a sign-in", reply)
+	}
+	// A failure is retried sooner, and a new sign-in reads at once.
+	readErr = nil
+	now = now.Add(agyModelsRetry)
+	if reply := getModels(t, ts.URL, "antigravity"); ids(reply) != want {
+		t.Fatalf("after the retry: %q; want %s", ids(reply), want)
+	}
+	srv.signedIn("antigravity")
+	_ = getModels(t, ts.URL, "antigravity")
+	if reads != 5 {
+		t.Fatalf("agy reads = %d; want 5 (first, stale, two retries, after a sign-in)", reads)
 	}
 }
 

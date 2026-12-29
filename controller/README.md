@@ -563,9 +563,11 @@ broker so its next poll sees the sign-in sooner
 running workers keep theirs). Otherwise the poll
 picks it up within two minutes.
 
-Finally, on the Settings page, add an agent with the Antigravity engine and a
-model (`gemini-4-argon`, or `gemini-4-argon-low|medium|high` to pin a thinking
-level). The Auto (frontier) agent never picks Antigravity. Only agents set to
+Finally, on the Settings page, add an agent with the Gemini (Google Antigravity) engine and a
+model. The model list is agy's own (`agy models` in a worker container, which
+spends no quota or AI credits) followed by the Gemini models agy runs without
+listing them, such as `gemini-3.8-flash-medium` (`harnesses.AgyKnownModels`);
+a name the list lacks can be typed. The Auto (frontier) agent never picks Antigravity. Only agents set to
 it do, one worker at a time, in any role: an Antigravity agent can build,
 plan, review (its own work too) and lead a team. If the worker image was built while Google's download failed,
 it has no `agy` and `check` reports a poll error; deploy again to retry. When `agy` reports `Authentication expired`, its

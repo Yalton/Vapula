@@ -8,7 +8,7 @@ import (
 
 // runtimeLabels are the display names engineSummary gives each runtime.
 var runtimeLabels = map[string]string{"opencode": "OpenCode", "claude-code": "Claude Code",
-	"antigravity": "Antigravity", "auto": "Auto", "cli": "CLI"}
+	"antigravity": "Gemini (Google Antigravity)", "auto": "Auto", "cli": "CLI"}
 
 // autoProviders is the order an auto engine's per-provider models are listed in.
 var autoProviders = []string{"claude", "codex", "antigravity"}
@@ -44,7 +44,8 @@ func engineSummary(e EngineSettings) string {
 	}
 	parts := []string{runtime}
 	for _, part := range []string{e.Provider, model} {
-		if part != "" {
+		// "Gemini (Google Antigravity) · antigravity" would name it twice.
+		if part != "" && !(part == e.Provider && part == e.Runtime && part == "antigravity") {
 			parts = append(parts, part)
 		}
 	}
