@@ -18,10 +18,11 @@ type Config struct {
 	// TestOnStart sends one test page and one test post when vapulad starts,
 	// at most once a day, to see a new set-up work. Turn it off afterwards.
 	TestOnStart bool `json:"test_on_start,omitempty"`
-	// SignInHelper names who helps the owner sign a provider in again when
-	// it has no Sign in again button yet, as the page says it: "Ask
-	// <helper> to help you sign in." Empty: "your agent session".
-	SignInHelper string `json:"sign_in_helper,omitempty"`
+	// OwnerHelper names who the owner asks for help with what a page says
+	// to do, such as signing in a provider that has no Sign in again button
+	// yet or freeing disk space: "Ask <helper> to ...". Empty: "your agent
+	// session".
+	OwnerHelper string `json:"owner_helper,omitempty"`
 }
 
 // PagerConfig names the pager. Kind "ntfy" is the one implemented; URL is
@@ -120,4 +121,13 @@ type agoraFeed struct{ client adapters.AgoraClient }
 
 func (f agoraFeed) Post(ctx context.Context, p Post) error {
 	return f.client.Post(ctx, adapters.AgoraPost{Headline: p.Headline, Summary: p.Summary, Link: p.Link, Body: p.Body, Tag: p.Tag})
+}
+
+// Helper is who a page tells the owner to ask (Config.OwnerHelper), or
+// "your agent session" when none is set.
+func (c Config) Helper() string {
+	if h := strings.TrimSpace(c.OwnerHelper); h != "" {
+		return h
+	}
+	return "your agent session"
 }

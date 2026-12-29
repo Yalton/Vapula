@@ -1,6 +1,6 @@
 // Package notify sends Vapula's outward signals (vap-yk2y.3): a page to the
-// owner's phone when only the owner can go on with a job, or when vapulad
-// raises an owner alert, and one feed post for each job outcome worth
+// owner's phone when vapulad raises an owner alert, such as a provider's
+// sign-in running out, and one feed post for each job outcome worth
 // reporting (a pull request opened or merged, a job failed or handed to the
 // owner). Pages are for severe problems: each has a dedup window and an
 // hourly limit, kept in the store so a restart does not page twice.
@@ -96,45 +96,28 @@ type JobEnd struct {
 	ErrorDetail string
 	PRNumber    int
 	PRURL       string
-	// JobURL opens the job in Vapula's web page; the page links it when
-	// there is no pull request. "" when vapulad has no public URL.
+	// JobURL opens the job in Vapula's web page, for the agent bead about
+	// it. "" when vapulad has no public URL.
 	JobURL string
 }
 
-// JobEnded sends what a job's end calls for: a page when only the owner can
-// go on (PagesOwner), and a feed post for an opened or merged
+// JobEnded sends what a job's end calls for: a feed post for an opened or merged
 // pull request, a failure, or a hand-off to the owner. Retries (queued),
 // holds and jobs that changed nothing are silent.
 func (s *Signals) JobEnded(ctx context.Context, e JobEnd) {
 	if s == nil {
 		return
 	}
-	if key, page, ok := s.jobPage(e); ok {
-		s.page(ctx, key, page)
-	}
 	if key, post, ok := s.jobPost(e); ok {
 		s.post(ctx, key, post)
 	}
 }
 
-// Alert pages an owner alert vapulad raised outside a job, such as its disk
-// filling up. key names the condition, not its current numbers ("disk:" and
-// the directory), so the same condition pages once per dedup window however
-// its text changes.
-func (s *Signals) Alert(ctx context.Context, key, text string) {
-	if s == nil {
-		return
-	}
-	text = store.CleanAlertText(text)
-	if text == "" || key == "" {
-		return
-	}
-	s.page(ctx, "alert:"+key, Page{Title: "Vapula alert", Message: text, Tags: []string{"warning"}})
-}
-
-// OwnerAlert pages an owner alert with its own title and link, such as a
-// provider whose sign-in ran out (vap-i6ch). Its text is written for the
-// phone already: whole sentences with no ids, so it is not cut.
+// OwnerAlert pages an owner alert vapulad raised outside a job, with its
+// own title and link: a provider whose sign-in ran out, or its disk almost
+// full (vap-i6ch). key names the condition, not its current numbers, so the
+// same condition pages once per dedup window however its text changes. Its
+// text is written for the phone already: whole sentences with no ids.
 func (s *Signals) OwnerAlert(ctx context.Context, key, title, text, link string) {
 	if s == nil || key == "" || strings.TrimSpace(text) == "" {
 		return
@@ -151,7 +134,7 @@ func (s *Signals) Test(ctx context.Context) {
 	day := s.now().UTC().Format("2006-01-02")
 	s.page(ctx, "test:"+day, Page{
 		Title:   "Vapula test page",
-		Message: "Vapula can page you. This is a one-off test; real pages come only when you alone can go on with a job, or a provider needs you to sign in again.",
+		Message: "This is a test page from Vapula. Nothing needs doing.",
 		Tags:    []string{"test_tube"},
 	})
 	s.post(ctx, "test:"+day, Post{
@@ -160,18 +143,6 @@ func (s *Signals) Test(ctx context.Context) {
 		Body:     "This post checks that Vapula can reach the feed. Real posts carry the repository, the bead, the outcome and a link to the pull request.",
 		Tag:      "test",
 	})
-}
-
-func (s *Signals) jobPage(e JobEnd) (string, Page, bool) {
-	if e.FinalState != store.WorkStateNeedsOwner || s.QuietPhases[e.Phase] || !PagesOwner(e.Phase) {
-		return "", Page{}, false
-	}
-	title, msg := pageText(e)
-	link := e.PRURL
-	if link == "" {
-		link = e.JobURL
-	}
-	return "job:" + e.ItemID + ":" + e.Phase, Page{Title: title, Message: msg, Link: link, Tags: []string{"rotating_light"}}, true
 }
 
 // ForAgent reports whether e goes to an agent as a bead (the package

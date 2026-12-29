@@ -91,7 +91,11 @@ func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 // agentFaultBody says which job stopped, where to look and what to do.
 func agentFaultBody(f scheduler.AgentFault) string {
 	var body strings.Builder
-	fmt.Fprintf(&body, "A job in %s stopped (%s). An agent can look into this, so the owner was not paged; this bead is for an agent.\n\n", f.Repo, f.Phase)
+	if f.Repo == "" {
+		fmt.Fprintf(&body, "Vapula found this outside any job (%s). An agent can deal with it, so the owner was not paged; this bead is for an agent.\n\n", f.Phase)
+	} else {
+		fmt.Fprintf(&body, "A job in %s stopped (%s). An agent can look into this, so the owner was not paged; this bead is for an agent.\n\n", f.Repo, f.Phase)
+	}
 	if f.JobTitle != "" {
 		fmt.Fprintf(&body, "Job: %s\n", f.JobTitle)
 	}
@@ -101,8 +105,21 @@ func agentFaultBody(f scheduler.AgentFault) string {
 	if f.PRURL != "" {
 		fmt.Fprintf(&body, "Pull request: %s\n", f.PRURL)
 	}
-	fmt.Fprintf(&body, "\nError: %s\n\n", store.CleanAlertText(f.Detail))
-	body.WriteString("Find out why it stopped and fix the cause, in Vapula or in the job's repository. Then rerun the job, or press Review again on a review. " +
-		"If only the owner can go on, say on this bead what the owner must do or decide. Other jobs this cause stops add notes here while the bead is open.")
+	label := "Error"
+	if f.Phase == "review_changes_requested" {
+		label = "Open review points"
+	}
+	fmt.Fprintf(&body, "\n%s: %s\n\n", label, store.CleanAlertText(f.Detail))
+	switch f.Phase {
+	case "review_changes_requested":
+		body.WriteString("The reviewer still asks for changes after every repair round. In a fresh session, on another provider than the author's where possible, " +
+			"fix the open review points on the pull request, or show on it why they are wrong. ")
+	case "disk_full":
+		body.WriteString("Free space on the disk that holds Vapula's state: old job checkouts, worker images and caches first. Delete nothing that has no backup. ")
+	default:
+		body.WriteString("Find out why it stopped and fix the cause, in Vapula or in the job's repository. Then rerun the job, or press Review again on a review. ")
+	}
+	body.WriteString("If only the owner can decide something, ask them in the Vapula Inbox with ask_owner, in plain words, and say on this bead what you asked. " +
+		"Repeats add notes here while the bead is open.")
 	return body.String()
 }

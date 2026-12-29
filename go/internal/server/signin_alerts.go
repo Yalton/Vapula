@@ -73,7 +73,7 @@ func (s *Server) checkSignIns(ctx context.Context, alert OwnerAlerter) {
 	}
 	s.signInAlerts.mu.Unlock()
 	for _, row := range due {
-		title, text := signInAlertText(row, s.otherJobsRun(row.Provider, statuses), s.SignalsConfig().SignInHelper)
+		title, text := signInAlertText(row, s.otherJobsRun(row.Provider, statuses), s.SignalsConfig().Helper())
 		link := ""
 		if s.cfg.PublicURL != "" {
 			link = strings.TrimRight(s.cfg.PublicURL, "/") + "/settings?tab=providers"
@@ -120,10 +120,7 @@ func signInAlertText(row ProviderSignIn, othersRun bool, helper string) (title, 
 	}
 	do := "Open the link and press \"Sign in again\" next to " + name + "."
 	if !row.CanSignIn {
-		if strings.TrimSpace(helper) == "" {
-			helper = "your agent session"
-		}
-		do = "There is no button for " + name + " yet. Ask " + strings.TrimSpace(helper) + " to help you sign in."
+		do = "There is no button for " + name + " yet. Ask " + helper + " to help you sign in."
 	}
 	return "Vapula: sign in to " + name + " again", happened + "\n" + means + "\n" + do
 }

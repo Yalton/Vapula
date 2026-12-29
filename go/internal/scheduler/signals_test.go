@@ -17,11 +17,10 @@ import (
 	"vapula.dev/vapula/internal/store"
 )
 
-// A job only the owner can go on with pages ntfy and posts to Agora once,
-// through the real clients against fake servers (vap-yk2y.3); a failing test
-// or a review that could not finish goes to an agent as a bead and posts
-// (vap-i6ch); a job that opens a pull request posts only; a requeue sends
-// nothing.
+// A job end posts to Agora once, through the real client against a fake
+// server (vap-yk2y.3), and never pages ntfy: a job handed to the owner goes
+// to an agent as a bead (vap-i6ch). A job that opens a pull request posts
+// only; a requeue sends nothing.
 func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 	var mu sync.Mutex
 	var pages []string
@@ -96,7 +95,7 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable"}
 	}}
 	var faults []AgentFault
-	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 6},
+	sched := &Scheduler{OwnerID: "vapulad-1", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 20},
 		LeaseTTL: time.Minute, MaxInfraRequeues: 99, Signals: signals,
 		JobLink: func(thread string) string { return "https://vapula.example/?thread=" + thread },
 		FileAgentFault: func(_ context.Context, f AgentFault) error {
@@ -105,28 +104,27 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 			mu.Unlock()
 			return nil
 		}}
-	if _, err := sched.Tick(ctx, 6); err != nil {
+	if _, err := sched.Tick(ctx, 20); err != nil { // b-retry may be claimed again in the same tick
 		t.Fatal(err)
 	}
 	sched.Wait()
 
 	mu.Lock()
 	defer mu.Unlock()
-	// vap-i6ch: the one page is plain sentences with no ids, for the job
-	// only the owner can go on with; the failing tests and the review that
-	// could not finish go to an agent, not the owner's phone.
-	if len(pages) != 1 || !strings.HasPrefix(pages[0], "Vapula: r needs you|The reviewer still asks for changes to “Fix the login” after every repair round.") ||
-		strings.Contains(pages[0], "b-owner") {
-		t.Fatalf("pages = %q, want one plain page for b-owner", pages)
+	// vap-i6ch: no job end pages. The reviewer who still asks for changes,
+	// the failing tests and the review that could not finish go to agents.
+	if len(pages) != 0 {
+		t.Fatalf("pages = %q, want none", pages)
 	}
 	byTitle := map[string]AgentFault{}
 	for _, f := range faults {
 		byTitle[f.Title] = f
 	}
 	review, tests := byTitle["r: the review of pull request #5 could not finish"], byTitle["r: the tests for “Fix the login” do not pass"]
-	if len(faults) != 2 || review.JobTitle != "Fix the login" || review.PRURL != "https://forge.example/org/r/pulls/5" ||
-		tests.JobURL != "https://vapula.example/?thread=bead-b-tests" {
-		t.Fatalf("agent faults = %+v, want one for b-review and one for b-tests", faults)
+	changes := byTitle["r: the reviewer still asks for changes on pull request #6 after every repair round"]
+	if len(faults) != 3 || review.JobTitle != "Fix the login" || review.PRURL != "https://forge.example/org/r/pulls/5" ||
+		tests.JobURL != "https://vapula.example/?thread=bead-b-tests" || changes.Detail != "still asks for changes" {
+		t.Fatalf("agent faults = %+v, want one each for b-owner, b-review and b-tests", faults)
 	}
 	if len(posts) != 4 {
 		t.Fatalf("posts = %v, want b-owner's, b-tests', b-review's and b-pr's", posts)

@@ -254,7 +254,8 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // disk watch, the bot's repository access and the canary.
 func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
 	go runApprovalSweep(ctx, st)
-	go runDiskWatch(ctx, st, cfg.StateDir, signals)
+	go runDiskWatch(ctx, &diskWatch{dir: cfg.StateDir, st: st, fault: srv.FileAgentFault, page: signals.OwnerAlert,
+		helper: srv.SignalsConfig().Helper()})
 	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
 	go runCanary(ctx, maintenance.Canary{Cfg: srv.CanaryConfig(), Beads: adapters.CLIBeadsClient{}, Items: st, Now: time.Now})
 	go srv.WatchSignIns(ctx, signals.OwnerAlert) // a nil signals still lists the alert on the page

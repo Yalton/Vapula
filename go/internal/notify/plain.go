@@ -8,67 +8,39 @@ import (
 )
 
 // Who hears about a job that stopped (vap-i6ch). The owner's phone rings
-// only when the owner is really needed: when agents have tried and cannot
-// go on, and only the owner can act or decide. Everything an agent can look
-// into, such as a failing test, a review that could not finish or the forge
-// being down, goes to an agent as a bead instead (scheduler.FaultFiler), and
-// the feed still posts it. A job that waits for provider usage or a sign-in
-// stays queued and starts by itself; a signed-out provider pages once, with
-// its sign-in link, from the server.
+// only when the owner is really needed, and no job end is that by itself:
+// everything an agent can look into, such as a failing test, a review that
+// could not finish, a reviewer who still asks for changes or the forge being
+// down, goes to an agent as a bead (scheduler.FaultFiler), and the feed
+// still posts it. An agent that finds only the owner can decide asks in the
+// Vapula Inbox. A job that waits for provider usage or a sign-in stays
+// queued and starts by itself; a signed-out provider pages once, with its
+// sign-in link, from the server.
 //
-// A page is read on a phone, by an owner who must understand it without
-// opening anything: what happened, what that means for the work and what
-// only the owner can do, in that order, as whole sentences. It carries no
-// bead or job ids, no phase codes and no raw error text; those stay in the
-// job and in the feed post. Only the job's title may be shortened, and it
-// is shortened at a word, never mid-sentence.
+// A page vapulad does send (an owner alert) is read on a phone, by an owner
+// who must understand it without opening anything: what happened, what that
+// means for the work and what only the owner can do, in that order, as whole
+// sentences, with no ids, codes or raw error text.
 
-// maxPageTitle bounds the job title quoted in a page.
-const maxPageTitle = 80
-
-// plain is one page's three sentences.
-type plain struct{ happened, means, do string }
-
-func (p plain) text() string {
-	return p.happened + "\n" + p.means + "\n" + p.do
-}
-
-// ownerPages are the needs_owner phases that page: agents tried and only
-// the owner can go on. The last sentence says what only the owner can do.
-var ownerPages = map[string]func(job string) plain{
-	"review_changes_requested": func(job string) plain {
-		return plain{"The reviewer still asks for changes to " + job + " after every repair round.",
-			"Agents have tried; the pull request stays open and is not merged.",
-			"Decide on the pull request: merge it as it is, close it, or write on it what to change."}
-	},
-}
+// maxQuotedTitle bounds a job title quoted in a bead title.
+const maxQuotedTitle = 80
 
 // silentPhases are needs_owner phases that are neither the owner's nor an
 // agent's to act on: someone closed the job's pull request on purpose. The
 // feed still posts them.
 var silentPhases = map[string]bool{"pr_closed": true}
 
-// PagesOwner reports whether a needs_owner phase pages the owner.
-func PagesOwner(phase string) bool {
-	return ownerPages[phase] != nil
-}
-
 // ForAgent reports whether a job's end goes to an agent as a bead: it
-// stopped for the owner in a phase that is not the owner's to act on, or a
-// priority-1 bead failed. quiet are the operator's own stops (QuietPhases).
+// stopped for the owner, or a priority-1 bead failed. quiet are the
+// operator's own stops (QuietPhases).
 func ForAgent(e JobEnd, quiet map[string]bool) bool {
 	switch e.FinalState {
 	case store.WorkStateNeedsOwner:
-		return !quiet[e.Phase] && !PagesOwner(e.Phase) && !silentPhases[e.Phase]
+		return !quiet[e.Phase] && !silentPhases[e.Phase]
 	case store.WorkStateFailed:
 		return e.SourceKind == "bead" && e.Priority <= 1
 	}
 	return false
-}
-
-// pageText is the title and message of a job's page.
-func pageText(e JobEnd) (title, message string) {
-	return "Vapula: " + shortRepo(e.Repo) + " needs you", ownerPages[e.Phase](quoted(e.Title)).text()
 }
 
 // FaultTitle is the title of the agent bead for a job's end. A cause
@@ -87,6 +59,8 @@ func FaultTitle(e JobEnd) string {
 		return repo + ": the priority-1 job " + what + " failed"
 	}
 	switch phase := e.Phase; {
+	case phase == "review_changes_requested":
+		return repo + ": the reviewer still asks for changes on " + what + " after every repair round"
 	case phase == "review_failed":
 		return repo + ": the review of " + what + " could not finish"
 	case phase == "verify_failed":
@@ -134,16 +108,16 @@ func shortRepo(repo string) string {
 	return repo
 }
 
-// quoted is a job's title for a page, in quotes and cut at a word to
-// maxPageTitle runes; "A job" when it has none.
+// quoted is a job's title for a bead title, in quotes and cut at a word to
+// maxQuotedTitle runes; "A job" when it has none.
 func quoted(title string) string {
 	t := strings.Join(strings.Fields(title), " ")
 	if t == "" {
 		return "A job"
 	}
-	if r := []rune(t); len(r) > maxPageTitle {
-		cut := string(r[:maxPageTitle])
-		if i := strings.LastIndex(cut, " "); i > maxPageTitle/2 {
+	if r := []rune(t); len(r) > maxQuotedTitle {
+		cut := string(r[:maxQuotedTitle])
+		if i := strings.LastIndex(cut, " "); i > maxQuotedTitle/2 {
 			cut = cut[:i]
 		}
 		t = strings.TrimRight(cut, " ,.;:") + "…"

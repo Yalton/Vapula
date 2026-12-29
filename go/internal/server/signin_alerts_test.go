@@ -8,6 +8,7 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/scheduler"
 )
 
@@ -109,7 +110,7 @@ func TestASignedOutProviderNoAgentUsesDoesNotPage(t *testing.T) {
 }
 
 // A provider with no button yet names the helper from config.json
-// (signals.sign_in_helper), or a general one when none is set.
+// (signals.owner_helper).
 func TestASignInAlertForAProviderWithNoButtonNamesTheHelper(t *testing.T) {
 	row := ProviderSignIn{Provider: "antigravity", Label: "Gemini (Google Antigravity)", SignedOut: true}
 	_, text := signInAlertText(row, true, "Helper Example")
@@ -119,8 +120,8 @@ func TestASignInAlertForAProviderWithNoButtonNamesTheHelper(t *testing.T) {
 	if text != want {
 		t.Fatalf("text =\n%s\nwant\n%s", text, want)
 	}
-	if _, text := signInAlertText(row, false, ""); !strings.HasSuffix(text, "Ask your agent session to help you sign in.") {
-		t.Fatalf("text with no helper = %q", text)
+	if h := (notify.Config{}).Helper(); h != "your agent session" {
+		t.Fatalf("helper with none set = %q", h)
 	}
 }
 
@@ -170,5 +171,23 @@ func TestAnAgentFaultFilesOneBeadPerTitle(t *testing.T) {
 	}
 	if !strings.Contains(fb.notes[0], "Add the export button") || !strings.Contains(fb.notes[0], f.PRURL) {
 		t.Fatalf("note = %q", fb.notes[0])
+	}
+}
+
+// A reviewer who still asks for changes goes to a fresh session with the
+// open review points; every agent bead says to ask the owner in the Inbox
+// when only the owner can decide.
+func TestAnAgentBeadSaysWhatToDoForItsKind(t *testing.T) {
+	review := agentFaultBody(scheduler.AgentFault{Repo: "org/app", Phase: "review_changes_requested", Detail: "the export button has no test"})
+	disk := agentFaultBody(scheduler.AgentFault{Phase: "disk_full", Detail: "Disk usage at /state is 93%"})
+	for _, want := range []string{"Open review points: the export button has no test", "fresh session, on another provider", "ask_owner"} {
+		if !strings.Contains(review, want) {
+			t.Fatalf("review bead lacks %q:\n%s", want, review)
+		}
+	}
+	for _, want := range []string{"outside any job", "Free space", "Delete nothing that has no backup", "ask_owner"} {
+		if !strings.Contains(disk, want) {
+			t.Fatalf("disk bead lacks %q:\n%s", want, disk)
+		}
 	}
 }
