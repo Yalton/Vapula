@@ -41,6 +41,7 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 		return
 	}
 	e := s.jobEnd(item, outcome)
+	s.routeStop(ctx, item, &e)
 	if s.FileAgentFault != nil && s.Signals.ForAgent(e) {
 		f := AgentFault{Title: notify.FaultTitle(e), Repo: e.Repo, JobTitle: e.Title, Phase: e.Phase,
 			Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL, Cause: outcome.Cause, Provider: outcome.Provider}
@@ -80,7 +81,7 @@ func (s *Scheduler) jobEnd(item *store.WorkItem, outcome ExecutionOutcome) notif
 		jobURL = s.JobLink(itemThreadID(item))
 	}
 	return notify.JobEnd{
-		ItemID: item.ID, SourceKind: item.SourceKind, Repo: item.Repo, ExternalID: item.ExternalID,
+		ItemID: item.ID, EndedAt: item.UpdatedAt, SourceKind: item.SourceKind, Repo: item.Repo, ExternalID: item.ExternalID,
 		Title: p.Title, Labels: p.Labels, Priority: item.Priority, Attempts: item.Attempts,
 		FinalState: outcome.FinalState, Phase: outcome.Phase, ErrorKind: outcome.ErrorKind,
 		ErrorDetail: outcome.ErrorDetail, PRNumber: prNum, PRURL: prURL, JobURL: jobURL,
@@ -98,6 +99,12 @@ type AgentFault struct {
 	Title, Repo, JobTitle, Phase, Detail string
 	PRURL, JobURL                        string
 	Cause, Provider                      string
+	// Lacking is what a blocked job is missing ("a token or login"), for
+	// a job sent to an agent for missing access (vap-wulp).
+	Lacking string
+	// InboxOnFail: when the bead cannot be filed, the owner's Inbox already
+	// shows the trouble, so the owner is not paged (vap-wulp).
+	InboxOnFail bool
 	// Failures are plain lines listing what failed, as they go on the bead
 	// (a red default branch files one per failing check, with its run link,
 	// vap-5d5n). They are kept as written; Detail is cleaned for a page.

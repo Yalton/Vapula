@@ -37,7 +37,7 @@ func main() {
 }
 
 func seed(ctx context.Context, st *store.Store) error {
-	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedBlockedJob, seedReviewFailedJob, seedCreatedRepo, seedTickets, seedSubagent, seedAlerts} {
+	for _, step := range []func(context.Context, *store.Store) error{seedTrackRecord, seedDirectThread, seedAPIJob, seedBlockedJob, seedRoutedJobs, seedReviewFailedJob, seedCreatedRepo, seedTickets, seedSubagent, seedAlerts} {
 		if err := step(ctx, st); err != nil {
 			return err
 		}
@@ -181,6 +181,34 @@ func seedBlockedJob(ctx context.Context, st *store.Store) error {
 		return err
 	}
 	return st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateBlocked, "no_change_needed", "", reason, at)
+}
+
+// seedRoutedJobs: two blocked jobs whose stops went elsewhere than the
+// owner's Inbox (vap-wulp): one missing a token went to an agent, one an API
+// client sent went back to it. Their pages say where; the Inbox lists neither.
+func seedRoutedJobs(ctx context.Context, st *store.Store) error {
+	for _, j := range []struct{ id, title, client, reason, route, lacking string }{
+		{"d-seeded-to-agent", "Seeded job missing a token", "", "No change made: blocked, there is no token for the package registry (401).", "agent", "a token or login"},
+		{"d-seeded-to-sender", "Seeded job from an API client", "cibot", "No change made: the leg is blocked on the next one; a status report is on its beads.", "sender", ""},
+	} {
+		if err := st.CreateThread(ctx, store.Thread{ID: j.id, Kind: "direct", Contact: "local", Repo: repo, Title: j.title,
+			Instruction: j.title, State: store.WorkStateBlocked, Reason: j.reason, Client: j.client,
+			CreatedAt: at.Format(time.RFC3339), UpdatedAt: at.Format(time.RFC3339)}); err != nil {
+			return err
+		}
+		if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "direct:" + j.id, SourceKind: "direct", Repo: repo,
+			ExternalID: j.id, AgentID: "local", PayloadJSON: `{"thread_id":"` + j.id + `","instruction":"` + j.title + `"}`}, at); err != nil {
+			return err
+		}
+		if err := st.TransitionWorkItem(ctx, "direct:"+j.id, store.WorkStateBlocked, "no_change_needed", "", j.reason, at); err != nil {
+			return err
+		}
+		if err := st.SetThreadStopRoute(ctx, j.id, store.ThreadStopRoute{Route: j.route, Target: j.client, Lacking: j.lacking,
+			State: store.WorkStateBlocked}, at); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // seedReviewFailedJob: a job whose pull request is open but whose review

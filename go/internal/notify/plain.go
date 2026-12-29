@@ -61,6 +61,14 @@ func FaultTitle(e JobEnd) string {
 	if e.FinalState == store.WorkStateFailed {
 		return "In " + repo + ", the priority-1 job " + what + " failed"
 	}
+	if e.FinalState == store.WorkStateBlocked {
+		// A job blocked for missing access (StopRouteOf, vap-wulp).
+		// The job's id keeps two jobs with one title on beads of their own.
+		if e.ExternalID != "" {
+			what += " (job " + e.ExternalID + ")"
+		}
+		return "In " + repo + ", " + what + " is missing " + lackingPhrase(StopRouteOf(e).Lacking)
+	}
 	switch phase := e.Phase; {
 	case phase == "review_changes_requested":
 		return "In " + repo + ", the reviewer still asks for changes on " + what + " after every repair round"
@@ -164,6 +172,8 @@ func FaultPhone(repo, phase string) string {
 		what = "the tests fake the standard library, or could not be checked"
 	case phase == "worker_oom":
 		what = "a job ran out of memory"
+	case phase == "no_change_needed" || phase == "preflight_access":
+		what = "a job is missing access it needs"
 	default:
 		what = "a job stopped and needs a look"
 	}

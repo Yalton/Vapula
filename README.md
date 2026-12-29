@@ -100,6 +100,10 @@ prerequisites, and no host Node/Python/Beads setup required.
   stalled runs (dismissible, with automatic 7-day expiry), and batched
   questions/approvals queued by running or connected agent sessions via
   `ask_owner`.
+- **Blocked jobs go to who can act first:** a job blocked for a missing token,
+  host or repository goes to an agent as a bead, and one another program sent
+  through the job API goes back to that program; only approvals and stops no
+  one else can take reach the Inbox ([docs/signals.md](docs/signals.md)).
 
 ### Connected agents & coordination
 - **Live session roster:** The **Connected agents** view displays active

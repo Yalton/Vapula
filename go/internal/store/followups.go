@@ -112,3 +112,18 @@ func takeFollowUpPending(ctx context.Context, tx *sql.Tx, id string) (bool, erro
 	_, err = tx.ExecContext(ctx, `UPDATE work_items SET payload_json = ?, attempts = 0 WHERE id = ?`, string(raw), id)
 	return err == nil, err
 }
+
+// FollowUpPending reports whether work item id took an owner's message while
+// its attempt ran, so that the attempt's end queues it again (vap-wulp: such
+// an end is not handed on). It does not clear the mark.
+func (s *Store) FollowUpPending(ctx context.Context, id string) (bool, error) {
+	var payload string
+	if err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM work_items WHERE id = ?`, id).Scan(&payload); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	var m map[string]any
+	return json.Unmarshal([]byte(payload), &m) == nil && m[followUpPending] == true, nil
+}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/coord"
+	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
@@ -64,13 +65,20 @@ func (s *Server) registerCoordRoutes() {
 		}
 		if threads, err := s.store.ListThreadsByKind(r.Context(), ""); err == nil {
 			dismissed, _ := s.store.DismissedThreads(r.Context())
+			routes, _ := s.store.ThreadStopRoutes(r.Context())
 			items := make([]map[string]any, 0)
 			for _, th := range threads {
 				if store.DismissedNow(dismissed, th) {
 					continue // the owner dismissed it, and nothing has changed since (vap-dqju.4)
 				}
+				if r, ok := routes[th.ID]; ok && s.routedNow(&r, th) {
+					continue // an agent or the job's sender has it (vap-wulp)
+				}
 				if th.State == "needs_owner" || th.State == "needs-you" || th.State == "stalled" || th.State == "usage-wait" || th.State == "blocked" {
 					summary, cue := s.ownerSummary(r.Context(), th)
+					if rt, ok := routes[th.ID]; ok && store.RouteFailedNow(&rt, th) {
+						summary, cue = notify.RouteFailedLine(rt.Lacking)+" "+summary, ownertext.CueNeedsYou
+					}
 					if cue == ownertext.CueFYI {
 						continue // Vapula moves on from it by itself (vap-xw46)
 					}

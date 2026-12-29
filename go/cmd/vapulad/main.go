@@ -135,6 +135,8 @@ func main() {
 		WaitsForProviders: srv.WaitsForProviders,
 		JobLink:           srv.JobLink,        // vap-i6ch
 		FileAgentFault:    srv.FileAgentFault, // vap-i6ch
+		SenderOf:          srv.StopSender,     // vap-wulp
+		TellSender:        srv.TellSender,     // vap-wulp
 		Signals:           startSignals(ctx, srv.SignalsConfig(), st, srv.JobSummary),
 	}
 	go srv.CheckModels(ctx)

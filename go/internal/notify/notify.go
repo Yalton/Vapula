@@ -85,7 +85,10 @@ type Signals struct {
 
 // JobEnd is a job's final result, as the scheduler records it.
 type JobEnd struct {
-	ItemID      string
+	ItemID string
+	// EndedAt is when the work item last changed (its UpdatedAt, Unix
+	// seconds): one end of one run, the same if that end is told twice.
+	EndedAt     int64
 	SourceKind  string // bead, direct, ...
 	Repo        string
 	ExternalID  string // the bead or job id
@@ -102,6 +105,10 @@ type JobEnd struct {
 	// JobURL opens the job in Vapula's web page, for the agent bead about
 	// it. "" when vapulad has no public URL.
 	JobURL string
+	// Sender is the API client that sent the job through the API when it
+	// is a scoped client, not one acting as the owner; "" otherwise. A
+	// blocked job goes back to it (StopRouteOf, vap-wulp).
+	Sender string
 }
 
 // JobEnded sends what a job's end calls for: a feed post for an opened or merged

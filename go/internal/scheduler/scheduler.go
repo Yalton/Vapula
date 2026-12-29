@@ -96,6 +96,16 @@ type Scheduler struct {
 	// owner is not paged for it (vap-i6ch; Server.FileAgentFault). nil
 	// files nothing.
 	FileAgentFault FaultFiler
+	// SenderOf names the API client that sent a job when a blocked end goes
+	// back to it: client (the thread's API client) is still a scoped client,
+	// not one acting as the owner (Server.StopSender, vap-wulp). "" or a nil
+	// func keeps such stops for agents and the owner.
+	SenderOf func(client string) string
+	// TellSender tells the sender of a blocked job about its end, best
+	// effort: a mail to its standing mailbox when it holds one (Server.
+	// TellSender). The sender reads the job through the API either way; nil
+	// sends nothing.
+	TellSender func(ctx context.Context, sender string, e notify.JobEnd) error
 	// ProviderRefused is told the provider of each job its provider refused
 	// for a usage limit, so it counts as out for a while (Server.
 	// ProviderRefused); nil records nothing.
