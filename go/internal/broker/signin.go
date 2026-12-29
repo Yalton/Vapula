@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -44,6 +45,7 @@ type SignInView struct {
 	Link       string    `json:"link,omitempty"`
 	DeviceCode string    `json:"device_code,omitempty"`
 	NeedsCode  bool      `json:"needs_code"`
+	CodeHint   string    `json:"code_hint,omitempty"`
 	Message    string    `json:"message"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }
@@ -52,6 +54,9 @@ type signInAttempt struct {
 	view   SignInView
 	stdin  io.WriteCloser
 	cancel context.CancelFunc
+	// saved and unusable are the markers a driver that saves its own
+	// login printed (SignInSaved, SignInUnusable).
+	saved, unusable bool
 }
 
 // SignIns runs at most one sign-in attempt per provider.
@@ -103,6 +108,9 @@ func (m *SignIns) Start(provider string) (SignInView, error) {
 	if !ok {
 		return SignInView{}, errors.New("this provider cannot be signed in from the page")
 	}
+	if d.SavesItself && (d.Home == nil || d.Home() == "") {
+		return SignInView{}, errors.New("this computer has no sign-in folder for this provider yet; sign it in once in a terminal")
+	}
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
 	m.mu.Lock()
@@ -124,9 +132,11 @@ func (m *SignIns) Start(provider string) (SignInView, error) {
 		return SignInView{}, err
 	}
 	// The vendor CLI expects its config dir to exist.
-	if err := os.Mkdir(filepath.Join(scratch, filepath.Dir(LoginSources[provider])), 0o700); err != nil {
-		_ = os.RemoveAll(scratch)
-		return SignInView{}, err
+	if src, ok := LoginSources[provider]; ok {
+		if err := os.Mkdir(filepath.Join(scratch, filepath.Dir(src)), 0o700); err != nil {
+			_ = os.RemoveAll(scratch)
+			return SignInView{}, err
+		}
 	}
 	name := signInPrefix + provider + "-" + id[:12]
 	ctx, cancel := context.WithTimeout(context.Background(), m.TTL)
@@ -149,7 +159,7 @@ func (m *SignIns) Start(provider string) (SignInView, error) {
 	}
 	cmd.Stdout, cmd.Stderr = pw, pw
 	a := &signInAttempt{view: SignInView{ID: id, Provider: provider, State: SignInStarting,
-		NeedsCode: d.NeedsCode, Message: msgStarting, ExpiresAt: time.Now().Add(m.TTL)},
+		NeedsCode: d.NeedsCode, CodeHint: d.CodeHint, Message: msgStarting, ExpiresAt: time.Now().Add(m.TTL)},
 		stdin: stdin, cancel: cancel}
 	err = cmd.Start()
 	_ = pw.Close()
@@ -163,17 +173,18 @@ func (m *SignIns) Start(provider string) (SignInView, error) {
 	m.attempts[id], m.live[provider] = a, id
 	m.mu.Unlock()
 
-	exited := make(chan struct{})
-	go m.read(a, d, out)
-	go func() { _ = cmd.Wait(); close(exited) }()
-	go m.watch(ctx, a, d, scratch, name, exited)
+	exited, drained := make(chan error, 1), make(chan struct{})
+	go func() { m.read(a, d, out); close(drained) }()
+	go func() { exited <- cmd.Wait() }()
+	go m.watch(ctx, a, d, scratch, name, exited, drained)
 	return m.Status(id)
 }
 
 // Code hands the code the vendor page showed to the waiting CLI.
 func (m *SignIns) Code(id, code string) (SignInView, error) {
 	code = strings.TrimSpace(code)
-	if code == "" || len(code) > 512 || strings.ContainsFunc(code, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
+	// A full callback address, which agy also takes, runs to about 1 KiB.
+	if code == "" || len(code) > 4096 || strings.ContainsFunc(code, func(r rune) bool { return r < 0x21 || r > 0x7e }) {
 		return SignInView{}, errors.New("that does not look like a sign-in code; copy it again from the sign-in page")
 	}
 	m.mu.Lock()
@@ -261,6 +272,10 @@ func (m *SignIns) scan(a *signInAttempt, d SignInDriver, text []byte) {
 	if v.Link == "" {
 		v.Link = string(d.Link.Find(text))
 	}
+	if d.SavesItself {
+		a.saved = a.saved || bytes.Contains(text, []byte(SignInSaved))
+		a.unusable = a.unusable || bytes.Contains(text, []byte(SignInUnusable))
+	}
 	if d.DeviceCode != nil && v.DeviceCode == "" {
 		if at := d.Link.FindIndex(text); at != nil {
 			v.DeviceCode = string(d.DeviceCode.Find(text[at[1]:]))
@@ -279,7 +294,7 @@ func (m *SignIns) scan(a *signInAttempt, d SignInDriver, text []byte) {
 
 // watch installs the login once the CLI writes a usable one, and ends the
 // attempt when the CLI exits, the owner cancels or the attempt expires.
-func (m *SignIns) watch(ctx context.Context, a *signInAttempt, d SignInDriver, scratch, name string, exited <-chan struct{}) {
+func (m *SignIns) watch(ctx context.Context, a *signInAttempt, d SignInDriver, scratch, name string, exited <-chan error, drained <-chan struct{}) {
 	defer func() {
 		a.cancel()
 		m.Remove(name)
@@ -290,11 +305,20 @@ func (m *SignIns) watch(ctx context.Context, a *signInAttempt, d SignInDriver, s
 	for {
 		select {
 		case <-tick.C:
-			if m.install(a, d, scratch) {
+			if !d.SavesItself && m.install(a, d, scratch) {
 				return
 			}
-		case <-exited:
-			if m.install(a, d, scratch) {
+		case err := <-exited:
+			if d.SavesItself {
+				// The markers are the last output; read it to the end.
+				select {
+				case <-drained:
+				case <-time.After(2 * time.Second):
+				}
+				if m.saved(a, d, err == nil) {
+					return
+				}
+			} else if m.install(a, d, scratch) {
 				return
 			}
 			m.mu.Lock()
@@ -339,6 +363,30 @@ func (m *SignIns) install(a *signInAttempt, d SignInDriver, scratch string) bool
 	m.endLocked(a, SignInDone, msgDone)
 	if m.Installed != nil {
 		m.Installed(d.Provider)
+	}
+	return true
+}
+
+// saved ends an attempt whose driver saves its own login: done when the
+// tool exited cleanly after printing SignInSaved, failed with a plain reason
+// when the jobs' tool could not use the new login. It reports whether it
+// ended the attempt.
+func (m *SignIns) saved(a *signInAttempt, d SignInDriver, clean bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if finished(a.view.State) {
+		return true
+	}
+	switch {
+	case clean && a.saved:
+		m.endLocked(a, SignInDone, msgDone)
+		if m.Installed != nil {
+			m.Installed(d.Provider)
+		}
+	case a.unusable:
+		m.endLocked(a, SignInFailed, msgUnusable)
+	default:
+		return false
 	}
 	return true
 }
@@ -414,6 +462,7 @@ const (
 	msgCodeRefused = "That code was not accepted. It may be mistyped or too old. The old sign-in is unchanged. Start again for a new sign-in page and a new code."
 	msgNoStart     = "The sign-in tool stopped before it showed a sign-in page. The old sign-in is unchanged. Try again in a minute."
 	msgNotSaved    = "The provider accepted the sign-in, but it could not be saved. The old sign-in is unchanged. Start again."
+	msgUnusable    = "The provider accepted the sign-in, but the fleet's copy of the tool could not use it, so it was not saved. The old sign-in is unchanged. Ask your agent session to look into it."
 	msgExpired     = "The sign-in was not finished in time and was stopped. The old sign-in is unchanged. Start again."
 	msgCancelled   = "The sign-in was cancelled. The old sign-in is unchanged."
 )

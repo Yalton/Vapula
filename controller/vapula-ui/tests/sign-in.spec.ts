@@ -104,3 +104,37 @@ test("the sign-in alert's link opens the Providers tab", async ({ page }) => {
   await expect(page.getByRole("tab", { name: "Providers" })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByTestId("sign-in-claude").getByRole("button", { name: "Sign in again" })).toBeVisible();
 });
+
+// vap-mcxm: Gemini signs in from the page too. Google's sign-in page ends on a page that shows a
+// code; agy takes that code or the page's full address, and the page says so.
+test("Gemini is signed in again from the Providers tab", async ({ page }) => {
+  let signedIn = false;
+  await page.route("**/api/provider-sign-ins", (route) => route.fulfill({ json: { providers: [
+    { provider: "antigravity", label: "Gemini (Google Antigravity)", state: signedIn ? "ok" : "needs-login", signed_out: !signedIn,
+      can_sign_in: true, agents: ["Gem"], waiting: signedIn ? [] : ["Gem"], switching: [] },
+  ] } }));
+  await page.route("**/api/sign-ins/**", async (route) => {
+    const reply = await route.fetch();
+    const body = await reply.json().catch(() => ({}));
+    if (body.state === "done") signedIn = true;
+    await route.fulfill({ response: reply, json: body });
+  });
+  await openSettings(page);
+  await page.getByRole("tab", { name: "Providers" }).click();
+  const gemini = page.getByTestId("sign-in-antigravity");
+  await expect(page.getByText("A sign-in button for this provider is not available yet.")).toHaveCount(0);
+  await gemini.getByRole("button", { name: "Sign in again" }).click();
+  await expect(gemini.getByRole("link", { name: /Open the Gemini \(Google Antigravity\) sign-in page/ }))
+    .toHaveAttribute("href", /^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?/);
+  if (process.env.VAPULA_UI_CAPTURE) {
+    for (const [w, h, name] of [[1440, 900, "desktop"], [390, 844, "mobile"]] as const) {
+      await page.setViewportSize({ width: w, height: h });
+      await gemini.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: `${process.env.VAPULA_UI_CAPTURE}/gemini-signin-${name}.png` });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    }
+  }
+  await gemini.getByLabel("Paste the code the sign-in page shows, or the full address of the page it ends on:").fill("good#code");
+  await gemini.getByRole("button", { name: "Finish sign-in" }).click();
+  await expect(gemini.getByRole("status")).toHaveText("Signed in. Jobs waiting for this provider will continue by themselves.");
+});

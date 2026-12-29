@@ -209,4 +209,7 @@ func (s *Server) signedIn(provider string) {
 	s.usage.mu.Lock()
 	s.usage.at = time.Time{}
 	s.usage.mu.Unlock()
+	if provider == "antigravity" && s.agyCredits != nil {
+		s.agyCredits.readSoon()
+	}
 }

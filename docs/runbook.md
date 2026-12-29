@@ -1231,12 +1231,14 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   state and the agents it affects; an agent on a signed-out provider says so
   where its model list would be. **Sign in again** runs the provider's own
   sign-in tool through the broker with no terminal: open the sign-in page it
-  links, sign in, then paste the code that page shows (Claude) or enter the
-  code the button shows (Codex). The old login stays until the new one
+  links, sign in, then paste the code that page shows (Claude), enter the
+  code the button shows (Codex), or paste the code or the full address of
+  the page Google ends on (Gemini). The old login stays until the new one
   works, an unfinished attempt stops after 15 minutes, and jobs waiting for
-  the sign-in start by themselves once it works (vap-c4f8). Gemini has no
-  button yet: agy has no login command it can run without a terminal
-  (vap-mcxm).
+  the sign-in start by themselves once it works (vap-c4f8). Gemini's button
+  needs the fleet's Antigravity home to exist, so the very first Gemini
+  sign-in on a new install is still `scripts/antigravity-login.sh login` in a
+  terminal (vap-mcxm).
 - A rebase onto the base after a merge conflict is not reviewed again; it
   brings in only the base's commits, and at most a commit regenerating arc's
   architecture blocks.

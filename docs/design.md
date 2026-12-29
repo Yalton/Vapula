@@ -855,8 +855,18 @@ no Antigravity login, mints no grant, rewrites nothing and forwards nothing.
 `agy` alone touches the token:
 
 - One interactive owner sign-in (`scripts/antigravity-login.sh login`) fills a
-  master home, `~/agent-fleet/antigravity`. The sign-in container has no D-Bus,
-  so `agy` keeps the token in its file storage under `.gemini/`.
+  master home, `~/agent-fleet/antigravity` (`FLEET_ANTIGRAVITY_HOME`). The
+  sign-in container has no D-Bus, so `agy` keeps the token in its file storage
+  under `.gemini/`.
+- Later sign-ins can come from the page (Settings → Providers → **Sign in
+  again**, vap-mcxm). The broker only starts a container from the worker image
+  and passes it the code the owner pastes; it never reads, stores, refreshes or
+  forwards the token. In the container, `agy-login login --no-browser` (a
+  newer official `agy`, pinned in the image for sign-in only, since the jobs'
+  `agy` has no `login` command) signs in to a scratch home. The jobs' `agy`
+  then reads the new sign-in with `/credits`; only if it can is the token file
+  moved into the master home, mode 0600. Otherwise the old sign-in stays and
+  the page says the new one could not be used.
 - Each worker gets its own copy of that `.gemini`, in
   `~/agent-fleet/antigravity-workers/<container>/`. The copy is mounted
   read-only and copied into the worker's private tmpfs home before `agy`
