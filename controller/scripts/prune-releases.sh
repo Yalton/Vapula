@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the Vapula host by deploy-go.sh after it flips ~/agent-fleet/current:
+# Run on the Vapula host by controller/deploy.sh on every deploy:
 # removes old release directories from ~/agent-fleet/releases. Each holds a
 # full set of binaries (about 80 MB), and every deploy that rebuilds vapulad
 # adds one, so without a limit they fill the disk.

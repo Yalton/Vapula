@@ -269,6 +269,18 @@ rm -rf "$runner_stage" "$runner_stage.tar.gz"
 ssh "$HOST" "bash -s" < "$SRC/scripts/retire-legacy-settings.sh" \
   || echo "warning: could not retire the legacy settings file on ${HOST}" >&2
 
+# 2d. Keep the newest VAPULA_KEEP_RELEASES Go releases (default 5) and the
+# live one; deploy-go.sh adds one each time vapulad is rebuilt (vap-mzco).
+# Run on every deploy, so a backlog clears without a vapulad change. A failure
+# only warns.
+KEEP_RELEASES="${VAPULA_KEEP_RELEASES:-$(read_env_key "$install_config" VAPULA_KEEP_RELEASES)}"
+KEEP_RELEASES="${KEEP_RELEASES:-5}"
+case "$KEEP_RELEASES" in
+  ''|*[!0-9]*|0) echo "warning: VAPULA_KEEP_RELEASES must be a whole number of 1 or more; old releases are kept" >&2 ;;
+  *) ssh "$HOST" "bash -s -- ${KEEP_RELEASES}" < "$SRC/scripts/prune-releases.sh" \
+       || echo "warning: could not remove old releases on ${HOST}" >&2 ;;
+esac
+
 write_deployed_json() {
   local status="$1" pending_json="$2"
   local full_sha branch dirty now_utc payload

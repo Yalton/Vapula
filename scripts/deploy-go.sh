@@ -8,12 +8,6 @@ export PATH="/usr/local/go/bin:${HOME:-/root}/go/bin:$PATH"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST="${FLEET_HOST:-}"
 DRY_RUN=no
-# How many release directories the host keeps, newest first; the live one is
-# always kept (controller/scripts/prune-releases.sh).
-KEEP_RELEASES="${VAPULA_KEEP_RELEASES:-5}"
-case "$KEEP_RELEASES" in
-  ''|*[!0-9]*|0) echo "refusing to deploy: VAPULA_KEEP_RELEASES must be a whole number of 1 or more" >&2; exit 1 ;;
-esac
 
 usage="usage: deploy-go.sh --host user@host [--dry-run]"
 while [ "$#" -gt 0 ]; do
@@ -65,7 +59,3 @@ fi
 
 ssh "$HOST" "ln -sfn \$HOME/agent-fleet/releases/${SHA} \$HOME/agent-fleet/current.next && mv -Tf \$HOME/agent-fleet/current.next \$HOME/agent-fleet/current"
 echo "deployed ${SHA} atomically to ${HOST}:~/agent-fleet/current"
-
-# A failed cleanup only warns: the deploy itself has already succeeded.
-ssh "$HOST" "bash -s -- ${KEEP_RELEASES}" < "$ROOT/controller/scripts/prune-releases.sh" \
-  || echo "warning: could not remove old releases on ${HOST}" >&2

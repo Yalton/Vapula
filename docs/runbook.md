@@ -302,8 +302,9 @@ newest 20, none older than 14 days.
 
 Each deploy that rebuilds vapulad puts its binaries in
 `~/agent-fleet/releases/<commit>/` and points `~/agent-fleet/current` at it.
-`scripts/deploy-go.sh` then keeps the newest 5 releases and always the live
-one (`VAPULA_KEEP_RELEASES` changes the count), so an older release is there
+Every deploy then keeps the newest 5 releases and always the live one
+(`VAPULA_KEEP_RELEASES` in the environment or the install configuration
+changes the count), so an older release is there
 to point `current` back at. Each release is about 80 MB.
 
 ## Fleet limits
