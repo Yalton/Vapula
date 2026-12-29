@@ -29,6 +29,7 @@ func TestCatalogIsOffUntilFullyConfigured(t *testing.T) {
 		"no owners": {CatalogListen: full.CatalogListen, ForgeURL: full.ForgeURL, CatalogTokenFile: token},
 		"no forge":  {CatalogListen: full.CatalogListen, CatalogOwners: full.CatalogOwners, CatalogTokenFile: token},
 		"no token":  full,
+		"wildcard":  {CatalogListen: "0.0.0.0:8794", CatalogOwners: full.CatalogOwners, ForgeURL: full.ForgeURL, CatalogTokenFile: token},
 	} {
 		if url := startCatalog(context.Background(), cfg); url != "" {
 			t.Errorf("%s: catalog on at %s", name, url)

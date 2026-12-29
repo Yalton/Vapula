@@ -109,7 +109,7 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		DefaultModels:       providerModels(get("VAPULA_DEFAULT_MODELS", "")),
 		WorkerImage:         get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
 		ModelTiersFile:      get("VAPULA_MODEL_TIERS", ""),
-		CatalogListen:       get("VAPULA_CATALOG_LISTEN", ""),
+		CatalogListen:       catalogListen(get("VAPULA_CATALOG_LISTEN", "")),
 		CatalogOwners:       listValues(get("VAPULA_CATALOG_OWNERS", get("FLEET_CATALOG_OWNERS", ""))),
 		CatalogTokenFile:    get("VAPULA_CATALOG_TOKEN_FILE", agentFleetConfigFile("catalog-token")),
 		RequireAuth:         strings.EqualFold(get("VAPULA_REQUIRE_AUTH", ""), "true") || get("VAPULA_REQUIRE_AUTH", "") == "1",
@@ -134,15 +134,6 @@ func (c Config) Validate() error {
 			return fmt.Errorf("invalid %s %q: must be host:port", name, addr)
 		}
 		_ = host
-	}
-	if c.CatalogListen != "" {
-		host, port, err := net.SplitHostPort(c.CatalogListen)
-		if err != nil || port == "" {
-			return fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: must be host:port", c.CatalogListen)
-		}
-		if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
-			return fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: name one address, such as the docker bridge's; the catalog has no login", c.CatalogListen)
-		}
 	}
 	return nil
 }
@@ -178,6 +169,30 @@ func agentFleetConfigFile(name string) string {
 		return ""
 	}
 	return filepath.Join(home, ".config", "agent-fleet", name)
+}
+
+// catalogListen reads VAPULA_CATALOG_LISTEN: "off" is the same as unset.
+func catalogListen(raw string) string {
+	if strings.EqualFold(raw, "off") {
+		return ""
+	}
+	return raw
+}
+
+// CheckCatalogListen refuses a catalog address that is not host:port or
+// that is a wildcard: the catalog has no login, so it must listen on one
+// address, such as the docker bridge's, and never reach the LAN. vapulad
+// checks it when starting the catalog, so a bad value turns the catalog off
+// and stops no binary.
+func CheckCatalogListen(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: must be host:port", addr)
+	}
+	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
+		return fmt.Errorf("invalid VAPULA_CATALOG_LISTEN %q: name one address, such as the docker bridge's; the catalog has no login", addr)
+	}
+	return nil
 }
 
 // listValues splits a comma- or space-separated list, dropping empty items.

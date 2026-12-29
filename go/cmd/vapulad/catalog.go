@@ -28,6 +28,9 @@ func startCatalog(ctx context.Context, cfg config.Config) string {
 		fmt.Fprintf(os.Stderr, "vapulad: catalog off: %s\n", why)
 		return ""
 	}
+	if err := config.CheckCatalogListen(cfg.CatalogListen); err != nil {
+		return off(err.Error())
+	}
 	if len(cfg.CatalogOwners) == 0 {
 		return off("no owners (VAPULA_CATALOG_OWNERS or FLEET_CATALOG_OWNERS)")
 	}

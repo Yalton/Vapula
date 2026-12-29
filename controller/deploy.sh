@@ -190,6 +190,11 @@ case "$CATALOG_OWNERS$CATALOG_LISTEN" in
     echo "refusing to deploy: FLEET_CATALOG_OWNERS or VAPULA_CATALOG_LISTEN has an unexpected character" >&2
     exit 1 ;;
 esac
+case "$CATALOG_LISTEN" in
+  0.0.0.0:*|\[::\]:*|:*)
+    echo "refusing to deploy: VAPULA_CATALOG_LISTEN ${CATALOG_LISTEN} is a wildcard; the catalog has no login" >&2
+    exit 1 ;;
+esac
 if [ "$CATALOG_LISTEN" = off ]; then
   echo "catalog: off (VAPULA_CATALOG_LISTEN=off)"
 elif [ -z "$CATALOG_OWNERS" ] || [ -z "$CATALOG_LISTEN" ]; then
@@ -375,5 +380,13 @@ fi
 write_deployed_json "active" "[]"
 ssh "$HOST" "printf '%s\n' '${vapulad_hash}' > \$HOME/.config/agent-fleet/vapulad.sha256"
 echo "vapula: deployed and healthy on ${HOST} (HTTP 200)"
+if [ -n "$catalog_env" ]; then
+  # Only a warning: vapulad runs without the catalog (no catalog-token, for one).
+  if ssh "$HOST" "curl -sS -m 5 http://${CATALOG_LISTEN}/health" 2>/dev/null | grep -q '"ok": true'; then
+    echo "catalog: answering on ${CATALOG_LISTEN}"
+  else
+    echo "warning: catalog not answering on ${CATALOG_LISTEN}; see journalctl --user -u vapula | grep 'catalog off' on ${HOST}" >&2
+  fi
+fi
 deploy_broker
 [ "$broker_failed" = no ] || exit 1

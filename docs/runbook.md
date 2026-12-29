@@ -556,7 +556,7 @@ ssh $HOST systemctl --user restart vapula.service
 `off`), and `VAPULA_CATALOG_OWNERS`, the install configuration's
 `FLEET_CATALOG_OWNERS`: the deploying machine's, else the host's
 `install.env`. A change to either restarts vapulad. vapulad refuses a
-wildcard address such as `0.0.0.0`. With no owners, no `VAPULA_FORGE_URL`, no
+wildcard address such as `0.0.0.0` (deploy.sh stops on one). With no owners, no `VAPULA_FORGE_URL`, no
 token or an address it cannot bind, vapulad logs `catalog off` and runs
 without it. Checks:
 
