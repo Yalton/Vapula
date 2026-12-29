@@ -47,9 +47,14 @@ type Server struct {
 	// signInAlerts remembers which signed-out providers were paged
 	// (signin_alerts.go).
 	signInAlerts signInAlerts
-	forgeToken   string
-	githubToken  string
-	mux          *http.ServeMux
+	// ownerAlert pages the owner (SetOwnerAlert); nil pages nothing.
+	ownerAlert OwnerAlerter
+	// faultWatch remembers which waiting fault beads were paged
+	// (fault_watch.go).
+	faultWatch  faultWatch
+	forgeToken  string
+	githubToken string
+	mux         *http.ServeMux
 	// limits are the limits vapulad loaded (WithLimits); nil in tests.
 	limits *config.LoadedLimits
 	// broker is the credential broker's admin socket, which lists the

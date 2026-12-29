@@ -75,7 +75,7 @@ func TestAJobForTheOwnerPostsOnceAndDoesNotPage(t *testing.T) {
 	if post := r.feed.posts[0]; post.Tag != "job" || !strings.HasPrefix(post.Headline, "Needs the owner: org/r r-1") {
 		t.Fatalf("post = %+v", post)
 	}
-	if !r.sig.ForAgent(e) || FaultTitle(e) != "r: the reviewer still asks for changes on “Fix the thing” after every repair round" {
+	if !r.sig.ForAgent(e) || FaultTitle(e) != "In r, the reviewer still asks for changes on “Fix the thing” after every repair round" {
 		t.Fatalf("for an agent %v, title %q", r.sig.ForAgent(e), FaultTitle(e))
 	}
 }
@@ -110,7 +110,7 @@ func TestFailuresDoNotPageAndAPriorityOneBeadGoesToAnAgent(t *testing.T) {
 	if r.sig.ForAgent(p2) || !r.sig.ForAgent(p1) || r.sig.ForAgent(direct) {
 		t.Fatalf("for an agent: p2=%v p1=%v direct=%v, want only the priority-1 bead", r.sig.ForAgent(p2), r.sig.ForAgent(p1), r.sig.ForAgent(direct))
 	}
-	if got := FaultTitle(p1); got != "r: the priority-1 job A job failed" {
+	if got := FaultTitle(p1); got != "In r, the priority-1 job a job failed" {
 		t.Fatalf("title = %q", got)
 	}
 }
@@ -144,7 +144,7 @@ func TestASystemicCauseSharesOneAgentBead(t *testing.T) {
 	if len(r.pager.pages) != 0 {
 		t.Fatalf("pages = %+v, want none", r.pager.pages)
 	}
-	if !r.sig.ForAgent(a) || FaultTitle(a) != FaultTitle(b) || strings.Contains(FaultTitle(a), "other") || strings.Contains(FaultTitle(a), "r:") {
+	if !r.sig.ForAgent(a) || FaultTitle(a) != FaultTitle(b) || strings.Contains(FaultTitle(a), "other") || strings.Contains(FaultTitle(a), "In r") {
 		t.Fatalf("titles %q and %q, want one shared title naming no repository", FaultTitle(a), FaultTitle(b))
 	}
 	if r.feed.posts[0].Tag != "broken" {

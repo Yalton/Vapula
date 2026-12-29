@@ -43,9 +43,11 @@ func ForAgent(e JobEnd, quiet map[string]bool) bool {
 	return false
 }
 
-// FaultTitle is the title of the agent bead for a job's end. A cause
-// outside the job (systemic) names no job or repository, so every job it
-// stops shares one bead; any other names the pull request, or the job.
+// FaultTitle is the title of the agent bead for a job's end, written as a
+// plain sentence without its full stop, so a page can quote it (FaultLine).
+// A cause outside the job (systemic) names no job or repository, so every
+// job it stops shares one bead; any other names the project and the pull
+// request, or the job.
 func FaultTitle(e JobEnd) string {
 	if e.FinalState == store.WorkStateNeedsOwner && systemic(e.Phase) {
 		return systemicFault(e.Phase)
@@ -56,28 +58,28 @@ func FaultTitle(e JobEnd) string {
 	}
 	repo := shortRepo(e.Repo)
 	if e.FinalState == store.WorkStateFailed {
-		return repo + ": the priority-1 job " + what + " failed"
+		return "In " + repo + ", the priority-1 job " + what + " failed"
 	}
 	switch phase := e.Phase; {
 	case phase == "review_changes_requested":
-		return repo + ": the reviewer still asks for changes on " + what + " after every repair round"
+		return "In " + repo + ", the reviewer still asks for changes on " + what + " after every repair round"
 	case phase == "review_failed":
-		return repo + ": the review of " + what + " could not finish"
+		return "In " + repo + ", the review of " + what + " could not finish"
 	case phase == "verify_failed":
-		return repo + ": the tests for " + what + " do not pass"
+		return "In " + repo + ", the tests for " + what + " do not pass"
 	case phase == "smoke_failed" || phase == "verify_failed_pr_open" || phase == "ci_failed" ||
 		phase == "ci_wait_failed" || strings.HasSuffix(phase, "_repair_failed"):
-		return repo + ": the checks on " + what + " do not pass"
+		return "In " + repo + ", the checks on " + what + " do not pass"
 	case phase == "merge_failed" || phase == "rebase_conflict" || phase == "ci_repair_push" || phase == "pr_check":
-		return repo + ": Vapula could not update or merge " + what
+		return "In " + repo + ", Vapula could not update or merge " + what
 	case phase == "credential_check":
-		return repo + ": the change for " + what + " holds a credential, or could not be checked for one"
+		return "In " + repo + ", the change for " + what + " holds a credential, or could not be checked for one"
 	case phase == "tamper_check":
-		return repo + ": the tests for " + what + " fake the standard library, or could not be checked"
+		return "In " + repo + ", the tests for " + what + " fake the standard library, or could not be checked"
 	case phase == "worker_oom":
-		return repo + ": " + what + " ran out of memory"
+		return "In " + repo + ", " + what + " ran out of memory"
 	}
-	return repo + ": " + what + " stopped (" + e.Phase + ")"
+	return "In " + repo + ", " + what + " stopped and needs a look"
 }
 
 // systemicFault is the shared bead title of a cause outside the job.
@@ -109,11 +111,11 @@ func shortRepo(repo string) string {
 }
 
 // quoted is a job's title for a bead title, in quotes and cut at a word to
-// maxQuotedTitle runes; "A job" when it has none.
+// maxQuotedTitle runes; "a job" when it has none.
 func quoted(title string) string {
 	t := strings.Join(strings.Fields(title), " ")
 	if t == "" {
-		return "A job"
+		return "a job"
 	}
 	if r := []rune(t); len(r) > maxQuotedTitle {
 		cut := string(r[:maxQuotedTitle])
@@ -123,4 +125,15 @@ func quoted(title string) string {
 		t = strings.TrimRight(cut, " ,.;:") + "…"
 	}
 	return "“" + t + "”"
+}
+
+// FaultLine is the plain sentence a page says about an open fault bead:
+// its title, for an agent fault, or what the canary's kind says.
+func FaultLine(title string, labels []string) string {
+	for _, l := range labels {
+		if kind, ok := strings.CutPrefix(l, "canary-fault:"); ok {
+			return "Vapula's daily test job failed: " + strings.ReplaceAll(kind, "_", " ") + "."
+		}
+	}
+	return strings.TrimRight(title, ". ") + "."
 }

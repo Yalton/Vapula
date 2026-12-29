@@ -120,8 +120,8 @@ func TestJobEndsSignalThroughNtfyAndAgora(t *testing.T) {
 	for _, f := range faults {
 		byTitle[f.Title] = f
 	}
-	review, tests := byTitle["r: the review of pull request #5 could not finish"], byTitle["r: the tests for “Fix the login” do not pass"]
-	changes := byTitle["r: the reviewer still asks for changes on pull request #6 after every repair round"]
+	review, tests := byTitle["In r, the review of pull request #5 could not finish"], byTitle["In r, the tests for “Fix the login” do not pass"]
+	changes := byTitle["In r, the reviewer still asks for changes on pull request #6 after every repair round"]
 	if len(faults) != 3 || review.JobTitle != "Fix the login" || review.PRURL != "https://forge.example/org/r/pulls/5" ||
 		tests.JobURL != "https://vapula.example/?thread=bead-b-tests" || changes.Detail != "still asks for changes" {
 		t.Fatalf("agent faults = %+v, want one each for b-owner, b-review and b-tests", faults)

@@ -152,7 +152,7 @@ func TestAnAgentFaultFilesOneBeadPerTitle(t *testing.T) {
 	fb := &fakeFaultBeads{}
 	srv.faultBeads = fb
 	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
-	f := scheduler.AgentFault{Title: "app: the review of pull request #7 could not finish", Repo: "org/app", JobTitle: "Add the export button",
+	f := scheduler.AgentFault{Title: "In app, the review of pull request #7 could not finish", Repo: "org/app", JobTitle: "Add the export button",
 		Phase: "review_failed", Detail: "no provider the reviewer may use could review PR #7", PRURL: "https://forge.example/org/app/pulls/7"}
 	ctx := context.Background()
 	if err := srv.FileAgentFault(ctx, f); err != nil {

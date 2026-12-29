@@ -137,6 +137,7 @@ func main() {
 	if prs, ok := forge.(adapters.PRReader); ok {
 		sched.PRs = prs
 	}
+	srv.SetOwnerAlert(sched.Signals.OwnerAlert) // the page for a fault bead that cannot be filed; set before any job ends
 	// Jobs the previous vapulad was running carry on; their containers are
 	// spared from orphan cleanup, everything else is requeued.
 	resumed, err := sched.ReattachInterrupted(ctx)
@@ -253,6 +254,7 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // startMaintenance starts the background upkeep loops: approval sweeps, the
 // disk watch, the bot's repository access and the canary.
 func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
+	go srv.WatchFaults(ctx, signals.OwnerAlert)
 	go runApprovalSweep(ctx, st)
 	go runDiskWatch(ctx, &diskWatch{dir: cfg.StateDir, st: st, fault: srv.FileAgentFault, page: signals.OwnerAlert,
 		helper: srv.SignalsConfig().Helper()})

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/store"
 )
@@ -52,7 +53,26 @@ func (s *Server) threadURL(th store.Thread) string {
 // FileAgentFault files a bead for an agent about f in Vapula's fault
 // database (scheduler.FaultFiler). One bead per title: jobs one cause stops
 // share it, and a repeat while it is open adds a note.
+//
+// When the bead cannot be filed, for one because the beads server is down,
+// the owner is paged instead, so the trouble is not lost (vap-i6ch).
 func (s *Server) FileAgentFault(ctx context.Context, f scheduler.AgentFault) error {
+	err := s.fileAgentFault(ctx, f)
+	if err != nil && s.ownerAlert != nil {
+		s.ownerAlert(ctx, "fault-unfiled:"+f.Title, "Vapula: a problem needs a look",
+			notify.FaultLine(f.Title, nil)+"\nVapula could not hand it to an agent, so no one is looking at it yet.\n"+
+				"Ask "+s.SignalsConfig().Helper()+" to look at it.", "")
+	}
+	return err
+}
+
+// SetOwnerAlert sets how the server pages the owner: the fallback for a
+// fault bead it cannot file, and fault beads no agent picks up.
+func (s *Server) SetOwnerAlert(alert OwnerAlerter) {
+	s.ownerAlert = alert
+}
+
+func (s *Server) fileAgentFault(ctx context.Context, f scheduler.AgentFault) error {
 	db := s.CanaryConfig().FaultDatabase
 	if db == "" {
 		return fmt.Errorf("no fault database is set")
@@ -119,7 +139,8 @@ func agentFaultBody(f scheduler.AgentFault) string {
 	default:
 		body.WriteString("Find out why it stopped and fix the cause, in Vapula or in the job's repository. Then rerun the job, or press Review again on a review. ")
 	}
-	body.WriteString("If only the owner can decide something, ask them in the Vapula Inbox with ask_owner, in plain words, and say on this bead what you asked. " +
+	body.WriteString("Claim this bead before you start. If only the owner can decide something, tell whoever dispatched you, in plain words; " +
+		"only when no one did, ask the owner in the Vapula Inbox with ask_owner. Say on this bead what you asked. " +
 		"Repeats add notes here while the bead is open.")
 	return body.String()
 }
