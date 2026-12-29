@@ -124,6 +124,7 @@ vapula run [options] -- COMMAND [ARGS...]
   --status ID                check a detached run's status and output tail on its runner
   --fetch ID                 fetch a detached run's declared outputs from its runner
   --cancel ID                cancel a detached run on its runner
+  --gpus                     give the run the host's GPUs (the runner must offer them)
   --dry-run                  print the chosen host, image and snapshot size; run nothing
 ```
 
@@ -223,6 +224,8 @@ POSTGRES_USER = "test"
 POSTGRES_PASSWORD = "test"
 POSTGRES_DB = "test"
 ```
+
+Top-level `gpus = true` asks for the host's GPUs, as `--gpus` does.
 
 Without the file, `vapula run` needs `--requires` and uses the default
 image. Nothing is copied back unless `outputs` names it. Top-level
@@ -391,6 +394,27 @@ restricted yet.
 
 The rule is the router's. A runner does not know which labels are
 exclusive, and a runner standing alone has no such rule.
+
+### GPU runs
+
+A run gets no GPU unless it asks for one and its runner offers one. The
+runner's `gpus` setting (`"all"`, a count such as `1`, or
+`device=0[,1...]`) names what it gives; it is empty by default, and then a
+request asking for a GPU is refused with 403. Give it at install with
+`runner/install.sh ... --set gpus=all`: the installer writes the whole
+configuration from its arguments, so a key added to the file by hand is
+lost when the runner is installed again. A request asks with
+`"gpus": true` (`vapula run --gpus`, or `gpus = true` in the repository
+file); the runner adds `--gpus <its setting>` to the container and nothing
+else. The request never names devices. Routing to a GPU host is the label's
+job: label the host `gpu`, mark the label exclusive, and run
+
+```
+vapula run --requires gpu --gpus -- nvidia-smi
+```
+
+The host needs the NVIDIA driver and the NVIDIA Container Toolkit; when
+Docker cannot find a GPU driver the runner says so in its error.
 
 ### Staying out of the way of other work
 
