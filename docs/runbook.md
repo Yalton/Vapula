@@ -1209,7 +1209,13 @@ same way. A WIP PR (verify still failing) goes to the owner unreviewed.
   the diff, which vapulad writes to `.fleet-review.diff` (the worker's own
   git directory does not follow the commits vapulad pushes). It writes its
   verdict to `.fleet-review.json` with a per-review nonce from
-  its prompt, so a file the author planted is refused. Afterwards the
+  its prompt, so a file the author planted is refused. When a hook or rule
+  of the repository refuses that file, the reviewer ends its answer with the
+  same JSON instead, and vapulad takes it from there; the nonce still has to
+  match (vap-wvlb). A reviewer that finishes with no usable verdict either
+  way moves the review to the next provider, as a provider failure does;
+  only when none is left does the PR go to the owner as `review_failed`,
+  naming the providers tried. Afterwards the
   checkout is reset to the reviewed commit, so nothing the reviewer changed
   is published, and the file is never committed.
 - **The verdict** is posted on the PR as a comment (`Vapula review: approved`

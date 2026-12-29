@@ -30,6 +30,10 @@ type reviewDriver struct {
 	// die ends the job's goroutine at the next reviewer run, as vapulad
 	// being killed while the reviewer runs would.
 	die bool
+	// seq, when set, are the verdict files of the review runs in turn,
+	// whatever their name; finals, by RunName, are their final messages.
+	seq    []string
+	finals map[string]string
 }
 
 var promptNonce = regexp.MustCompile(`"nonce": "([0-9a-f]+)"`)
@@ -52,6 +56,9 @@ func (d *reviewDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink har
 				_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, reviewResultFile), []byte(strings.ReplaceAll(v, "NONCE", nonce)), 0o644)
 			}
 		}
+		if len(d.seq) > 0 {
+			v, d.seq = d.seq[0], d.seq[1:]
+		}
 		write(v)
 		// A reviewer that edits the work anyway is undone.
 		_ = os.WriteFile(filepath.Join(spec.WorkspaceDir, "reviewer-scribble.txt"), []byte("x"), 0o644)
@@ -66,7 +73,8 @@ func (d *reviewDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink har
 		if len(d.outcomes) > 0 {
 			outcome, d.outcomes = d.outcomes[0], d.outcomes[1:]
 		}
-		return harnesses.RunResult{Outcome: cmpOr2(outcome, harnesses.OutcomeCompleted), ErrorDetail: "it stopped"}
+		return harnesses.RunResult{Outcome: cmpOr2(outcome, harnesses.OutcomeCompleted), ErrorDetail: "it stopped",
+			FinalMessage: strings.ReplaceAll(d.finals[spec.RunName], "NONCE", nonce)}
 	}
 	return d.ciDriver.Run(ctx, spec, sink)
 }
@@ -534,4 +542,53 @@ func TestReviewFaultsCarryTheirCause(t *testing.T) {
 			t.Fatalf("faults = %+v; want Vapula's own machinery stopping the review", faults)
 		}
 	})
+}
+
+// vap-wvlb: a repository's own hook refused the verdict file, and the
+// reviewer put the verdict in its final message instead; the nonce shows it
+// is this review's, so it counts. A final message with another nonce does not.
+func TestAVerdictInTheFinalMessageCounts(t *testing.T) {
+	d := &reviewDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}},
+		verdicts: map[string]string{"review1": ""},
+		finals:   map[string]string{"review1": "The hook refused the file. The verdict:\n```json\n" + approve + "\n```"}}
+	f, _ := newReviewFixture(t, "agent", d)
+	f.restart(t)
+	if got := f.state(t); got.State != store.WorkStateDone || got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s; want merged on the final message's verdict", got.State, got.Phase, got.ErrorDetail)
+	}
+
+	d = &reviewDriver{ciDriver: ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}},
+		verdicts: map[string]string{"review1": ""},
+		finals:   map[string]string{"review1": strings.ReplaceAll(approve, "NONCE", "feedfacefeedface")}}
+	f, _ = newReviewFixture(t, "agent", d)
+	f.restart(t)
+	if got := f.state(t); got.State != store.WorkStateNeedsOwner || got.Phase != PhaseReviewFailed || len(f.forge.mergeReqs) != 0 {
+		t.Fatalf("item = %s/%s %s; want the owner, unmerged, for a final message with another nonce", got.State, got.Phase, got.ErrorDetail)
+	}
+}
+
+// vap-wvlb: a reviewer that finishes without a usable verdict moves the
+// review to the next provider, as a provider failure does; when none is
+// left, the owner's line names the providers tried.
+func TestAReviewerWithNoVerdictMovesToTheNextProvider(t *testing.T) {
+	f, d, _ := novaFixture(t)
+	d.seq = []string{"", approve}
+	f.restart(t)
+	if got := f.state(t); got.Phase != "merged" {
+		t.Fatalf("item = %s/%s %s; want merged after the second provider's verdict", got.State, got.Phase, got.ErrorDetail)
+	}
+	if got := d.reviewModels(); got != "opus,gpt-x" {
+		t.Fatalf("review runs on %s; want claude then codex", got)
+	}
+
+	f, d, _ = novaFixture(t)
+	d.seq = []string{"", "", ""}
+	f.restart(t)
+	got := f.state(t)
+	if got.State != store.WorkStateNeedsOwner || got.Phase != PhaseReviewFailed || !strings.Contains(got.ErrorDetail, "after claude and codex") {
+		t.Fatalf("item = %s/%s %s; want the owner after every provider left no verdict", got.State, got.Phase, got.ErrorDetail)
+	}
+	if got := d.reviewModels(); got != "opus,gpt-x,deep" {
+		t.Fatalf("review runs on %s; want claude, codex, then local", got)
+	}
 }

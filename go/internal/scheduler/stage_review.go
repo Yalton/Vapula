@@ -198,7 +198,7 @@ func reviewPrompt(task, baseBranch, sha, nonce string, pr adapters.PullRequest) 
 		"broken edge cases, tests that do not test what they claim or were weakened, security problems, and leftover debug code. "+
 		"Do not ask for style changes or for work the task did not ask for.\n\n", reviewDiffFile, baseBranch, sha)
 	b.WriteString("Do not change, commit or push anything: you only review. When done, write your verdict to " + reviewResultFile +
-		" at the root of the checkout, as JSON:\n\n")
+		" at the root of the checkout, as JSON (if a hook or rule in this repository stops you writing that file, end your answer with the JSON instead):\n\n")
 	fmt.Fprintf(&b, "{\"nonce\": %q, \"verdict\": \"approve\" or \"request_changes\", \"summary\": \"one or two sentences\", "+
 		"\"findings\": [{\"file\": \"path\", \"line\": 12, \"problem\": \"what is wrong\", \"fix\": \"what to change\"}]}\n\n", nonce)
 	b.WriteString("Approve when nothing would hurt in use; findings are for request_changes only, one per defect, each specific enough to fix without asking.\n\n")
@@ -311,7 +311,7 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 	if rs == nil || rs.SHA == "" {
 		return toOwner(reviewCauseInfrastructure, PhaseReviewFailed, "the job's saved review is missing")
 	}
-	if rs.Verdict == nil {
+	for rs.Verdict == nil {
 		for rs.Result == nil {
 			_ = os.Remove(filepath.Join(run.repoDir, reviewResultFile))
 			if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
@@ -344,7 +344,8 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 					return ""
 				}
 				asked = true
-				next := fmt.Sprintf("Your verdict cannot be used: %s. Write %s again as the JSON described above, with \"nonce\": %q.", problem, reviewResultFile, rs.Nonce)
+				next := fmt.Sprintf("Your verdict cannot be used: %s. Write %s again as the JSON described above, with \"nonce\": %q. "+
+					"If a hook or rule in this repository stops you writing it, end your answer with that JSON instead: Vapula reads it from there.", problem, reviewResultFile, rs.Nonce)
 				g.recordPromptEvent(ctx, js.ThreadID, tag, 1, next)
 				return next
 			}
@@ -379,9 +380,13 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 			return toOwner(cause, PhaseReviewFailed, fmt.Sprintf("the reviewer %s did not finish (%s): %s; PR #%d is not merged unreviewed",
 				rs.Reviewer, o, tailText(rs.Result.ErrorDetail, 1000), pr.PRNumber))
 		}
-		v, problem := judgeReview(raw, rs.Nonce)
+		v, problem := verdictFrom(raw, rs.Result.FinalMessage, rs.Nonce)
 		if problem != "" {
-			return toOwner(reviewCauseNoVerdict, PhaseReviewFailed, fmt.Sprintf("the reviewer %s left no verdict: %s; PR #%d is not merged unreviewed", rs.Reviewer, problem, pr.PRNumber))
+			if g.reviewerLeftNoVerdict(ctx, run, rs, problem) {
+				continue // the review runs again on another provider
+			}
+			return toOwner(reviewCauseNoVerdict, PhaseReviewFailed, fmt.Sprintf("the reviewer %s left no verdict: %s%s; PR #%d is not merged unreviewed",
+				rs.Reviewer, problem, triedProviders(rs), pr.PRNumber))
 		}
 		rs.Verdict = &v
 		vs.setStage(stageReview)
@@ -574,6 +579,49 @@ func (g GitPipelineExecutor) postReview(ctx context.Context, run *jobRun, rs *re
 // refused model or sign-in, a usage limit, an outage): the review moves to
 // the reviewer's next provider, or local when none is left, up to
 // maxReviewSwitches times. It reports whether the review runs again.
+// verdictFrom is the review's verdict from its file or, when the file is
+// missing or unusable, from the reviewer's final message: a repository's own
+// hook can refuse the file (vap-wvlb), and the nonce shows the message is
+// this review's. The problem named is the file's.
+func verdictFrom(raw, final, nonce string) (reviewVerdict, string) {
+	v, problem := judgeReview(raw, nonce)
+	if problem == "" || strings.TrimSpace(final) == "" {
+		return v, problem
+	}
+	if fv, fp := judgeReview(final, nonce); fp == "" {
+		return fv, ""
+	}
+	return v, problem
+}
+
+// reviewerLeftNoVerdict moves a review whose reviewer finished without a
+// usable verdict to another provider, as a provider failure does, and
+// reports whether it will run again (vap-wvlb). The local model, or a
+// review out of switches, stays where it is.
+func (g GitPipelineExecutor) reviewerLeftNoVerdict(ctx context.Context, run *jobRun, rs *reviewState, problem string) bool {
+	if rs.Provider == "" || rs.Provider == "local" || len(rs.Refused) >= maxReviewSwitches || len(rs.Failures) > maxReviewFailures {
+		return false
+	}
+	rs.Failures = append(rs.Failures, harnesses.ProviderFailure{Provider: rs.Provider, Model: rs.Model, Outcome: harnesses.OutcomeCompleted,
+		Detail: "no verdict: " + problem, At: time.Now().UTC()})
+	g.recordPromptEvent(ctx, run.js.ThreadID, run.js.RunTag+fmt.Sprintf("-review%d", rs.Reviews), 1,
+		fmt.Sprintf("The reviewer on %s (%s) finished without a usable verdict (%s); the review moves to another provider.",
+			rs.Provider, cmpOr(rs.Model, "the default model"), problem))
+	rs.Refused = append(rs.Refused, rs.Provider)
+	rs.Runtime, rs.Provider, rs.Model, rs.Result = "", "", "", nil
+	run.vs.setStage(stageReview)
+	return true
+}
+
+// triedProviders names the providers a review already moved off, for the
+// owner's line: ", after claude and codex", or "".
+func triedProviders(rs *reviewState) string {
+	if len(rs.Refused) == 0 {
+		return ""
+	}
+	return ", after " + strings.Join(rs.Refused, " and ")
+}
+
 func (g GitPipelineExecutor) reviewerProviderFailed(ctx context.Context, run *jobRun, rs *reviewState, tag string, hRes harnesses.RunResult) bool {
 	if !harnesses.IsProviderFailure(hRes.Outcome) || rs.Provider == "" || rs.Provider == "local" {
 		return false
