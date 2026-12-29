@@ -596,7 +596,7 @@ def tree_identity(top, profile=None):
 def load_run_file(top, profile=None):
     """The repository file as a dict with every key present, or None when the tree has none.
 
-    Keys: image, requires, cpus, timeout, network, cache, warm, exclude, git_history,
+    Keys: image, requires, cpus, timeout, network, gpus, cache, warm, exclude, git_history,
     outputs. Unknown keys are refused, as the runner refuses them in a
     request: a misspelt `exclude` should not pass in silence. With a profile
     the file is .vapula/run.PROFILE.toml, and a tree without it is refused
@@ -657,18 +657,18 @@ def load_run_file(top, profile=None):
         except ValueError as error:
             raise bad(f"[warm] paths: {error}") from None
 
-    take(raw, "", ("image", "requires", "cpus", "memory", "timeout", "network", "cache", "warm", "snapshot", "outputs",
-                   "env", "services"))
+    take(raw, "", ("image", "requires", "cpus", "memory", "timeout", "network", "gpus", "cache", "warm", "snapshot",
+                   "outputs", "env", "services"))
+    gpus = raw.get("gpus", False)
+    if not isinstance(gpus, bool):
+        raise bad("gpus must be true or false")
     image = raw.get("image", "")
     if not isinstance(image, str):
         raise bad("image must be a string")
     memory = raw.get("memory", "")
-    if memory:
-        if not isinstance(memory, str) or not _SIZE.fullmatch(memory.lower()):
-            raise bad("memory must be a size such as 4g or 512m")
-        memory = memory.lower()
-    elif memory != "":
+    if memory != "" and (not isinstance(memory, str) or not _SIZE.fullmatch(memory.lower())):
         raise bad("memory must be a size such as 4g or 512m")
+    memory = memory.lower()
     network = raw.get("network", "")
     if network not in ("", "default", "none"):
         raise bad('network must be "default" or "none"')
@@ -737,6 +737,7 @@ def load_run_file(top, profile=None):
         "memory": memory,
         "timeout": amount("timeout"),
         "network": network,
+        "gpus": gpus,
         "cache": dict(cache),
         "env": run_env,
         "services": services,
@@ -1878,8 +1879,8 @@ def run(args):
                                  "(lower-case letters, digits, - and _, at most 32)")
     repository = load_run_file(top, args.profile)
     described = repository or {"image": "", "requires": [], "cpus": None, "memory": "", "timeout": None, "network": "",
-                               "cache": {}, "env": {}, "services": {}, "warm": [], "exclude": [], "git_history": 0,
-                               "outputs": []}
+                               "gpus": False, "cache": {}, "env": {}, "services": {}, "warm": [], "exclude": [],
+                               "git_history": 0, "outputs": []}
 
     def bad_option(message):
         return RunError(EX_USAGE, message)
@@ -1908,22 +1909,17 @@ def run(args):
     request = {"command": command, "cpus": args.cpus or described["cpus"] or DEFAULT_CPUS}
     if memory_text:
         request["memory"] = memory_text
-    if described["image"]:
-        request["image"] = described["image"]
+    # What the repository file says, under the name the request gives it.
+    for key, field in (("image", "image"), ("network", "network"), ("cache", "caches"), ("env", "env"),
+                       ("services", "services"), ("outputs", "outputs")):
+        if described.get(key):
+            request[field] = described[key]
     if directory:
         request["workdir"] = directory
     if args.timeout or described["timeout"]:
         request["timeout"] = args.timeout or described["timeout"]
-    if described["network"]:
-        request["network"] = described["network"]
-    if described["cache"]:
-        request["caches"] = described["cache"]
-    if described.get("env"):
-        request["env"] = described["env"]
-    if described.get("services"):
-        request["services"] = described["services"]
-    if described["outputs"]:
-        request["outputs"] = described["outputs"]
+    if args.gpus or described.get("gpus"):
+        request["gpus"] = True      # the runner gives the GPUs its configuration names; one naming none refuses
     if args.detach:
         request["detach"] = True
     if described["warm"]:
@@ -2303,6 +2299,8 @@ def main(argv=None):
                               "snapshot and warm slot)")
     running.add_argument("--requires", metavar="LABEL[,LABEL]",
                          help="host labels needed (overrides .vapula/run.toml)")
+    running.add_argument("--gpus", action="store_true",
+                         help="give the run the host's GPUs (default: .vapula/run.toml gpus); pair with --requires gpu")
     running.add_argument("--cpus", type=_positive, metavar="N",
                          help="cores to request (default: .vapula/run.toml, else 4)")
     running.add_argument("--memory", metavar="SIZE",
