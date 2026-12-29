@@ -300,6 +300,13 @@ func (g GitPipelineExecutor) reviewStage(ctx context.Context, run *jobRun) Execu
 	if rs.Verdict == nil {
 		for rs.Result == nil {
 			_ = os.Remove(filepath.Join(run.repoDir, reviewResultFile))
+			if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
+				return reviewHistory(ctx, run.repoDir, run.askpass, js.BaseBranch, rs.SHA)
+			}); err != nil {
+				// Only after the forge stayed down past the retry window, or the
+				// branches truly share no history; Review again resumes here.
+				return toOwner(PhaseReviewFailed, "the review could not read the pull request's history: "+err.Error())
+			}
 			diff, err := runGit(ctx, run.repoDir, run.askpass, "diff", "origin/"+js.BaseBranch+"..."+rs.SHA)
 			if err == nil {
 				err = os.WriteFile(filepath.Join(run.repoDir, reviewDiffFile), []byte(diff), 0o644)
