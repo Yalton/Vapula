@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"vapula.dev/vapula/internal/store"
 )
 
 type mcpClient struct {
@@ -141,6 +143,16 @@ func TestJobsMCPOverHTTPWithBearerAuth(t *testing.T) {
 		t.Fatalf("claim = (%+v, %v, %v), want the work item for %s", item, ok, err, id)
 	}
 
+	// What was kept of unpublished work reaches the tool from the attempt.
+	if _, err := st.StartAttempt(t.Context(), store.Attempt{ThreadID: id, WorkItemID: item.ID}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKept(t.Context(), item.ID, "kept in x.", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if status, text, isErr := c.call("job_status", map[string]any{"job_id": id}); isErr || status["kept"] != "kept in x." {
+		t.Fatalf("job_status without what was kept: %s", text)
+	}
 	if status, text, isErr := c.call("job_status", map[string]any{"job_id": id}); isErr || status["job_id"] != id || status["done"] != false {
 		t.Fatalf("job_status: %s", text)
 	}
