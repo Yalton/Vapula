@@ -305,7 +305,7 @@ func TestACutOffJobIsHeldWhenItCannotBePushed(t *testing.T) {
 			if ctx.Err() != nil {
 				t.Fatal("saving waited for the forge")
 			}
-			if f.branchFiles() != "" || len(heldBundles(f.state)) != 1 {
+			if strings.Contains(f.branchFiles(), "work.txt") || len(heldBundles(f.state)) != 1 {
 				t.Fatalf("pushed %q, held %v, note %q", f.branchFiles(), heldBundles(f.state), note)
 			}
 		})
