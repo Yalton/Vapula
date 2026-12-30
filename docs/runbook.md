@@ -65,6 +65,25 @@ replaces stays tagged as `fleet-worker:previous`. To roll back, run
 already running keep their image. `deploy.sh --force` rebuilds even when
 nothing changed.
 
+### The real-provider check
+
+Before a new worker image or release goes live, `deploy.sh` runs
+`vapula-providercheck` on the host: one short turn (write one file) on each
+provider whose code or program the change touches, with the model the pinned
+agent names and no fallback. All providers run when the image, the routing or
+the shared harness code changed; the local model runs with any of them. A
+failed turn is retried once, then run with the live build and image. Only a
+failure the live build does not share keeps the old version live, and that
+build is not checked again. Every other failure deploys and files an agent
+fault bead. A provider out of usage is skipped. A broker change is checked
+after the new broker starts, so it can only raise the alert.
+
+At most 4 checks run in 24 hours and each stops after 10 minutes; past the
+limit the deploy goes ahead, the log says the check was skipped, and the next
+deploy checks those changes as well. For an
+urgent repair put `[skip provider check]` in a commit message, or set
+`FLEET_SKIP_PROVIDER_CHECK=yes`. The log gives each turn's tokens.
+
 Each deploy then prunes Docker on the host. Untagged images with the fleet
 label `io.vapula.fleet=1` go, such as the old `previous` image. When the
 install configuration sets `FLEET_DOCKER_PRUNE_BUILD_CACHE=yes`, build cache
