@@ -227,7 +227,7 @@ Each hour vapulad checks every open canary bead's job (work item `bead:<repo>:<i
 - **Failed with any other kind** (`code_fail`, `no_changes`, `ci_failed`, ...): that is the model's work, not the factory's. The canary is closed and nothing is filed.
 - **Not taken, or not ended, within `every_hours`:** a `not_taken` or `not_finished` fault.
 
-Each canary bead names one agent (`agent:<id>`), in turn: `canary.agents` in config.json, or by default the first agent pinned to each provider. A canary that another agent did is the fault `other_agent`, unless the named agent's provider is out of usage.
+Each canary bead names one agent (`agent:<id>`), in turn: `canary.agents` in config.json, or by default the first agent pinned to each provider. A canary that another agent did is the fault `other_agent`, when a provider failure moved it; a move for usage is no fault.
 
 After a canary ends, it is closed. A new one is filed when none is open and the newest canary started `every_hours` ago or more. The fault decision uses only the job's recorded error kind, never its log text.
 

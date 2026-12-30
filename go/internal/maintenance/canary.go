@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -63,9 +65,6 @@ type Canary struct {
 	Beads CanaryBeads
 	Items CanaryItems
 	Now   func() time.Time
-	// Held reports whether an agent's provider is out of usage, so that
-	// its canary moving to another agent is not a fault; nil holds none.
-	Held func(agentID string) bool
 }
 
 const (
@@ -164,8 +163,10 @@ func (c Canary) check(ctx context.Context, b adapters.SourceBead, started, now t
 	}
 	// The canary tests the agent it names: work another one did proves
 	// nothing about that provider.
-	if want := pinnedAgent(b.Labels); kind == "" && want != "" && found && item.AgentID != want && (c.Held == nil || !c.Held(want)) {
-		kind, detail = "other_agent", fmt.Sprintf("job %s was named for %s and ran on %s", item.ID, want, item.AgentID)
+	if want := pinnedAgent(b.Labels); kind == "" && want != "" && found && item.AgentID != want {
+		if said := providerFailed(item.PayloadJSON); said != "" {
+			kind, detail = "other_agent", fmt.Sprintf("job %s was named for %s and ran on %s: %s", item.ID, want, item.AgentID, said)
+		}
 	}
 	reason := "canary passed"
 	if kind != "" {
@@ -257,6 +258,22 @@ func stampOf(title string) (time.Time, bool) {
 	}
 	t, err := time.Parse(canaryStampFmt, m[1])
 	return t, err == nil
+}
+
+// providerFailed is what a provider said that moved the job off its agent,
+// or "" when it moved only for usage (the scheduler records a usage refusal
+// as such, and a usage handover not at all).
+func providerFailed(payloadJSON string) string {
+	var p struct {
+		Fails []harnesses.ProviderFailure `json:"provider_failures"`
+	}
+	_ = json.Unmarshal([]byte(payloadJSON), &p)
+	for _, f := range p.Fails {
+		if f.Outcome != harnesses.OutcomeUsageLimit {
+			return fmt.Sprintf("%s %s: %s", f.Provider, f.Outcome, f.Detail)
+		}
+	}
+	return ""
 }
 
 func pinnedAgent(labels []string) string {

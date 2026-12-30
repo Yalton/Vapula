@@ -274,8 +274,7 @@ func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, s
 	go runDiskWatch(ctx, &diskWatch{dir: cfg.StateDir, st: st, fault: srv.FileAgentFault, page: signals.OwnerAlert,
 		helper: srv.SignalsConfig().Helper()})
 	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
-	go runCanary(ctx, maintenance.Canary{Cfg: srv.CanaryConfig(), Beads: adapters.CLIBeadsClient{}, Items: st, Now: time.Now,
-		Held: func(agent string) bool { _, out := srv.UsageHolds()[agent]; return out }})
+	go runCanary(ctx, maintenance.Canary{Cfg: srv.CanaryConfig(), Beads: adapters.CLIBeadsClient{}, Items: st, Now: time.Now})
 	go srv.WatchSignIns(ctx, signals.OwnerAlert) // a nil signals still lists the alert on the page
 }
 
