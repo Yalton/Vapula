@@ -28,7 +28,7 @@ Each tool replays the caller's request, with the caller's own `Authorization` an
 
 | Tool | Route | Arguments | Returns |
 | --- | --- | --- | --- |
-| `submit_job` | POST /api/contacts/{contact}/threads | `task`; `repo` as `owner/name`, or `new_repo: true` with `repo` as the new repository's name (or empty); optional `contact` (default `local`, must be a fleet agent) | The job: `job_id`, `kind`, `contact`, `repo`, `title`, `state`, `done`, `reason`, `branch` (`vapula/<job id>` for a direct job), `pr_number`, `pr_url`, `created_at`, `updated_at` |
+| `submit_job` | POST /api/contacts/{contact}/threads | `task`; `repo` as `owner/name`, or `new_repo: true` with `repo` as the new repository's name (or empty); optional `contact` (default `local`, must be a fleet agent) | The job: `job_id`, `kind`, `contact`, `repo`, `title`, `state`, `done`, `reason`, `kept` (what was kept or lost of unpublished work), `branch` (`vapula/<job id>` for a direct job), `pr_number`, `pr_url`, `created_at`, `updated_at` |
 | `job_status` | GET /api/threads/{id} | `job_id` | The job; a running one also has `last_activity_at`, `last_activity` and `checkin` (below) |
 | `send_message` | POST /api/threads/{id}/messages | `job_id`, `text` | `{"ok": true, "result": "delivered" or "queued"}`: a running agent gets it at once, a finished job runs again with it. Refused (an error result) for a finished job whose PR merged or closed: submit a new job instead |
 | `stop_job` | POST /api/threads/{id}/stop | `job_id` | The job, now `stopped` |
@@ -80,7 +80,7 @@ The agents this client may name as `contact`, in its `contacts` order (every age
 
 ### GET /api/v1/jobs
 
-The client's own direct jobs (every direct and team job for the owner), newest first, as `{"jobs": [<job>, ...]}`. `?done=true` or `?done=false` filters; `?limit=` caps the count (1-100, default 20). A job has `id`, `kind`, `contact`, `repo`, `state`, `done`, `reason`, `pr_number`, `pr_url`, `pr_state` (`open`, `merged`, `closed` or `unknown` when the forge cannot be read; null without a PR), `branch`, `summary` (null), `client_ref`, `past_usage_gate`, `created_at`, `updated_at`, `url` (the thread in the UI when `VAPULA_PUBLIC_URL` is set, else null) and `base_branch` when the client chose one.
+The client's own direct jobs (every direct and team job for the owner), newest first, as `{"jobs": [<job>, ...]}`. `?done=true` or `?done=false` filters; `?limit=` caps the count (1-100, default 20). A job has `id`, `kind`, `contact`, `repo`, `state`, `done`, `reason`, `kept` (what was kept or lost of the job's unpublished work, apart from its report; empty when nothing to say), `pr_number`, `pr_url`, `pr_state` (`open`, `merged`, `closed` or `unknown` when the forge cannot be read; null without a PR), `branch`, `summary` (null), `client_ref`, `past_usage_gate`, `created_at`, `updated_at`, `url` (the thread in the UI when `VAPULA_PUBLIC_URL` is set, else null) and `base_branch` when the client chose one.
 
 `state` is `queued`, `running`, `pr-open` (it ended with a pull request not merged yet), `merged`, `needs-you` (it needs the owner, or its pull request was closed unmerged), `blocked` (the agent ended with no commit and no pull request; `reason` carries its answer, and a message or retry runs it again), `done`, `failed` or `stopped`. `done` is false only while the job is queued (or held for room) or running. `branch` is the job's branch (`vapula/<id>`), null while it is queued.
 

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/harnesses"
-	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -218,12 +217,12 @@ func (s *Scheduler) moveOffDegenerateModel(ctx context.Context, item *store.Work
 			if threadID != "" {
 				_ = s.Store.ReassignThread(ctx, threadID, next, "queued", "")
 			}
-			outcome.FinalState, outcome.ErrorDetail = store.WorkStateQueued, ownertext.Extend(reason, "; the job moves to "+next+" and starts again")
+			outcome.FinalState, outcome.ErrorDetail = store.WorkStateQueued, reason+"; the job moves to "+next+" and starts again"
 			s.threadNotice(ctx, threadID, item, now, PhaseModelDegenerate, outcome.ErrorDetail)
 			return
 		}
 	}
-	outcome.ErrorDetail = ownertext.Extend(reason, "; no other agent may take the job, so it is not run again on this model")
+	outcome.ErrorDetail = reason + "; no other agent may take the job, so it is not run again on this model"
 	s.threadNotice(ctx, threadID, item, now, PhaseModelDegenerate, outcome.ErrorDetail)
 }
 
