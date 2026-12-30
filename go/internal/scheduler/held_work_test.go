@@ -156,8 +156,8 @@ func TestPruneHeldRemovesTheOldestFirst(t *testing.T) {
 	}
 }
 
-// A job that ends unfinished keeps its work, and a retry does not start on
-// it. A benchmark's or a walk's changes are not kept.
+// A direct job that ends unfinished keeps its work, and running it again does
+// not start on it. A benchmark's or a walk's changes are not kept.
 func TestAFailedJobKeepsItsWorkAndARetryStartsFromBase(t *testing.T) {
 	d := &stopAfterEditDriver{
 		edits: []map[string]string{{"work.txt": "half done\n"}, {}},
