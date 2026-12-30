@@ -412,8 +412,9 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 	// "publishing".
 	model, stage, verifyCommand := "", "", ""
 	runs := []map[string]any{}
+	kept := ""
 	if s.store != nil {
-		runs = threadRuns(s.store, th.ID)
+		runs, kept = threadRuns(s.store, th.ID), s.store.ThreadKept(context.Background(), th.ID)
 		if a, err := s.store.LatestAttempt(context.Background(), th.ID); err == nil && a != nil {
 			model = a.Model
 			if th.State == "running" && a.FinishedAt == "" && a.Stage != "" {
@@ -454,6 +455,7 @@ func (s *Server) threadToUI(th store.Thread) map[string]any {
 		"activity":        s.threadActivity(th),
 		"model":           model,
 		"runs":            runs,
+		"kept":            kept,
 		"stage":           stage,
 		"verify_command":  verifyCommand,
 	}

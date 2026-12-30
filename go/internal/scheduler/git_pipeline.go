@@ -144,14 +144,14 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		hold = hold || keep
 	}
 	if hold {
-		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.holdWork(context.WithoutCancel(ctx), dir, js))
+		out.Kept = g.holdWork(context.WithoutCancel(ctx), item, dir, js)
 	}
 	out.Cleanup = func(stored string) {
 		// A message that waited for this end queued the job instead.
 		if stored == store.WorkStateQueued && out.FinalState != store.WorkStateQueued {
 			ctx := context.WithoutCancel(ctx)
 			if g.keepForNextAttempt(ctx, item, js, dir, target, out) && !hold {
-				fmt.Printf("vapulad kept work item=%s %s\n", item.ID, g.holdWork(ctx, dir, js))
+				fmt.Printf("vapulad kept work item=%s %s\n", item.ID, g.holdWork(ctx, item, dir, js))
 			}
 		}
 		revokeGrant(js)

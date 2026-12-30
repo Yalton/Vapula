@@ -27,7 +27,7 @@ func (s *Store) SetThreadPastGate(ctx context.Context, threadID, gate string, no
 func (s *Store) DismissThread(ctx context.Context, threadID string, now time.Time) (bool, error) {
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO vap_thread_dismissals (thread_id, state, reason, dismissed_at)
-		SELECT id, state, `+threadReason+`, ? FROM vap_threads WHERE id = ?
+		SELECT id, state, reason, ? FROM vap_threads WHERE id = ?
 		ON CONFLICT (thread_id) DO UPDATE SET state = excluded.state, reason = excluded.reason, dismissed_at = excluded.dismissed_at`,
 		now.UTC().Format(time.RFC3339), threadID)
 	if err != nil {

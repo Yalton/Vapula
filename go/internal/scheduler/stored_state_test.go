@@ -81,8 +81,8 @@ func TestAMessageToARunningJobLeavesItQueuedWithItsEdits(t *testing.T) {
 				t.Fatalf("item %s/%s, want queued/follow_up", item.State, item.Phase)
 			}
 			// A job that waited for the owner held its work, and still says where.
-			kept := strings.HasPrefix(th.Reason, "Vapula held work: The job's unpublished work is kept on the Vapula host in ")
-			if th.State != store.WorkStateQueued || (name == "needs the owner") != kept || (!kept && th.Reason != "") {
+			kept := strings.HasPrefix(s.Store.ThreadKept(context.Background(), th.ID), "The job's unpublished work is kept on the Vapula host in ")
+			if th.State != store.WorkStateQueued || (name == "needs the owner") != kept || th.Reason != "" {
 				t.Errorf("thread %s %q, want queued and only what was kept", th.State, th.Reason)
 			}
 			t.Logf("fault beads filed for the overridden end: %d", len(*faults))

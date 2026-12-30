@@ -294,7 +294,8 @@ there when a job failed or a worker was killed.
 
 A job that ends waiting for the owner (`needs_owner`) also has its unpublished
 work held, and so does one whose work could not be pushed when it went back to
-the queue. Its outcome, job page and job API name the file,
+the queue. Its job page, job API (`kept`) and bead note name the file, apart from
+the job's report:
 `<state dir>/held-work/<job>@<commit>@<tree>.bundle`: a git bundle of one commit
 on `<commit>`, which the forge holds. Each attempt's work has its own bundle.
 Nothing in it is pushed, so a change the tamper guard stopped stays on the host.
@@ -302,7 +303,7 @@ It has no ignored files. To look at it, in a clone of the repository run
 `git fetch <file> refs/vapula/held && git checkout FETCH_HEAD`; do not run the
 files.
 
-The record also names what was left out: each file over 10 MB, a file git could
+The same record (the `kept` column of the attempt) names what was left out: each file over 10 MB, a file git could
 not read, and a file holding a credential. The credential check knows sign-in
 files, Google tokens and the job's own broker grants, in file text and file
 names. It does not find other kinds of key, so treat a bundle as private. A
