@@ -31,6 +31,13 @@ type Config struct {
 	// default branch red, each either a context name or a pattern whose "*"
 	// matches any run of characters ("deploy/*").
 	NotRequiredContexts []string `json:"not_required_contexts,omitempty"`
+	// RepairContact names the agent that repairs a watched branch that stays
+	// red; unset starts no repair. RepairAfterMinutes is how long a head stays
+	// red first (default 20), and RepairPublic lists the watched public
+	// repositories whose checks may be repaired (no other public one is).
+	RepairContact      string   `json:"repair_contact,omitempty"`
+	RepairAfterMinutes float64  `json:"repair_after_minutes,omitempty"`
+	RepairPublic       []string `json:"repair_public,omitempty"`
 	// WatchMailboxes maps a standing mailbox to the hours it may go unread
 	// before vapulad files a fault bead (vap-m9dal, docs/signals.md).
 	// Unset watches nothing.
