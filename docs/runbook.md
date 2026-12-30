@@ -160,8 +160,12 @@ whose `job.json` and container are intact, and continues it where it was:
 - after the agent finished: it goes straight to opening or merging the PR,
   which is safe to repeat.
 
-Items whose container is gone go back to the queue, and orphan cleanup
-removes every other worker container and job directory. `deploy.sh` always
+Items whose container is gone go back to the queue. First, what their agent
+changed is committed and pushed to the job's branch, so the next attempt
+continues from it; when that cannot be done (the job has a pull request, a
+guard stops the change, or the forge is down) it is held as a bundle. The
+item's error detail says which. Then orphan cleanup removes every other worker
+container and job directory. `deploy.sh` always
 restarts vapulad, with or without running jobs.
 
 **Every worker exit says why.** When an agent's output ends early, Vapula

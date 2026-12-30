@@ -3,8 +3,8 @@ package scheduler
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
+	"strings"
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/store"
@@ -62,17 +62,21 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 	if hostGitEnv(repoDir) == nil {
 		return "", false
 	}
-	// vapulad's own git may have been killed mid-command (runJob does the same).
-	_ = os.Remove(filepath.Join(hostGitDir(repoDir), "index.lock"))
 	askpass, err := writeAskPass(dir, target.GitUser, target.GitToken)
 	if err != nil {
 		return "", false
 	}
-	_ = os.Remove(filepath.Join(repoDir, reviewResultFile))
-	dropCoreDumps(ctx, repoDir, askpass) // stages every change
-	dropNestedRepos(ctx, repoDir, askpass)
-	if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
-		return "The job's unfinished work could not be saved (git add: " + out + ").", true
+	// What the forge does not have goes out as one commit: a credential in an
+	// earlier local commit would otherwise be pushed with it.
+	secrets := []string{js.BrokerToken}
+	_, dropped, err := stageWork(ctx, repoDir, askpass, secrets)
+	if err != nil {
+		return "The job's unfinished work could not be saved (" + err.Error() + ").", true
+	}
+	if len(dropped) > 0 {
+		defer func() {
+			note = strings.TrimSpace(note + " Left out because they hold a credential: " + fileList(dropped, secrets) + ".")
+		}()
 	}
 	_, diffErr := runGit(ctx, repoDir, askpass, "diff", "--cached", "--quiet", "HEAD")
 	staged := diffErr != nil
@@ -81,7 +85,7 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		return "", false
 	}
 	if staged {
-		if stop, ok := publicationGuard(ctx, repoDir, []string{js.BrokerToken}); !ok {
+		if stop, ok := publicationGuard(ctx, repoDir, secrets); !ok {
 			return "The job's unfinished work was not pushed: " + stop.ErrorDetail, true
 		}
 		if out, err := runGit(ctx, repoDir, askpass, "commit", "-q", "-m", fmt.Sprintf(savedWorkMessage, item.ExternalID)); err != nil {
@@ -104,4 +108,26 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		}
 	}
 	return fmt.Sprintf("Its unfinished work is saved on branch %s (%s); the next attempt continues from it.", js.Branch, shortSHA(sha)), false
+}
+
+// SaveInterrupted saves the work of item's job, which a restart cut off and
+// whose folder is about to be removed, and returns what the job's record says
+// about it.
+func (g GitPipelineExecutor) SaveInterrupted(ctx context.Context, item *store.WorkItem) string {
+	dir := g.namedJobDir(item)
+	js, err := loadJobState(dir)
+	if err != nil || !g.hasCheckout(dir) || itemBench(item) != nil || itemWalk(item) != nil {
+		return ""
+	}
+	g.containers().Remove(js.WorkerName) // nothing may write the tree while it is saved
+	note, hold := "", true
+	target, err := adapters.ParseRepoTarget(item.Repo, g.ForgeURL, g.ForgeToken, g.GitHubToken)
+	if err == nil && item.PRNumber <= 0 {
+		g.PublishRetryWindow = -1 // startup does not wait for a forge that is down
+		note, hold = g.keepWork(ctx, item, js, dir, target)
+	}
+	if hold {
+		note = strings.TrimSpace(note + " " + g.holdWork(ctx, dir, []string{js.BrokerToken}))
+	}
+	return note
 }

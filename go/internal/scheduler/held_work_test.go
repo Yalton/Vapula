@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -31,12 +32,12 @@ func restoreBundle(t *testing.T, bare, bundle string) string {
 }
 
 // heldFixture is a job on a shallow clone, as production's are, whose agent
-// writes files and then runs out of usage with a change the push refuses.
+// writes files and then runs out of memory, so it waits for the owner.
 func heldFixture(t *testing.T, files map[string]string) (*keepWorkFixture, *stopAfterEditDriver) {
 	t.Helper()
 	d := &stopAfterEditDriver{
 		edits:    []map[string]string{files},
-		outcomes: []harnesses.RunResult{{Outcome: harnesses.OutcomeUsageLimit, ErrorDetail: "usage limit reached"}},
+		outcomes: []harnesses.RunResult{{Outcome: harnesses.OutcomeOOM, ErrorDetail: "out of memory"}},
 	}
 	f := newKeepWorkFixture(t, d)
 	f.g.ForgeURL = "file://" + f.g.ForgeURL // a plain path ignores --depth
@@ -185,5 +186,59 @@ func TestAFailedJobKeepsItsWorkAndARetryStartsFromBase(t *testing.T) {
 		if holdsWork(item, store.WorkStateDone) || holdsWork(item, store.WorkStateQueued) {
 			t.Errorf("%s: a done or queued job holds nothing", kind)
 		}
+	}
+}
+
+// killedDriver edits files and ends the goroutine running the job, which
+// leaves the job as a vapulad that stopped mid-run would.
+type killedDriver struct{ stopAfterEditDriver }
+
+func (d *killedDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harnesses.EventSink) harnesses.RunResult {
+	if len(d.runs) == 0 {
+		d.stopAfterEditDriver.Run(ctx, spec, sink)
+		runtime.Goexit()
+	}
+	return d.stopAfterEditDriver.Run(ctx, spec, sink)
+}
+
+// A job a restart cut off, whose worker is gone, has its work pushed to its
+// branch before it is queued again, without the credential in it, and its
+// next attempt continues from it.
+func TestWorkCutOffByARestartIsSavedAndContinued(t *testing.T) {
+	const token = "ya29.abcdefghijklmnopqrstuvwxyz012345"
+	d := &killedDriver{stopAfterEditDriver{
+		edits:    []map[string]string{{"work.txt": "half done\n", "notes.txt": token + "\n"}, {}},
+		outcomes: []harnesses.RunResult{{}, {Outcome: harnesses.OutcomeCompleted, FinalMessage: "done"}},
+	}}
+	f := newKeepWorkFixture(t, d)
+	ctx := context.Background()
+	item, ok, err := f.st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"*": 1}, time.Minute, time.Now())
+	if !ok || err != nil {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	died := make(chan struct{})
+	go func() {
+		defer close(died)
+		f.g.ExecuteWorkItem(ctx, item)
+	}()
+	<-died
+
+	f.g.Containers = newHostContainers() // the worker did not survive
+	s := &Scheduler{OwnerID: "vapulad", Store: f.st, Executor: f.g}
+	if _, err := s.ReattachInterrupted(ctx); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := f.st.ListWorkItemsByEpic(ctx, "ep")
+	if items[0].State != store.WorkStateQueued || store.SavedWork(items[0].PayloadJSON) == "" {
+		t.Fatalf("item %+v; want queued with its work saved", items[0])
+	}
+	if !strings.Contains(items[0].ErrorDetail, "Left out because they hold a credential: notes.txt") {
+		t.Fatalf("record %q; want the dropped file named", items[0].ErrorDetail)
+	}
+	if files := f.branchFiles(); files != ".fleet.json\nwork.txt\n" {
+		t.Fatalf("pushed:\n%s", files)
+	}
+	if out := f.attempt(); out.FinalState != store.WorkStateDone || !d.found[1]["work.txt"] {
+		t.Fatalf("next attempt: %+v, saw the work: %v", out, d.found[1]["work.txt"])
 	}
 }
