@@ -18,7 +18,7 @@ import (
 // opens the job (vap-wmv6); the Python controller alerted on launch
 // failures the same way.
 func (s *Scheduler) alertGaveUp(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome, now time.Time) {
-	if outcome.FinalState != store.WorkStateNeedsOwner || !strings.HasSuffix(outcome.Phase, "_exhausted") {
+	if outcome.FinalState != store.WorkStateNeedsOwner || !strings.HasSuffix(outcome.Phase, "_exhausted") || store.IsDrill(item.PayloadJSON) {
 		return
 	}
 	what := item.ExternalID
@@ -40,6 +40,12 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 	if outcome.FinalState == store.WorkStateQueued || item.SourceKind == SourceKindBench {
 		return
 	}
+	if store.IsDrill(item.PayloadJSON) {
+		// A drill reaches no Inbox, page, feed or bead: the session that
+		// submitted it reads its end through the job API.
+		s.markEndRoute(ctx, item, notify.RouteDrill)
+		return
+	}
 	e := s.jobEnd(item, outcome)
 	s.routeStop(ctx, item, &e)
 	if s.FileAgentFault != nil && s.Signals.ForAgent(e) {
@@ -47,9 +53,31 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 			Detail: e.ErrorDetail, PRURL: e.PRURL, JobURL: e.JobURL, Cause: outcome.Cause, Provider: outcome.Provider}
 		if err := s.FileAgentFault(ctx, f); err != nil {
 			fmt.Printf("vapulad agent fault not filed item=%s err=%v\n", item.ID, err)
+		} else {
+			s.markEndRoute(ctx, item, notify.RouteFault)
 		}
 	}
 	s.Signals.JobEnded(ctx, e) // a nil Signals sends nothing
+}
+
+// markEndRoute records that item's end went to route, not the owner, so the
+// owner's Inbox skips the job while it stays in the state it ended in. A
+// route routeStop already recorded for this end is kept.
+func (s *Scheduler) markEndRoute(ctx context.Context, item *store.WorkItem, route string) {
+	threadID := itemThreadID(item)
+	if threadID == "" || s.Store == nil {
+		return
+	}
+	th, err := s.Store.GetThread(ctx, threadID)
+	if err != nil || th == nil {
+		return
+	}
+	if r, err := s.Store.ThreadStopRouteOf(ctx, threadID); err != nil || (route != notify.RouteDrill && r != nil && r.State == th.State) {
+		return
+	}
+	if err := s.Store.SetThreadStopRoute(ctx, threadID, store.ThreadStopRoute{Route: route, State: th.State}, time.Now()); err != nil {
+		fmt.Printf("vapulad end route not recorded item=%s err=%v\n", item.ID, err)
+	}
 }
 
 // jobEnd is the job's end as the signals see it.

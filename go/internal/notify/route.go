@@ -30,6 +30,12 @@ const (
 	RouteSender = "sender"
 	// RouteFailed: handing it to an agent failed, so the owner has it.
 	RouteFailed = store.StopRouteFailed
+	// RouteFault: any other end an agent got as a fault bead (ForAgent),
+	// which keeps it out of the owner's Inbox too (vap-i355).
+	RouteFault = "fault"
+	// RouteDrill: a drill job's end, which only the session that submitted
+	// it reads, through the job API (store.DrillKey).
+	RouteDrill = "drill"
 )
 
 // StopRoute is where a job's end goes, and what it was missing when an
@@ -88,6 +94,10 @@ func RouteLine(route, sender, lacking string) string {
 		return "The job lacks " + lacking + ", and a helper agent will try to supply it. You hear about it only if no helper can."
 	case RouteSender:
 		return sender + ", the program that sent this job, has the outcome and handles it."
+	case RouteFault:
+		return "An agent has this as a fault to fix. You hear about it only if it needs you."
+	case RouteDrill:
+		return "This was a test run. The session that started it reads the result; nothing here needs you."
 	}
 	return ""
 }

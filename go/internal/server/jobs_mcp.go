@@ -50,6 +50,7 @@ func jobsMCPTools() []map[string]any {
 				"new_repo":   map[string]any{"type": "boolean", "description": "Create a new repository for this job"},
 				"task":       str("What to do, in plain words"),
 				"contact":    str("Agent id to run it (default local); see GET /api/contacts"),
+				"drill":      map[string]any{"type": "boolean", "description": "A test run: its end reaches no owner Inbox, page or fault bead; read it with job_status"},
 				"start_from": str("A branch of repo to start from, such as saved earlier work; Vapula fetches it for the worker. The job still works on its own branch"),
 				"large": map[string]any{"type": "boolean", "description": "A large job: counted against the day's large-job budget " +
 					"(see large_job_budget) and refused with large_budget_exhausted past it. Needs a frontier agent (frontier, Nova) as contact. A frontier job whose task names a size:l bead (a bead: <id> line) counts as large without it"},
@@ -462,7 +463,7 @@ func (s *Server) mcpSubmitJob(outer *http.Request, args map[string]any) (any, er
 	large, _ := args["large"].(bool)
 	var th map[string]any
 	if err := s.replay(outer, http.MethodPost, "/api/contacts/"+url.PathEscape(contact)+"/threads",
-		map[string]any{"repo": repo, "instruction": task, "past_usage_gate": "inherit", "large": large, "start_from": str("start_from")}, &th); err != nil {
+		map[string]any{"repo": repo, "instruction": task, "past_usage_gate": "inherit", "large": large, "start_from": str("start_from"), "drill": args["drill"] == true}, &th); err != nil {
 		var re *replayError
 		if errors.As(err, &re) && re.code == "large_budget_exhausted" {
 			return nil, fmt.Errorf("large_budget_exhausted: %s; next_day_at %s", re.msg, re.nextDayAt)

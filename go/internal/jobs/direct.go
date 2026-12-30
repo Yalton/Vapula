@@ -46,6 +46,8 @@ type DirectJob struct {
 	// StartFrom is a branch of Repo the job starts from (store.StartFromKey).
 	StartFrom string
 	Handoff   bool
+	// Drill marks a test run (store.DrillKey).
+	Drill bool
 }
 
 // SubmitDirectJob is SubmitDirect with the job API's fields. A BaseBranch
@@ -79,6 +81,9 @@ func (d DirectService) SubmitDirectJob(ctx context.Context, j DirectJob) (store.
 	}
 	if j.StartFrom != "" {
 		body[store.StartFromKey] = j.StartFrom
+	}
+	if j.Drill {
+		body[store.DrillKey] = true
 	}
 	payload, _ := json.Marshal(body)
 	if err := d.Store.EnqueueWorkItem(ctx, store.WorkItem{
