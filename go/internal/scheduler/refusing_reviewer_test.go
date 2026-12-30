@@ -13,8 +13,8 @@ import (
 const standInRefusal = "Internal error: The '%s' model is not supported when using Codex with a ChatGPT account."
 
 // refusingProvider stands in for a provider that refuses some models: a
-// review run on one of them ends with the provider's own refusal text,
-// classified by the harness's rule; any other model reviews as usual.
+// review run on one of them ends as a refused model, with the provider's own
+// refusal text; any other model reviews as usual.
 type refusingProvider struct {
 	*reviewDriver
 	refuse map[string]bool
@@ -26,11 +26,7 @@ func (p *refusingProvider) Run(ctx context.Context, spec harnesses.RunSpec, sink
 	}
 	p.runs = append(p.runs, spec)
 	detail := strings.Replace(standInRefusal, "%s", spec.Model, 1)
-	outcome := harnesses.OutcomeModelUnavailable
-	if harnesses.IsModelRefusal(detail) {
-		outcome = harnesses.OutcomeModelRefused
-	}
-	return harnesses.RunResult{Outcome: outcome, ErrorDetail: detail}
+	return harnesses.RunResult{Outcome: harnesses.OutcomeModelRefused, ErrorDetail: detail}
 }
 
 // A reviewer whose provider refuses its model, told by the provider's own

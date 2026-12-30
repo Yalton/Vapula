@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -182,98 +181,7 @@ func limitDetail(reason, prior string) string {
 	return reason + " (stream ended: " + prior + ")"
 }
 
-// failedRunResult classifies a backend error into a RunResult outcome.
+// failedRunResult is the RunResult of a backend error.
 func failedRunResult(err error) RunResult {
-	switch {
-	case errors.Is(err, ErrStartupEnv):
-		return RunResult{Outcome: OutcomeStartupEnvError, ErrorDetail: err.Error()}
-	case errors.Is(err, ErrWorkerOOM):
-		return RunResult{Outcome: OutcomeOOM, ErrorDetail: err.Error()}
-	case errors.Is(err, ErrModelDegenerate):
-		return RunResult{Outcome: OutcomeModelDegenerate, ErrorDetail: err.Error()}
-	case errors.Is(err, ErrModelRefused):
-		return RunResult{Outcome: OutcomeModelRefused, ErrorDetail: err.Error()}
-	case errors.Is(err, ErrSignInFailed):
-		return RunResult{Outcome: OutcomeSignInFailed, ErrorDetail: err.Error()}
-	case errors.Is(err, ErrUsageLimit):
-		return RunResult{Outcome: OutcomeUsageLimit, ErrorDetail: err.Error()}
-	case errors.Is(err, ErrModelUnavailable):
-		return RunResult{Outcome: OutcomeModelUnavailable, ErrorDetail: err.Error()}
-	case IsSignInFailure(err.Error()):
-		// Before the broker's refusals: its "needs login" is the
-		// provider's sign-in, not a stale grant.
-		return RunResult{Outcome: OutcomeSignInFailed, ErrorDetail: err.Error()}
-	case brokerRefusal(err.Error()) == OutcomeBrokerPolicy:
-		return RunResult{Outcome: OutcomeBrokerPolicy, ErrorDetail: err.Error()}
-	case brokerRefusal(err.Error()) == OutcomeBrokerRefused:
-		// Before the usage check: the broker's 429 is not the provider's.
-		return RunResult{Outcome: OutcomeBrokerRefused, ErrorDetail: err.Error()}
-	case IsUsageLimit(err.Error()):
-		return RunResult{Outcome: OutcomeUsageLimit, ErrorDetail: err.Error()}
-	case IsModelRefusal(err.Error()):
-		return RunResult{Outcome: OutcomeModelRefused, ErrorDetail: err.Error()}
-	default:
-		return RunResult{Outcome: OutcomeFailed, ErrorDetail: err.Error()}
-	}
-}
-
-// usageLimitMarkers are what each agent CLI prints when its provider refuses
-// it for a usage or rate limit: Claude Code's result line carries the HTTP
-// status, Codex and Antigravity print the provider's message.
-var usageLimitMarkers = []string{
-	`"api_error_status":429`,
-	"usage limit reached",
-	"hit your usage limit",
-	"rate_limit_error",
-	"resource_exhausted",
-	"quota exceeded",
-	"individual quota reached",     // Antigravity's plan quota
-	"credits balance is too low",   // Antigravity with no credits to fall back on
-	"usage limit has been reached", // Codex through OpenCode
-	"provider.quota",
-}
-
-// IsUsageLimit reports whether an agent's failure is its provider's usage
-// or rate limit rather than a fault in the job.
-func IsUsageLimit(detail string) bool {
-	d := strings.ToLower(detail)
-	for _, m := range usageLimitMarkers {
-		if strings.Contains(d, m) {
-			return true
-		}
-	}
-	return false
-}
-
-// brokerRefusalMarker is the error type Vapula's credential broker gives
-// every refusal (go/internal/broker proxy.go); Claude Code copies it into
-// its result line as "api_error_type":"fleet_broker".
-const brokerRefusalMarker = "fleet_broker"
-
-// brokerPolicyReasons are the broker's refusals of requests the fleet does
-// not forward at all; any other refusal (a stale or spent grant, too many
-// requests at once, a login or vendor outage) may pass on a later run.
-var brokerPolicyReasons = []string{
-	"model not allowed",
-	"path not allowed",
-	"invalid request target",
-	"chunked request body not allowed",
-	"request body too large",
-	"request body is not json",
-	"max_tokens required",
-}
-
-// brokerRefusal says whether an agent's failure was a refusal from Vapula's
-// own broker, and which kind; "" when it was not.
-func brokerRefusal(detail string) RunOutcome {
-	d := strings.ToLower(detail)
-	if !strings.Contains(d, brokerRefusalMarker) {
-		return ""
-	}
-	for _, m := range brokerPolicyReasons {
-		if strings.Contains(d, m) {
-			return OutcomeBrokerPolicy
-		}
-	}
-	return OutcomeBrokerRefused
+	return RunResult{Outcome: classify(err, nil), ErrorDetail: err.Error()}
 }
