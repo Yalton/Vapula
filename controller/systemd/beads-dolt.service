@@ -10,7 +10,7 @@ EnvironmentFile=-%h/.config/agent-fleet/install.env
 # The firewall comes first: without it a fleet worker could reach the server.
 ExecStartPre=/usr/bin/sudo -n /usr/local/sbin/beads-firewall
 # LAN address only. Credentials live in the Dolt data, never here.
-ExecStart=/usr/local/bin/dolt sql-server --data-dir %h/beads-server --host ${BEADS_SERVER_HOST} --port 3307 --remotesapi-port 50051 --loglevel warning
+ExecStart=/usr/local/bin/dolt sql-server --data-dir %h/beads-server --host ${BEADS_SERVER_HOST} --port 3307 --loglevel warning
 Restart=on-failure
 RestartSec=5
 
