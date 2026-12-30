@@ -123,8 +123,13 @@ func TestListBeadsFields(t *testing.T) {
 		}
 	}
 
-	// r-1 and r-2 of the full list carry none of them: null, not absent.
-	for _, row := range rows(map[string]any{"repo": "vapula-bot/r", "full": true}) {
+	// r-1 and r-2 of the full list carry none of them: null, not absent. The
+	// child's id has no dot, so its parent is the only sign of the epic.
+	all := rows(map[string]any{"repo": "vapula-bot/r", "full": true})
+	if p := all[0].(map[string]any)["parent"]; p != "r-e" || got["parent"] != "r-e" {
+		t.Errorf("parent = %v (full list), %v (full ready), want r-e", p, got["parent"])
+	}
+	for _, row := range all {
 		for _, k := range append(full, "assignee") {
 			if v, ok := row.(map[string]any)[k]; !ok || v != nil {
 				t.Errorf("empty %s = %v (present %v), want null", k, v, ok)
