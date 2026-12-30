@@ -136,27 +136,13 @@ func (g *GitHubClient) OpenOrUpdatePR(ctx context.Context, owner, repo, head, ba
 	return created.toPullRequest(), err
 }
 
+// GetCIStatus folds the commit's checks (CommitStatuses) into one state.
 func (g *GitHubClient) GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error) {
-	var combined struct {
-		State    string `json:"state"`
-		Statuses []any  `json:"statuses"`
-	}
-	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/status", owner, repo, sha), nil, &combined); err != nil {
+	checks, err := g.CommitStatuses(ctx, owner, repo, sha)
+	if err != nil {
 		return CINone, err
 	}
-	if len(combined.Statuses) == 0 {
-		return CINone, nil
-	}
-	switch strings.ToLower(combined.State) {
-	case "success":
-		return CISuccess, nil
-	case "failure", "error":
-		return CIFailure, nil
-	case "pending":
-		return CIPending, nil
-	default:
-		return CINone, nil
-	}
+	return CombinedState(checks), nil
 }
 
 // BranchHead returns the SHA of branch's head commit.
@@ -187,6 +173,37 @@ func (g *GitHubClient) CommitStatuses(ctx context.Context, owner, repo, sha stri
 	out := make([]CommitStatus, 0, len(combined.Statuses))
 	for _, st := range combined.Statuses {
 		out = append(out, CommitStatus{Context: st.Context, State: strings.ToLower(st.State), TargetURL: st.TargetURL})
+	}
+	runs, err := g.checkRuns(ctx, owner, repo, sha)
+	return append(out, runs...), err
+}
+
+// checkRuns returns the commit's check runs, which is how GitHub Actions
+// reports (vap-6b5hq). A token that may not read them is an error, never
+// "no CI": the merge waits on what it cannot see.
+func (g *GitHubClient) checkRuns(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
+	var raw struct {
+		CheckRuns []struct {
+			Name       string `json:"name"`
+			Status     string `json:"status"`
+			Conclusion string `json:"conclusion"`
+			HTMLURL    string `json:"html_url"`
+		} `json:"check_runs"`
+	}
+	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100", owner, repo, sha), nil, &raw); err != nil {
+		return nil, fmt.Errorf("read check runs: %w", err)
+	}
+	out := make([]CommitStatus, 0, len(raw.CheckRuns))
+	for _, r := range raw.CheckRuns {
+		state := "pending"
+		switch {
+		case r.Status != "completed":
+		case r.Conclusion == "success" || r.Conclusion == "neutral" || r.Conclusion == "skipped":
+			state = "success"
+		default:
+			state = "failure"
+		}
+		out = append(out, CommitStatus{Context: r.Name, State: state, TargetURL: r.HTMLURL})
 	}
 	return out, nil
 }

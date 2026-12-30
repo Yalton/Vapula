@@ -111,6 +111,26 @@ type CommitStatus struct {
 	TargetURL string
 }
 
+// CombinedState is the state of a commit's checks taken together: failure
+// if any failed, else pending if any is unfinished, else success; none
+// with no checks.
+func CombinedState(checks []CommitStatus) CIState {
+	if len(checks) == 0 {
+		return CINone
+	}
+	state := CISuccess
+	for _, c := range checks {
+		switch c.State {
+		case "failure", "error":
+			return CIFailure
+		case "success":
+		default:
+			state = CIPending
+		}
+	}
+	return state
+}
+
 // BranchStatusReader is an optional capability on Forge implementations that
 // reads a branch's head commit and one commit's combined status check by
 // check, with links, so a repository's default branch can be watched for
