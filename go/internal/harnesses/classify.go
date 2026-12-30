@@ -157,6 +157,10 @@ func classify(err error, turn *acpRPCError) RunOutcome {
 	case turn != nil && !strings.Contains(d, "method not found") && turn.Code != -32601 && turn.Code != -32602:
 		return ""
 	}
+	// Last, so that anything the failure says for itself wins.
+	if turn == nil && errors.As(err, new(selfExit)) {
+		return OutcomeUnknown
+	}
 	return OutcomeFailed
 }
 

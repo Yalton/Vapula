@@ -21,6 +21,9 @@ const (
 	// OutcomeSignInFailed means the provider refused the sign-in (an
 	// expired or revoked login, or a broker that has none).
 	OutcomeSignInFailed RunOutcome = "sign_in_failed"
+	// OutcomeUnknown means the agent ended by itself, its container still
+	// running, for a reason no text rule knows: a paid provider's failure.
+	OutcomeUnknown RunOutcome = "unknown"
 )
 
 // ErrModelRefused marks a run the provider refused for its model.
@@ -61,7 +64,7 @@ const outageMemory = 30 * time.Minute
 // job's choices at now.
 func (f ProviderFailure) excludes(now time.Time) bool {
 	switch f.Outcome {
-	case OutcomeModelRefused:
+	case OutcomeModelRefused, OutcomeUnknown:
 		return true
 	case OutcomeModelUnavailable:
 		return now.Sub(f.At) < outageMemory
@@ -122,6 +125,7 @@ func failureWords(f ProviderFailure) string {
 		OutcomeSignInFailed:     "its sign-in was refused",
 		OutcomeUsageLimit:       "out of usage",
 		OutcomeModelUnavailable: "kept failing",
+		OutcomeUnknown:          "ended for an unknown reason",
 	}[f.Outcome]
 	if words == "" {
 		words = string(f.Outcome)

@@ -36,6 +36,16 @@ func (s *Scheduler) recordProviderFailure(ctx context.Context, item *store.WorkI
 	if f.Outcome == harnesses.OutcomeModelRefused && s.ModelRefused != nil {
 		s.ModelRefused(f.Provider, f.Model, outcome.ErrorDetail)
 	}
+	drill := item.SourceKind == SourceKindBench || store.IsDrill(item.PayloadJSON)
+	if f.Outcome == harnesses.OutcomeUnknown && s.FileAgentFault != nil && !drill {
+		// The raw text, so that a rule can be written for it.
+		e := s.jobEnd(item, *outcome)
+		fault := AgentFault{Title: "A " + f.Provider + " agent ended for an unknown reason", Repo: item.Repo,
+			JobTitle: e.Title, JobURL: e.JobURL, Phase: PhaseProviderFailed, Detail: f.Detail}
+		if err := s.FileAgentFault(ctx, fault); err != nil {
+			fmt.Printf("vapulad unknown agent end not filed item=%s err=%v\n", item.ID, err)
+		}
+	}
 }
 
 // providerFailures is the provider failures saved on a job's payload.
@@ -47,6 +57,16 @@ func providerFailures(payloadJSON string) []harnesses.ProviderFailure {
 	return p.Fails
 }
 
+// unknownEnds counts the providers that ended for an unknown reason on a job.
+func unknownEnds(payloadJSON string) (n int) {
+	for _, f := range providerFailures(payloadJSON) {
+		if f.Outcome == harnesses.OutcomeUnknown {
+			n++
+		}
+	}
+	return n
+}
+
 // failureReason is what a provider failure outcome says in a thread notice.
 func failureReason(outcome ExecutionOutcome) string {
 	switch harnesses.RunOutcome(outcome.ErrorKind) {
@@ -56,6 +76,8 @@ func failureReason(outcome ExecutionOutcome) string {
 		return "refused the sign-in"
 	case harnesses.OutcomeModelUnavailable:
 		return "kept failing"
+	case harnesses.OutcomeUnknown:
+		return "ended for an unknown reason"
 	case harnesses.OutcomeUsageHandover:
 		return "passed the usage gate while the job ran (" + outcome.ErrorDetail + ")"
 	}
