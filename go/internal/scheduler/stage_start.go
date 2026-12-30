@@ -105,7 +105,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if continued {
 		prompt += continuedBranchNote
 	}
-	if err := excludeTryItEvidence(repoDir); err != nil {
+	if err := excludeJobScratch(repoDir); err != nil {
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")

@@ -121,6 +121,11 @@ func noChangesOutcome(item *store.WorkItem, repoDir, prompt, answer string) Exec
 	missing := missingNamedFiles(repoDir, prompt)
 	if len(missing) == 0 {
 		detail := "worker exited without modifying any files"
+		// The worker may have written only its own scratch, which the
+		// checkout's excludes keep out of every change (job_scratch.go).
+		if scratch := existingJobScratch(repoDir); len(scratch) > 0 {
+			detail = "the worker's only change was its own scratch (" + strings.Join(scratch, ", ") + "), which is never published"
+		}
 		if answer != "" {
 			detail += "; the agent said: " + answer
 		}

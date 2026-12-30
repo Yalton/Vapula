@@ -69,9 +69,10 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		return "", false
 	}
 	_ = os.Remove(filepath.Join(repoDir, reviewResultFile))
-	dropCoreDumps(ctx, repoDir, askpass) // stages every change
+	dropCoreDumps(ctx, repoDir, askpass) // stages every change but the job's scratch
 	dropNestedRepos(ctx, repoDir, askpass)
-	if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+	// The job's scratch roots stay out of the saved work (job_scratch.go).
+	if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
 		return "The job's unfinished work could not be saved (git add: " + out + ").", true
 	}
 	_, diffErr := runGit(ctx, repoDir, askpass, "diff", "--cached", "--quiet", "HEAD")
