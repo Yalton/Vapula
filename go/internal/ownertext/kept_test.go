@@ -13,3 +13,10 @@ func TestKeptWorkIsNotReadAsTheReport(t *testing.T) {
 		}
 	}
 }
+
+// A report that only quotes the words is read whole.
+func TestAReportThatQuotesTheWordsIsNotCut(t *testing.T) {
+	if !AsksOwner("the log says 'Held work:' twice; blocked until the owner says yes") {
+		t.Error("the report was cut")
+	}
+}
