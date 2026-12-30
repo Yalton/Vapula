@@ -20,7 +20,7 @@ func TestKeptWorkShowsInTheJobListAndTheJobCanBeDismissed(t *testing.T) {
 	if err := s.CreateThread(ctx, Thread{ID: "d-1", Kind: "direct", State: "needs_owner", Reason: "a guard stopped it"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.AddEvent(ctx, ThreadEvent{ThreadID: "d-1", EventID: KeptEventPrefix + "1", BodyJSON: `{"text":"Held work: kept in x."}`}); err != nil {
+	if _, err := s.AddEvent(ctx, ThreadEvent{ThreadID: "d-1", EventID: KeptEventPrefix + "1", BodyJSON: `{"text":"Vapula held work: kept in x."}`}); err != nil {
 		t.Fatal(err)
 	}
 	list, err := s.ListAPIJobs(ctx, APIJobFilter{All: true})

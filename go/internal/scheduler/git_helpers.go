@@ -100,7 +100,8 @@ func hostGitCmdEnv(repoDir string) []string {
 func runGit(ctx context.Context, dir, askpass string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+askpass)
+	// In C: some of what git says is read back.
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+askpass)
 	cmd.Env = append(cmd.Env, hostGitCmdEnv(dir)...)
 	// A cancelled git takes its transport helpers with it: one left talking to
 	// a forge that hangs would hold the output open, and the caller with it.

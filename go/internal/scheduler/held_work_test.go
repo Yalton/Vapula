@@ -433,6 +433,9 @@ func TestAnUnreadableFolderIsNamed(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root reads every folder")
 	}
+	// Whatever language git speaks where vapulad runs.
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
+	t.Setenv("LANGUAGE", "de")
 	f := newKeepWorkFixture(t, &stopAfterEditDriver{})
 	repo := filepath.Join(t.TempDir(), "repo")
 	gitIn(t, f.bare, "clone", "-q", f.bare, repo)
