@@ -22,7 +22,7 @@ func TestRequeueWorkItemForThread(t *testing.T) {
 	}, t0); err != nil {
 		t.Fatalf("EnqueueWorkItem: %v", err)
 	}
-	if err := st.TransitionWorkItem(ctx, "bead:games/InNetwork:InNetwork-m87y", WorkStateNeedsOwner, "env_blocked", "env_error", "boom", t0.Add(time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "bead:games/InNetwork:InNetwork-m87y", WorkStateNeedsOwner, "env_blocked", "env_error", "boom", t0.Add(time.Second)); err != nil {
 		t.Fatalf("TransitionWorkItem: %v", err)
 	}
 
@@ -52,7 +52,7 @@ func TestReconcileInterruptedWorkItems(t *testing.T) {
 	if _, ok, err := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"local": 1}, 5*time.Minute, t0); err != nil || !ok {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
-	_ = st.TransitionWorkItem(ctx, "bead:games/InNetwork:InNetwork-y712", WorkStateRunning, "running", "", "", t0.Add(time.Second))
+	_, _ = st.TransitionWorkItem(ctx, "bead:games/InNetwork:InNetwork-y712", WorkStateRunning, "running", "", "", t0.Add(time.Second))
 
 	n, err := st.ReconcileInterruptedWorkItems(ctx, "vapulad", t0.Add(2*time.Second))
 	if err != nil || n != 1 {
@@ -77,7 +77,7 @@ func TestReassignWorkItemAndThreadHandoff(t *testing.T) {
 		ID: "bead:games/InNetwork:InNetwork-boc6", SourceKind: "bead", Repo: "games/InNetwork",
 		ExternalID: "InNetwork-boc6", AgentID: "local", Priority: 1,
 	}, t0)
-	_ = st.TransitionWorkItem(ctx, "bead:games/InNetwork:InNetwork-boc6", WorkStateFailed, "ci_failed", "ci_failed", "red", t0.Add(time.Second))
+	_, _ = st.TransitionWorkItem(ctx, "bead:games/InNetwork:InNetwork-boc6", WorkStateFailed, "ci_failed", "ci_failed", "red", t0.Add(time.Second))
 
 	ok, err := st.ReassignWorkItemForThread(ctx, "bead-innetwork-boc6", "games/InNetwork", "InNetwork-boc6", "claude", t0.Add(2*time.Second))
 	if err != nil || !ok {
@@ -107,7 +107,7 @@ func TestReconcileKeepsReattachedItems(t *testing.T) {
 		if _, ok, err := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"local": 2}, 5*time.Minute, t0); err != nil || !ok {
 			t.Fatalf("claim %s: ok=%v err=%v", id, ok, err)
 		}
-		_ = st.TransitionWorkItem(ctx, id, WorkStateRunning, "running", "", "", t0)
+		_, _ = st.TransitionWorkItem(ctx, id, WorkStateRunning, "running", "", "", t0)
 	}
 	items, err := st.ListInterruptedWorkItems(ctx, "vapulad")
 	if err != nil || len(items) != 2 {

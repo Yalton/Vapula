@@ -40,7 +40,7 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := st.TransitionWorkItem(ctx, item.ID, store.WorkStateNeedsOwner, c.phase, c.phase, "stopped for the owner", now); err != nil {
+		if _, err := st.TransitionWorkItem(ctx, item.ID, store.WorkStateNeedsOwner, c.phase, c.phase, "stopped for the owner", now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -118,7 +118,7 @@ func TestReviewAgainQueuesOnlyTheReview(t *testing.T) {
 	}
 
 	// The review fails again; Retry then reruns the whole job.
-	if err := st.TransitionWorkItem(ctx, "direct:d-review", store.WorkStateNeedsOwner, "review_failed", "review_failed", "again", now); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-review", store.WorkStateNeedsOwner, "review_failed", "review_failed", "again", now); err != nil {
 		t.Fatal(err)
 	}
 	if code := post("d-review", "retry"); code != http.StatusOK {

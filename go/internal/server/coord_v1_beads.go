@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,36 +8,23 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 	"unicode"
 
 	"vapula.dev/vapula/internal/adapters"
-	"vapula.dev/vapula/internal/store"
 )
 
-// Shared Beads claims through the coordinator (vap-ygek.8.1; ported from the
-// retired Python server's /api/v1/coordination/beads routes; spec:
-// controller/docs/coordination-api.md "Shared Beads claims"). A principal
-// with beads:claim and its own beads_actor reads, claims and heartbeats the
-// beads of the repository its session is registered to, in that
-// repository's enrolled shared database. A claim changes who owns a bead, so
-// every doubt answers an error rather than a guess: only a literal [] from bd
-// means nothing was ready, and a claim whose outcome is unknown stays
-// pending, blocking the principal's next claim, until it is resolved.
+// Shared Beads through the coordinator (vap-ygek.8.1; spec:
+// controller/docs/coordination-api.md "Shared Beads"). A principal with
+// beads:claim and its own beads_actor reads and heartbeats the beads of the
+// repository its session is registered to, in that repository's enrolled
+// shared database. The coordinator claims nothing: an agent claims with bd.
 
-// coordExcludedLabels are the labels whose beads a coordination claim never
-// takes: failed, the owner's, waiting on another database, not yet started
-// by the owner, and held back from the fleet.
+// coordExcludedLabels are the labels whose beads the ready list leaves out:
+// failed, the owner's, waiting on another database, not yet started by the
+// owner, and held back from the fleet.
 var coordExcludedLabels = []string{"fleet:failed", "human", "fleet:waiting", "plan:pending", "fleet:held"}
 
-var (
-	coordBeadIDRe       = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127}$`)
-	coordRequestTokenRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
-)
-
-// coordClaimTimeout bounds one bd call of a claim; it runs detached from the
-// request, so a caller that hangs up cannot cut a claim short.
-const coordClaimTimeout = 30 * time.Second
+var coordBeadIDRe = regexp.MustCompile(`^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127}$`)
 
 func coordBeadView(row map[string]any) map[string]any {
 	title, _ := row["title"].(string)
@@ -56,12 +42,8 @@ func writeCoordError(w http.ResponseWriter, r *http.Request, status int, code, m
 
 // coordBeadsCall is one checked request to the Beads routes.
 type coordBeadsCall struct {
-	sess  *coordV1Session
 	actor string
-	repo  string
 	dir   string // the repository's enrolled Beads stub
-	db    string // its database
-	ref   string // a claim's clientRef
 }
 
 func (s *Server) registerCoordV1BeadRoutes(cv *coordV1State) {
@@ -118,10 +100,6 @@ func (s *Server) registerCoordV1BeadRoutes(cv *coordV1State) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
-
-	s.mux.HandleFunc("POST /api/v1/coordination/beads/claim", func(w http.ResponseWriter, r *http.Request) {
-		s.handleCoordBeadClaim(w, r, cv)
-	})
 }
 
 // coordBeadsBegin authenticates and checks a Beads request: the session and
@@ -140,27 +118,14 @@ func (s *Server) coordBeadsBegin(w http.ResponseWriter, r *http.Request, cv *coo
 		writeCoordError(w, r, http.StatusForbidden, "BEADS_NOT_ALLOWED", "Beads access not allowed")
 		return coordBeadsCall{}, false
 	}
-	var repo, ref string
+	var repo string
 	if write {
 		var body map[string]json.RawMessage
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 			return coordBeadsCall{}, false
 		}
-		want := 1
-		if _, claim := body["clientRef"]; claim && strings.HasSuffix(r.URL.Path, "/claim") {
-			want = 2
-		}
-		if len(body) != want || json.Unmarshal(body["repository"], &repo) != nil {
-			writeError(w, r, http.StatusBadRequest, "invalid Beads request", "", nil)
-			return coordBeadsCall{}, false
-		}
-		if want == 2 {
-			if json.Unmarshal(body["clientRef"], &ref) != nil || !coordPrintable(ref, 128) {
-				writeError(w, r, http.StatusBadRequest, "invalid clientRef", "clientRef", nil)
-				return coordBeadsCall{}, false
-			}
-		} else if strings.HasSuffix(r.URL.Path, "/claim") {
+		if len(body) != 1 || json.Unmarshal(body["repository"], &repo) != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid Beads request", "", nil)
 			return coordBeadsCall{}, false
 		}
@@ -210,7 +175,7 @@ func (s *Server) coordBeadsBegin(w http.ResponseWriter, r *http.Request, cv *coo
 			return coordBeadsCall{}, false
 		}
 	}
-	return coordBeadsCall{sess: sess, actor: p.BeadsActor, repo: repo, dir: dir, db: decl.db, ref: ref}, true
+	return coordBeadsCall{actor: p.BeadsActor, dir: dir}, true
 }
 
 // actorShared reports whether another principal has p's Beads actor: two
@@ -303,185 +268,6 @@ func decodeStrictBeadRows(raw []byte) ([]map[string]any, error) {
 	return rows, nil
 }
 
-// coordClaimReceipt reads the receipt bd stored with a claim made under
-// token: its request_id, actor and issue_id, or nil when there is none.
-func (s *Server) coordClaimReceipt(ctx context.Context, dir, token string) (map[string]any, error) {
-	if !coordRequestTokenRe.MatchString(token) {
-		return nil, nil
-	}
-	raw, err := s.coordBeads.RunAs(ctx, dir, "", "sql", "SELECT value FROM metadata WHERE `key` = 'claim.receipt."+token+"'", "--json")
-	if err != nil {
-		return nil, err
-	}
-	var rows []map[string]any
-	if strings.TrimSpace(string(raw)) != "" {
-		if err := json.Unmarshal(raw, &rows); err != nil {
-			return nil, errors.New("invalid Beads claim receipt")
-		}
-	}
-	if len(rows) > 1 {
-		return nil, errors.New("invalid Beads claim receipt")
-	}
-	if len(rows) == 0 {
-		return nil, nil
-	}
-	value, _ := rows[0]["value"].(string)
-	var receipt map[string]any
-	if err := json.Unmarshal([]byte(value), &receipt); err != nil || receipt == nil {
-		return nil, errors.New("invalid Beads claim receipt")
-	}
-	return receipt, nil
-}
-
-// receiptMatches is whether receipt proves a claim of beadID ("" for any)
-// under token by actor.
-func receiptMatches(receipt map[string]any, token, actor, beadID string) bool {
-	if receipt == nil || receipt["request_id"] != token || receipt["actor"] != actor {
-		return false
-	}
-	id, _ := receipt["issue_id"].(string)
-	return id != "" && (beadID == "" || id == beadID)
-}
-
 func heldBy(row map[string]any, beadID, actor string) bool {
 	return row != nil && row["id"] == beadID && row["status"] == "in_progress" && row["assignee"] == actor
-}
-
-func (s *Server) handleCoordBeadClaim(w http.ResponseWriter, r *http.Request, cv *coordV1State) {
-	c, ok := s.coordBeadsBegin(w, r, cv, true)
-	if !ok {
-		return
-	}
-	ref := c.ref
-	// The claim and its record run to the end even if the caller hangs up.
-	ctx := context.WithoutCancel(r.Context())
-	uncertain := func(status int, msg string) {
-		writeCoordError(w, r, status, "CLAIM_UNCERTAIN", msg)
-	}
-	decision, prior, err := s.store.CoordClaimInspect(ctx, c.sess.PrincipalID, ref, c.repo, c.actor)
-	if err != nil {
-		uncertain(http.StatusServiceUnavailable, "claim ledger unavailable")
-		return
-	}
-	if decision == store.ClaimEligible {
-		// Beads must be reachable before a reservation is made; a reservation
-		// another request made meanwhile is preferred over a probe error.
-		if _, perr := s.coordBeads.RunAs(ctx, c.dir, "", "sql", "SELECT 1", "--json"); perr != nil {
-			decision, prior, err = s.store.CoordClaimInspect(ctx, c.sess.PrincipalID, ref, c.repo, c.actor)
-			if err != nil || decision == store.ClaimEligible {
-				uncertain(http.StatusServiceUnavailable, "origin Beads unavailable")
-				return
-			}
-		} else {
-			decision, prior, err = s.store.CoordClaimBegin(ctx, store.CoordClaim{
-				PrincipalID: c.sess.PrincipalID, ClientRef: ref, Repo: c.repo, SessionID: c.sess.SessionID,
-				Actor: c.actor, DatabaseName: c.db,
-			}, time.Now())
-			if err != nil {
-				uncertain(http.StatusServiceUnavailable, "claim reservation unavailable")
-				return
-			}
-		}
-	}
-	switch decision {
-	case store.ClaimConflict:
-		writeCoordError(w, r, http.StatusConflict, "CLIENT_REF_CONFLICT", "clientRef already used")
-		return
-	case store.ClaimPendingOther:
-		uncertain(http.StatusConflict, "prior claim outcome needs reconciliation")
-		return
-	case store.ClaimCreated:
-		s.coordClaimNew(ctx, w, r, c, ref, prior)
-		return
-	}
-	// Replayed.
-	if prior.DatabaseName != c.db {
-		writeCoordError(w, r, http.StatusConflict, "CLIENT_REF_CONFLICT", "Beads database changed since claim")
-		return
-	}
-	if prior.State == store.CoordClaimPending {
-		receipt, err := s.coordClaimReceipt(ctx, c.dir, prior.RequestToken)
-		if err != nil || !receiptMatches(receipt, prior.RequestToken, c.actor, "") {
-			uncertain(http.StatusConflict, "prior claim outcome needs reconciliation")
-			return
-		}
-		id := receipt["issue_id"].(string)
-		if err := s.store.CoordClaimFinish(ctx, c.sess.PrincipalID, ref, store.CoordClaimClaimed, id, time.Now()); err != nil {
-			uncertain(http.StatusServiceUnavailable, "claim ledger unavailable")
-			return
-		}
-		prior.State, prior.BeadID = store.CoordClaimClaimed, id
-	}
-	if prior.State == store.CoordClaimEmpty {
-		writeJSON(w, http.StatusOK, map[string]any{"bead": nil, "created": false})
-		return
-	}
-	raw, err := s.coordBeads.RunAs(ctx, c.dir, "", "show", prior.BeadID, "--json")
-	if err != nil {
-		writeCoordError(w, r, http.StatusServiceUnavailable, "BEADS_UNAVAILABLE", "origin Beads unavailable")
-		return
-	}
-	rows, err := decodeBeadRows(raw)
-	if err != nil || len(rows) == 0 || !heldBy(rows[0], prior.BeadID, c.actor) {
-		writeCoordError(w, r, http.StatusConflict, "CLAIM_NO_LONGER_HELD", "claim no longer held")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"bead": coordBeadView(rows[0]), "created": false})
-}
-
-// coordClaimNew runs the claim the ledger just reserved under res's token
-// and records what it took. Anything bd answers that does not prove the
-// outcome leaves the reservation pending and answers CLAIM_UNCERTAIN.
-func (s *Server) coordClaimNew(ctx context.Context, w http.ResponseWriter, r *http.Request, c coordBeadsCall, ref string, res *store.CoordClaim) {
-	uncertain := func(msg string) {
-		writeCoordError(w, r, http.StatusServiceUnavailable, "CLAIM_UNCERTAIN", msg)
-	}
-	if res == nil || !coordRequestTokenRe.MatchString(res.RequestToken) || res.DatabaseName != c.db {
-		uncertain("claim reservation unavailable")
-		return
-	}
-	cctx, cancel := context.WithTimeout(ctx, coordClaimTimeout)
-	defer cancel()
-	raw, err := s.coordBeads.RunAs(cctx, c.dir, c.actor, "ready", "--claim", "--exclude-type", "epic",
-		"--exclude-label", strings.Join(coordExcludedLabels, ","), "--claim-request-id", res.RequestToken, "--json")
-	if err != nil {
-		uncertain("origin Beads unavailable")
-		return
-	}
-	// Only an explicit [] means nothing was ready: an empty reply may follow
-	// a committed claim.
-	if strings.TrimSpace(string(raw)) == "" {
-		uncertain("empty claim reply")
-		return
-	}
-	rows, err := decodeStrictBeadRows(raw)
-	if err != nil || len(rows) > 1 {
-		uncertain("invalid claim result")
-		return
-	}
-	var row map[string]any
-	state, beadID := store.CoordClaimEmpty, ""
-	if len(rows) == 1 {
-		row = rows[0]
-		beadID, _ = row["id"].(string)
-		if !heldBy(row, beadID, c.actor) {
-			uncertain("invalid claim result")
-			return
-		}
-		receipt, err := s.coordClaimReceipt(ctx, c.dir, res.RequestToken)
-		if err != nil || !receiptMatches(receipt, res.RequestToken, c.actor, beadID) {
-			uncertain("claim receipt unavailable")
-			return
-		}
-		state = store.CoordClaimClaimed
-	}
-	if err := s.store.CoordClaimFinish(ctx, c.sess.PrincipalID, ref, state, beadID, time.Now()); err != nil {
-		uncertain("claim ledger unavailable")
-		return
-	}
-	var bead any
-	if row != nil {
-		bead = coordBeadView(row)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"bead": bead, "created": true})
 }

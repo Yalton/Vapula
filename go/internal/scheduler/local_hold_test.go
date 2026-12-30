@@ -196,7 +196,7 @@ func TestAHeldPRGetsAtMostTwoFrontierRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = st.SetWorkItemPR(ctx, item.ID, 7, "u", now)
-	_ = st.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, store.PhasePROpened, store.ErrorKindHeldForReview, "held", now)
+	_, _ = st.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, store.PhasePROpened, store.ErrorKindHeldForReview, "held", now)
 	sched := &Scheduler{Store: st, HeldReviewAgent: func() string { return "nova" }}
 	if n, err := sched.ReviewHeldPRs(ctx); n != 0 || err != nil {
 		t.Fatalf("ReviewHeldPRs = %d, %v; want none past the limit", n, err)

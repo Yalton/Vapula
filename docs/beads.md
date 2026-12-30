@@ -223,9 +223,11 @@ The canary checks the factory end to end on a schedule (vap-yk2y.10). The benchm
 Each hour vapulad checks every open canary bead's job (work item `bead:<repo>:<id>`):
 
 - **Done:** the canary is closed as passed.
-- **Failed, needs owner or held, with a factory error kind:** a fault bead is filed in `fault_database`. The factory kinds are `env_error`, `git`, `forge_unavailable`, `credential`, `config`, `tamper`, `files_missing`, `integration_branch` and `ci_error`. The fault bead is labelled `bug`, `canary-fault` and `canary-fault:<kind>`. While that bead is open, a repeat of the same kind adds a note to it instead of filing a second bead.
+- **Failed, needs owner or held, with a factory error kind:** a fault bead is filed in `fault_database`. The factory kinds are `env_error`, `git`, `forge_unavailable`, `credential`, `config`, `tamper`, `files_missing`, `integration_branch` and `ci_error`, and those of a provider program that no longer runs: `failed`, `startup_env_error`, `provider_failed`, `model_refused`, `sign_in_failed`, `model_unavailable`, `broker_refused` and `broker_policy`. The fault bead is labelled `bug`, `canary-fault` and `canary-fault:<kind>`. While that bead is open, a repeat of the same kind adds a note to it instead of filing a second bead.
 - **Failed with any other kind** (`code_fail`, `no_changes`, `ci_failed`, ...): that is the model's work, not the factory's. The canary is closed and nothing is filed.
 - **Not taken, or not ended, within `every_hours`:** a `not_taken` or `not_finished` fault.
+
+Each canary bead names one agent (`agent:<id>`), in turn: `canary.agents` in config.json, or by default the first agent pinned to each provider. A canary that another agent did is the fault `other_agent`, when a provider failure moved it; a move for usage is no fault.
 
 After a canary ends, it is closed. A new one is filed when none is open and the newest canary started `every_hours` ago or more. The fault decision uses only the job's recorded error kind, never its log text.
 

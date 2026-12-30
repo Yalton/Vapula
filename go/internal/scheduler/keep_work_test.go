@@ -82,7 +82,7 @@ func (f *keepWorkFixture) attempt() ExecutionOutcome {
 	}
 	out := f.g.ExecuteWorkItem(context.Background(), &items[0])
 	if out.Cleanup != nil {
-		out.Cleanup()
+		out.Cleanup(out.FinalState)
 	}
 	return out
 }

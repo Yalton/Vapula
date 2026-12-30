@@ -19,7 +19,7 @@ func TestAFollowUpRequeuesAParkedJobWithTheMessage(t *testing.T) {
 		AgentID: "claude", PayloadJSON: `{"thread_id":"d-1","instruction":"Fix the build"}`}, t0); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateNeedsOwner, "verify_failed_pr_open", "code_fail", "docker: not found", t0); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateNeedsOwner, "verify_failed_pr_open", "code_fail", "docker: not found", t0); err != nil {
 		t.Fatal(err)
 	}
 	prior, taken, err := st.AddFollowUpForThread(ctx, "d-1", "o/r", "d-1", "Docker is installed now; try again", t0.Add(time.Second))
@@ -40,7 +40,7 @@ func TestAFollowUpRequeuesAParkedJobWithTheMessage(t *testing.T) {
 	if prior, taken, err := st.AddFollowUpForThread(ctx, "d-1", "o/r", "d-1", "and the docs", t0.Add(3*time.Second)); err != nil || !taken || prior != WorkStateClaimed {
 		t.Fatalf("in-flight follow-up = %q %v %v", prior, taken, err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateDone, "pr_opened", "", "", t0.Add(4*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateDone, "pr_opened", "", "", t0.Add(4*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	again, ok, err := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"claude": 1}, time.Minute, t0.Add(5*time.Second))
@@ -48,7 +48,7 @@ func TestAFollowUpRequeuesAParkedJobWithTheMessage(t *testing.T) {
 		t.Fatalf("after the attempt ended, claim = %+v %v %v", again, ok, err)
 	}
 	// The mark is spent: the next end is final.
-	if err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateDone, "pr_opened", "", "", t0.Add(6*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateDone, "pr_opened", "", "", t0.Add(6*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, _ := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"claude": 1}, time.Minute, t0.Add(7*time.Second)); ok {
@@ -64,7 +64,7 @@ func TestAFollowUpRequeuesAParkedJobWithTheMessage(t *testing.T) {
 	if _, _, err := st.AddFollowUpForThread(ctx, "d-1", "o/r", "d-1", "y", t0.Add(10*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateNeedsOwner, "stopped", "stopped", "stopped by operator", t0.Add(11*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateNeedsOwner, "stopped", "stopped", "stopped by operator", t0.Add(11*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, _ := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"claude": 1}, time.Minute, t0.Add(12*time.Second)); ok {
@@ -72,7 +72,7 @@ func TestAFollowUpRequeuesAParkedJobWithTheMessage(t *testing.T) {
 	}
 	// A merged job's branch is spent: a message to it is not taken, and one that came
 	// in while its attempt ran does not run it again.
-	if err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateDone, "merged", "", "", t0.Add(13*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-1", WorkStateDone, "merged", "", "", t0.Add(13*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if prior, taken, _ := st.AddFollowUpForThread(ctx, "d-1", "o/r", "d-1", "z", t0.Add(14*time.Second)); taken || prior != WorkStateDone {
@@ -102,13 +102,13 @@ func TestAFollowUpRunsTheJobOnlyOnceMore(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The attempt is put back (forge down), and the next one carries the message.
-	if err := st.TransitionWorkItem(ctx, "direct:d-2", WorkStateQueued, "forge_unavailable", "forge_unavailable", "", t0.Add(3*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-2", WorkStateQueued, "forge_unavailable", "forge_unavailable", "", t0.Add(3*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if !claim(4) {
 		t.Fatal("the requeued job was not claimed")
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-2", WorkStateDone, "pr_opened", "", "", t0.Add(5*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-2", WorkStateDone, "pr_opened", "", "", t0.Add(5*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if claim(6) {
