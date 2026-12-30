@@ -142,6 +142,12 @@ func TestPruneHeldRemovesTheOldestFirst(t *testing.T) {
 	add("older", 2*time.Hour)
 	add("newer", time.Hour)
 	add("newest", 0)
+	// A bundle being written takes no one's room; a crash's leftover goes.
+	writeFiles(t, filepath.Join(state, "held-work"), map[string]string{"new.tmp": strings.Repeat("x", 100), "old.tmp": "x"})
+	old := now.Add(-2 * time.Hour)
+	if err := os.Chtimes(filepath.Join(state, "held-work", "old.tmp"), old, old); err != nil {
+		t.Fatal(err)
+	}
 	defer func(n int64) { heldTotalBytes = n }(heldTotalBytes)
 	heldTotalBytes = 25
 	g.PruneHeld(now)
@@ -151,5 +157,8 @@ func TestPruneHeldRemovesTheOldestFirst(t *testing.T) {
 	}
 	if strings.Join(left, " ") != "newer.bundle newest.bundle" {
 		t.Fatalf("left %v", left)
+	}
+	if tmp, _ := filepath.Glob(filepath.Join(state, "held-work", "*.tmp")); len(tmp) != 1 || filepath.Base(tmp[0]) != "new.tmp" {
+		t.Fatalf("partial files left %v; want only the one being written", tmp)
 	}
 }

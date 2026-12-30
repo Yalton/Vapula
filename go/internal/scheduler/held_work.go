@@ -150,8 +150,7 @@ func (g GitPipelineExecutor) bundleWork(ctx context.Context, dir string, secrets
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", err
 	}
-	// Named so that PruneHeld also removes one a crash left half-written.
-	tmp := filepath.Join(root, filepath.Base(dir)+".tmp.bundle")
+	tmp := filepath.Join(root, filepath.Base(dir)+".tmp")
 	defer os.Remove(tmp)
 	if out, err := runGit(ctx, repoDir, "", "bundle", "create", "-q", tmp, fork+".."+heldRef); err != nil {
 		return "", fmt.Errorf("git bundle: %s", out)
@@ -213,8 +212,13 @@ func (g GitPipelineExecutor) PruneHeld(now time.Time) {
 	entries, _ := os.ReadDir(root)
 	var held []os.FileInfo
 	for _, e := range entries {
-		if st, err := e.Info(); err == nil && strings.HasSuffix(e.Name(), ".bundle") {
+		st, err := e.Info()
+		switch {
+		case err != nil:
+		case strings.HasSuffix(e.Name(), ".bundle"):
 			held = append(held, st)
+		case strings.HasSuffix(e.Name(), ".tmp") && now.Sub(st.ModTime()) > time.Hour:
+			_ = os.Remove(filepath.Join(root, e.Name())) // a crash left it half-written
 		}
 	}
 	sort.Slice(held, func(i, j int) bool { return held[i].ModTime().After(held[j].ModTime()) })
