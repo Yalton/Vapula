@@ -63,8 +63,8 @@ func scanPush(ctx context.Context, repoDir, askpass string) error {
 	}
 	span := "origin/" + p.Base + "..HEAD"
 	messages, err1 := runGit(ctx, repoDir, askpass, "log", "--format=%B", span)
-	patch, err2 := runGit(ctx, repoDir, askpass, "log", "--format=", "-p", "--diff-merges=remerge", "--text", "--no-color", "--no-textconv", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", span)
-	names, err3 := runGit(ctx, repoDir, askpass, "log", "--format=", "--name-only", span)
+	patch, err2 := runGit(ctx, repoDir, askpass, "-c", "core.quotePath=false", "log", "--format=", "-p", "--diff-merges=remerge", "--text", "--no-color", "--no-textconv", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", span)
+	names, err3 := runGit(ctx, repoDir, askpass, "-c", "core.quotePath=false", "log", "--format=", "--name-only", "--diff-merges=remerge", "--diff-filter=ACR", span)
 	if err := errors.Join(err1, err2, err3); err != nil {
 		return err
 	}
@@ -76,6 +76,7 @@ func scanPush(ctx context.Context, repoDir, askpass string) error {
 	if len(kinds) == 0 {
 		kinds = privateDefaults
 	}
+	var hit error // returned after every kind has seen every name
 	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
 		re, err := regexp.Compile(kinds[kind])
 		if err != nil {
@@ -87,7 +88,8 @@ func scanPush(ctx context.Context, repoDir, askpass string) error {
 		if found(messages) {
 			return errors.New("not pushed: " + kind + " in a commit message")
 		}
-		if found(names) { // first, so that no later error repeats such a name
+		// A name is relative: a match that starts with "/" is a folder called home.
+		if slices.ContainsFunc(re.FindAllString(names, -1), func(m string) bool { return m[0] != '/' && !allow.MatchString(m) }) {
 			return errors.New("not pushed: " + kind + " in a file name")
 		}
 		file, header := "", false
@@ -100,9 +102,9 @@ func scanPush(ctx context.Context, repoDir, askpass string) error {
 			case strings.HasPrefix(line, "@@"):
 				header = false
 			case !header && strings.HasPrefix(line, "+") && found(line[1:]):
-				return errors.New("not pushed: " + kind + " in " + file)
+				hit = errors.New("not pushed: " + kind + " in " + file)
 			}
 		}
 	}
-	return nil
+	return hit
 }

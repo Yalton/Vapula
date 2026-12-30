@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,8 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		private             bool
 		want                string
 		other               string // a second, empty file
-		held                bool
+		held, gone          bool
+		merged              string // a file added by a merge commit itself
 		payload             string
 	}{
 		{name: "address", file: "dial " + scanIP, want: "private address in notes.txt"},
@@ -30,6 +32,10 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		{name: "lan name", file: "http://" + scanLAN, want: ".lan name in notes.txt"},
 		{name: "email", file: scanEmail, want: "email address in notes.txt"},
 		{name: "file name", file: "clean", other: "host-" + scanIP, want: "private address in a file name"},
+		{name: "a private name is not repeated for another kind", file: scanLAN, other: "host-" + scanIP, want: "private address in a file name"},
+		{name: "a folder called home", file: "clean", other: "app/ho" + "me/page.tsx"},
+		{name: "a published private name may be deleted", file: "clean", gone: true},
+		{name: "a name added by a merge", file: "clean", merged: "host-" + scanIP, want: "private address in a file name"},
 		{name: "held checkout", file: scanIP, held: true, want: "private address in notes.txt"},
 		{name: "message", file: "clean", message: "see " + scanLAN, want: ".lan name in a commit message"},
 		{name: "documentation examples", file: "a@example.com git@host.org " + "/ho" + "me/user/x 192.0.2.1 icon@2x.png", message: "Co-Authored-By: A <noreply@anthropic.com>"},
@@ -53,6 +59,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 				gitIn(t, repo, "add", name)
 			}
 			write("old.txt", scanIP)
+			write("old-"+scanIP, "published")
 			gitIn(t, repo, "commit", "-q", "-m", "base")
 			gitIn(t, repo, "push", "-q", "origin", "HEAD:refs/heads/main")
 			if err := isolateGitDir(ctx, repo); err != nil {
@@ -69,12 +76,27 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 			write("notes.txt", c.file)
 			run("add", "notes.txt") // the job's own git directory
 			if c.other != "" {
-				if err := os.WriteFile(filepath.Join(repo, c.other), nil, 0o600); err != nil {
+				if err := errors.Join(os.MkdirAll(filepath.Join(repo, filepath.Dir(c.other)), 0o700), os.WriteFile(filepath.Join(repo, c.other), nil, 0o600)); err != nil {
 					t.Fatal(err)
 				}
 				run("add", c.other)
 			}
 			run("commit", "-q", "-m", "work "+c.message)
+			if c.gone {
+				run("rm", "-q", "old-"+scanIP)
+				run("commit", "-q", "-m", "drop")
+			}
+			if c.merged != "" {
+				run("checkout", "-q", "-b", "side", "HEAD~1")
+				run("commit", "-q", "--allow-empty", "-m", "side")
+				run("checkout", "-q", "-")
+				run("merge", "-q", "--no-ff", "--no-commit", "side")
+				if err := os.WriteFile(filepath.Join(repo, c.merged), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				run("add", c.merged)
+				run("commit", "-q", "-m", "merge")
+			}
 			// Removing it again does not unpublish it.
 			write("notes.txt", "gone")
 			run("add", "notes.txt")
