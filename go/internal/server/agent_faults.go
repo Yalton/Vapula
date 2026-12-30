@@ -144,13 +144,9 @@ func (s *Server) SetOwnerAlert(alert OwnerAlerter) {
 }
 
 func (s *Server) fileAgentFault(ctx context.Context, f scheduler.AgentFault) error {
-	db := s.CanaryConfig().FaultDatabase
+	db, beads := s.faultStore()
 	if db == "" {
 		return fmt.Errorf("no fault database is set")
-	}
-	beads := s.faultBeads
-	if beads == nil {
-		beads = adapters.CLIBeadsClient{}
 	}
 	label := agentFaultLabel + ":" + f.Phase
 	open, err := beads.WithLabel(ctx, db, label, false)
@@ -177,6 +173,15 @@ func (s *Server) fileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 	_, err = beads.Create(ctx, db, adapters.NewBead{Title: f.Title, Description: agentFaultBody(f), IssueType: "bug", Priority: &p,
 		Labels: []string{"bug", agentFaultLabel, label}})
 	return err
+}
+
+// faultStore is the fault database and the client that reaches it.
+func (s *Server) faultStore() (string, faultBeads) {
+	db := s.CanaryConfig().FaultDatabase
+	if s.faultBeads != nil {
+		return db, s.faultBeads
+	}
+	return db, adapters.CLIBeadsClient{}
 }
 
 // maxFaultDetail bounds the error text on an agent bead: room for the end of
@@ -232,6 +237,10 @@ func agentFaultBody(f scheduler.AgentFault) string {
 		body.WriteString("The job is blocked: it is missing " + what + ". Find out what exactly it needs from its report, and provide it where the job's worker " +
 			"can use it, such as a token in Vapula's credentials or access on the host or repository, then rerun the job. " +
 			"If no agent can grant it, it is the owner's: ask in the Vapula Inbox as below. ")
+	case mailboxUnreadPhase:
+		body.WriteString("The program that holds this mailbox stopped reading it, so do not leave this to that program or mail it there: " +
+			"another agent must take this. Find out why its scheduled check no longer runs and get it running again. " +
+			"Vapula notes here when the mailbox is read again; whoever fixes it closes this bead. ")
 	case "default_branch_red":
 		body.WriteString("Find out why these checks fail on the default branch's head commit and fix the cause there. Vapula adds a note when the branch is red at a new " +
 			"commit, and notes here when it is green again; whoever fixes it closes this bead. ")

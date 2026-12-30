@@ -31,6 +31,10 @@ type Config struct {
 	// default branch red, each either a context name or a pattern whose "*"
 	// matches any run of characters ("deploy/*").
 	NotRequiredContexts []string `json:"not_required_contexts,omitempty"`
+	// WatchMailboxes maps a standing mailbox to the hours it may go unread
+	// before vapulad files a fault bead (vap-m9dal, docs/signals.md).
+	// Unset watches nothing.
+	WatchMailboxes map[string]float64 `json:"watch_mailboxes,omitempty"`
 }
 
 // PagerConfig names the pager. Kind "ntfy" is the one implemented; URL is
