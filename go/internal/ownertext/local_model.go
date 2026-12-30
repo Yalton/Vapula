@@ -47,7 +47,7 @@ func (m LocalModel) Write(ctx context.Context, f Facts) (string, error) {
 	if model == "" {
 		model = "deep"
 	}
-	detail := report(f.Detail)
+	detail := f.Detail
 	if len(detail) > maxDetailChars {
 		detail = strings.ToValidUTF8(detail[:maxDetailChars], "") + " …"
 	}

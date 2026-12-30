@@ -75,15 +75,18 @@ func TestHeldWorkIsABundleWithoutIgnoredFilesOrCredentials(t *testing.T) {
 		t.Fatalf("work with a credential was pushed:\n%s", files)
 	}
 	held := heldBundles(f.state)
-	if len(held) != 1 || !strings.Contains(out.ErrorDetail, held[0]) {
-		t.Fatalf("bundles %v; outcome should name one: %q", held, out.ErrorDetail)
+	if len(held) != 1 || !strings.Contains(f.kept(), held[0]) {
+		t.Fatalf("bundles %v; the record should name one: %q", held, f.kept())
 	}
 	for _, want := range []string{"Left out because they hold a credential", "oauth_creds.json", "my notes.txt"} {
-		if !strings.Contains(out.ErrorDetail, want) {
-			t.Fatalf("the record does not say %q: %q", want, out.ErrorDetail)
+		if !strings.Contains(f.kept(), want) {
+			t.Fatalf("the record does not say %q: %q", want, f.kept())
 		}
 	}
-	if strings.Contains(out.ErrorDetail, token) {
+	if !strings.HasPrefix(out.ErrorDetail, "usage limit reached") || strings.Contains(out.ErrorDetail, held[0]) || out.Kept != f.kept() {
+		t.Fatalf("report %q, kept on the outcome %q", out.ErrorDetail, out.Kept)
+	}
+	if strings.Contains(f.kept(), token) {
 		t.Fatal("the record holds the credential")
 	}
 	restored := restoreBundle(t, f.bare, held[0])
@@ -112,11 +115,10 @@ func TestHeldWorkIsABundleWithoutIgnoredFilesOrCredentials(t *testing.T) {
 	if files := gitIn(t, moved, "--git-dir", f.bare, "ls-tree", "-r", "--name-only", branch); files != ".fleet.json\n.gitignore\nwork.txt" {
 		t.Fatalf("released files:\n%s", files)
 	}
-	events, err := f.st.ListEventsAfter(context.Background(), "d-5", 0)
-	if err != nil || len(events) == 0 || !strings.Contains(events[len(events)-1].BodyJSON, "the bundle is removed") {
-		t.Fatalf("after the release the job does not say the bundle is gone: %+v (%v)", events, err)
+	if !strings.Contains(f.kept(), "the bundle is removed") {
+		t.Fatalf("after the release the job does not say the bundle is gone: %q", f.kept())
 	}
-	if _, err := f.g.Release(context.Background(), &items[0], "d-5"); !errors.Is(err, ErrNothingToRelease) {
+	if _, err := f.g.Release(context.Background(), &items[0], "d-5"); !errors.Is(err, ErrNothingToRelease) || !strings.Contains(err.Error(), "the bundle is removed") {
 		t.Fatalf("second release err = %v; want nothing to release", err)
 	}
 }
@@ -127,12 +129,12 @@ func TestHeldWorkOverTheByteLimitIsNotKept(t *testing.T) {
 	defer func(n int64) { heldMaxBytes = n }(heldMaxBytes)
 	heldMaxBytes = 100
 	f, _ := heldFixture(t, map[string]string{"tests/test_x.py": hashlibFake})
-	out := f.attempt()
+	f.attempt()
 	if held := heldBundles(f.state); len(held) != 0 {
 		t.Fatalf("bundles %v; want none", held)
 	}
-	if !strings.Contains(out.ErrorDetail, "Nothing was kept") || !strings.Contains(out.ErrorDetail, "tests/test_x.py") {
-		t.Fatalf("record %q; want it to say nothing was kept and name the file", out.ErrorDetail)
+	if !strings.Contains(f.kept(), "Nothing was kept") || !strings.Contains(f.kept(), "tests/test_x.py") {
+		t.Fatalf("record %q; want it to say nothing was kept and name the file", f.kept())
 	}
 }
 
@@ -182,7 +184,7 @@ func TestAFailedJobKeepsItsWorkAndARetryStartsFromBase(t *testing.T) {
 	f := newKeepWorkFixture(t, d)
 	out := f.attempt()
 	held := heldBundles(f.state)
-	if out.FinalState != store.WorkStateFailed || len(held) != 1 || !strings.Contains(out.ErrorDetail, held[0]) {
+	if out.FinalState != store.WorkStateFailed || len(held) != 1 || !strings.Contains(out.Kept, held[0]) {
 		t.Fatalf("outcome %+v, bundles %v; want failed with the work held", out, held)
 	}
 	if files := gitIn(t, restoreBundle(t, f.bare, held[0]), "ls-files"); files != ".fleet.json\nwork.txt" {
@@ -366,8 +368,8 @@ func TestAnEmptyOrFailedSaveKeepsTheEarlierBundle(t *testing.T) {
 	f.attempt()
 	check("an empty save")
 	heldMaxBytes = 10
-	if out := f.attempt(); !strings.Contains(out.ErrorDetail, "Nothing was kept") {
-		t.Fatalf("record %q", out.ErrorDetail)
+	if f.attempt(); !strings.Contains(f.kept(), "Nothing was kept") {
+		t.Fatalf("record %q", f.kept())
 	}
 	check("a save over the limit")
 }
@@ -397,17 +399,17 @@ func TestALargeFileDoesNotLoseTheRest(t *testing.T) {
 	heldMaxFile = 4000
 	f, _ := heldFixture(t, map[string]string{"small.go": "package x\n", "huge.log": strings.Repeat("x\n", 4000),
 		"keys/ya29.abcdefghijklmnopqrstuvwxyz012345": ""})
-	out := f.attempt()
+	f.attempt()
 	held := heldBundles(f.state)
-	if len(held) != 1 || !strings.Contains(out.ErrorDetail, "huge.log") {
-		t.Fatalf("held %v, record %q", held, out.ErrorDetail)
+	if len(held) != 1 || !strings.Contains(f.kept(), "huge.log") {
+		t.Fatalf("held %v, record %q", held, f.kept())
 	}
 	// The empty file whose name is a credential is neither kept nor repeated.
 	if files := gitIn(t, restoreBundle(t, f.bare, held[0]), "ls-tree", "-r", "--name-only", "HEAD"); files != ".fleet.json\nsmall.go" {
 		t.Fatalf("held files:\n%s", files)
 	}
-	if strings.Contains(out.ErrorDetail, "ya29.") {
-		t.Fatalf("the record holds the credential: %q", out.ErrorDetail)
+	if strings.Contains(f.kept(), "ya29.") {
+		t.Fatalf("the record holds the credential: %q", f.kept())
 	}
 }
 
@@ -418,10 +420,10 @@ func TestAnUnreadableFileDoesNotLoseTheRest(t *testing.T) {
 	}
 	f, d := heldFixture(t, map[string]string{"small.go": "package x\n", "locked.txt": "x\n"})
 	f.g.Driver = &lockingDriver{d, "locked.txt"}
-	out := f.attempt()
+	f.attempt()
 	held := heldBundles(f.state)
-	if len(held) != 1 || !strings.Contains(out.ErrorDetail, "locked.txt") {
-		t.Fatalf("held %v, record %q", held, out.ErrorDetail)
+	if len(held) != 1 || !strings.Contains(f.kept(), "locked.txt") {
+		t.Fatalf("held %v, record %q", held, f.kept())
 	}
 	if files := gitIn(t, restoreBundle(t, f.bare, held[0]), "ls-tree", "-r", "--name-only", "HEAD"); files != ".fleet.json\nsmall.go" {
 		t.Fatalf("held files:\n%s", files)
@@ -490,8 +492,19 @@ func TestTheJobSaysWhatWasKeptAfterItRunsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	th, err := f.st.GetThread(ctx, "d-5")
-	if err != nil || !strings.Contains(th.Reason, "The job's unpublished work is kept on the Vapula host in ") {
-		t.Fatalf("reason %q (%v)", th.Reason, err)
+	if err != nil || !strings.HasPrefix(f.kept(), "The job's unpublished work is kept on the Vapula host in ") {
+		t.Fatalf("reason %q, kept %q (%v)", th.Reason, f.kept(), err)
+	}
+}
+
+func (f *keepWorkFixture) kept() string { return f.st.ThreadKept(context.Background(), "d-5") }
+
+// The bead note carries the record after the report, however long that is.
+func TestTheBeadNoteSaysWhatWasKept(t *testing.T) {
+	note := failureNote(ExecutionOutcome{FinalState: store.WorkStateFailed,
+		ErrorDetail: strings.Repeat("x", 900), Kept: "kept in x."}, time.Now())
+	if !strings.HasSuffix(note, " kept in x.") {
+		t.Fatalf("note %q", note)
 	}
 }
 

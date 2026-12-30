@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"vapula.dev/vapula/internal/adapters"
-	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -42,6 +41,11 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	repo := g.HeldCheckoutDir(item)
 	if bundle == "" {
 		if st, err := os.Stat(filepath.Join(repo, ".git")); repo == "" || err != nil || !st.IsDir() {
+			if g.Store != nil { // the record says what became of the work
+				if kept := g.Store.ThreadKept(ctx, threadID); kept != "" {
+					return "", fmt.Errorf("%w (%s)", ErrNothingToRelease, kept)
+				}
+			}
 			return "", ErrNothingToRelease
 		}
 	}
@@ -98,7 +102,7 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	}
 	if bundle != "" {
 		_ = os.Remove(bundle) // the forge holds it now
-		g.recordKept(ctx, threadID, ownertext.KeptMarker+" The unpublished work was pushed to branch "+branch+"; the bundle is removed from the Vapula host.")
+		g.recordKept(ctx, item.ID, "The unpublished work was pushed to branch "+branch+"; the bundle is removed from the Vapula host.")
 	}
 	return branch, nil
 }

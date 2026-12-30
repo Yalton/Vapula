@@ -187,7 +187,7 @@ func (s *Server) apiJob(ctx context.Context, th store.Thread, prState string) ma
 	}
 	job := map[string]any{
 		"id": th.ID, "kind": th.Kind, "contact": th.Contact, "repo": th.Repo, "state": apiJobState(th, prState),
-		"done": !apiJobOpen(th.State), "reason": th.Reason,
+		"done": !apiJobOpen(th.State), "reason": th.Reason, "kept": s.store.ThreadKept(ctx, th.ID),
 		"pr_number": prNum, "pr_url": prURL, "pr_state": ps, "branch": branch, "summary": nil,
 		"client_ref": ref, "past_usage_gate": pastGate,
 		"created_at": th.CreatedAt, "updated_at": th.UpdatedAt, "url": nil,
