@@ -158,8 +158,10 @@ test("the usage drill is set on the Fleet tab and shows on Other configuration",
   await page.getByRole("tab", { name: "Fleet" }).click();
   const drill = page.getByRole("group", { name: "Usage drill" });
   await drill.getByRole("checkbox", { name: "Codex" }).check();
-  await page.getByRole("button", { name: "Save fleet settings" }).click();
-  await expect(page.getByRole("status")).toHaveText("Saved fleet settings");
+  // The Reviews card has its own button of that name, which saves the same; this is the one at the bottom.
+  const save = page.getByRole("button", { name: "Save fleet settings" }).last();
+  await save.click();
+  await expect(page.getByRole("status").filter({ hasText: "Saved fleet settings" })).toBeVisible();
   const saved = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
   expect(saved.drill_frontier_out).toEqual(["codex"]);
   await page.reload();
@@ -169,8 +171,8 @@ test("the usage drill is set on the Fleet tab and shows on Other configuration",
   await expect(drill.getByRole("checkbox", { name: "Codex" })).toBeChecked();
   if (shots) await drill.screenshot({ path: `${shots}/fleet-drill-block.png` });
   await drill.getByRole("checkbox", { name: "Codex" }).uncheck();
-  await page.getByRole("button", { name: "Save fleet settings" }).click();
-  await expect(page.getByRole("status")).toHaveText("Saved fleet settings");
+  await save.click();
+  await expect(page.getByRole("status").filter({ hasText: "Saved fleet settings" })).toBeVisible();
   const cleared = await page.evaluate(async () => (await (await fetch("/api/settings")).json()).settings.fleet);
   expect(cleared.drill_frontier_out ?? []).toEqual([]);
 });
