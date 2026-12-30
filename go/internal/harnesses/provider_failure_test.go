@@ -134,8 +134,8 @@ func TestOutOfUsageFailsAtOnceAsUsageLimit(t *testing.T) {
 // does for an earlier attempt), is a usage limit too.
 func TestRecordedCodexQuotaDetailIsAUsageLimit(t *testing.T) {
 	detail := "model server unavailable: model server kept failing for 3m0s: acp error: map[code:-32603 data:map[errorName:provider.quota service:session status:429] message:Internal error: The usage limit has been reached]"
-	if !IsUsageLimit(detail) {
-		t.Fatalf("not a usage limit: %s", detail)
+	if got := failedRunResult(errors.New(detail)).Outcome; got != OutcomeUsageLimit {
+		t.Fatalf("%s, not a usage limit: %s", got, detail)
 	}
 }
 
