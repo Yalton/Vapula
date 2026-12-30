@@ -28,7 +28,7 @@ start at boot without a login), plus Docker containers.
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
 | Gitea catalog | vapulad's own catalog listener, read-only Gitea search for workers on docker0 port 8794 (`VAPULA_CATALOG_LISTEN`) |
 | Shared Beads server | `beads-dolt.service` and `beads-backup.timer`; optional ([beads.md](beads.md#shared-server)) |
-| Compute pool | experimental and off by default: the runner on each pool host, user unit `vapula-runner` there ([Compute pool](#compute-pool-experimental)) |
+| Compute pool | optional: the runner on each pool host, user unit `vapula-runner` there ([Compute pool](#compute-pool)) |
 | Local model | your OpenAI-compatible server (`FLEET_OPENCODE_BASE_URL`), not installed by Vapula |
 | Model proxy | whatever listens at `FLEET_BROKER_UPSTREAM` (default `172.17.0.1:8787`) for frontier traffic, not installed by Vapula |
 
@@ -325,6 +325,7 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `lease_ttl` | `5m` | how long a claimed work item's lease lasts |
 | `max_batch` | `4` | most work items one scheduler tick (every 3 s) claims |
 | `max_launch_failures` | `3` | failed worker launches before the item goes to the owner |
+| `max_starts` | `10` | starts one job gets, across provider changes, the ladder, reviews and restarts, before it stops and goes to an agent; a wait for a provider does not count, and Retry gives the starts back |
 | `max_infra_requeues` | `3` | requeues for a model server or forge that stays down before the owner is told |
 | `model_retry_window` | `20m` | how long a turn retries a failing model server; keep it below `idle_timeout` |
 | `frontier_retry_window` | `3m` | how long a turn retries a failing frontier provider before the job moves to the next provider (vap-m8ue) |
@@ -1707,10 +1708,10 @@ lost piece.
 - A restart keeps merged pieces. Fleet workers keep running and are
   reattached; an interrupted lead run is run again.
 
-## Compute pool (experimental)
+## Compute pool
 
-**This whole section is experimental.** Compute offload is off by default,
-its interfaces may change, and nothing else in Vapula depends on it. It lets
+Compute offload is optional: there is no pool until a host is registered in
+`compute.runners`, and nothing else in Vapula depends on it. It lets
 a client run a command (`vapula run -- COMMAND`) on an idle machine of a
 pool instead of on its own. Design: [compute-offload.md](compute-offload.md).
 The runner's install, configuration and wire protocol:

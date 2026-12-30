@@ -14,6 +14,29 @@ import (
 // coordination_delegations: a bead's holder offers it to another live
 // session, which may decline it. Accepting and publishing come later.
 
+// durably runs fn in a transaction committed with synchronous=FULL, so an
+// offer's change survives a power loss.
+func (s *Store) durably(ctx context.Context, fn func(*sql.Tx) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "PRAGMA synchronous=FULL"); err != nil {
+		return err
+	}
+	defer func() { _, _ = conn.ExecContext(context.WithoutCancel(ctx), "PRAGMA synchronous=NORMAL") }()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
 // CoordDelegationTTL is how long a proposed offer stays open.
 const CoordDelegationTTL = 15 * time.Minute
 

@@ -52,8 +52,9 @@ type faultWatch struct {
 	noticeWindow time.Duration
 }
 
-// WatchFaults pages the owner about fault beads no agent picks up, until
-// ctx ends. alert nil sends nothing.
+// WatchFaults pages the owner about fault beads no agent picks up, and files
+// one for a watched mailbox nobody reads (mailbox_watch.go), until ctx ends.
+// alert nil does neither.
 func (s *Server) WatchFaults(ctx context.Context, alert OwnerAlerter) {
 	if alert == nil {
 		return
@@ -61,6 +62,7 @@ func (s *Server) WatchFaults(ctx context.Context, alert OwnerAlerter) {
 	t := time.NewTicker(faultCheckEvery)
 	defer t.Stop()
 	for {
+		s.checkMailboxes(ctx, s.refusalClock())
 		s.checkFaults(ctx, alert, s.refusalClock())
 		select {
 		case <-ctx.Done():
@@ -151,11 +153,7 @@ func (s *Server) noticeWindow() time.Duration {
 // least the wait ago and unclaimed, or claimed and not updated for
 // faultStaleClaim. Sorted by id.
 func (s *Server) WaitingFaults(ctx context.Context, now time.Time) ([]adapters.SourceBead, error) {
-	db := s.CanaryConfig().FaultDatabase
-	beads := s.faultBeads
-	if beads == nil {
-		beads = adapters.CLIBeadsClient{}
-	}
+	db, beads := s.faultStore()
 	seen := map[string]bool{}
 	var out []adapters.SourceBead
 	for _, label := range faultLabels {

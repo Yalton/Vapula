@@ -30,6 +30,10 @@ const AgyHomeMount = "/fleet-agy"
 const (
 	SignInSaved    = "VAPULA-SIGNIN-SAVED"
 	SignInUnusable = "VAPULA-SIGNIN-UNUSABLE"
+	// SignInExchanged: the provider took the code; SignInNoFile: its tool
+	// then wrote no sign-in file where the fleet's tool reads it.
+	SignInExchanged = "VAPULA-SIGNIN-EXCHANGED"
+	SignInNoFile    = "VAPULA-SIGNIN-NOFILE"
 )
 
 // agyLoginScript signs in with agy's own login in a scratch home, has the
@@ -42,7 +46,8 @@ const (
 const agyLoginScript = `set -u
 tok=.gemini/antigravity-cli/antigravity-oauth-token
 ` + AgyLoginCLI + ` login --no-browser || exit 1
-[ -s "$HOME/$tok" ] || exit 1
+echo ` + SignInExchanged + `
+[ -s "$HOME/$tok" ] || { echo ` + SignInNoFile + `; exit 4; }
 if ! agy -p /credits --output-format json --settings '{"useG1Credits":false}' </dev/null >/dev/null 2>&1; then
   echo ` + SignInUnusable + `
   exit 3

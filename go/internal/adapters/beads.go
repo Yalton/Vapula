@@ -34,6 +34,8 @@ type SourceBead struct {
 	// CreatedAt and UpdatedAt are zero when bd does not report them.
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// DeferUntil is nil when the bead has no defer date.
+	DeferUntil *time.Time `json:"defer_until,omitempty"`
 }
 
 // BeadsSource reads and updates enrolled repositories' Beads databases directly
@@ -145,8 +147,10 @@ func (c CLIBeadsClient) RunAs(ctx context.Context, dir, actor string, args ...st
 	return c.run(ctx, dir, args...)
 }
 
+// ListReady lists every ready bead. bd ready stops at 100 rows by default,
+// which would hide the beads sorted past them from intake (vap-t60hc).
 func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]SourceBead, error) {
-	out, err := c.run(ctx, database, "ready", "--json")
+	out, err := c.run(ctx, database, "ready", "--json", "--limit", "0")
 	if err != nil {
 		return nil, err
 	}

@@ -66,13 +66,16 @@ The settings go in `~/.config/vapula/config.json` on the vapulad host. vapulad r
   "test_on_start": false,
   "owner_helper": "your agent session",
   "watch_default_branch": ["agents/Vapula"],
-  "not_required_contexts": ["deploy/*"]
+  "not_required_contexts": ["deploy/*"],
+  "watch_mailboxes": { "agent-supervisor": 1.5 }
 }
 ```
 
 - `owner_helper` names who the owner asks for help with what a page says to do: signing in a provider that has no button yet, or freeing disk space ("Ask <owner_helper> to free space."). Unset, pages say "your agent session".
 
 - `watch_default_branch` lists the repositories whose default-branch head vapulad watches for failing checks (`owner/name`, or `github.com/owner/repo`), read every 10 minutes. Nothing is watched unless it is listed. A head where a required check fails or errors files an `agent-fault:default_branch_red` bead with the failing checks, the head commit and their run links; a new red head adds a note, and a head where every required check has run and none fails adds "green again at `<sha>`" for whoever fixed it to close the bead (a head with a required check still pending is neither). `not_required_contexts` lists check contexts that never make a branch red: an exact name or a pattern whose `*` matches any run of characters (`deploy/*`).
+
+- `watch_mailboxes` maps a standing mailbox (one an `api_clients` entry holds) to the hours it may go unread. Set it for a mailbox whose holder reads it on a schedule: for an hourly check, 1.5 files after one missed run, and 2 only after two. A run that reads the mailbox and then fails still counts as a read. vapulad checks every 10 minutes. A mailbox silent past its limit files one `agent-fault:mailbox_unread` bead for an agent other than the holder, and the next read adds "Read again at `<time>`" to it; whoever fixes the schedule closes it. The bead pages only through the waiting-fault page above. Only the holder's `inbox` call on `POST /mail-mcp` counts as a read. The last read is stored, so a restart does not reset the clock; a mailbox never read counts from the first check. After vapulad has been down for longer than the limit, the first check files a bead even though the holder may only have been unable to reach it; the next read notes that. Nothing is watched unless it is listed. If vapulad itself is down, nothing here notices.
 
 - `pager.url` is the full ntfy topic URL. The owner's phone must be subscribed to that topic, or the page is delivered and never rings. `token_file` is optional; an open topic needs none.
 - `feed.url` is the Agora server's base URL. vapulad posts to `/api/posts` with the bearer token in `token_file`. Create the account once on the Agora host with `agora account add vapula --name Vapula --json`. It prints the token once: write it to the token file (mode 0600) and nowhere else.

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 
 	"vapula.dev/vapula/internal/adapters"
@@ -27,7 +28,24 @@ type beadListItem struct {
 	IssueType string   `json:"issue_type"`
 	Labels    []string `json:"labels"`
 	Parent    string   `json:"parent,omitempty"`
+	// Assignee is left out when nobody holds the bead, except with full,
+	// which sets a nil *string so that it is written as null.
+	Assignee any `json:"assignee,omitempty"`
+	// Left out of the reply unless full is asked for.
+	*beadFullFields
 }
+
+// beadFullFields is what full: true adds, each null when empty.
+type beadFullFields struct {
+	Description *string    `json:"description"`
+	CreatedAt   *time.Time `json:"created_at"`
+	UpdatedAt   *time.Time `json:"updated_at"`
+	DeferUntil  *time.Time `json:"defer_until"`
+}
+
+// defaultReadyLimit is how many ready beads list_beads shows without full,
+// so the reply stays small enough for an agent to read.
+const defaultReadyLimit = 100
 
 func (s *Server) registerBeadRoutes() {
 	s.mux.Handle("GET /api/v1/beads", s.requireAuth(http.HandlerFunc(s.handleListBeads)))
@@ -64,6 +82,8 @@ func (s *Server) beadsDatabaseOf(w http.ResponseWriter, r *http.Request, repo st
 
 // handleListBeads lists a repository's beads: by default every bead that is
 // not closed; ?ready=true only the ready ones; ?status= only that status.
+// ?full=true adds beadFullFields and lifts defaultReadyLimit; a reply that
+// leaves ready beads out says so in "truncated".
 func (s *Server) handleListBeads(w http.ResponseWriter, r *http.Request) {
 	db, ok := s.beadsDatabase(w, r)
 	if !ok {
@@ -71,9 +91,11 @@ func (s *Server) handleListBeads(w http.ResponseWriter, r *http.Request) {
 	}
 	bd := adapters.CLIBeadsClient{}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	ready := r.URL.Query().Get("ready") == "true"
+	full := r.URL.Query().Get("full") == "true"
 	var beads []adapters.SourceBead
 	var err error
-	if r.URL.Query().Get("ready") == "true" {
+	if ready {
 		beads, err = bd.ListReady(r.Context(), db)
 	} else {
 		beads, err = bd.ListAll(r.Context(), db)
@@ -87,10 +109,33 @@ func (s *Server) handleListBeads(w http.ResponseWriter, r *http.Request) {
 		if (status == "" && b.Status == "closed") || (status != "" && b.Status != status) {
 			continue
 		}
-		out = append(out, beadListItem{ID: b.ID, Title: b.Title, Status: b.Status, Priority: b.Priority,
-			IssueType: b.IssueType, Labels: b.Labels, Parent: b.Parent})
+		item := beadListItem{ID: b.ID, Title: b.Title, Status: b.Status, Priority: b.Priority,
+			IssueType: b.IssueType, Labels: b.Labels, Parent: b.Parent}
+		if b.Assignee != "" {
+			item.Assignee = b.Assignee
+		}
+		if full {
+			item.Assignee = nullIfZero(b.Assignee)
+			item.beadFullFields = &beadFullFields{Description: nullIfZero(b.Description),
+				CreatedAt: nullIfZero(b.CreatedAt), UpdatedAt: nullIfZero(b.UpdatedAt), DeferUntil: b.DeferUntil}
+		}
+		out = append(out, item)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"beads": out})
+	reply := map[string]any{"beads": out}
+	if ready && !full && len(out) > defaultReadyLimit {
+		reply["beads"] = out[:defaultReadyLimit]
+		reply["truncated"] = fmt.Sprintf("%d of %d beads shown; full: true lists them all", defaultReadyLimit, len(out))
+	}
+	writeJSON(w, http.StatusOK, reply)
+}
+
+// nullIfZero is nil for an empty value, so it is written as null.
+func nullIfZero[T comparable](v T) *T {
+	var zero T
+	if v == zero {
+		return nil
+	}
+	return &v
 }
 
 // handleShowBead shows one bead with its description and dependencies.
@@ -119,6 +164,9 @@ func (s *Server) callBeadTool(outer *http.Request, name string, args map[string]
 		}
 		if ready, _ := args["ready"].(bool); ready {
 			q.Set("ready", "true")
+		}
+		if full, _ := args["full"].(bool); full {
+			q.Set("full", "true")
 		}
 		var out map[string]any
 		if err := s.replay(outer, http.MethodGet, "/api/v1/beads?"+q.Encode(), nil, &out); err != nil {

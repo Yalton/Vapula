@@ -197,10 +197,10 @@ func (s *Store) ReassignWorkItemForThread(ctx context.Context, threadID, repo, e
 	return n > 0, nil
 }
 
-// SetWorkItemAgent moves a work item to agentID, keeping its state, and
-// resets its attempts: the next agent starts afresh.
+// SetWorkItemAgent moves a work item to agentID, keeping its state and its
+// count of starts: a move is not a fresh job (vap-oxa29).
 func (s *Store) SetWorkItemAgent(ctx context.Context, id, agentID string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE work_items SET agent_id = ?, attempts = 0, updated_at = ? WHERE id = ?`,
+	_, err := s.db.ExecContext(ctx, `UPDATE work_items SET agent_id = ?, updated_at = ? WHERE id = ?`,
 		agentID, now.Unix(), id)
 	return err
 }
@@ -657,6 +657,13 @@ func nonNilSlice(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// UncountStart takes back one of item id's starts (attempts), for a run that
+// ended with the job waiting for a provider.
+func (s *Store) UncountStart(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE work_items SET attempts = MAX(attempts - 1, 0) WHERE id = ?`, id)
+	return err
 }
 
 // BumpAgentFailures adds one to the count of failed attempts item id has had
