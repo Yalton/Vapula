@@ -17,9 +17,12 @@ const DailyChecks = 4
 type State struct {
 	Checks []time.Time `json:"checks"`
 	Failed []string    `json:"failed"`
+	// CapAlerted is when a skip over the cap was last filed.
+	CapAlerted time.Time `json:"cap_alerted"`
 }
 
-// LoadState reads path; a missing file is an empty state.
+// LoadState reads path; a missing file is an empty state, and so is one that
+// cannot be read, which is also an error.
 func LoadState(path string) (State, error) {
 	var s State
 	raw, err := os.ReadFile(path)
@@ -29,16 +32,31 @@ func LoadState(path string) (State, error) {
 	if err != nil {
 		return s, err
 	}
-	return s, json.Unmarshal(raw, &s)
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return State{}, err
+	}
+	return s, nil
 }
 
-// Save writes the state to path.
+// Save writes the state to path, whole or not at all.
 func (s State) Save(path string) error {
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o600)
+	if err := os.WriteFile(path+".new", raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".new", path)
+}
+
+// AlertCap reports whether this skip over the cap is filed: once a day.
+func (s *State) AlertCap(now time.Time) bool {
+	if now.Sub(s.CapAlerted) < 24*time.Hour {
+		return false
+	}
+	s.CapAlerted = now
+	return true
 }
 
 // OverCap reports whether the day's checks are used up.

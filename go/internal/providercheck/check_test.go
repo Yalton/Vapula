@@ -2,6 +2,7 @@ package providercheck
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,7 +28,8 @@ func TestProvidersFollowWhatChanged(t *testing.T) {
 		{[]string{"go/internal/harnesses/docker_backend.go"}, false, []string{"claude", "antigravity", "local"}},
 		{[]string{"go/internal/harnesses/acp_client.go"}, false, []string{"codex", "local"}},
 		{[]string{"go/internal/harnesses/agy_credits.go"}, false, []string{"antigravity", "local"}},
-		{[]string{"go/internal/scheduler/stage_ci.go"}, false, []string{"local"}},
+		{[]string{"go/internal/config/model_tiers.yaml"}, false, every},
+		{[]string{"go/internal/scheduler/stage_ci.go"}, false, nil},
 	} {
 		if got := Providers(tc.changed, tc.image); !slices.Equal(got, tc.want) {
 			t.Errorf("Providers(%v, %v) = %v, want %v", tc.changed, tc.image, got, tc.want)
@@ -150,9 +152,72 @@ func TestTurn(t *testing.T) {
 	}
 }
 
-func TestEveryConfiguredModelIsATarget(t *testing.T) {
+func TestOneModelPerProviderIsATarget(t *testing.T) {
 	got := Targets([]string{"claude", "codex", "local"}, map[string][]string{"codex": {"a", "b"}, "local": {"deep"}})
-	if want := []string{"codex/a", "codex/b", "local/deep"}; !slices.Equal(got, want) {
+	if want := []string{"codex/a", "local/deep"}; !slices.Equal(got, want) {
 		t.Fatalf("targets = %v", got)
+	}
+}
+
+func TestTurnTextCarriesNoToken(t *testing.T) {
+	const token = "sk-ant-oat01-made-up-token"
+	got := safely(context.Background(), "claude/x", func(context.Context, string) Turn {
+		return Turn{Detail: "401: Authorization: Bearer abc.def and " + token}
+	})
+	if strings.Contains(got.Detail, "made-up") || strings.Contains(got.Detail, "abc.def") {
+		t.Fatalf("detail = %q", got.Detail)
+	}
+	// The cut must not take the token's start and leave the rest.
+	if cut := tail(token + strings.Repeat("x ", 295)); strings.Contains(cut, "made-up") {
+		t.Fatalf("cut = %q", cut)
+	}
+}
+
+func TestAntigravityRunsOnlyWithoutPaidCredits(t *testing.T) {
+	read := func(balances map[string]float64) CreditReader {
+		return func(_ context.Context, image string) (float64, error) {
+			if b, ok := balances[image]; ok {
+				return b, nil
+			}
+			return 0, errors.New("not signed in")
+		}
+	}
+	for name, tc := range map[string]struct {
+		balances map[string]float64
+		ok       bool
+	}{
+		"none":                   {map[string]float64{"live": 0}, true},
+		"some":                   {map[string]float64{"live": 5, "new": 0}, false},
+		"only the new one reads": {map[string]float64{"new": 0}, true},
+		"unreadable":             {nil, false},
+	} {
+		if err := NoPaidCredits(context.Background(), read(tc.balances), "live", "new"); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestSkipsOverTheCapAreFiledOnceADay(t *testing.T) {
+	var s State
+	now := time.Now()
+	if !s.AlertCap(now) || s.AlertCap(now.Add(time.Hour)) || !s.AlertCap(now.Add(25*time.Hour)) {
+		t.Fatal("a skip is filed once a day")
+	}
+}
+
+func TestADamagedRecordIsAnErrorAndEmpty(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"failed":["a"],"checks":[`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState(path)
+	if err == nil || len(s.Failed) != 0 {
+		t.Fatalf("state = %+v, %v", s, err)
+	}
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadState(path); err != nil {
+		t.Fatal(err)
 	}
 }

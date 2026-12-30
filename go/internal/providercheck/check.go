@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"vapula.dev/vapula/internal/broker"
 	"vapula.dev/vapula/internal/harnesses"
 )
 
@@ -122,6 +123,8 @@ func safely(ctx context.Context, provider string, run RunFunc) (t Turn) {
 		if p := recover(); p != nil {
 			t = Turn{Outcome: harnesses.OutcomeFailed, Detail: fmt.Sprint("panic: ", p)}
 		}
+		// Every turn's text ends up in the deploy log and in a bead.
+		t.Detail = broker.Redact(t.Detail)
 	}()
 	return run(ctx, provider)
 }

@@ -24,7 +24,6 @@ const harnessDir = "go/internal/harnesses/"
 func Providers(changed []string, imageChanged bool) []string {
 	want := map[string]bool{}
 	all := imageChanged
-	local := false
 	for _, path := range changed {
 		name, inHarness := strings.CutPrefix(path, harnessDir)
 		switch {
@@ -32,7 +31,7 @@ func Providers(changed []string, imageChanged bool) []string {
 		case inHarness && name == "docker_backend.go":
 			want["claude"], want["antigravity"] = true, true
 		case inHarness && strings.HasPrefix(name, "acp_"):
-			want["codex"], local = true, true
+			want["codex"] = true
 		case inHarness && strings.HasPrefix(name, "agy_"):
 			want["antigravity"] = true
 		case inHarness, // the shared part and the routing
@@ -40,10 +39,9 @@ func Providers(changed []string, imageChanged bool) []string {
 			strings.HasPrefix(path, "go/cmd/vapula-broker/"),
 			strings.HasPrefix(path, "go/internal/providercheck/"),
 			strings.HasPrefix(path, "go/cmd/vapula-providercheck/"),
-			path == "go/go.mod":
+			path == "go/go.mod",
+			path == "go/internal/config/model_tiers.yaml": // the default review models
 			all = true
-		case strings.HasPrefix(path, "go/"):
-			local = true
 		}
 	}
 	var out []string
@@ -52,19 +50,21 @@ func Providers(changed []string, imageChanged bool) []string {
 			out = append(out, p)
 		}
 	}
-	if all || local || len(out) > 0 {
+	if len(out) > 0 {
 		out = append(out, Local)
 	}
 	return out
 }
 
-// Targets is one "provider/model" per model named for the providers. No job
-// runs on a provider nothing names a model for.
+// Targets is one "provider/model" per provider, with the first model named for
+// it: an agent's before a review default. One run per provider is what the
+// owner's daily cap was priced on. No job runs on a provider nothing names a
+// model for.
 func Targets(providers []string, models map[string][]string) []string {
 	var out []string
 	for _, p := range providers {
-		for _, m := range models[p] {
-			out = append(out, p+"/"+m)
+		if len(models[p]) > 0 {
+			out = append(out, p+"/"+models[p][0])
 		}
 	}
 	return out
