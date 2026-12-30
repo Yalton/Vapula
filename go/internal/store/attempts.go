@@ -23,8 +23,12 @@ type Attempt struct {
 	VerifyCommand string
 	// Status is "running" until the run ends, then the work item's final
 	// state (done, failed, needs_owner, queued, ...).
-	Status     string
-	Detail     string
+	Status string
+	Detail string
+	// Outcome is how the agent's run ended (harnesses.RunOutcome) and Phase
+	// the phase the job ended in; "" while running or before an agent ran.
+	Outcome    string
+	Phase      string
 	StartedAt  string
 	FinishedAt string
 }
@@ -68,14 +72,17 @@ func (s *Store) SetAttemptStage(ctx context.Context, id int64, stage, verifyComm
 	return s.touchAttemptThread(ctx, id, time.Now())
 }
 
+// AttemptEnd is how an attempt ended.
+type AttemptEnd struct{ Status, Outcome, Phase, Detail string }
+
 // FinishAttempt records how an attempt ended; an attempt already finished
 // keeps its first ending.
-func (s *Store) FinishAttempt(ctx context.Context, id int64, status, detail string, now time.Time) error {
-	if len(detail) > 2000 {
-		detail = detail[:2000]
+func (s *Store) FinishAttempt(ctx context.Context, id int64, end AttemptEnd, now time.Time) error {
+	if len(end.Detail) > 2000 {
+		end.Detail = end.Detail[:2000]
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE vap_attempts SET status = ?, detail = ?, finished_at = ? WHERE id = ? AND finished_at = ''`,
-		status, detail, now.UTC().Format(time.RFC3339), id)
+	res, err := s.db.ExecContext(ctx, `UPDATE vap_attempts SET status = ?, outcome = ?, phase = ?, detail = ?, finished_at = ? WHERE id = ? AND finished_at = ''`,
+		end.Status, end.Outcome, end.Phase, end.Detail, now.UTC().Format(time.RFC3339), id)
 	if err != nil {
 		return err
 	}
@@ -89,10 +96,10 @@ func (s *Store) FinishAttempt(ctx context.Context, id int64, status, detail stri
 func (s *Store) LatestAttempt(ctx context.Context, threadID string) (*Attempt, error) {
 	var a Attempt
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, thread_id, work_item_id, agent, runtime, provider, model, stage, verify_command, status, detail, started_at, finished_at
+		SELECT id, thread_id, work_item_id, agent, runtime, provider, model, stage, verify_command, status, detail, outcome, phase, started_at, finished_at
 		FROM vap_attempts WHERE thread_id = ? ORDER BY id DESC LIMIT 1`, threadID).Scan(
 		&a.ID, &a.ThreadID, &a.WorkItemID, &a.Agent, &a.Runtime, &a.Provider, &a.Model, &a.Stage, &a.VerifyCommand,
-		&a.Status, &a.Detail, &a.StartedAt, &a.FinishedAt)
+		&a.Status, &a.Detail, &a.Outcome, &a.Phase, &a.StartedAt, &a.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -107,7 +114,7 @@ func (s *Store) LatestAttempt(ctx context.Context, threadID string) (*Attempt, e
 // thread (vap-ukce).
 func (s *Store) ListAttempts(ctx context.Context, threadID string) ([]Attempt, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, thread_id, work_item_id, agent, runtime, provider, model,
-		stage, verify_command, status, detail, started_at, finished_at FROM vap_attempts WHERE thread_id = ? ORDER BY id`, threadID)
+		stage, verify_command, status, detail, outcome, phase, started_at, finished_at FROM vap_attempts WHERE thread_id = ? ORDER BY id`, threadID)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +123,7 @@ func (s *Store) ListAttempts(ctx context.Context, threadID string) ([]Attempt, e
 	for rows.Next() {
 		var a Attempt
 		if err := rows.Scan(&a.ID, &a.ThreadID, &a.WorkItemID, &a.Agent, &a.Runtime, &a.Provider, &a.Model,
-			&a.Stage, &a.VerifyCommand, &a.Status, &a.Detail, &a.StartedAt, &a.FinishedAt); err != nil {
+			&a.Stage, &a.VerifyCommand, &a.Status, &a.Detail, &a.Outcome, &a.Phase, &a.StartedAt, &a.FinishedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, a)

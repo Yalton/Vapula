@@ -115,6 +115,8 @@ CREATE TABLE IF NOT EXISTS vap_attempts (
 	verify_command TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'running',
 	detail TEXT NOT NULL DEFAULT '',
+	outcome TEXT NOT NULL DEFAULT '',
+	phase TEXT NOT NULL DEFAULT '',
 	started_at TEXT NOT NULL,
 	finished_at TEXT NOT NULL DEFAULT ''
 );

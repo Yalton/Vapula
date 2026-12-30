@@ -173,3 +173,14 @@ func messagedEndIsQueued(t *testing.T, end ExecutionOutcome) {
 		t.Errorf("released %v, want once, as for any requeue", beads.released)
 	}
 }
+
+// Each attempt keeps how its agent's run ended and the phase the job ended in.
+func TestAnAttemptKeepsItsTypedOutcome(t *testing.T) {
+	f := newKeepWorkFixture(t, &stopAfterEditDriver{edits: []map[string]string{{}},
+		outcomes: []harnesses.RunResult{{Outcome: harnesses.OutcomeFailed, ErrorDetail: "boom"}}})
+	f.attempt()
+	a, err := f.st.LatestAttempt(context.Background(), "d-5")
+	if err != nil || a == nil || a.Outcome != "failed" || a.Phase != "worker_failed" {
+		t.Fatalf("attempt %+v %v, want outcome failed, phase worker_failed", a, err)
+	}
+}

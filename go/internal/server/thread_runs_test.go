@@ -33,7 +33,7 @@ func TestAThreadListsItsRunsOldestFirst(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := st.FinishAttempt(ctx, id, r.status, r.detail, t0.Add(time.Duration(i)*time.Hour+time.Minute)); err != nil {
+		if err := st.FinishAttempt(ctx, id, store.AttemptEnd{Status: r.status, Detail: r.detail}, t0.Add(time.Duration(i)*time.Hour+time.Minute)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -42,7 +42,7 @@ func TestTheJobPageShowsTheRunsModelAndWhatIsBeingChecked(t *testing.T) {
 	if out := get(); out["state"] != "publishing" || out["stage"] != "launched" || out["verify_command"] != "go test ./..." {
 		t.Fatalf("while checking: %v %v %v", out["state"], out["stage"], out["verify_command"])
 	}
-	if err := st.FinishAttempt(ctx, id, store.WorkStateDone, "", time.Now()); err != nil {
+	if err := st.FinishAttempt(ctx, id, store.AttemptEnd{Status: store.WorkStateDone}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.UpdateThreadResult(ctx, "d-own", "pr", "", 7, "https://forge/pulls/7"); err != nil {
