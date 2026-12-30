@@ -59,6 +59,7 @@ func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store
 // for the job's record ("" when there was nothing to save) and whether the
 // checkout must be kept on the host instead.
 func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget) (note string, hold bool) {
+	defer func() { note = redact(note, jobSecrets(js)) }() // git names files
 	repoDir := filepath.Join(dir, "repo")
 	if hostGitEnv(repoDir) == nil {
 		return "", false
@@ -69,15 +70,14 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 	}
 	// What the forge does not have goes out as one commit: a credential in an
 	// earlier local commit would otherwise be pushed with it.
-	secrets := []string{js.BrokerToken}
-	_, dropped, err := stageWork(ctx, repoDir, askpass, secrets)
+	secrets := jobSecrets(js)
+	_, leftOut, err := stageWork(ctx, repoDir, askpass, 0, secrets)
 	if err != nil {
 		return "The job's unfinished work could not be saved (" + err.Error() + ").", true
 	}
-	if len(dropped) > 0 {
-		defer func() {
-			note = strings.TrimSpace(note + " Left out because they hold a credential: " + fileList(dropped, secrets) + ".")
-		}()
+	if leftOut != "" {
+		g.recordKept(ctx, js.ThreadID, leftOut)
+		defer func() { note = strings.TrimSpace(note + " " + leftOut) }()
 	}
 	_, diffErr := runGit(ctx, repoDir, askpass, "diff", "--cached", "--quiet", "HEAD")
 	staged := diffErr != nil
@@ -86,7 +86,7 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		return "", false
 	}
 	if staged {
-		if stop, ok := publicationGuard(ctx, repoDir, secrets); !ok {
+		if stop, ok := publicationGuard(ctx, repoDir, jobSecrets(js)); !ok {
 			return "The job's unfinished work was not pushed: " + stop.ErrorDetail, true
 		}
 		if out, err := runGit(ctx, repoDir, askpass, "commit", "-q", "-m", fmt.Sprintf(savedWorkMessage, item.ExternalID)); err != nil {
@@ -146,7 +146,7 @@ func (g GitPipelineExecutor) SaveInterrupted(ctx context.Context, item *store.Wo
 		note, hold = g.keepWork(push, item, js, dir, target)
 	}
 	if hold {
-		note = strings.TrimSpace(note + " " + g.holdWork(ctx, dir, []string{js.BrokerToken}))
+		note = strings.TrimSpace(note + " " + g.holdWork(ctx, dir, js))
 	}
 	return note
 }

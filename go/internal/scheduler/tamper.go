@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -94,16 +95,25 @@ func addedLines(diff string) map[string][]int {
 // gitStdout runs git in repoDir and returns its stdout untrimmed, so file
 // contents keep their line numbers.
 func gitStdout(ctx context.Context, repoDir string, args ...string) (string, error) {
+	var stdout strings.Builder
+	if err := gitStream(ctx, repoDir, &stdout, args...); err != nil {
+		return "", err
+	}
+	return stdout.String(), nil
+}
+
+// gitStream is gitStdout writing to w, for output too large to hold.
+func gitStream(ctx context.Context, repoDir string, w io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotePath=false"}, args...)...)
 	cmd.Dir = repoDir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	cmd.Env = append(cmd.Env, hostGitCmdEnv(repoDir)...) // never the worker's .git (git_helpers.go)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = w, &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(stderr.String()))
 	}
-	return stdout.String(), nil
+	return nil
 }
 
 // stagedTamperFindings scans the Python test lines staged in repoDir's index
