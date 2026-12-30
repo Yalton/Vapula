@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
@@ -249,5 +250,51 @@ func TestWorkCutOffByARestartIsSavedAndContinued(t *testing.T) {
 	}
 	if out := f.attempt(); out.FinalState != store.WorkStateDone || !d.found[1]["work.txt"] {
 		t.Fatalf("next attempt: %+v, saw the work: %v", out, d.found[1]["work.txt"])
+	}
+}
+
+// A cut-off job is held, never pushed, once it may have a pull request; and a
+// forge that is down does not hold up startup.
+func TestACutOffJobIsHeldWhenItCannotBePushed(t *testing.T) {
+	for name, cut := range map[string]func(*keepWorkFixture, *jobState, string){
+		"its pull request is open": func(_ *keepWorkFixture, js *jobState, _ string) {
+			js.Stage, js.Verify.PR = stageCIRepair, &adapters.PullRequest{Number: 7}
+		},
+		"it may be opening one": func(_ *keepWorkFixture, js *jobState, _ string) { js.Stage = stagePublish },
+		"the forge is down": func(f *keepWorkFixture, _ *jobState, dir string) {
+			f.g.ForgeRetryWindow, f.g.PublishRetryWindow = 0, 0
+			gitIn(f.t, dir, "--git-dir", "git", "config", "remote.origin.url", "http://127.0.0.1:1/r.git")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := &killedDriver{stopAfterEditDriver{edits: []map[string]string{{"work.txt": "half done\n"}},
+				outcomes: []harnesses.RunResult{{}}}}
+			f := newKeepWorkFixture(t, d)
+			items, _ := f.st.ListWorkItemsByEpic(context.Background(), "ep")
+			died := make(chan struct{})
+			go func() {
+				defer close(died)
+				f.g.ExecuteWorkItem(context.Background(), &items[0])
+			}()
+			<-died
+			dir := f.g.namedJobDir(&items[0])
+			js, err := loadJobState(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cut(f, js, dir)
+			if err := js.save(dir); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			note := f.g.SaveInterrupted(ctx, &items[0])
+			if ctx.Err() != nil {
+				t.Fatal("saving waited for the forge")
+			}
+			if f.branchFiles() != "" || len(heldBundles(f.state)) != 1 {
+				t.Fatalf("pushed %q, held %v, note %q", f.branchFiles(), heldBundles(f.state), note)
+			}
+		})
 	}
 }

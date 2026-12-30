@@ -122,8 +122,11 @@ func (g GitPipelineExecutor) SaveInterrupted(ctx context.Context, item *store.Wo
 	g.containers().Remove(js.WorkerName) // nothing may write the tree while it is saved
 	note, hold := "", true
 	target, err := adapters.ParseRepoTarget(item.Repo, g.ForgeURL, g.ForgeToken, g.GitHubToken)
-	if err == nil && item.PRNumber <= 0 {
-		g.PublishRetryWindow = -1 // startup does not wait for a forge that is down
+	// The item gets its PR number only when the job ends: a cut-off job's PR
+	// is in its own state, and one cut off while publishing may have one too.
+	early := js.Stage == "" || js.Stage == stageAgent || js.Stage == stageAgentDone || js.Stage == stageVerify
+	if err == nil && item.PRNumber <= 0 && early && js.Verify.PR == nil {
+		g.ForgeRetryWindow = -1 // startup does not wait for a forge that is down
 		note, hold = g.keepWork(ctx, item, js, dir, target)
 	}
 	if hold {
