@@ -65,16 +65,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	// read from the checkout, which the job's own commits may change.
 	integrationBranch string,
 ) ExecutionOutcome {
-	auth = mergeAuthority(auth, integrationBranch, baseBranch)
-	if auth.Merge == "" && strings.EqualFold(strings.TrimSpace(owner), "vapula-bot") {
-		auth = adapters.GitAuthority{
-			Commit:        "agent",
-			PushBranch:    "agent",
-			PushMain:      "owner",
-			Merge:         "agent",
-			DefaultBranch: baseBranch,
-		}
-	}
+	auth = resolveMergeAuth(auth, owner, integrationBranch, baseBranch)
 	// A PR left for the owner to merge still waits for CI, and a red one gets
 	// the same repair rounds, so the owner is handed a green PR or told why
 	// it is not (vap-ygek.21).
@@ -86,14 +77,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		PRURL:      pr.URL,
 	}
 
-	pollInterval := g.CIPollInterval
-	if pollInterval <= 0 {
-		pollInterval = config.DefaultLimits().CIPollInterval
-	}
-	waitTimeout := g.CIWaitTimeout
-	if waitTimeout <= 0 {
-		waitTimeout = config.DefaultLimits().CIWaitTimeout
-	}
+	pollInterval, waitTimeout := g.ciWaitWindow()
 
 	headSHA := pr.HeadSHA
 	if headSHA == "" {
@@ -203,6 +187,38 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		PRNumber:   pr.Number,
 		PRURL:      pr.URL,
 	}
+}
+
+// resolveMergeAuth is the git authority the job merges its PR under: the
+// base branch's authority read before the agent ran (verifySession.
+// baseAuthority), lifted to the integration branch where it names no merge
+// mode (vap-ygek.26). The vapula-bot's own PRs default to agent merge when
+// nothing says otherwise; its push to the default branch stays with the owner.
+func resolveMergeAuth(auth adapters.GitAuthority, owner, integrationBranch, baseBranch string) adapters.GitAuthority {
+	auth = mergeAuthority(auth, integrationBranch, baseBranch)
+	if auth.Merge == "" && strings.EqualFold(strings.TrimSpace(owner), "vapula-bot") {
+		return adapters.GitAuthority{
+			Commit:        "agent",
+			PushBranch:    "agent",
+			PushMain:      "owner",
+			Merge:         "agent",
+			DefaultBranch: baseBranch,
+		}
+	}
+	return auth
+}
+
+// ciWaitWindow says how often and for how long the job polls CI on its PR;
+// what the executor leaves unset falls back to the default limits.
+func (g GitPipelineExecutor) ciWaitWindow() (pollInterval, waitTimeout time.Duration) {
+	pollInterval, waitTimeout = g.CIPollInterval, g.CIWaitTimeout
+	if pollInterval <= 0 {
+		pollInterval = config.DefaultLimits().CIPollInterval
+	}
+	if waitTimeout <= 0 {
+		waitTimeout = config.DefaultLimits().CIWaitTimeout
+	}
+	return pollInterval, waitTimeout
 }
 
 // ciNoneNote says why a PR no check ran on waits for the owner: Vapula does
