@@ -14,11 +14,13 @@ import (
 func TestUnfinishedWorkDoesNotReplaceAPublishedBranch(t *testing.T) {
 	for name, c := range map[string]struct {
 		startFrom bool
+		deleted   bool // saved work is recorded, but the branch is gone
 		files     string
 		held      int
 	}{
-		"published by an earlier attempt": {false, ".fleet.json\npublished.txt\n", 1},
-		"put there by start_from":         {true, ".fleet.json\npublished.txt\nwork.txt\n", 0},
+		"published by an earlier attempt": {false, false, ".fleet.json\npublished.txt\n", 1},
+		"put there by start_from":         {true, false, ".fleet.json\npublished.txt\nwork.txt\n", 0},
+		"deleted since it was saved":      {false, true, ".fleet.json\nwork.txt\n", 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := &stopAfterEditDriver{edits: []map[string]string{{"work.txt": "half done\n"}},
@@ -36,7 +38,13 @@ func TestUnfinishedWorkDoesNotReplaceAPublishedBranch(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			gitIn(t, other, "push", "-q", "origin", "HEAD:refs/heads/"+to)
+			if c.deleted {
+				if err := f.st.SetSavedWork(context.Background(), f.id, gitIn(t, other, "rev-parse", "HEAD")); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				gitIn(t, other, "push", "-q", "origin", "HEAD:refs/heads/"+to)
+			}
 
 			out := f.attempt()
 			if files := f.branchFiles(); files != c.files || len(heldBundles(f.state)) != c.held {

@@ -95,7 +95,13 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 	}
 	// The branch may hold what an earlier attempt published, perhaps with a
 	// pull request: replace only what was saved on it, or nothing.
-	ours := "--force-with-lease=refs/heads/" + js.Branch + ":" + store.SavedWork(item.PayloadJSON)
+	saved := store.SavedWork(item.PayloadJSON)
+	if saved != "" { // a branch deleted since has nothing left to protect
+		if out, err := runGit(ctx, repoDir, askpass, "ls-remote", "--heads", "origin", "refs/heads/"+js.Branch); err == nil && out == "" {
+			saved = ""
+		}
+	}
+	ours := "--force-with-lease=refs/heads/" + js.Branch + ":" + saved
 	err = retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
 		return gitOp(runGit(ctx, repoDir, askpass, "push", ours, "-q", "origin", "HEAD:refs/heads/"+js.Branch))
 	})
