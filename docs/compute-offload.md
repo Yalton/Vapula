@@ -536,9 +536,8 @@ may be set per host (`high_pressure` in the host's entry of
 
 Each state shows in `GET /pool` (`enabled` and `disabled_reason`, `busy`
 and `busy_reason`, `host_cores`, `cores_in_use_elsewhere` and `idle_cores`,
-`over_pressure` and `high_pressure`) and in `python3 -m
-vapula.compute_admin list`, which has a column for the idle cores and says
-how many cores other work is using. `vapula run --dry-run` prints, under
+`over_pressure` and `high_pressure`) and in `vapula
+pool list`, whose NOTE column gives the reason. `vapula run --dry-run` prints, under
 the host it would be given, one `passed over:` line for each host that
 could take the run and is given none now, with the reason.
 

@@ -442,6 +442,22 @@ test("an agent sets when its quiet jobs are stopped, and there is no time limit"
   await save();
 });
 
+test("an unsaved change keeps Save agent in view on a small window", async ({ page }) => {
+  // A model chosen at the top of a long form is not saved until Save agent is pressed,
+  // and on a small window that button sat below the edge, out of sight.
+  await page.setViewportSize({ width: 1280, height: 640 });
+  await openSettings(page);
+  await page.getByRole("main").getByRole("button", { name: /^Clio avatar/ }).click();
+  const save = page.getByRole("button", { name: "Save agent" });
+  const status = page.getByTestId("agent-save-status");
+  await expect(status).toHaveCount(0);
+  await page.getByLabel("Stop when quiet for (minutes)").fill("31");
+  await expect(status).toHaveText("Unsaved changes");
+  await expect(save).toBeInViewport();
+  await page.getByLabel("Stop when quiet for (minutes)").fill("30");
+  await expect(status).toHaveCount(0);
+});
+
 test("a save after another change elsewhere asks for a reload", async ({ page }) => {
   await editAnvil(page);
   await page.getByLabel("Name").fill("Anvil X");

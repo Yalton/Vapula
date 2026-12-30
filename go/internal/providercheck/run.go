@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,11 +34,7 @@ type Runner struct {
 
 // agyFiles are what agy needs of its home to be signed in: every form of
 // the token a version of agy has written, never its history or caches.
-var agyFiles = []string{
-	"antigravity-cli/antigravity-oauth-token*",
-	"antigravity-cli/installation_id",
-	"antigravity-cli/settings.json",
-}
+var agyFiles = []string{"antigravity-oauth-token*", "installation_id", "settings.json"}
 
 // Turn asks the target's model, "provider/model", to write one file and
 // checks that it did. There is no fallback.
@@ -55,9 +49,6 @@ func (r Runner) Turn(ctx context.Context, target string) Turn {
 	failed := func(outcome harnesses.RunOutcome, err error) Turn {
 		return Turn{Outcome: outcome, Detail: err.Error(), Model: model}
 	}
-	if model == "" {
-		return failed(harnesses.OutcomeFailed, errors.New("no model is configured for this provider"))
-	}
 	if err := os.MkdirAll(repo, 0o700); err != nil {
 		return failed("", err)
 	}
@@ -65,16 +56,12 @@ func (r Runner) Turn(ctx context.Context, target string) Turn {
 	if out, err := exec.CommandContext(ctx, "git", "init", "-q", repo).CombinedOutput(); err != nil {
 		return failed("", fmt.Errorf("git init: %v: %s", err, out))
 	}
-	eng := harnesses.AgentEngine{Runtime: "opencode", Provider: Local, Model: model}
-	switch provider {
-	case "claude":
-		eng.Runtime, eng.Provider = "claude-code", provider
-	case "codex":
-		eng.Provider = provider
-	case "antigravity":
-		eng.Runtime, eng.Provider = provider, provider
+	// The routing a job on an agent that picks its provider goes through.
+	runtime, got, model := harnesses.ResolveRuntime(harnesses.AgentEngine{Provider: "frontier",
+		Order: []string{provider}, Models: map[string]string{provider: model}}, model, r.Broker.Available())
+	if got != provider {
+		return failed(harnesses.OutcomeStartupEnvError, fmt.Errorf("the routing gave %s instead of %s", got, provider))
 	}
-	runtime, _, model := harnesses.ResolveRuntime(eng, model, r.Broker.Available())
 	spec := harnesses.RunSpec{
 		WorkerName: name, Runtime: runtime, Model: model, Image: r.Image,
 		WorkspaceDir: repo, ControlDir: filepath.Join(dir, "ctl"),
@@ -84,7 +71,7 @@ func (r Runner) Turn(ctx context.Context, target string) Turn {
 	}
 	if provider == "antigravity" {
 		auth := filepath.Join(dir, "gemini")
-		if err := copyFiles(r.AgyAuthDir, auth, agyFiles); err != nil {
+		if err := copyAgySignIn(r.AgyAuthDir, auth); err != nil {
 			return failed("", fmt.Errorf("copy the Antigravity sign-in: %w", err))
 		}
 		spec.Env[harnesses.AgyAuthEnv] = auth
@@ -98,14 +85,8 @@ func (r Runner) Turn(ctx context.Context, target string) Turn {
 		defer r.Broker.Revoke(name)
 	}
 	defer harnesses.RemoveWorkerContainer("docker", name)
-	var reported tokens
-	res := r.Driver.Run(ctx, spec, func(ev harnesses.Event) { reported.add(ev.Text) })
+	res := r.Driver.Run(ctx, spec, func(harnesses.Event) {})
 	t := Turn{Outcome: res.Outcome, Detail: tail(res.ErrorDetail), Model: model, Seconds: int(res.Duration.Seconds())}
-	if usage, err := r.Broker.Usage(name); err == nil && usage != nil {
-		t.InputTokens, t.OutputTokens = usage.InputTokens, usage.OutputTokens
-	} else {
-		t.InputTokens, t.OutputTokens = reported.input, reported.output
-	}
 	if res.Outcome == harnesses.OutcomeCompleted {
 		got, err := os.ReadFile(filepath.Join(repo, "provider-check.txt"))
 		t.OK = err == nil && strings.Contains(string(got), "ok-"+id)
@@ -116,30 +97,6 @@ func (r Runner) Turn(ctx context.Context, target string) Turn {
 	return t
 }
 
-// tokens is the usage a program writes into its own output, for a provider
-// the broker does not meter (Antigravity).
-type tokens struct{ input, output int64 }
-
-func (t *tokens) add(line string) {
-	type usage struct {
-		Input  int64 `json:"input_tokens"`
-		Output int64 `json:"output_tokens"`
-	}
-	var msg struct {
-		Usage  *usage `json:"usage"`
-		Result struct {
-			Usage *usage `json:"usage"`
-		} `json:"result"`
-	}
-	// A "result" that is a string fails to decode after Usage was read.
-	_ = json.Unmarshal([]byte(line), &msg)
-	for _, u := range []*usage{msg.Usage, msg.Result.Usage} {
-		if u != nil {
-			t.input, t.output = max(t.input, u.Input), max(t.output, u.Output)
-		}
-	}
-}
-
 func tail(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) > 600 {
@@ -148,37 +105,25 @@ func tail(s string) string {
 	return strings.ToValidUTF8(s, "")
 }
 
-// copyFiles copies the files under from that match patterns into to.
-func copyFiles(from, to string, patterns []string) error {
-	if from == "" {
-		return errors.New("no sign-in on this host")
-	}
-	var matches []string
-	for _, pattern := range patterns {
-		found, err := filepath.Glob(filepath.Join(from, pattern))
-		if err != nil {
-			return err
-		}
-		matches = append(matches, found...)
-	}
-	if err := os.MkdirAll(to, 0o700); err != nil {
+// copyAgySignIn copies what agy needs to be signed in from its home at from.
+func copyAgySignIn(from, to string) error {
+	const cli = "antigravity-cli"
+	if err := os.MkdirAll(filepath.Join(to, cli), 0o700); err != nil {
 		return err
 	}
-	for _, match := range matches {
-		data, err := os.ReadFile(match)
+	for _, pattern := range agyFiles {
+		matches, err := filepath.Glob(filepath.Join(from, cli, pattern))
 		if err != nil {
 			return err
 		}
-		name, err := filepath.Rel(from, match)
-		if err != nil {
-			return err
-		}
-		path := filepath.Join(to, name)
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return err
-		}
-		if err := os.WriteFile(path, data, 0o600); err != nil {
-			return err
+		for _, match := range matches {
+			data, err := os.ReadFile(match)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(to, cli, filepath.Base(match)), data, 0o600); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
