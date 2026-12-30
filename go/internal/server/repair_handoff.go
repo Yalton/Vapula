@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/jobs"
+	"vapula.dev/vapula/internal/store"
 )
 
 // repairClient is the API client name the hand-off submits under, so its
@@ -47,19 +49,44 @@ func (s *Server) handOffRepair(ctx context.Context, contact, repo, clientRef, fa
 // therefore not tried again, at this commit or a later red one.
 func repairKey(ref string) string { return "branch-repair:" + ref }
 
+// repairBusy says why no repair may start in ref now, "" when one may.
+func (s *Server) repairBusy(ctx context.Context, ref string) string {
+	all, err := s.store.ListAPIJobs(ctx, store.APIJobFilter{All: true})
+	if err != nil {
+		return "the jobs were not read: " + err.Error()
+	}
+	today, since := 0, s.now().Add(-24*time.Hour).UTC().Format(time.RFC3339)
+	for _, j := range all {
+		unfinished := j.State == "queued" || j.State == "held" || j.State == "running"
+		if unfinished && (j.Client == repairClient || strings.EqualFold(j.Repo, ref)) { // one repair at a time
+			return "job " + j.ID + " in " + j.Repo + " is unfinished"
+		}
+		if j.Client == repairClient && j.CreatedAt > since {
+			today++
+		}
+	}
+	if today >= 4 { // over all watched repositories
+		return "4 repairs already started in 24 hours"
+	}
+	return ""
+}
+
 // repairRedBranch hands the red head sha of ref to a repair job when one is
 // due: the Fleet settings name a repair agent, the head has stayed red for the
-// wait, the spell has had no repair yet, a public repository is listed in
-// signals.repair_public, and no open pull request may already be the fix.
+// wait, the spell has had no repair yet, and no open pull request may be the fix.
 func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, meta adapters.RepoMeta, sha string, failures []adapters.CommitStatus) error {
 	cfg := s.SignalsConfig()
+	skip := func(why string) error { // says on the log why a red branch got no job
+		fmt.Fprintf(os.Stderr, "default branch watch: %s at %s: no repair started: %s\n", ref, shortSHA(sha), why)
+		return nil
+	}
 	set, err := s.settings.Load()
 	if err != nil {
 		return fmt.Errorf("the settings were not read: %w", err)
 	}
 	contact := set.Fleet.RepairContact
 	if contact == "" || meta.Archived {
-		return nil
+		return skip("no repair agent is set, or the repository is archived")
 	}
 	after := defaultRepairAfter
 	if cfg.RepairAfterMinutes > 0 {
@@ -70,13 +97,12 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 	seen := w.red[ref]
 	w.mu.Unlock()
 	if s.refusalClock().Sub(seen.at) < after {
-		return nil
+		return skip("red for less than " + after.String())
 	}
-	if done, err := s.store.Meta(ctx, repairKey(ref)); err != nil || done != 0 {
+	if done, err := s.store.Meta(ctx, repairKey(ref)); err != nil {
 		return err
-	}
-	if !meta.Private && !slices.Contains(cfg.RepairPublic, ref) {
-		return nil
+	} else if done != 0 {
+		return skip("this red spell already had its repair")
 	}
 	lister, ok := s.forge.(adapters.OpenPRLister)
 	if !ok {
@@ -89,7 +115,7 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 	for _, pr := range prs {
 		// A dependency bot's standing pull request is not a fix.
 		if !strings.HasPrefix(pr.HeadRef, "renovate/") && !strings.HasPrefix(pr.HeadRef, "dependabot/") {
-			return nil
+			return skip(fmt.Sprintf("pull request #%d is open", pr.Number))
 		}
 	}
 	// The scheduler runs an unknown agent on the default model without a word.
@@ -106,11 +132,14 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 		for _, b := range open {
 			if b.Title == defaultBranchRedTitle(repo) {
 				if strings.TrimSpace(b.Assignee) != "" {
-					return nil // someone has claimed it: the fix is theirs
+					return skip("bead " + b.ID + " is claimed by " + b.Assignee) // the fix is theirs
 				}
 				beadID = b.ID
 			}
 		}
+	}
+	if why := s.repairBusy(ctx, ref); why != "" {
+		return skip(why)
 	}
 	instruction := fmt.Sprintf("The checks fail on the default branch of %s at %s:\n- %s\n\n"+
 		"Find the cause and fix it, so that these checks pass, in one pull request. "+

@@ -28,11 +28,8 @@ type Config struct {
 	// matches any run of characters ("deploy/*").
 	NotRequiredContexts []string `json:"not_required_contexts,omitempty"`
 	// RepairAfterMinutes is how long a head stays red before its repair
-	// starts (default 20), and RepairPublic lists the watched public
-	// repositories whose checks may be repaired (no other public one is).
-	// Which repositories are watched, and by whom repaired, is in the settings.
-	RepairAfterMinutes float64  `json:"repair_after_minutes,omitempty"`
-	RepairPublic       []string `json:"repair_public,omitempty"`
+	// starts (default 20). The rest is in the Fleet settings.
+	RepairAfterMinutes float64 `json:"repair_after_minutes,omitempty"`
 	// WatchMailboxes maps a standing mailbox to the hours it may go unread
 	// before vapulad files a fault bead (vap-m9dal, docs/signals.md).
 	// Unset watches nothing.

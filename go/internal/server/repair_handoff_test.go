@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/jobs"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -84,6 +85,16 @@ func newRepairRig(t *testing.T) *repairRig {
 		f.WatchDefaultBranch, f.RepairContact = []string{"agents/Vapula"}, "local"
 	})
 	return r
+}
+
+// finishJobs ends every job, as a scheduler would.
+func (r *repairRig) finishJobs() {
+	r.t.Helper()
+	for _, j := range r.jobs() {
+		if err := r.srv.store.UpdateThreadResult(context.Background(), j.ID, "done", "", 0, ""); err != nil {
+			r.t.Fatal(err)
+		}
+	}
 }
 
 // pass moves the clock on and makes one pass of the watch.
@@ -163,6 +174,7 @@ func TestARedBranchGetsOneRepairJob(t *testing.T) {
 	}
 
 	// A later red spell is a new one and may have its own repair.
+	r.finishJobs()
 	r.red("ddd444")
 	r.pass(time.Hour)
 	r.pass(21 * time.Minute)
@@ -191,14 +203,25 @@ func TestWhenNoRepairStarts(t *testing.T) {
 		jobs int
 		says string
 	}{
-		"no agent named":      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
-		"a wrong agent name":  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
-		"a public repository": {set: func(r *repairRig) { r.private = false }},
-		"a listed public one": {set: func(r *repairRig) { r.private, r.srv.vapulaCfg.Signals.RepairPublic = false, []string{"agents/Vapula"} }, jobs: 1},
-		"an open fix":         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
-		"only bot updates":    {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "dependabot/y"} }, jobs: 1},
-		"a shorter set wait":  {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 5 }, jobs: 1},
-		"a longer set wait":   {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 60 }},
+		"no agent named":                      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
+		"a wrong agent name":                  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
+		"a public repository":                 {set: func(r *repairRig) { r.private = false }, jobs: 1},
+		"an open fix":                         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
+		"only bot updates":                    {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "dependabot/y"} }, jobs: 1},
+		"a shorter set wait":                  {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 5 }, jobs: 1},
+		"a longer set wait":                   {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 60 }},
+		"an unfinished job in the repository": {set: func(r *repairRig) { r.addJob("Agents/vapula", "", "running") }},
+		"a repair unfinished elsewhere":       {set: func(r *repairRig) { r.addJob("agents/other", repairClient, "queued") }},
+		"the day's repairs used up": {set: func(r *repairRig) {
+			for range 4 {
+				r.addJob("agents/other", repairClient, "done")
+			}
+		}},
+		"three repairs today": {set: func(r *repairRig) {
+			for range 3 {
+				r.addJob("agents/other", repairClient, "done")
+			}
+		}, jobs: 1},
 		"someone has claimed it": {set: func(r *repairRig) {
 			r.pass(0)
 			_ = r.beads.Claim(context.Background(), "", "vap-w1", "someone")
@@ -209,8 +232,9 @@ func TestWhenNoRepairStarts(t *testing.T) {
 			r.red("aaa111")
 			c.set(r)
 			r.pass(0)
+			before := len(r.jobs())
 			r.pass(21 * time.Minute)
-			r.wantJobs(c.jobs, name)
+			r.wantJobs(before+c.jobs, name)
 			if !strings.Contains(r.srv.defaultBranch.problem, c.says) {
 				t.Fatalf("problem = %q, want %q", r.srv.defaultBranch.problem, c.says)
 			}
@@ -281,5 +305,20 @@ func TestSavingTheWatchedRepositoriesAndRepairAgent(t *testing.T) {
 	}
 	if set, _ := r.srv.settings.Load(); set.Fleet.WatchDefaultBranch != nil {
 		t.Fatalf("an empty list saved as %q", set.Fleet.WatchDefaultBranch)
+	}
+}
+
+// addJob puts a job in the store, submitted now by client.
+func (r *repairRig) addJob(repo, client, state string) {
+	r.t.Helper()
+	ctx := context.Background()
+	th, err := jobs.DirectService{Store: r.srv.store, Now: r.srv.now}.SubmitDirectJob(ctx, jobs.DirectJob{
+		Contact: "local", Repo: repo, Instruction: "work", Client: client,
+	})
+	if err == nil {
+		err = r.srv.store.UpdateThreadResult(ctx, th.ID, state, "", 0, "")
+	}
+	if err != nil {
+		r.t.Fatal(err)
 	}
 }
