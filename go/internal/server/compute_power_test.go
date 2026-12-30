@@ -27,7 +27,7 @@ func powerPool(t *testing.T) (*Server, func(path, token, body string) (int, http
 func reading(srv *Server, load float64, err error, at time.Time) {
 	srv.computePool.mu.Lock()
 	defer srv.computePool.mu.Unlock()
-	srv.computePool.takeReading(load, err, at)
+	srv.computePool.takeReading(load, at, err, at)
 }
 
 func TestNoRunStartsWhileThePowerSupplyIsAboveTheStartLimit(t *testing.T) {
@@ -76,12 +76,22 @@ func TestLargeRunsStartSomeTimeApart(t *testing.T) {
 
 func TestWithoutAReadingOnlyTheHostsThatNeedOneAreClosed(t *testing.T) {
 	srv, call := powerPool(t)
+	// A sample monitoring still serves long after it was measured is no reading, however new the answer.
+	stale := func() {
+		srv.computePool.mu.Lock()
+		defer srv.computePool.mu.Unlock()
+		srv.computePool.takeReading(50, time.Now().Add(-61*time.Second), nil, time.Now())
+	}
 	// "new" has more cores free and would be chosen. An old reading, even a high one, is none.
-	for name, at := range map[string]time.Time{"never read": {}, "last read long ago": time.Now().Add(-2 * time.Minute)} {
-		if !at.IsZero() {
-			reading(srv, 99, nil, at)
+	for name, read := range map[string]func(){
+		"never read":         func() {},
+		"last read long ago": func() { reading(srv, 99, nil, time.Now().Add(-2*time.Minute)) },
+		"an old sample":      stale,
+	} {
+		read()
+		if name != "an old sample" {
+			reading(srv, 0, errors.New("no answer"), time.Now())
 		}
-		reading(srv, 0, errors.New("no answer"), time.Now())
 		if code, _, answer := call("/api/v1/compute/runs", "client-tok", `{"request":{"cpus":1},"requires":["go"],"dry_run":true}`); code != http.StatusCreated || answer["host"] != "old" {
 			t.Fatalf("%s: got %d %v, want host old", name, code, answer)
 		}
@@ -153,31 +163,37 @@ func TestTheNewestRunIsStoppedWhenTheLoadStaysHigh(t *testing.T) {
 func TestThePrometheusReading(t *testing.T) {
 	answer := ""
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/query" || r.URL.Query().Get("query") != `load{job="ups"}` {
+		if r.URL.Path != "/api/v1/query" || r.URL.Query().Get("query") != `load{job="ups"}[5m]` {
 			t.Errorf("asked for %s", r.URL)
 		}
 		_, _ = w.Write([]byte(answer))
 	}))
 	defer ts.Close()
 	meter := powerMeters["prometheus"](VapulaPowerConfig{URL: ts.URL + "/", Query: `load{job="ups"}`})
-	series := func(value string) string { return `{"metric":{},"value":[1.5,"` + value + `"]}` }
+	series := func(value string) string {
+		return `{"metric":{},"values":[[1700000000.5,"20"],[1700000030.5,"` + value + `"]]}`
+	}
 	for _, c := range []struct {
 		name, result string
 		want         float64
 		fails        bool
 	}{
-		{"one series", series("71.5"), 71.5, false},
-		{"no series, as when the exporter is gone", "", 0, true},
+		{"one series, of which the newest sample", series("71.5"), 71.5, false},
+		{"no series, as when nothing was measured for minutes", "", 0, true},
 		{"two series", series("1") + "," + series("2"), 0, true},
 		{"not a number", series("NaN"), 0, true},
 	} {
-		answer = `{"status":"success","data":{"resultType":"vector","result":[` + c.result + `]}}`
-		if got, err := meter.Read(context.Background()); got != c.want || (err != nil) != c.fails {
+		answer = `{"status":"success","data":{"resultType":"matrix","result":[` + c.result + `]}}`
+		got, measured, err := meter.Read(context.Background())
+		if got != c.want || (err != nil) != c.fails {
 			t.Errorf("%s: got %v, %v", c.name, got, err)
+		}
+		if !c.fails && measured.UnixMilli() != 1700000030500 {
+			t.Errorf("%s: measured at %v, want the time of the sample", c.name, measured)
 		}
 	}
 	answer = "<html>"
-	if _, err := meter.Read(context.Background()); err == nil {
+	if _, _, err := meter.Read(context.Background()); err == nil {
 		t.Error("an answer that is not JSON: got no error")
 	}
 }
