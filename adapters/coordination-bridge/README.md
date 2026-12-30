@@ -437,6 +437,14 @@ push included, runs on its own thread, so it never delays a heartbeat, and a
 code reload waits until no delivery is in progress. It writes the
 number of unread messages to a private `.mail` file next to the session state.
 
+**Use `hook_quick.py` for the `tool` and `mail` hooks.** It takes the same
+arguments as `hook.py` and gives the same result. These two run after every tool
+call and nearly always have nothing to do; the small file lets them stop before
+Python compiles and loads the rest. `python3 -S -E /path/to/hook_quick.py mail
+claude-code` also skips the user's own Python packages, which it does not need.
+`hook.py` keeps working for both, only slower. All other hooks and the watcher
+use `hook.py`.
+
 **Working session: the `mail` hook.** `hook.py mail RUNTIME` runs after every
 tool call (`PostToolUse`) and when a prompt is submitted (`UserPromptSubmit`).
 When `.mail` says nothing is unread it returns at once without a network call.
@@ -532,7 +540,7 @@ Acked `surfaced`, they no longer appear in the vapula-mail `inbox` tool.
 ### Install
 
 Run `bin/install-presence-hook` from the repository root. It installs
-`bridge.py`, `hook.py`, `mail_mcp.py` and `mail_signing.py` into
+`bridge.py`, `hook.py`, `mail_mcp.py`, `mail_signing.py` and the files they load into
 `~/.local/share/vapula/coordination-bridge` (`--target DIR` to change it) and,
 only if `~/.local/share/vapula/opencode-vapula` already exists
 (`--opencode-target DIR`), the OpenCode plugin's `*.js` (not tests) and
