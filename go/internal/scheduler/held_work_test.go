@@ -323,3 +323,50 @@ func TestWorkSavedTwiceKeepsBothAttempts(t *testing.T) {
 		t.Fatalf("third attempt: %+v, saw %v", out, d.found[2])
 	}
 }
+
+// A later save that has nothing, or cannot be kept, leaves the job's earlier
+// bundle as it was.
+func TestAnEmptyOrFailedSaveKeepsTheEarlierBundle(t *testing.T) {
+	defer func(n int64) { heldMaxBytes = n }(heldMaxBytes)
+	oom := harnesses.RunResult{Outcome: harnesses.OutcomeOOM, ErrorDetail: "out of memory"}
+	d := &stopAfterEditDriver{
+		edits:    []map[string]string{{"work.txt": "good\n"}, {}, {"big.txt": strings.Repeat("x\n", 100)}},
+		outcomes: []harnesses.RunResult{oom, oom, oom},
+	}
+	f := newKeepWorkFixture(t, d)
+	f.attempt()
+	first := heldBundles(f.state)
+	if len(first) != 1 {
+		t.Fatalf("bundles %v", first)
+	}
+	want, _ := os.ReadFile(first[0])
+	check := func(when string) {
+		t.Helper()
+		got, err := os.ReadFile(first[0])
+		if err != nil || string(got) != string(want) || len(heldBundles(f.state)) != 1 {
+			t.Fatalf("%s: the first bundle changed (%v, %v)", when, err, heldBundles(f.state))
+		}
+	}
+	f.attempt()
+	check("an empty save")
+	heldMaxBytes = 10
+	if out := f.attempt(); !strings.Contains(out.ErrorDetail, "Nothing was kept") {
+		t.Fatalf("record %q", out.ErrorDetail)
+	}
+	check("a save over the limit")
+}
+
+// The byte limit stops the writing; it is not checked afterwards.
+func TestABundleStopsBeingWrittenAtTheLimit(t *testing.T) {
+	_, bare := seedRepo(t, `{}`)
+	path := filepath.Join(t.TempDir(), "b")
+	defer func(n int64) { heldMaxBytes = n }(heldMaxBytes)
+	for limit, want := range map[int64]bool{10: true, 1 << 20: false} {
+		heldMaxBytes = limit
+		over, err := writeBundle(context.Background(), bare, path, "main")
+		st, statErr := os.Stat(path)
+		if err != nil || over != want || statErr != nil || st.Size() > limit {
+			t.Fatalf("limit %d: over=%v err=%v size=%v", limit, over, err, st)
+		}
+	}
+}
