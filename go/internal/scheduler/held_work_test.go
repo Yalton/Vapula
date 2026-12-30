@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
 )
 
 // heldBundles lists the bundles held under the state directory.
@@ -151,5 +152,38 @@ func TestPruneHeldRemovesTheOldestFirst(t *testing.T) {
 	}
 	if strings.Join(left, " ") != "newer.bundle newest.bundle" {
 		t.Fatalf("left %v", left)
+	}
+}
+
+// A job that ends unfinished keeps its work, and a retry does not start on
+// it. A benchmark's or a walk's changes are not kept.
+func TestAFailedJobKeepsItsWorkAndARetryStartsFromBase(t *testing.T) {
+	d := &stopAfterEditDriver{
+		edits: []map[string]string{{"work.txt": "half done\n"}, {}},
+		outcomes: []harnesses.RunResult{{Outcome: harnesses.OutcomeFailed, ErrorDetail: "the agent failed"},
+			{Outcome: harnesses.OutcomeFailed, ErrorDetail: "the agent failed"}},
+	}
+	f := newKeepWorkFixture(t, d)
+	out := f.attempt()
+	held := heldBundles(f.state)
+	if out.FinalState != store.WorkStateFailed || len(held) != 1 || !strings.Contains(out.ErrorDetail, held[0]) {
+		t.Fatalf("outcome %+v, bundles %v; want failed with the work held", out, held)
+	}
+	if files := gitIn(t, restoreBundle(t, f.bare, held[0]), "ls-files"); files != ".fleet.json\nwork.txt" {
+		t.Fatalf("held files:\n%s", files)
+	}
+	f.attempt()
+	if d.found[1]["work.txt"] || f.branchFiles() != "" {
+		t.Fatal("the retry started on the failed attempt's work")
+	}
+
+	for kind, payload := range map[string]string{"bead": `{}`, SourceKindBench: `{"bench":{}}`, SourceKindWalk: `{"walk":{}}`} {
+		item := &store.WorkItem{SourceKind: kind, PayloadJSON: payload}
+		if got := holdsWork(item, store.WorkStateFailed); got != (kind == "bead") {
+			t.Errorf("holdsWork(%s) = %v", kind, got)
+		}
+		if holdsWork(item, store.WorkStateDone) || holdsWork(item, store.WorkStateQueued) {
+			t.Errorf("%s: a done or queued job holds nothing", kind)
+		}
 	}
 }

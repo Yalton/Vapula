@@ -137,7 +137,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	}
 	g.finishAttempt(ctx, js, out)
 	g.noteFleetPull(ctx, item, js, dir, out)
-	hold := out.FinalState == store.WorkStateNeedsOwner
+	hold := holdsWork(item, out.FinalState)
 	if keepsWork(item, js, out) && !stopped(ctx) {
 		note, keep := g.keepWork(ctx, item, js, dir, target)
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
@@ -147,12 +147,15 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.holdWork(context.WithoutCancel(ctx), dir, []string{js.BrokerToken}))
 	}
 	out.Cleanup = func(stored string) {
-		// A message that waited for this end queued the job instead.
+		ctx := context.WithoutCancel(ctx)
+		// A message that waited for this end queued the job instead, or the
+		// scheduler gave up on a job that was to go back to the queue.
+		late := holdsWork(item, stored)
 		if stored == store.WorkStateQueued && out.FinalState != store.WorkStateQueued {
-			ctx := context.WithoutCancel(ctx)
-			if g.keepForNextAttempt(ctx, item, js, dir, target, out) && !hold {
-				fmt.Printf("vapulad kept work item=%s %s\n", item.ID, g.holdWork(ctx, dir, []string{js.BrokerToken}))
-			}
+			late = g.keepForNextAttempt(ctx, item, js, dir, target, out)
+		}
+		if late && !hold {
+			fmt.Printf("vapulad kept work item=%s %s\n", item.ID, g.holdWork(ctx, dir, []string{js.BrokerToken}))
 		}
 		revokeGrant(js)
 		g.containers().Remove(js.WorkerName)
