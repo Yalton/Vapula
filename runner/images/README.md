@@ -10,7 +10,7 @@ does not supply its own Dockerfile.
 | `run-godot47` | Godot 4.7-stable .NET ("mono") build for headless use, .NET 8 SDK 8.0.428, on Debian 12 |
 | `run-python` | Python 3.13 on Debian 13, with uv, pytest, pytest-xdist and ffmpeg |
 | `run-go` | Go 1.26.12 on Debian 13, with gcc for `go test -race`; `GOTOOLCHAIN=local`, module and build caches in the worker home |
-| `run-rust` | rustup 1.29.4 on Debian 13, no toolchain baked in; gcc, pkg-config, git, and libasound2-dev, libudev-dev, libwayland-dev, libxkbcommon-dev, libx11-dev for Bevy, winit, cpal and gilrs; label `rust` |
+| `run-rust` | rustup 1.29.4 on Debian 13, no toolchain baked in; gcc, g++, CMake 3.31.12, Ninja 1.13.2, pkg-config, git, and libasound2-dev, libudev-dev, libwayland-dev, libxkbcommon-dev, libx11-dev for Bevy, winit, cpal and gilrs; label `rust` |
 
 All five are x86_64 only.
 
@@ -40,10 +40,16 @@ paths = ["target"]
 
 The runner stops a run whose warm slot grows past the cap (exit 70, "the
 warm slot passed the ...-byte limit"). A large workspace, such as a Bevy game
-whose tests and clippy leave 8 to 11 GB in `target/`, leaves `[warm]` out and
-builds `target/` anew each run (measured 2026-12-28 for Ontokinetic on 4
-cores: 48 minutes for the workspace tests, 10.9 GB in `target/`). Keeping
-compiled dependencies in an sccache cache volume instead is not measured yet.
+whose tests and clippy leave 8 to 12 GB in `target/`, asks for more with
+`max_size = "14g"` under `[warm]`. That takes effect only on hosts whose
+configuration names the repository in `warm_repository_max_bytes`; on any
+other host the run starts with an empty `target/` and says why. Measured
+2026-12-29 for one such game on 4 cores: the full check took 59 minutes from
+an empty `target/` and 40 minutes from the kept one, of which 37 minutes were
+the tests themselves. A slot serves one working tree on one host.
+
+The image also has g++, CMake and Ninja, for C++ code that a build script or
+the repository compiles.
 
 Cache volumes and warm slots together count against the host's
 `warm_budget_bytes` and are pruned least recently used first, and after 14
@@ -98,7 +104,7 @@ docker run --rm --user 10001:1000 --cap-drop ALL --read-only --tmpfs /home/worke
 docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-godot47:latest" godot --headless --version
 docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-python:latest"  python3 --version
 docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-go:latest"      go version
-docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-rust:latest"    rustup --version
+docker run --rm --user 10001:1000 --cap-drop ALL "$REGISTRY/run-rust:latest"    sh -c "rustup --version && cmake --version && ninja --version && g++ --version"
 ```
 
 Expected: `8.0.428`, no `verifying workloads` warning from `dotnet workload --info` (silenced via `DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK=1` for read-only non-root containers), `4.7.stable.mono.official.5b4e0cb0f`, `Python 3.13.x`.

@@ -7,13 +7,38 @@ FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a63
 # gcc and the C library headers for build scripts and linking; pkg-config and
 # the -dev packages that common Linux GUI, audio and input crates link
 # against: alsa-sys (libasound2-dev), libudev-sys (libudev-dev), wayland-sys
-# (libwayland-dev), xkbcommon (libxkbcommon-dev) and x11 (libx11-dev).
+# (libwayland-dev), xkbcommon (libxkbcommon-dev) and x11 (libx11-dev). g++ is
+# for crates and build scripts that compile C++.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates curl gcc git jq libc6-dev make pkg-config procps \
+        bash ca-certificates curl g++ gcc git jq libc6-dev make pkg-config procps \
         unzip xz-utils \
         libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libx11-dev \
     && rm -rf /var/lib/apt/lists/*
+# CMake and Ninja, for C++ libraries a repository builds beside its crates.
+# From the projects' own releases, pinned by version and SHA-256: Debian drops
+# a package version when it has a newer one, and a pin on it would then stop
+# every host from building this image. CMake stays on 3.31, the series of
+# Debian 13, because CMake 4 refuses projects written for CMake before 3.5.
+# Its manuals and graphical front end are left out. Bump version and hash
+# together.
+ARG CMAKE_VERSION=3.31.12
+ARG CMAKE_SHA256=0dc2e9a6860f06bf10bd8fadc03e35d9eeb4df46e33763a7e480e987758f385c
+ARG NINJA_VERSION=1.13.2
+ARG NINJA_SHA256=5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6
+RUN curl -fsSL -o /tmp/cmake.tar.gz \
+        "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" \
+    && curl -fsSL -o /tmp/ninja.zip \
+        "https://github.com/ninja-build/ninja/releases/download/v${NINJA_VERSION}/ninja-linux.zip" \
+    && echo "${CMAKE_SHA256}  /tmp/cmake.tar.gz" | sha256sum -c - \
+    && echo "${NINJA_SHA256}  /tmp/ninja.zip" | sha256sum -c - \
+    && tar -xzf /tmp/cmake.tar.gz -C /usr/local --strip-components=1 --no-same-owner \
+        --exclude='*/doc' --exclude='*/man' --exclude='*/bin/cmake-gui' \
+        --exclude='*/bin/ccmake' --exclude='*/share/applications' --exclude='*/share/icons' \
+    && unzip -q /tmp/ninja.zip -d /usr/local/bin \
+    && chmod 0755 /usr/local/bin/ninja \
+    && rm -f /tmp/cmake.tar.gz /tmp/ninja.zip \
+    && cmake --version && ninja --version && g++ --version
 # rustup itself, pinned by version and SHA-256 (the .sha256 file published
 # beside rustup-init). Each repository pins its own toolchain in
 # rust-toolchain.toml, so the image carries rustup and no toolchain: rustup

@@ -62,8 +62,9 @@ def code_hash(root: Path) -> str:
 
 
 def images_hash(root: Path) -> str:
-    """The hash of the run images' build contexts under root/images."""
-    rels = files(Path(root), ("images",))
+    """The hash of the run images' build contexts under root/images. Markdown is left out: no
+    image is built from it, and a changed text must not make every host build its images again."""
+    rels = [rel for rel in files(Path(root), ("images",)) if rel.suffix != ".md"]
     return _digest(Path(root), rels) if rels else ""
 
 
