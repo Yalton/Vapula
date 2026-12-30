@@ -39,7 +39,7 @@ func TestAFinishedJobKeepsItsAgentsOutput(t *testing.T) {
 	if out.Cleanup == nil {
 		t.Fatalf("outcome %+v has no Cleanup", out)
 	}
-	out.Cleanup()
+	out.Cleanup(out.FinalState)
 	if left, _ := os.ReadDir(g.JobsDir); len(left) != 0 {
 		t.Fatalf("job directories left: %v", left)
 	}

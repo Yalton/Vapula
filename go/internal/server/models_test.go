@@ -185,7 +185,7 @@ func TestRunningThreadShowsItsWorkersLiveUsage(t *testing.T) {
 			AgentID: "claude", PayloadJSON: `{"thread_id":"` + id + `"}`}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.TransitionWorkItem(ctx, "w-"+id, store.WorkStateRunning, "agent", "", "", time.Now()); err != nil {
+		if _, err := st.TransitionWorkItem(ctx, "w-"+id, store.WorkStateRunning, "agent", "", "", time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}

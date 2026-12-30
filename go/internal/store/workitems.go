@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -257,7 +258,7 @@ func (s *Store) ClaimNextWorkItem(
 // ClaimNextWorkItemHolding is ClaimNextWorkItem that also passes over the
 // queued items holds keeps waiting for their provider's usage (vap-dqju.1).
 // A passed-over item stays queued, untouched, and is claimed on a later
-// tick once its agent no longer holds.
+// tick once its agent no longer holds. The skip ids are passed over too.
 func (s *Store) ClaimNextWorkItemHolding(
 	ctx context.Context,
 	owner string,
@@ -265,6 +266,7 @@ func (s *Store) ClaimNextWorkItemHolding(
 	holds UsageHolds,
 	leaseTTL time.Duration,
 	now time.Time,
+	skip ...string,
 ) (*WorkItem, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -315,7 +317,7 @@ func (s *Store) ClaimNextWorkItemHolding(
 		if anyLocked(c.LockKeys, heldLocks) {
 			continue
 		}
-		if holds.reason(c, gates) != "" {
+		if holds.reason(c, gates) != "" || slices.Contains(skip, c.ID) {
 			continue
 		}
 		chosen = c
@@ -390,27 +392,35 @@ func (s *Store) HeartbeatWorkItem(ctx context.Context, id, owner string, leaseTT
 
 // TransitionWorkItem moves a WorkItem to newState. Any terminal or parked state
 // (done, blocked, failed, held, needs_owner, queued) atomically releases all resource_locks.
+//
+// It returns the state it stored, which is not newState when an owner's
+// message waited for the attempt's end, and writes the job's thread from that
+// state in the same transaction (vap-96by2). Callers act on the returned
+// state, not on the one they asked for.
 func (s *Store) TransitionWorkItem(
 	ctx context.Context,
 	id, newState, phase, errKind, errDetail string,
 	now time.Time,
-) error {
+	thread ...ThreadEnd,
+) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	release := newState == WorkStateDone || newState == WorkStateBlocked || newState == WorkStateFailed ||
 		newState == WorkStateHeld || newState == WorkStateNeedsOwner || newState == WorkStateQueued
 
+	overridden := false
 	if release && newState != WorkStateQueued && errKind != "stopped" && phase != "merged" {
 		// The owner wrote while this attempt ran: run again with the message (vap-ygek.36).
 		again, err := takeFollowUpPending(ctx, tx, id)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if again {
+			overridden = true
 			newState, phase, errKind, errDetail = WorkStateQueued, "follow_up", "", ""
 		}
 	}
@@ -422,10 +432,10 @@ func (s *Store) TransitionWorkItem(
 			WHERE id = ?
 		`, newState, phase, errKind, errDetail, now.Unix(), id)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM resource_locks WHERE work_item_id = ?`, id); err != nil {
-			return err
+			return "", err
 		}
 	} else {
 		_, err = tx.ExecContext(ctx, `
@@ -434,10 +444,23 @@ func (s *Store) TransitionWorkItem(
 			WHERE id = ?
 		`, newState, phase, errKind, errDetail, now.Unix(), id)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
-	return tx.Commit()
+	for _, t := range thread {
+		if overridden {
+			err = requeueThreadTx(ctx, tx, t.ID)
+		} else if t.State != "" {
+			err = updateThreadResult(ctx, tx, t)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return newState, nil
 }
 
 // ExpireStaleLeases requeues expired claimed/running items and frees their resource locks.

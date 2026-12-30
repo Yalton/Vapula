@@ -92,7 +92,7 @@ func TestAHeldReviewCannotBeQueuedForEver(t *testing.T) {
 	sched.NextAgent = func(agent string, _ bool) string { return agent }
 	sched.HeldReviewAgent = func() string { return "frontier" }
 	now := time.Now()
-	if err := st.TransitionWorkItem(ctx, "direct:d-held", store.WorkStateDone, store.PhasePROpened, store.ErrorKindHeldForReview, "held", now); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-held", store.WorkStateDone, store.PhasePROpened, store.ErrorKindHeldForReview, "held", now); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.SetWorkItemPR(ctx, "direct:d-held", 7, "http://forge/pulls/7", now); err != nil {
