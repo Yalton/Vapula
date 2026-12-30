@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -71,8 +72,9 @@ func stageWork(ctx context.Context, repoDir, askpass string, maxFile int64, secr
 	}
 	dropCoreDumps(ctx, repoDir, askpass)
 	dropNestedRepos(ctx, repoDir, askpass)
-	// A file git cannot read is named, and the rest is still taken.
-	if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
+	// What git cannot read is named, and the rest is still taken. For a
+	// folder it only warns, and succeeds.
+	if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil || strings.Contains(out, "could not open directory") {
 		note = " Not all of it could be read: " + out + "."
 	}
 	// Before the scan: a huge file makes the diff itself fail.
@@ -162,6 +164,9 @@ func (g GitPipelineExecutor) holdWork(ctx context.Context, dir string, js *jobSt
 	note, err := g.bundleWork(ctx, dir, jobSecrets(js))
 	if err != nil {
 		note = redact("The job's unpublished work could not be kept: "+err.Error()+".", jobSecrets(js))
+	}
+	if note != "" {
+		note = ownertext.KeptMarker + " " + note
 	}
 	g.recordKept(ctx, js.ThreadID, note)
 	g.PruneHeld(time.Now())

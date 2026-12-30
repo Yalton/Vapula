@@ -179,9 +179,9 @@ const KeptEventPrefix = "kept-"
 const keptText = `COALESCE((SELECT json_extract(body_json, '$.text') FROM vap_events
 	WHERE thread_id = vap_threads.id AND event_id LIKE '` + KeptEventPrefix + `%' ORDER BY seq DESC LIMIT 1), '')`
 
-// threadReason is a thread's reason with the newest such sentence first: it
+// threadReason is a thread's reason with the newest such sentence last: it
 // stays when the job is queued or run again, which empties the reason itself.
-const threadReason = `TRIM(` + keptText + ` || ' ' || REPLACE(reason, ` + keptText + `, ''))`
+const threadReason = `TRIM(TRIM(REPLACE(reason, ` + keptText + `, '')) || ' ' || ` + keptText + `)`
 
 // UpdateThreadResult updates a thread's state, reason, and PR metadata.
 func (s *Store) UpdateThreadResult(ctx context.Context, id, state, reason string, prNumber int, prURL string) error {

@@ -144,7 +144,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		hold = hold || keep
 	}
 	if hold {
-		out.ErrorDetail = strings.TrimSpace(g.holdWork(context.WithoutCancel(ctx), dir, js) + " " + out.ErrorDetail)
+		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.holdWork(context.WithoutCancel(ctx), dir, js))
 	}
 	out.Cleanup = func(stored string) {
 		ctx := context.WithoutCancel(ctx)

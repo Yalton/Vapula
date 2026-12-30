@@ -39,7 +39,7 @@ var stoppedOnBlocker = regexp.MustCompile(`(?i)\bblocked\b|\bblockers?\b|cannot 
 // Kind is the kind of stop f describes, from its state, phase and error
 // kind, and from the report when the phase alone does not tell.
 func Kind(f Facts) string {
-	phase, detail := f.Phase, strings.ToLower(strings.TrimSpace(f.Detail))
+	phase, detail := f.Phase, strings.ToLower(report(f.Detail))
 	switch {
 	case f.State == "usage-wait" || phase == "usage_wait" || phase == "usage_handover":
 		return KindUsageWait
@@ -136,7 +136,7 @@ func Lacking(f Facts) []string {
 		re   *regexp.Regexp
 		name string
 	}{{ownerDecisionRE, LackApproval}, {routeLoginRE, LackLogin}, {routeHostRE, LackHost}} {
-		if m.re.MatchString(f.Detail) {
+		if m.re.MatchString(report(f.Detail)) {
 			names = append(names, m.name)
 		}
 	}
@@ -146,10 +146,11 @@ func Lacking(f Facts) []string {
 // AsksOwner reports whether a report asks for the owner's yes or decision,
 // whatever kind of stop it is: such a stop stays with the owner.
 func AsksOwner(detail string) bool {
-	return ownerDecisionRE.MatchString(detail)
+	return ownerDecisionRE.MatchString(report(detail))
 }
 
 func lacking(detail string) []string {
+	detail = report(detail)
 	var names []string
 	for _, m := range missingThings {
 		if m.re.MatchString(detail) {
@@ -185,6 +186,7 @@ func missing(detail string) string {
 
 // happened is what the fixed sentence says the job did, after its subject.
 func happened(f Facts, kind string) string {
+	f.Detail = report(f.Detail)
 	switch kind {
 	case KindNoChange:
 		return "changed nothing and the agent says no change is needed, so Vapula stopped it for you to check"
