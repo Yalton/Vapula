@@ -539,3 +539,23 @@ func TestARestartSaveReplacesOnlyTheCommitSavedEarlier(t *testing.T) {
 		t.Fatalf("a moved branch: files %q, held %v, note %q", f.branchFiles(), heldBundles(f.state), note)
 	}
 }
+
+// A job stored as queued after its work was held saves it again for the next
+// attempt; the record must still name the bundle.
+func TestALateSaveKeepsTheRecordOfTheBundle(t *testing.T) {
+	f, _ := heldFixture(t, map[string]string{"work.txt": "x\n", "oauth_creds.json": "{}\n"})
+	f.g.Driver.(*stopAfterEditDriver).outcomes[0] = harnesses.RunResult{Outcome: harnesses.OutcomeFailed, ErrorDetail: "boom"}
+	items, err := f.st.ListWorkItemsByEpic(context.Background(), "ep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := f.g.ExecuteWorkItem(context.Background(), &items[0])
+	held := heldBundles(f.state)
+	if len(held) != 1 || !strings.Contains(f.kept(), held[0]) {
+		t.Fatalf("held %v, kept %q", held, f.kept())
+	}
+	out.Cleanup(store.WorkStateQueued)
+	if !strings.Contains(f.kept(), held[0]) {
+		t.Fatalf("after the late save the record lost the bundle: %q", f.kept())
+	}
+}
