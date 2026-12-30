@@ -29,3 +29,43 @@ func SavedWork(payloadJSON string) string {
 	sha, _ := p[SavedWorkKey].(string)
 	return sha
 }
+
+// StartFromKey is the payload key of a branch of the job's repository its
+// next attempt starts from, such as work saved by hand on another branch
+// (vap-oedy). vapulad fetches it with its own forge access, since the worker
+// has none; once the job branch holds it, it becomes saved work.
+const StartFromKey = "start_from"
+
+// StartFrom is the branch the job's next attempt starts from ("" when none).
+func StartFrom(payloadJSON string) string {
+	var p map[string]any
+	_ = json.Unmarshal([]byte(payloadJSON), &p)
+	b, _ := p[StartFromKey].(string)
+	return b
+}
+
+// StartedFrom records that item id's branch now holds sha, taken from its
+// start_from branch: sha becomes the job's saved work and start_from is
+// dropped, so later attempts continue the job's own branch.
+func (s *Store) StartedFrom(ctx context.Context, id, sha string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE work_items SET payload_json = json_remove(json_set(
+			CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, '$.`+SavedWorkKey+`', ?), '$.`+StartFromKey+`')
+		WHERE id = ?`, sha, id)
+	return err
+}
+
+// SetStartFromForThread makes the queued work item of threadID (matched as
+// RequeueWorkItemForThread matches it) start from branch.
+func (s *Store) SetStartFromForThread(ctx context.Context, threadID, repo, externalID, branch string) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE work_items SET payload_json = json_set(
+			CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, '$.`+StartFromKey+`', ?)
+		WHERE state = ?
+		  AND (
+		    external_id = ?
+		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
+		    OR payload_json LIKE ?
+		  )`, branch, WorkStateQueued, threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
+	return err
+}

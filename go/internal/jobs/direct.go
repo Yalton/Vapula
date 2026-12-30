@@ -43,7 +43,9 @@ func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruct
 type DirectJob struct {
 	Contact, Repo, Instruction, PastGate, Client string
 	ClientRef, BaseBranch, ReplacesThread        string
-	Handoff                                      bool
+	// StartFrom is a branch of Repo the job starts from (store.StartFromKey).
+	StartFrom string
+	Handoff   bool
 }
 
 // SubmitDirectJob is SubmitDirect with the job API's fields. A BaseBranch
@@ -74,6 +76,9 @@ func (d DirectService) SubmitDirectJob(ctx context.Context, j DirectJob) (store.
 	body := map[string]any{"thread_id": id, "instruction": j.Instruction}
 	if j.BaseBranch != "" {
 		body["base_branch"] = j.BaseBranch
+	}
+	if j.StartFrom != "" {
+		body[store.StartFromKey] = j.StartFrom
 	}
 	payload, _ := json.Marshal(body)
 	if err := d.Store.EnqueueWorkItem(ctx, store.WorkItem{

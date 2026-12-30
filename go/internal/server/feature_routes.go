@@ -274,9 +274,16 @@ func (s *Server) handleThreadRetry(w http.ResponseWriter, r *http.Request) {
 	if releasedConflict(w, r, th) {
 		return
 	}
+	startFrom, ok := s.retryStartFrom(w, r, th.Repo)
+	if !ok {
+		return
+	}
 	extID := threadExternalID(*th)
 	now := time.Now()
 	requeued, err := s.store.RequeueWorkItemForThread(r.Context(), id, th.Repo, extID, now)
+	if err == nil && requeued && startFrom != "" {
+		err = s.store.SetStartFromForThread(r.Context(), id, th.Repo, extID, startFrom)
+	}
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 		return
@@ -286,6 +293,9 @@ func (s *Server) handleThreadRetry(w http.ResponseWriter, r *http.Request) {
 			"thread_id":   id,
 			"contact":     th.Contact,
 			"instruction": th.Instruction,
+		}
+		if startFrom != "" {
+			body[store.StartFromKey] = startFrom
 		}
 		if th.BaseBranch != "" { // the base the job API client chose
 			body["base_branch"] = th.BaseBranch
@@ -579,6 +589,8 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			PastGate    string `json:"past_usage_gate"`
 			// Large is submit_job's large (large_budget.go).
 			Large bool `json:"large"`
+			// StartFrom is a branch of repo the job starts from (vap-oedy).
+			StartFrom string `json:"start_from"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
@@ -590,6 +602,16 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 		if why := requestClient(r).submitRefusal(contact, repo, newRepo); why != "" {
 			writeError(w, r, http.StatusForbidden, why, "", nil)
 			return
+		}
+		if body.StartFrom != "" {
+			status, msg := s.checkStartFrom(r, repo, body.StartFrom)
+			if newRepo {
+				status, msg = http.StatusBadRequest, "start_from needs an existing repository"
+			}
+			if status != 0 {
+				writeError(w, r, status, msg, store.StartFromKey, nil)
+				return
+			}
 		}
 		// A new repository has no beads yet.
 		sizeL := !newRepo && s.namesLargeBead(r.Context(), repo, body.Instruction)
@@ -623,7 +645,8 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			}
 			repo, created = createdRepo, made
 		}
-		th, err := directSvc.SubmitDirect(r.Context(), contact, repo, body.Instruction, body.PastGate, clientName(r))
+		th, err := directSvc.SubmitDirectJob(r.Context(), jobs.DirectJob{Contact: contact, Repo: repo, Instruction: body.Instruction,
+			PastGate: body.PastGate, Client: clientName(r), StartFrom: body.StartFrom})
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return
