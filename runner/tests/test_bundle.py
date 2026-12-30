@@ -46,6 +46,14 @@ def test_the_images_hash_changes_only_with_the_images(tmp_path):
     assert bundle.images_hash(root) != images
 
 
+def test_a_changed_text_does_not_make_the_hosts_build_their_images_again(tmp_path):
+    root = tree(tmp_path)
+    images, code = bundle.images_hash(root), bundle.code_hash(root)
+    (root / "images/README.md").write_text("changed")
+    assert bundle.images_hash(root) == images
+    assert bundle.code_hash(root) != code       # the runner's copy of the text is still replaced
+
+
 def test_a_directory_with_no_runner_has_no_hash(tmp_path):
     assert bundle.code_hash(tmp_path) == "" and bundle.images_hash(tmp_path) == ""
     assert bundle.built_images_hash(tmp_path) == ""
