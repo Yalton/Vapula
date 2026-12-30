@@ -141,11 +141,9 @@ checked_pointer=advance # keep: these changes wait for a check that can run
 if [ -n "$checked_commit" ] && git -C "$ROOT" cat-file -e "${checked_commit}^{commit}" 2>/dev/null; then
   changed="$(git -C "$ROOT" diff --name-only "$checked_commit" HEAD)"
   messages="$(git -C "$ROOT" log --format=%B "${checked_commit}..HEAD")"
-  check_all=no
 else
   changed="go/go.mod" # no record of what was checked: every provider
   messages="$(git -C "$ROOT" log -1 --format=%B)"
-  check_all=yes
 fi
 # A broker change can only be checked once the new broker runs (deploy_broker).
 changed="$(printf '%s\n' "$changed" | grep -Ev '^go/(internal/broker|cmd/vapula-broker)/' | grep '^go/' | paste -sd, - || true)"
@@ -156,7 +154,7 @@ if [ "$first_install" = yes ]; then
 elif [ "$SKIP_CHECK" = yes ] || [[ "$messages" == *"[skip provider check]"* ]]; then
   echo "provider check: SKIPPED on request"
   SKIP_CHECK=yes
-elif [ -n "$changed" ] || [ -n "$new_image" ] || [ "$check_all" = yes ]; then
+elif [ -n "$changed" ] || [ -n "$new_image" ]; then
   "$ROOT/scripts/deploy-go.sh" --host "$HOST" --stage-only
   staged_release="$(git -C "$ROOT" rev-parse --short=12 HEAD)"
   build="$(git -C "$ROOT" rev-parse HEAD:go | cut -c1-12)-${image_hash}"

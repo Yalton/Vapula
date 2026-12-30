@@ -6,7 +6,7 @@
 set -euo pipefail
 
 bin="$1"; shift
-unit="${VAPULA_UNIT:-vapula.service}"
+unit=vapula.service
 props=()
 for pair in $(systemctl --user show -p Environment --value "$unit"); do
   props+=(--setenv="$pair")
