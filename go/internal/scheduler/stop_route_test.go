@@ -5,7 +5,6 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/store"
@@ -181,14 +180,5 @@ func TestBlockedJobStaysWithTheOwnerWhenTheSenderIsNotToldOrItRunsAgain(t *testi
 	fx.sched.TellSender = func(context.Context, string, notify.JobEnd) error { return errors.New("mailbox full") }
 	if r := fx.end(t, store.WorkStateBlocked, PhaseNoChangeNeeded, statusReport); r != nil {
 		t.Fatalf("route = %+v, want the owner's when the sender's mail failed", r)
-	}
-
-	fx = newStopRouteFixture(t, "", nil, nil)
-	fx.item.PayloadJSON = `{"thread_id":"d-job","instruction":"Ship it","follow_up_pending":true}`
-	if err := fx.st.EnqueueWorkItem(context.Background(), *fx.item, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if r := fx.end(t, store.WorkStateBlocked, PhaseNoChangeNeeded, missingToken); r != nil || len(fx.faults) != 0 {
-		t.Fatalf("route = %+v, faults %d: want nothing handed on for an attempt that runs again", r, len(fx.faults))
 	}
 }

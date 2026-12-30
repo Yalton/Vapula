@@ -2,39 +2,30 @@ package scheduler
 
 import (
 	"context"
-	"maps"
-	"slices"
-	"sync"
 	"time"
 
 	"vapula.dev/vapula/internal/store"
 )
 
-// settling is the set of jobs whose end is being stored and cleaned up after.
-// A message can queue such a job again while its cleanup still works in the
-// job directory, so no attempt may claim it until that is done.
-type settling struct {
-	mu  sync.Mutex
-	set map[string]bool
+// skippedBySettling lists the jobs whose end is being stored and cleaned up
+// after. A message can queue such a job again while its cleanup still works in
+// the job directory, so no attempt may claim it until that is done.
+func (s *Scheduler) skippedBySettling() (ids []string) {
+	s.settling.Range(func(id, _ any) bool {
+		ids = append(ids, id.(string))
+		return true
+	})
+	return ids
 }
 
-func (t *settling) mark(id string, on bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.set == nil {
-		t.set = map[string]bool{}
+// asStored is outcome with the state TransitionWorkItem will store for it: a
+// message that waited for this end queues the job. A message that arrives
+// after this is asked still queues it, with the end already reported.
+func (s *Scheduler) asStored(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome) ExecutionOutcome {
+	if again, err := s.Store.FollowUpWillOverride(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind); err == nil && again {
+		outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail = store.WorkStateQueued, "follow_up", "", ""
 	}
-	if on {
-		t.set[id] = true
-	} else {
-		delete(t.set, id)
-	}
-}
-
-func (t *settling) ids() []string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return slices.Collect(maps.Keys(t.set))
+	return outcome
 }
 
 // settle stores how item's attempt ended and cleans up after it.
@@ -47,8 +38,8 @@ func (t *settling) ids() []string {
 // finished job again, and the cleanup is told what was stored: a message that
 // waited for this end queues the job instead (vap-96by2).
 func (s *Scheduler) settle(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome, executorState string, now time.Time) {
-	s.settling.mark(item.ID, true)
-	defer s.settling.mark(item.ID, false)
+	s.settling.Store(item.ID, true)
+	defer s.settling.Delete(item.ID)
 	cleanup := outcome.Cleanup
 	if outcome.FinalState == store.WorkStateQueued && cleanup != nil {
 		cleanup(store.WorkStateQueued)
