@@ -36,9 +36,6 @@ func (s *Scheduler) startCapHold(ctx context.Context, item *store.WorkItem) (Exe
 	}
 	detail := fmt.Sprintf("Vapula stopped this job: it was started %d times without finishing, the most one job may be, "+
 		"so it was not started again. Its thread shows how each start ended; Retry gives it its starts back.", item.Attempts-1)
-	if threadID := itemThreadID(item); threadID != "" {
-		_ = s.Store.UpdateThreadResult(ctx, threadID, store.WorkStateNeedsOwner, detail, item.PRNumber, item.PRURL)
-	}
 	return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: PhaseStartCap, ErrorKind: PhaseStartCap, ErrorDetail: detail}, true
 }
 

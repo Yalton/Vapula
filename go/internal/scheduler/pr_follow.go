@@ -98,7 +98,7 @@ func (s *Scheduler) settleBeadPR(ctx context.Context, item *store.WorkItem, pr a
 			fmt.Printf("vapulad bead close failed bead=%s db=%s err=%v\n", item.ExternalID, db, cerr)
 			return false
 		}
-		_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now)
+		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now, store.ThreadEnd{ID: itemThreadID(item)})
 		return true
 	}
 	if lab, ok := s.Beads.(adapters.BeadLabeler); ok {
@@ -110,7 +110,7 @@ func (s *Scheduler) settleBeadPR(ctx context.Context, item *store.WorkItem, pr a
 	if rerr := s.Beads.Release(ctx, db, item.ExternalID); rerr != nil {
 		return false
 	}
-	_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now)
+	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now, store.ThreadEnd{ID: itemThreadID(item)})
 	return true
 }
 
@@ -151,7 +151,7 @@ func (s *Scheduler) reportRedOwnerPR(ctx context.Context, item *store.WorkItem, 
 	if lab, ok := s.Beads.(adapters.BeadLabeler); ok {
 		_ = lab.AddLabel(ctx, db, item.ExternalID, "needs-owner")
 	}
-	_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, store.PhasePROpened, errKindOwnerPRRed, pr.HeadSHA, now)
+	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, store.PhasePROpened, errKindOwnerPRRed, pr.HeadSHA, now, store.ThreadEnd{ID: itemThreadID(item)})
 	fmt.Printf("vapulad: owner PR #%d of %s is red at %s; bead noted\n", number, item.ExternalID, shortSHA(pr.HeadSHA))
 }
 
@@ -171,12 +171,12 @@ func (s *Scheduler) settleDirectPR(ctx context.Context, item *store.WorkItem, pr
 		if !s.settleNamedBead(ctx, item, true, number, url) {
 			return false
 		}
-		_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now)
+		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now, store.ThreadEnd{ID: itemThreadID(item)})
 	case strings.EqualFold(pr.State, "closed"):
 		if !s.settleNamedBead(ctx, item, false, number, url) {
 			return false
 		}
-		_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now)
+		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now, store.ThreadEnd{ID: itemThreadID(item)})
 	default:
 		return false
 	}

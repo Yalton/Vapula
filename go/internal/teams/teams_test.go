@@ -36,7 +36,7 @@ func TestTeamDAGSchedulesPiecesInDependencyOrder(t *testing.T) {
 	if _, ok, _ := st.ClaimNextWorkItem(ctx, "sched", slots, time.Minute, now); ok {
 		t.Fatal("p2 claimed before p1 completed")
 	}
-	_ = st.TransitionWorkItem(ctx, first.ID, store.WorkStateDone, "merged", "", "", now.Add(time.Second))
+	_, _ = st.TransitionWorkItem(ctx, first.ID, store.WorkStateDone, "merged", "", "", now.Add(time.Second))
 
 	second, ok, err := st.ClaimNextWorkItem(ctx, "sched", slots, time.Minute, now.Add(2*time.Second))
 	if err != nil || !ok || second.ID != "team:tm-1:p2" {

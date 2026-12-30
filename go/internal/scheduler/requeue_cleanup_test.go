@@ -31,7 +31,7 @@ func TestRequeuedJobIsCleanedUpBeforeItIsQueued(t *testing.T) {
 		}
 		var atCleanup string
 		exec := &stubWorkExecutor{fn: func(_ *store.WorkItem) ExecutionOutcome {
-			return ExecutionOutcome{FinalState: c.state, Phase: "model_unavailable", Cleanup: func() {
+			return ExecutionOutcome{FinalState: c.state, Phase: "model_unavailable", Cleanup: func(string) {
 				items, _ := st.ListWorkItemsByEpic(ctx, "ep")
 				atCleanup = items[0].State
 			}}

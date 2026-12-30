@@ -61,7 +61,7 @@ func TestQueueWaitForThread(t *testing.T) {
 	// vap-kr0t: an item held after a claim conflict will never start; a
 	// thread still saying queued must hear that, not nothing.
 	enqueue("e", "d-e", "local", t0.Add(4*time.Second), nil, nil)
-	if err := st.TransitionWorkItem(ctx, "e", WorkStateHeld, "claim-conflict", "claim_conflict", "assignee mismatch", t0.Add(5*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "e", WorkStateHeld, "claim-conflict", "claim_conflict", "assignee mismatch", t0.Add(5*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if w := wait("d-e"); w == nil || w.Blocker != "held" || !strings.Contains(w.Reason, "will not start on its own: assignee mismatch") {
