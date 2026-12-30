@@ -343,6 +343,11 @@ ssh "$HOST" "if [ -f \$HOME/.config/systemd/user/fleet-catalog.service ]; then \
     rm -f \$HOME/.config/systemd/user/fleet-catalog.service \$HOME/.config/agent-fleet/catalog.env; \
     systemctl --user daemon-reload; echo 'retired fleet-catalog.service'; fi"
 
+# agy runs only in the worker image, at the build its Dockerfile pins. The
+# host copy the retired Python broker ran updated itself and fell out of step
+# with the image (vap-mcxm), so each deploy removes it.
+ssh "$HOST" "rm -f \$HOME/agent-fleet/bin/agy \$HOME/agent-fleet/bin/agy.*.old"
+
 if [ "$restart_vapulad" = no ]; then
   echo "vapulad: unchanged (${vapulad_hash}), not restarted"
   # The running vapulad is built from this commit's go/ tree, so this commit is
