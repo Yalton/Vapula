@@ -35,7 +35,7 @@ func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome 
 	}
 	next := ""
 	if s.NextAgent != nil {
-		next = s.NextAgent(item.AgentID, unknown == 0 && s.Store.WorkItemSafeForLocal(ctx, item))
+		next = s.NextAgent(item.AgentID, s.localOK(ctx, item))
 	}
 	if next == item.AgentID {
 		s.runAgainOnAnotherProvider(ctx, item, outcome, now)
@@ -64,6 +64,12 @@ func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome 
 		_ = s.Store.ReassignThread(ctx, threadID, next, "queued", "")
 	}
 	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s's provider %s; the job moves to %s and starts again.", item.AgentID, failureReason(*outcome), next))
+}
+
+// localOK reports whether item may move to the local model: it is safe for
+// it and no provider ended for an unknown reason on it.
+func (s *Scheduler) localOK(ctx context.Context, item *store.WorkItem) bool {
+	return unknownEnds(item.PayloadJSON) == 0 && s.Store.WorkItemSafeForLocal(ctx, item)
 }
 
 // maxProviderSwitches bounds how often an agent that picks its provider
@@ -235,7 +241,7 @@ func (s *Scheduler) moveUsageHeld(ctx context.Context, holds store.UsageHolds, n
 	}
 	for _, h := range held {
 		item := h.Item
-		localOK := s.Store.WorkItemSafeForLocal(ctx, &item)
+		localOK := s.localOK(ctx, &item)
 		next := s.NextAgent(item.AgentID, localOK)
 		// The fallback order is short (fleet.fallback_order); the bound
 		// guards a settings loop.

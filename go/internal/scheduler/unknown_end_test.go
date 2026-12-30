@@ -82,3 +82,34 @@ func TestAnUnknownEndNeverFallsToTheLocalModel(t *testing.T) {
 		t.Fatalf("err = %v, want every provider failed", err)
 	}
 }
+
+// A queued job moved off a provider over its usage gate is not offered the
+// local model after an unknown end either; a retry gives it every provider.
+func TestAnUnknownEndBarsTheUsageMoveUntilARetry(t *testing.T) {
+	ctx := context.Background()
+	sched, st, _ := startCapJob(t, store.WorkItem{ID: "direct:d-h", SourceKind: "direct", ExternalID: "d-h", Repo: "org/r", AgentID: "claude",
+		PayloadJSON: `{"thread_id":"d-h","provider_failures":[{"provider":"codex","outcome":"unknown"}]}`},
+		func(*store.WorkItem) ExecutionOutcome { return ExecutionOutcome{} })
+	asked := 0
+	sched.NextAgent = func(_ string, localOK bool) string {
+		asked++
+		if localOK {
+			t.Error("the local model was offered")
+		}
+		return ""
+	}
+	sched.moveUsageHeld(ctx, store.UsageHolds{"claude": {Reason: "claude is over"}}, time.Now())
+	if asked == 0 {
+		t.Fatal("no next agent was asked for")
+	}
+
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-h", store.WorkStateNeedsOwner, "x", "x", "x", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.RequeueWorkItemForThread(ctx, "d-h", "org/r", "d-h", time.Now()); err != nil || !ok {
+		t.Fatalf("retry = %v, %v", ok, err)
+	}
+	if got := capItem(t, st); unknownEnds(got.PayloadJSON) != 0 {
+		t.Fatalf("payload after a retry = %s", got.PayloadJSON)
+	}
+}

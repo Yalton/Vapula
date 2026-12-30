@@ -36,10 +36,12 @@ func (s *Scheduler) recordProviderFailure(ctx context.Context, item *store.WorkI
 	if f.Outcome == harnesses.OutcomeModelRefused && s.ModelRefused != nil {
 		s.ModelRefused(f.Provider, f.Model, outcome.ErrorDetail)
 	}
-	if f.Outcome == harnesses.OutcomeUnknown && s.FileAgentFault != nil {
+	drill := item.SourceKind == SourceKindBench || store.IsDrill(item.PayloadJSON)
+	if f.Outcome == harnesses.OutcomeUnknown && s.FileAgentFault != nil && !drill {
 		// The raw text, so that a rule can be written for it.
+		e := s.jobEnd(item, *outcome)
 		fault := AgentFault{Title: "A " + f.Provider + " agent ended for an unknown reason", Repo: item.Repo,
-			Phase: PhaseProviderFailed, Detail: f.Detail, InboxOnFail: true}
+			JobTitle: e.Title, JobURL: e.JobURL, Phase: PhaseProviderFailed, Detail: f.Detail}
 		if err := s.FileAgentFault(ctx, fault); err != nil {
 			fmt.Printf("vapulad unknown agent end not filed item=%s err=%v\n", item.ID, err)
 		}
