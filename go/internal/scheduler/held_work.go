@@ -2,8 +2,10 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -152,28 +154,61 @@ func (g GitPipelineExecutor) bundleWork(ctx context.Context, dir string, secrets
 	}
 	tmp := filepath.Join(root, filepath.Base(dir)+".tmp")
 	defer os.Remove(tmp)
-	if out, err := runGit(ctx, repoDir, "", "bundle", "create", "-q", tmp, fork+".."+heldRef); err != nil {
-		return "", fmt.Errorf("git bundle: %s", out)
-	}
-	st, err := os.Stat(tmp)
+	over, err := writeBundle(ctx, repoDir, tmp, fork+".."+heldRef)
 	if err != nil {
 		return "", err
 	}
-	if st.Size() > heldMaxBytes {
+	if over {
 		files := strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
-		return fmt.Sprintf("Nothing was kept: the job's unpublished work is %d bytes, over the limit of %d. Its files: %s.%s",
-			st.Size(), heldMaxBytes, fileList(files, secrets), note), nil
+		return fmt.Sprintf("Nothing was kept: the job's unpublished work is over the limit of %d bytes. Its files: %s.%s",
+			heldMaxBytes, fileList(files, secrets), note), nil
 	}
-	// One bundle per job: a new one replaces the last.
-	if old, _ := g.heldBundle(filepath.Base(dir)); old != "" {
-		_ = os.Remove(old)
-		fmt.Printf("vapulad: removed held work %s: this job's newer work replaces it\n", old)
-	}
+	// One bundle per job: a new one replaces the last, once it is in place.
+	old, _ := g.heldBundle(filepath.Base(dir))
 	path := filepath.Join(root, filepath.Base(dir)+"@"+fork+".bundle")
 	if err := os.Rename(tmp, path); err != nil {
 		return "", err
 	}
+	if old != "" && old != path {
+		_ = os.Remove(old)
+		fmt.Printf("vapulad: removed held work %s: this job's newer work replaces it\n", old)
+	}
 	return "The job's unpublished work is kept on the Vapula host in " + path + " for 14 days." + note, nil
+}
+
+// limitedFile takes at most left bytes, then refuses the rest.
+type limitedFile struct {
+	f    *os.File
+	left int64
+	over bool
+}
+
+func (l *limitedFile) Write(p []byte) (int, error) {
+	if int64(len(p)) > l.left {
+		l.over = true
+		return 0, errors.New("over the byte limit")
+	}
+	l.left -= int64(len(p))
+	return l.f.Write(p)
+}
+
+// writeBundle writes the bundle of revs to path and stops at heldMaxBytes,
+// which over reports.
+func writeBundle(ctx context.Context, repoDir, path, revs string) (over bool, err error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	out := &limitedFile{f: f, left: heldMaxBytes}
+	var stderr strings.Builder
+	cmd := exec.CommandContext(ctx, "git", "bundle", "create", "-q", "-", revs)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = repoDir, out, &stderr
+	cmd.Env = append(os.Environ(), hostGitCmdEnv(repoDir)...)
+	if err := cmd.Run(); err != nil && !out.over {
+		return false, fmt.Errorf("git bundle: %v: %s", err, stderr.String())
+	}
+	return out.over, nil
 }
 
 // heldBundle is the job's bundle and the commit it applies to ("" for none).
