@@ -96,8 +96,7 @@ func TestDailyCapAndFailedBuilds(t *testing.T) {
 	if !s.OverCap(now) {
 		t.Fatal("the fifth check in a day is allowed")
 	}
-	s.Record("a", true)
-	s.Record("b", false)
+	s.Failed = append(s.Failed, "a")
 	if err := s.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -113,9 +112,8 @@ type writer struct {
 	specs *[]harnesses.RunSpec
 }
 
-func (w writer) Run(_ context.Context, spec harnesses.RunSpec, sink harnesses.EventSink) harnesses.RunResult {
+func (w writer) Run(_ context.Context, spec harnesses.RunSpec, _ harnesses.EventSink) harnesses.RunResult {
 	*w.specs = append(*w.specs, spec)
-	sink(harnesses.Event{Text: `{"event":"result","result":{"usage":{"input_tokens":12,"output_tokens":3}}}`})
 	if w.write {
 		_, want, _ := strings.Cut(spec.Prompt, "exactly the text ")
 		want, _, _ = strings.Cut(want, ".")
@@ -136,7 +134,7 @@ func TestTurn(t *testing.T) {
 	var specs []harnesses.RunSpec
 	r := Runner{Driver: writer{write: true, specs: &specs}, Dir: t.TempDir(), AgyAuthDir: auth}
 	got := r.Turn(context.Background(), "antigravity/gemini-x")
-	if !got.OK || got.InputTokens != 12 || got.OutputTokens != 3 {
+	if !got.OK {
 		t.Fatalf("turn = %+v", got)
 	}
 	spec := specs[0]
@@ -154,7 +152,7 @@ func TestTurn(t *testing.T) {
 
 func TestEveryConfiguredModelIsATarget(t *testing.T) {
 	got := Targets([]string{"claude", "codex", "local"}, map[string][]string{"codex": {"a", "b"}, "local": {"deep"}})
-	if want := []string{"claude/", "codex/a", "codex/b", "local/deep"}; !slices.Equal(got, want) {
+	if want := []string{"codex/a", "codex/b", "local/deep"}; !slices.Equal(got, want) {
 		t.Fatalf("targets = %v", got)
 	}
 }

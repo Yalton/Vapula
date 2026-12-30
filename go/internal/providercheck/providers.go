@@ -58,15 +58,11 @@ func Providers(changed []string, imageChanged bool) []string {
 	return out
 }
 
-// Targets is one "provider/model" per model the providers are configured
-// with. A provider with none keeps an empty model, so its turn fails and
-// says so.
+// Targets is one "provider/model" per model named for the providers. No job
+// runs on a provider nothing names a model for.
 func Targets(providers []string, models map[string][]string) []string {
 	var out []string
 	for _, p := range providers {
-		if len(models[p]) == 0 {
-			out = append(out, p+"/")
-		}
 		for _, m := range models[p] {
 			out = append(out, p+"/"+m)
 		}
