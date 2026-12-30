@@ -343,6 +343,19 @@ ssh "$HOST" "if [ -f \$HOME/.config/systemd/user/fleet-catalog.service ]; then \
     rm -f \$HOME/.config/systemd/user/fleet-catalog.service \$HOME/.config/agent-fleet/catalog.env; \
     systemctl --user daemon-reload; echo 'retired fleet-catalog.service'; fi"
 
+# bd 1.4 no longer reads a workspace's port file for a server on another
+# machine. dolt.port in the account's own bd config covers every workspace on
+# the host; bd 1.3 accepts it too. Only with a shared beads server.
+beads_setting() { # KEY: environment, then install config, then the host's install.env
+  local value="${!1:-$(read_env_key "$install_config" "$1")}"
+  [ -n "$value" ] || value="$(ssh "$HOST" "sed -n 's/^$1=//p' \$HOME/.config/agent-fleet/install.env 2>/dev/null | head -n1")"
+  printf '%s' "$value"
+}
+if [ -n "$(beads_setting BEADS_SERVER_HOST)" ]; then
+  beads_port="$(beads_setting BEADS_SERVER_PORT)"
+  ssh "$HOST" "sh -s -- ${beads_port:-3307}" < "$SRC/scripts/bd-user-port.sh"
+fi
+
 if [ "$restart_vapulad" = no ]; then
   echo "vapulad: unchanged (${vapulad_hash}), not restarted"
   # The running vapulad is built from this commit's go/ tree, so this commit is
