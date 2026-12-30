@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -23,11 +24,19 @@ const PhaseBrokerRefused = "broker_refused"
 // agent, requeued, and says so in the job's thread. With no agent left, the
 // job goes to the owner instead of failing.
 func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
+	threadID := itemThreadID(item)
+	unknown := unknownEnds(item.PayloadJSON)
+	if unknown > 1 && outcome.ErrorKind == string(harnesses.OutcomeUnknown) {
+		// One other provider was tried: the cause may well be the job.
+		outcome.FinalState, outcome.Phase = store.WorkStateNeedsOwner, exhaustedPhase(*outcome)
+		outcome.ErrorDetail = allProvidersFailedDetail(item.AgentID, item.PayloadJSON, outcome.ErrorDetail)
+		s.usageNotice(ctx, threadID, item, now, outcome.ErrorDetail)
+		return
+	}
 	next := ""
 	if s.NextAgent != nil {
-		next = s.NextAgent(item.AgentID, s.Store.WorkItemSafeForLocal(ctx, item))
+		next = s.NextAgent(item.AgentID, unknown == 0 && s.Store.WorkItemSafeForLocal(ctx, item))
 	}
-	threadID := itemThreadID(item)
 	if next == item.AgentID {
 		s.runAgainOnAnotherProvider(ctx, item, outcome, now)
 		return

@@ -3,6 +3,9 @@ package harnesses
 import (
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -80,6 +83,40 @@ func TestRealFaultTextsFromATurn(t *testing.T) {
 		switch {
 		case c.want == errAsIs && got != error(c.err), c.want != errAsIs && !errors.Is(got, c.want):
 			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// An agent that ended by itself, its container still running, is the
+// provider's failure when nothing else says what happened. A removed or
+// stopped container, a signal and an OOM stay as they were.
+func TestOnlyAnAgentThatEndedByItselfIsUnknown(t *testing.T) {
+	running := `echo "status=running exit=0 oom=false"`
+	for name, c := range map[string]struct {
+		inspect string
+		exit    agentExit
+		log     string
+		want    RunOutcome
+	}{
+		// vap-y8o8n: agy's model list is all the log held.
+		"agy model list":         {running, agentExit{1, true}, "Gemini Neon (High) Claude Sonnet 5.5 (High)", OutcomeUnknown},
+		"a sign-in in new words": {running, agentExit{1, true}, "Your session has ended, sign in again", OutcomeUnknown},
+		"a known text wins":      {running, agentExit{1, true}, "authentication failed or timed out", OutcomeSignInFailed},
+		"SIGTERM":                {running, agentExit{143, true}, "bye", OutcomeFailed},
+		"command not started":    {running, agentExit{127, true}, "bye", OutcomeFailed},
+		"no exit code":           {running, agentExit{}, "bye", OutcomeFailed},
+		"stopped container":      {`echo "status=exited exit=1 oom=false"`, agentExit{1, true}, "bye", OutcomeFailed},
+		"removed container":      {`echo "No such object"; exit 1`, agentExit{1, true}, "bye", OutcomeFailed},
+		"out of memory":          {`echo "status=exited exit=137 oom=true"`, agentExit{1, true}, "bye", OutcomeOOM},
+	} {
+		docker := filepath.Join(t.TempDir(), "docker")
+		script := "#!/bin/sh\nif [ \"$1\" = inspect ]; then " + c.inspect + "; else echo 'oom_kill 0'; fi\n"
+		if err := os.WriteFile(docker, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		err := workerExitError(io.EOF, c.exit, docker, "w", c.log, 0)
+		if got := failedRunResult(err).Outcome; got != c.want {
+			t.Errorf("%s: %s, want %s", name, got, c.want)
 		}
 	}
 }

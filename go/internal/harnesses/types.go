@@ -163,7 +163,7 @@ func RunWithLimits(
 
 	// An idle stop kills the container, so the agent's stream ends with a bare
 	// EOF; name the limit first so the stop is not mistaken for a crash.
-	if res.Outcome == "" || res.Outcome == OutcomeCancelled || res.Outcome == OutcomeFailed {
+	if res.Outcome == "" || res.Outcome == OutcomeCancelled || res.Outcome == OutcomeFailed || res.Outcome == OutcomeUnknown {
 		if idleFired.Load() {
 			res.Outcome = OutcomeIdleTimeout
 			res.ErrorDetail = limitDetail(fmt.Sprintf("worker was stopped after %s with no activity (idle timeout)", idleTimeout), res.ErrorDetail)
