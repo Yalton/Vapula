@@ -86,7 +86,7 @@ var factoryFaults = map[string]bool{
 	// cannot read, a crash. Running out of usage is not one.
 	"failed": true, "startup_env_error": true, "provider_failed": true,
 	"model_refused": true, "sign_in_failed": true, "model_unavailable": true,
-	"broker_refused": true, "broker_policy": true,
+	"broker_refused": true, "broker_policy": true, "unknown": true,
 }
 
 var canaryStamp = regexp.MustCompile(canaryStampTitle + `(\d{8}T\d{4}Z)`)

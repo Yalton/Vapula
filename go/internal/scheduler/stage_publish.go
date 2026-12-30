@@ -60,7 +60,10 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 		vs.nestedRepos = nested
 		vs.setStage(vs.stage)
 	}
-	if st, _ := runGit(ctx, repoDir, askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
+	// A change that is only the job's own scratch is no change: the PR would
+	// carry nothing else (CIT-694). The status leaves both roots out of the
+	// pathspecs, so a .gitignore negation cannot make scratch look like work.
+	if st, _ := statusExcludingJobScratch(ctx, repoDir, askpass); strings.TrimSpace(st) == "" {
 		detail := "the worker's changes cancel out against the base branch"
 		if len(cores) > 0 {
 			detail = "the worker's only change was core dumps or generated files (" + strings.Join(cores, ", ") + "), which are never published"
@@ -68,9 +71,12 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 		if len(vs.nestedRepos) > 0 {
 			detail = "the worker's only change was " + nestedReposNote(vs.nestedRepos)
 		}
+		if plain, _ := runGit(ctx, repoDir, askpass, "status", "--porcelain"); onlyJobScratch(parsePorcelainPaths(plain)) {
+			detail = "the worker's only change was its own scratch (" + scratchNote() + "), which is never published"
+		}
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "no_changes", ErrorKind: "no_changes", ErrorDetail: detail}
 	}
-	if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+	if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateFailed, Phase: "git_add", ErrorKind: "git", ErrorDetail: out}
 	}
 	if stop, ok := publicationGuard(ctx, repoDir, vs.secrets); !ok {
@@ -174,7 +180,8 @@ func prBody(vs *verifySession) string {
 
 func commitAndPushBranch(ctx context.Context, repoDir, askpass, branch, commitMsg string, hasDirty bool, pushWindow time.Duration) (phase, errKind, detail string) {
 	if hasDirty {
-		if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+		// The job's scratch roots never enter the commit (job_scratch.go).
+		if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
 			return "git_add", "git", out
 		}
 		if out, err := runGit(ctx, repoDir, askpass, "commit", "-m", commitMsg); err != nil {

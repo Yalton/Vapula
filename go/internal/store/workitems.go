@@ -110,9 +110,10 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 		UPDATE work_items
 		SET state = ?, phase = 'requeued', error_kind = '', error_detail = '',
 		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?,
-		    -- a retry reruns the whole job, also after Review again (review_again.go)
+		    -- a retry reruns the whole job, also after Review again
+		    -- (review_again.go), with every provider to choose from again
 		    payload_json = CASE WHEN json_valid(payload_json)
-		                        THEN json_remove(payload_json, '$.`+ReviewOnlyKey+`') ELSE payload_json END
+		                        THEN json_remove(payload_json, '$.`+ReviewOnlyKey+`', '$.`+ProviderFailuresKey+`') ELSE payload_json END
 		WHERE state IN (?, ?, ?, ?)
 		  AND (
 		    external_id = ?

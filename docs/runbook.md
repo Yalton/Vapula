@@ -65,6 +65,25 @@ replaces stays tagged as `fleet-worker:previous`. To roll back, run
 already running keep their image. `deploy.sh --force` rebuilds even when
 nothing changed.
 
+### The real-provider check
+
+Before a new worker image or release goes live, `deploy.sh` runs
+`vapula-providercheck` on the host: one short turn (write one file) on each
+provider whose code or program the change touches, on the first model named for
+it and with no fallback. All providers run when the image, the routing, the
+tier table or the shared harness code changed; the local model runs with any of
+them. A failed turn is retried once, then run with the live build and image.
+Only a failure the live build does not share keeps the old version live, and
+that build is not checked again. Every other failure deploys and files an agent
+fault bead. A provider out of usage is skipped, and so is Antigravity unless the
+AI credit balance reads 0. A broker change is checked after the new broker
+starts, so it can only raise the alert.
+
+At most 4 checks run in 24 hours and each stops after 10 minutes; past the
+limit the deploy goes ahead, the skip is filed once a day, and the next deploy
+checks those changes as well. For an urgent repair put `[skip provider check]`
+in a commit message, or set `FLEET_SKIP_PROVIDER_CHECK=yes`.
+
 Each deploy then prunes Docker on the host. Untagged images with the fleet
 label `io.vapula.fleet=1` go, such as the old `previous` image. When the
 install configuration sets `FLEET_DOCKER_PRUNE_BUILD_CACHE=yes`, build cache
@@ -1122,6 +1141,14 @@ run that prints keeps the idle timer alive and one that hangs silently ends at
 the idle stop. Tracked and untracked files the run left are then removed
 (`git checkout -- .` and `git clean -fd`); ignored files such as installed
 dependencies stay.
+
+A job's own working notes never enter a commit of any target repository,
+whatever that repository's `.gitignore` says: `.scratch/` (the agent's working
+space) and `.fleet-evidence/` are excluded from the checkout's status at job
+start, unstaged by every commit step, and left out of the "did the worker
+change anything" checks. A job whose only change was such files ends `no
+changes` and opens no pull request (CIT-694: a run of 269 `.scratch/` files
+once became yalt/orchestrator PR 166).
 
 - **It passes:** the work-in-progress commits are squashed into one commit,
   force-pushed to `vapula/<bead>`, and the PR goes through the normal CI and

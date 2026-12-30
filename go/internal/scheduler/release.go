@@ -70,7 +70,9 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	removeTryItEvidence(repo)
 	dropCoreDumps(ctx, repo, askpass)
 	dropNestedRepos(ctx, repo, askpass)
-	if out, err := runGit(ctx, repo, askpass, "add", "-A"); err != nil {
+	// The job's scratch roots are never part of the released work (CIT-694,
+	// job_scratch.go), whatever a held checkout from before that says.
+	if out, err := stageJobChanges(ctx, repo, askpass); err != nil {
 		return "", fmt.Errorf("git add: %s", out)
 	}
 	if staged, err := runGit(ctx, repo, askpass, "diff", "--cached", "--name-only", "HEAD"); err != nil {

@@ -417,11 +417,8 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			// The model server failed the turn (restart, overload, malformed
 			// history). The session and the work in it are intact: wait and
 			// ask the model to carry on, as a person would in a live session.
-			rpcErr, kind := turnFailure(err)
-			if kind == rpcModelRefused || kind == rpcSignIn || kind == rpcUsageLimit {
-				return lastMsg, rpcErr.failedTurnError(kind)
-			}
-			if kind == rpcTransient {
+			end := turnEnd(err)
+			if end == nil {
 				if retryStart.IsZero() {
 					retryStart = time.Now()
 				}
@@ -431,6 +428,8 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 				wait := s.modelRetryBackoff[min(retries, len(s.modelRetryBackoff)-1)]
 				retries++
 				if onEvent != nil {
+					var rpcErr *acpRPCError // end is nil only for one
+					errors.As(err, &rpcErr)
 					onEvent(Event{ID: fmt.Sprintf("model-retry-%d", time.Now().UnixNano()), Kind: "model_retry",
 						Text: fmt.Sprintf("model server error, continuing the same session in %s (retry %d): %s", wait, retries, rpcErr.Message), Timestamp: time.Now()})
 				}
@@ -442,7 +441,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 				curPrompt = modelRetryPrompt
 				continue
 			}
-			return lastMsg, err
+			return lastMsg, end
 		}
 		retryStart, retries = time.Time{}, 0
 		if next, ok := s.steered(); ok {

@@ -69,15 +69,10 @@ func readWorkerFile(repoDir, name string, limit int) string {
 	return strings.ToValidUTF8(string(b), "\uFFFD")
 }
 
-// excludeTryItEvidence keeps the evidence directory out of the checkout's
-// status, so a record alone is no change, and out of every commit.
-func excludeTryItEvidence(repoDir string) error {
-	return excludeFromCommits(repoDir, "/"+tryItRoot+"/")
-}
-
 // excludeFromCommits adds pattern to the checkout's info/exclude. It goes in
 // vapulad's git directory, which commits (git_helpers.go), and in the
-// worker's copy, which the in-container clean uses, so neither sees it.
+// worker's copy, which the in-container clean uses, so neither sees it. The
+// job's scratch roots go through it from excludeJobScratch (job_scratch.go).
 func excludeFromCommits(repoDir, pattern string) error {
 	dirs := []string{filepath.Join(repoDir, ".git")}
 	if hostGitEnv(repoDir) != nil {
