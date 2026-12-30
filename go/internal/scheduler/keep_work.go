@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
-	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -77,9 +75,7 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		return "The job's unfinished work could not be saved (" + err.Error() + ").", true
 	}
 	if leftOut != "" {
-		leftOut = ownertext.KeptMarker + " " + leftOut
-		g.recordKept(ctx, js.ThreadID, leftOut)
-		defer func() { note = strings.TrimSpace(note + " " + leftOut) }()
+		g.recordKept(ctx, item.ID, leftOut) // a held bundle's record replaces it
 	}
 	_, diffErr := runGit(ctx, repoDir, askpass, "diff", "--cached", "--quiet", "HEAD")
 	staged := diffErr != nil
@@ -118,8 +114,8 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 var restartSaveDeadline = 30 * time.Second
 
 // SaveInterrupted saves the work of item's job, which a restart cut off and
-// whose folder is about to be removed, and returns what the job's record says
-// about it.
+// whose folder is about to be removed, and returns what became of a push to its
+// branch ("" for none); what is held or left out goes on the attempt's record.
 func (g GitPipelineExecutor) SaveInterrupted(ctx context.Context, item *store.WorkItem) string {
 	dir := g.namedJobDir(item)
 	js, err := loadJobState(dir)
@@ -142,7 +138,7 @@ func (g GitPipelineExecutor) SaveInterrupted(ctx context.Context, item *store.Wo
 		note, hold = g.keepWork(push, item, js, dir, target, ours)
 	}
 	if hold {
-		note = strings.TrimSpace(note + " " + g.holdWork(ctx, dir, js))
+		g.holdWork(ctx, item, dir, js)
 	}
 	return note
 }

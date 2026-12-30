@@ -83,7 +83,7 @@ func TestHeldWorkIsABundleWithoutIgnoredFilesOrCredentials(t *testing.T) {
 			t.Fatalf("the record does not say %q: %q", want, f.kept())
 		}
 	}
-	if !strings.HasPrefix(out.ErrorDetail, "usage limit reached") || strings.Contains(out.ErrorDetail, held[0]) || out.Kept != f.kept() {
+	if strings.Contains(out.ErrorDetail, held[0]) || out.Kept != f.kept() {
 		t.Fatalf("report %q, kept on the outcome %q", out.ErrorDetail, out.Kept)
 	}
 	if strings.Contains(f.kept(), token) {
@@ -249,8 +249,8 @@ func TestWorkCutOffByARestartIsSavedAndContinued(t *testing.T) {
 	if items[0].State != store.WorkStateQueued || store.SavedWork(items[0].PayloadJSON) == "" {
 		t.Fatalf("item %+v; want queued with its work saved", items[0])
 	}
-	if !strings.Contains(items[0].ErrorDetail, "Vapula held work: Left out because they hold a credential: notes.txt") {
-		t.Fatalf("record %q; want the dropped file named", items[0].ErrorDetail)
+	if !strings.Contains(f.kept(), "Left out because they hold a credential: notes.txt") {
+		t.Fatalf("record %q; want the dropped file named", f.kept())
 	}
 	if files := f.branchFiles(); files != ".fleet.json\nwork.txt\n" {
 		t.Fatalf("pushed:\n%s", files)
