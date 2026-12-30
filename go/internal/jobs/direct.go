@@ -76,15 +76,12 @@ func (d DirectService) SubmitDirectJob(ctx context.Context, j DirectJob) (store.
 	if err := d.Store.CreateThread(ctx, th); err != nil {
 		return store.Thread{}, err
 	}
-	body := map[string]any{"thread_id": id, "instruction": j.Instruction}
+	body := map[string]any{"thread_id": id, "instruction": j.Instruction, "red_repair": j.Repair}
 	if j.BaseBranch != "" {
 		body["base_branch"] = j.BaseBranch
 	}
 	if j.StartFrom != "" {
 		body[store.StartFromKey] = j.StartFrom
-	}
-	if j.Repair {
-		body["red_repair"] = true
 	}
 	if j.Drill {
 		body[store.DrillKey] = true
