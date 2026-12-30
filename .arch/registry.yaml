@@ -288,10 +288,6 @@ flags:
     concept: opencode-adapter
     purpose: The strict sender handoff is a pilot and vapulad answers 501 to accept and publish; finish the port or remove it.
     expires: 2027-01-12
-  - name: compute-pool-experimental
-    concept: runner
-    purpose: The compute pool is still documented as experimental and off by default; declare it done or remove it.
-    expires: 2027-01-12
 
 # Code scheduled for deletion.
 #   - id: old-queue

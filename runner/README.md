@@ -80,7 +80,7 @@ puts the fence around the run containers' network.
 
 ## Installing on a pool host
 
-Experimental, like the rest of compute offload. `install.sh` installs the
+`install.sh` installs the
 runner as **one systemd user unit** of an ordinary account that is in the
 `docker` group, and removes it again without a trace. Every command takes
 `--dry-run`, which prints what it would do and changes nothing;
