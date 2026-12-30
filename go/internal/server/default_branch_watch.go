@@ -45,13 +45,12 @@ const defaultBranchPhase = "default_branch_red"
 // again" note.
 type defaultBranchWatch struct {
 	mu      sync.Mutex
-	red     map[string]string
+	red     map[string]redHead // the head filed or noted for, and since when
 	green   map[string]string
 	problem string
-	since   map[string]redHead // when each red head was first seen
 }
 
-// redHead is a red head and when the watch first saw it.
+// redHead is a red head and when the watch first filed it.
 type redHead struct {
 	sha string
 	at  time.Time
@@ -140,7 +139,7 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 	switch {
 	case len(failures) > 0:
 		w.mu.Lock()
-		reported := w.red[ref]
+		reported := w.red[ref].sha
 		w.mu.Unlock()
 		if reported != sha { // a head already filed adds nothing to the bead
 			f := scheduler.AgentFault{Title: defaultBranchRedTitle(repo), Repo: ref, Phase: defaultBranchPhase,
@@ -155,9 +154,9 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 			// never a second bead, and the sha below holds further passes back.
 			w.mu.Lock()
 			if w.red == nil {
-				w.red = map[string]string{}
+				w.red = map[string]redHead{}
 			}
-			w.red[ref] = sha
+			w.red[ref] = redHead{sha: sha, at: s.refusalClock()}
 			delete(w.green, ref) // this head's last green memory is stale now
 			w.mu.Unlock()
 		}
@@ -191,7 +190,6 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 		}
 		w.mu.Lock()
 		delete(w.red, ref)
-		delete(w.since, ref)
 		if w.green == nil {
 			w.green = map[string]string{}
 		}

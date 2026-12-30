@@ -60,19 +60,11 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 	if cfg.RepairAfterMinutes > 0 {
 		after = time.Duration(cfg.RepairAfterMinutes * float64(time.Minute))
 	}
-	now := s.refusalClock()
 	w := &s.defaultBranch
 	w.mu.Lock()
-	if w.since == nil {
-		w.since = map[string]redHead{}
-	}
-	seen := w.since[ref]
-	if seen.sha != sha { // a newly pushed head starts the wait again
-		seen = redHead{sha: sha, at: now}
-		w.since[ref] = seen
-	}
+	seen := w.red[ref]
 	w.mu.Unlock()
-	if now.Sub(seen.at) < after {
+	if s.refusalClock().Sub(seen.at) < after {
 		return nil
 	}
 	if done, err := s.store.Meta(ctx, repairKey(ref)); err != nil || done != 0 {
@@ -95,8 +87,9 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 			return nil
 		}
 	}
-	if err := s.repairAgent(cfg.RepairContact); err != nil {
-		return err
+	// The scheduler runs an unknown agent on the default model without a word.
+	if set, err := s.settings.Load(); err == nil && !slices.ContainsFunc(set.Agents, func(a AgentSettings) bool { return a.ID == cfg.RepairContact }) {
+		return fmt.Errorf("signals.repair_contact names no agent: %q", cfg.RepairContact)
 	}
 	db, beads := s.faultStore()
 	beadID := ""
@@ -139,18 +132,4 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 		}
 	}
 	return beads.Note(ctx, db, beadID, "Vapula started repair job "+id)
-}
-
-// repairAgent checks that contact names an agent that takes direct jobs.
-func (s *Server) repairAgent(contact string) error {
-	cfg, err := s.settings.Load()
-	if err != nil {
-		return err
-	}
-	for _, a := range cfg.Agents {
-		if a.ID == contact && !a.Archived && hasMode(a, "direct") {
-			return nil
-		}
-	}
-	return fmt.Errorf("signals.repair_contact: agent %q does not take direct jobs", contact)
 }
