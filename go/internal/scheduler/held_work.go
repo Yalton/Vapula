@@ -167,6 +167,7 @@ func (g GitPipelineExecutor) bundleWork(ctx context.Context, dir string, secrets
 	// One bundle per job: a new one replaces the last.
 	if old, _ := g.heldBundle(filepath.Base(dir)); old != "" {
 		_ = os.Remove(old)
+		fmt.Printf("vapulad: removed held work %s: this job's newer work replaces it\n", old)
 	}
 	path := filepath.Join(root, filepath.Base(dir)+"@"+fork+".bundle")
 	if err := os.Rename(tmp, path); err != nil {
@@ -190,9 +191,12 @@ func restoreHeld(ctx context.Context, repo, askpass, cloneURL, bundle, fork stri
 	if _, err := runGit(ctx, filepath.Dir(repo), askpass, "clone", "-q", cloneURL, repo); err != nil {
 		return fmt.Errorf("git clone of %s failed", cloneURL)
 	}
+	// The branch the work was made on may be gone, so ask for its commit. A
+	// forge may refuse that; the clone usually has it, and the bundle's fetch
+	// fails below when it does not.
+	_, _ = runGit(ctx, repo, askpass, "fetch", "-q", "origin", fork)
 	for _, args := range [][]string{
 		{"config", "user.name", "Vapula Bot"}, {"config", "user.email", "vapula@localhost"},
-		{"fetch", "-q", "origin", fork}, // the branch the work was made on may be gone
 		{"fetch", "-q", bundle, heldRef}, {"checkout", "-q", "FETCH_HEAD"},
 	} {
 		if out, err := runGit(ctx, repo, askpass, args...); err != nil {
