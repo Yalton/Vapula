@@ -383,3 +383,35 @@ func TestABundleStopsBeingWrittenAtTheLimit(t *testing.T) {
 		}
 	}
 }
+
+// A second restart save replaces what the first one saved. Once the branch
+// holds anything else, the work is held and the branch is left alone.
+func TestARestartSaveReplacesOnlyTheCommitSavedEarlier(t *testing.T) {
+	d := &killedDriver{stopAfterEditDriver{edits: []map[string]string{{"first.txt": "1\n"}},
+		outcomes: []harnesses.RunResult{{}}}}
+	f := newKeepWorkFixture(t, d)
+	ctx := context.Background()
+	items, _ := f.st.ListWorkItemsByEpic(ctx, "ep")
+	died := make(chan struct{})
+	go func() {
+		defer close(died)
+		f.g.ExecuteWorkItem(ctx, &items[0])
+	}()
+	<-died
+	dir := f.g.namedJobDir(&items[0])
+	save := func(file string) string {
+		if err := os.WriteFile(filepath.Join(dir, "repo", file), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		now, _ := f.st.ListWorkItemsByEpic(ctx, "ep")
+		return f.g.SaveInterrupted(ctx, &now[0])
+	}
+	save("second.txt")
+	if note := save("third.txt"); !strings.Contains(f.branchFiles(), "third.txt") {
+		t.Fatalf("second save did not reach the branch: %q", note)
+	}
+	gitIn(t, dir, "--git-dir", "git", "push", "-q", "--force", "origin", "HEAD~1:refs/heads/"+BranchName("d-5"))
+	if note := save("fourth.txt"); strings.Contains(f.branchFiles(), "fourth.txt") || len(heldBundles(f.state)) != 1 {
+		t.Fatalf("a moved branch: files %q, held %v, note %q", f.branchFiles(), heldBundles(f.state), note)
+	}
+}
