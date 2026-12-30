@@ -4,43 +4,17 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"slices"
-	"strings"
 
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/scheduler"
 )
 
-// AgentModels is, per frontier provider, the models the fleet's agents run
-// jobs on, for the check before a deploy (cmd/vapula-providercheck): each
-// pinned agent's model and each model an agent that picks its provider names,
-// or the provider's default when no agent names one. It only reads.
+// AgentModels is, per frontier provider, the models jobs and reviews run on,
+// for the check before a deploy (cmd/vapula-providercheck). It only reads.
 func AgentModels(cfg config.Config) map[string][]string {
-	models := map[string][]string{}
-	add := func(p, m string) {
-		p, m = strings.ToLower(strings.TrimSpace(p)), strings.TrimSpace(m)
-		if m != "" && p != "" && p != "local" && p != "frontier" && !slices.Contains(models[p], m) {
-			models[p] = append(models[p], m)
-		}
-	}
-	settings, err := NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json")).Load()
-	if err == nil {
-		for _, a := range settings.Agents {
-			if a.Archived {
-				continue
-			}
-			add(a.Engine.Provider, a.Engine.Model)
-			for p, m := range a.Engine.Models {
-				add(p, m)
-			}
-		}
-	}
-	for p, m := range cfg.DefaultModels {
-		if len(models[p]) == 0 {
-			add(p, m)
-		}
-	}
-	return models
+	s := &Server{cfg: cfg, settings: NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json"))}
+	s.models = s.newModelSubstitutes() // its tier table holds the default review models
+	return s.namedModels(reviewProviders...)
 }
 
 // FileFaultBead files an agent fault from outside vapulad, as vapulad files

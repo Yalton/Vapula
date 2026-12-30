@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -174,7 +176,9 @@ func writeServerStub(root, template, name, db string) (string, error) {
 	for file, body := range map[string][]byte{
 		"metadata.json":    rawMeta,
 		"dolt-server.port": port,
-		"config.yaml":      []byte("dolt.auto-start: false\n"),
+		// bd 1.4 no longer reads the port file for a server on another
+		// machine; bd 1.3 accepts this line too.
+		"config.yaml": fmt.Appendf(nil, "dolt.auto-start: false\ndolt.port: %s\n", bytes.TrimSpace(port)),
 	} {
 		if err := os.WriteFile(filepath.Join(beads, file), body, 0o644); err != nil {
 			return "", err

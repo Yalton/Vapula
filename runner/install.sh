@@ -91,8 +91,8 @@ install options:
   --set KEY=VALUE        any other configuration key (runner/README.md), the
                          value as JSON; repeat. Not the two secrets.
   --secrets-file FILE    read ticket_secret=... and runner_token=... lines
-                         from FILE (mode 600), or the output of
-                         'python3 -m vapula.apitoken --runner NAME' as it is
+                         from FILE (mode 600); docs/runbook.md, "Minting a
+                         runner token", makes that file
   --secrets-stdin        the same, from standard input
   --secrets-from-config  keep the secrets of the configuration that is there
   --python PATH          the interpreter for the unit (default: python3 if it
@@ -289,9 +289,8 @@ def fail(message):
 
 
 def parse_secrets(text):
-    """ticket_secret=... and runner_token=... lines, or the two values each on the line after
-    the one that announces it, as `python3 -m vapula.apitoken --runner NAME` prints them."""
-    found, previous = {}, ""
+    """ticket_secret=... and runner_token=... lines."""
+    found = {}
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -299,11 +298,6 @@ def parse_secrets(text):
         key, equals, value = line.partition("=")
         if equals and key.strip() in SECRET_KEYS:
             found[key.strip()] = value.strip()
-        elif previous.startswith("ticket secret"):
-            found["ticket_secret"] = line
-        elif previous.startswith("runner token"):
-            found["runner_token"] = line
-        previous = line
     return found
 
 
@@ -334,8 +328,8 @@ def load_secrets(source, config_path):
     else:
         found = parse_secrets(read_private(source, "the secrets file"))
     if not found.get("ticket_secret"):
-        fail("no ticket secret given: a line ticket_secret=..., or the output of "
-             "'python3 -m vapula.apitoken --runner NAME'")
+        fail("no ticket secret given: a line ticket_secret=...; "
+             "see docs/runbook.md, \"Minting a runner token\"")
     return found
 
 

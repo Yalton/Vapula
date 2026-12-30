@@ -13,9 +13,6 @@ import (
 // (the owner, 2026-12-29).
 const DailyChecks = 4
 
-// keepFailed bounds the failed builds remembered.
-const keepFailed = 20
-
 // State is what checks remember between deploys.
 type State struct {
 	Checks []time.Time `json:"checks"`
@@ -48,16 +45,4 @@ func (s State) Save(path string) error {
 func (s *State) OverCap(now time.Time) bool {
 	s.Checks = slices.DeleteFunc(s.Checks, func(t time.Time) bool { return now.Sub(t) >= 24*time.Hour })
 	return len(s.Checks) >= DailyChecks
-}
-
-// Record notes how the check of build ended: a failed build is not checked
-// again, and a build that passed is forgotten as failed.
-func (s *State) Record(build string, blocked bool) {
-	s.Failed = slices.DeleteFunc(s.Failed, func(b string) bool { return b == build })
-	if blocked {
-		s.Failed = append(s.Failed, build)
-		if len(s.Failed) > keepFailed {
-			s.Failed = s.Failed[len(s.Failed)-keepFailed:]
-		}
-	}
 }
