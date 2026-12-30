@@ -247,7 +247,7 @@ func TestWorkCutOffByARestartIsSavedAndContinued(t *testing.T) {
 	if items[0].State != store.WorkStateQueued || store.SavedWork(items[0].PayloadJSON) == "" {
 		t.Fatalf("item %+v; want queued with its work saved", items[0])
 	}
-	if !strings.Contains(items[0].ErrorDetail, "Held work: Left out because they hold a credential: notes.txt") {
+	if !strings.Contains(items[0].ErrorDetail, "Vapula held work: Left out because they hold a credential: notes.txt") {
 		t.Fatalf("record %q; want the dropped file named", items[0].ErrorDetail)
 	}
 	if files := f.branchFiles(); files != ".fleet.json\nwork.txt\n" {
