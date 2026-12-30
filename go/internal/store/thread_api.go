@@ -60,8 +60,7 @@ type APIJobFilter struct {
 // their ClientRef, BaseBranch, Handoff and Client.
 func (s *Store) ListAPIJobs(ctx context.Context, f APIJobFilter) ([]Thread, error) {
 	q := `
-		SELECT t.id, t.kind, t.contact, t.repo, t.title, t.instruction, t.state,
-		       (SELECT ` + threadReason + ` FROM vap_threads WHERE id = t.id),
+		SELECT t.id, t.kind, t.contact, t.repo, t.title, t.instruction, t.state, t.reason,
 		       t.pr_number, t.pr_url, t.past_gate, t.standing_team_id, t.ticket_bead,
 		       t.created_at, t.updated_at, t.version, COALESCE(c.client, ''),
 		       COALESCE(a.client_ref, ''), COALESCE(a.base_branch, ''), COALESCE(a.handoff, 0)

@@ -92,6 +92,29 @@ func (s *Store) FinishAttempt(ctx context.Context, id int64, end AttemptEnd, now
 	return s.touchAttemptThread(ctx, id, now)
 }
 
+// SetKept records on a work item's newest attempt what was kept or lost of
+// its unpublished work; nothing is recorded for an item that never ran.
+func (s *Store) SetKept(ctx context.Context, workItemID, kept string, now time.Time) error {
+	var id int64
+	err := s.db.QueryRowContext(ctx, `UPDATE vap_attempts SET kept = ?
+		WHERE id = (SELECT MAX(id) FROM vap_attempts WHERE work_item_id = ?) RETURNING id`, kept, workItemID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.touchAttemptThread(ctx, id, now)
+}
+
+// ThreadKept is the newest such record of a thread's attempts, "" for none:
+// it stays when the job is queued or run again.
+func (s *Store) ThreadKept(ctx context.Context, threadID string) (kept string) {
+	_ = s.db.QueryRowContext(ctx, `SELECT kept FROM vap_attempts
+		WHERE thread_id = ? AND kept != '' ORDER BY id DESC LIMIT 1`, threadID).Scan(&kept)
+	return kept
+}
+
 // LatestAttempt is a thread's newest attempt, or nil before its first.
 func (s *Store) LatestAttempt(ctx context.Context, threadID string) (*Attempt, error) {
 	var a Attempt

@@ -2,14 +2,12 @@ package scheduler
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -125,16 +123,15 @@ func jobSecrets(js *jobState) []string {
 	return secrets
 }
 
-// recordKept puts what was kept or lost on the job's thread as an event, which
-// the job page and the job API show with the reason (store.ThreadReason) even
-// after the job has run again.
-func (g GitPipelineExecutor) recordKept(ctx context.Context, threadID, note string) {
-	if g.Store == nil || threadID == "" || note == "" {
+// recordKept stores what was kept or lost on the job's record, beside the
+// report, which stays as it is.
+func (g GitPipelineExecutor) recordKept(ctx context.Context, itemID, note string) {
+	if g.Store == nil || note == "" {
 		return
 	}
-	body, _ := json.Marshal(map[string]string{"type": "kept", "text": note})
-	_, _ = g.Store.AddEvent(context.WithoutCancel(ctx), store.ThreadEvent{ThreadID: threadID,
-		EventID: fmt.Sprintf("%s%d", store.KeptEventPrefix, time.Now().UnixNano()), BodyJSON: string(body)})
+	if err := g.Store.SetKept(context.WithoutCancel(ctx), itemID, note, time.Now()); err != nil {
+		fmt.Printf("vapulad could not record kept work item=%s: %v\n", itemID, err)
+	}
 }
 
 // fileList names files for a job's record, at most 50 of them. A name that is
@@ -157,7 +154,7 @@ func fileList(files []string, secrets []string) string {
 // holdWork holds the unpublished work of the checkout in dir as a bundle,
 // records what was kept and returns that sentence ("" when there was no work).
 // It never fails a job.
-func (g GitPipelineExecutor) holdWork(ctx context.Context, dir string, js *jobState) (note string) {
+func (g GitPipelineExecutor) holdWork(ctx context.Context, item *store.WorkItem, dir string, js *jobState) (note string) {
 	if !g.hasCheckout(dir) {
 		return ""
 	}
@@ -165,10 +162,7 @@ func (g GitPipelineExecutor) holdWork(ctx context.Context, dir string, js *jobSt
 	if err != nil {
 		note = redact("The job's unpublished work could not be kept: "+err.Error()+".", jobSecrets(js))
 	}
-	if note != "" {
-		note = ownertext.KeptMarker + " " + note
-	}
-	g.recordKept(ctx, js.ThreadID, note)
+	g.recordKept(ctx, item.ID, note)
 	g.PruneHeld(time.Now())
 	return note
 }

@@ -35,8 +35,8 @@ func TestAJobWaitingForTheOwnerKeepsItsWork(t *testing.T) {
 		t.Fatalf("job directories left: %v", left)
 	}
 	held := heldBundles(state)
-	if len(held) != 1 || !strings.Contains(out.ErrorDetail, held[0]) {
-		t.Fatalf("held %v; detail %q should name it", held, out.ErrorDetail)
+	if len(held) != 1 || !strings.Contains(out.Kept, held[0]) {
+		t.Fatalf("held %v; kept %q should name it", held, out.Kept)
 	}
 	restored := restoreBundle(t, filepath.Join(root, "org", "r.git"), held[0])
 	if b, err := os.ReadFile(filepath.Join(restored, "tests", "test_x.py")); err != nil || string(b) != hashlibFake {
