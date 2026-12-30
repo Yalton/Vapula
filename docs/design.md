@@ -1040,13 +1040,12 @@ writes it into the private tmpfs home after copying the sign-in, with mode 600.
 The variable is unset before agy starts. The tokens are never on the docker or
 agy argv and never in the host copy of the home.
 
-**Pin.** The worker image installs the official 1.4.12 tarball named by
+**Pin.** The worker image installs the official 1.6.5 tarball named by
 Google's update manifest, checked by SHA-512, with
-`AGY_CLI_DISABLE_AUTO_UPDATE=1`. `deploy.sh` copies that binary to
-`~/agent-fleet/bin/agy`, so the host poll runs the same build. The layer is
+`AGY_CLI_DISABLE_AUTO_UPDATE=1` (1.4.12 until 2026-12-29: its sign-in and the
+page's `agy-login` sign-in did not match, vap-mcxm). The layer is
 optional: when the download or its check fails, the image is built without
-`agy`, the deploy removes any old host copy and carries on, and the failing
-poll keeps Antigravity gated. An install that never uses Antigravity does not
+`agy`, and the failing credit check keeps Antigravity gated. An install that never uses Antigravity does not
 depend on Google being reachable.
 
 ## Routing: escalation, not prediction

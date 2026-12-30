@@ -25,7 +25,7 @@ import (
 //     and only the account's own setting is authoritative.
 
 // AgyNoCreditsSettings is the session setting that turns AI-credit overage off.
-// agy 1.4.12 knows the key and refuses an unknown one, so a renamed key fails
+// agy (1.4.12 and 1.6.5) knows the key and refuses an unknown one, so a renamed key fails
 // loudly instead of being ignored.
 const AgyNoCreditsSettings = `{"useG1Credits":false}`
 
