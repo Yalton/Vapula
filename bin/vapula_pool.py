@@ -55,6 +55,21 @@ def pool_list(args, get):
     for row in rows:
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)) + "  " + row[-1])
     print(f"\n{body.get('queue', 0)} run(s) queued")
+    power = body.get("power")
+    if isinstance(power, dict):
+        load = power.get("load")
+        print("power supply: " + (f"{load:.0f}%" if isinstance(load, (int, float)) else "no reading")
+              + "".join(f"; {power[key]}" for key in ("hold", "hold_large") if power.get(key)))
+
+
+def held(pool, cpus):
+    """Why Vapula starts no run of *cpus* cores on any host now, by the pool's `power`, or ""."""
+    power = pool.get("power")
+    if not isinstance(power, dict):
+        return ""  # none configured, or a controller from before it
+    large = power.get("large_cpus")
+    why = power.get("hold") or (power.get("hold_large") if isinstance(large, (int, float)) and cpus >= large else "")
+    return why if isinstance(why, str) else ""
 
 
 def runner_state(host):

@@ -52,7 +52,8 @@ type Server struct {
 	ownerAlert OwnerAlerter
 	// faultWatch remembers which causes of waiting fault beads the owner
 	// was told about (fault_watch.go).
-	faultWatch faultWatch
+	faultWatch  faultWatch
+	computePool *computePoolState // for WatchPower
 	// defaultBranch remembers, per watched repository, the head already
 	// handled there — filed or noted red, or green noted (default_branch_watch.go).
 	defaultBranch defaultBranchWatch

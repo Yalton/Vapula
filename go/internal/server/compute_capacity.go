@@ -100,7 +100,11 @@ func (cp *computePoolState) lease(id, pin string, requires []string, size runSiz
 	if best == nil {
 		return nil, "", refusal, reason
 	}
+	if why := cp.power.refuses(size.promise(best), now); why != "" {
+		return nil, "", why, "no host free"
+	}
 	if !dryRun {
+		cp.power.started(size.promise(best), now)
 		cp.runs[id] = &computeRunRecord{ID: id, Host: best.Name, DataURL: best.DataURL, State: "leased",
 			Command: command, Created: now.Unix(), CPUs: size.promise(best)}
 	}
@@ -140,7 +144,7 @@ func (cp *computePoolState) choose(pin string, requires []string, size runSize, 
 			continue
 		}
 		l := loads[name]
-		if size.room(h, l) != "" {
+		if size.room(h, l) != "" || cp.power.bars(name, now) != "" {
 			later = true
 			continue
 		}

@@ -171,7 +171,7 @@ reason on standard error:
 |---|---|---|
 | 64 | call or tree refused before anything is sent (including a snapshot over the limit) | fix the invocation or exclude large paths |
 | 69 | controller or runner unreachable | fall back to a capped local run |
-| 70 | runner failed (image, container, disk, or outputs fetch refused/failed) | retry once, then fall back |
+| 70 | runner failed (image, container, disk, or outputs fetch refused/failed), or Vapula stopped the run to protect the power supply | retry once, then fall back |
 | 75 | no host free within `--wait` | retry later or fall back |
 | 78 | `client.env` or `.vapula/run.toml` unusable | fix the configuration |
 | 124 | run timed out (`--timeout`) | raise `--timeout` or split the run |
@@ -542,6 +542,30 @@ how many cores other work is using. `vapula run --dry-run` prints, under
 the host it would be given, one `passed over:` line for each host that
 could take the run and is given none now, with the reason.
 
+**Power** (`vap-kpp2`). Hosts that share a power supply share its ceiling,
+which no figure of a single host shows. With `compute.power` in the
+controller's configuration the router reads the supply's load, in percent,
+every `read_every_seconds` (15), and holds the pool to it:
+
+- Above `start_max` (80) no new run starts. The answer is "no host free",
+  so a client with `--wait` queues.
+- A run of `heavy_cpus` (4) cores or more starts at least
+  `heavy_spacing_seconds` (120) after the one before it, so that the first
+  shows in the reading before the second starts. Smaller runs are not spaced.
+- When every reading has been above `stop_above` (95) for
+  `stop_after_seconds` (120), the newest run is stopped, and after as long
+  again the next. Its client says why and exits 70: the command did not fail.
+- With no reading for four periods, the hosts named in
+  `hosts_that_need_a_reading` are given no run and the others go on without
+  the limits above. Nothing is stopped on a load nobody saw.
+
+`source` names the kind of reading. There is one, `prometheus`: `url` is the
+server and `query` an instant query that gives exactly one series. Another
+kind is one more entry in `powerMeters` (`go/internal/server/compute_power.go`).
+Without `source` nothing is read or held. `GET /pool` shows it as `power`:
+the `load`, and in `hold` and `hold_large` why no run, or none of
+`large_cpus` cores or more, starts now.
+
 A runner from before `busy` says nothing of it and is read as not busy; one
 from before `cores_in_use_elsewhere`, or on a kernel whose `/proc/stat`
 cannot be read, says nothing of its cores and every one of them counts as
@@ -563,7 +587,7 @@ these except `GET /runs`, and `POST /runs` never queues. Under
 | `POST /runs/{id}/stop` | client | cancel |
 | `POST /runs/{id}/ticket` | client | a fresh ticket for its own run: status, outputs and cancel on the runner, never a start |
 | `GET /runs` | client | this client's recent runs |
-| `GET /pool` | client | hosts, labels, free cores, idle cores, pressure, whether each is disabled, busy elsewhere, in use by other work or above its pressure threshold, queue length |
+| `GET /pool` | client | hosts, labels, free cores, idle cores, pressure, whether each is disabled, busy elsewhere, in use by other work or above its pressure threshold, queue length, the power supply's load |
 | `POST /hosts/register` | runner | announce name, labels, cores, version, data URL, and the runs and run size it takes |
 | `POST /hosts/heartbeat` | runner | pressure, running runs, whether the host is busy with other work, its cores and how many other work is using; answers runs to stop |
 | `POST /runs/{id}/result` | runner | exit status, timings, failure reason |

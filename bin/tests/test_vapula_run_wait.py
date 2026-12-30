@@ -109,3 +109,37 @@ def test_an_expired_ticket_at_the_first_try_is_still_an_error(cli_and_clock):
     with pytest.raises(cli.RunError) as error:
         attend(cli, clock, full)
     assert "ticket refused: expired" in str(error.value)
+
+
+def test_a_held_pool_gives_a_dry_run_no_host_and_says_why():
+    cli = load_cli()
+    host = {"name": "box", "live": True, "enabled": True, "labels": ["rust"], "cores": 8, "free_cores": 8}
+    choice = lambda cpus, **power: cli._choice({"hosts": [host], "power": power}, cpus, ["rust"], None)
+    high = "the power supply is at 90%"
+    assert choice(1, hold=high, hold_large="", large_cpus=4) == (None, [("all hosts", high)])
+    # The space between large runs holds only large ones.
+    spaced = {"hold": "", "hold_large": "another large run started", "large_cpus": 4}
+    assert choice(4, **spaced)[1] == [("all hosts", "another large run started")]
+    assert choice(3, **spaced)[0] == host
+    assert cli._choice({"hosts": [host], "power": None}, 4, ["rust"], None)[0] == host
+
+
+class Accepted:
+    status = 200
+
+
+@pytest.mark.parametrize("why", ["the power supply was above 95%", ""])
+def test_a_run_vapula_stopped_is_a_pool_failure_and_not_the_commands(cli_and_clock, monkeypatch, capsys, why):
+    cli, clock = cli_and_clock
+    full = FullRunner(cli, clock, expires=int(clock.now) + 60)
+    full.runner.start = lambda *_: Accepted()
+    monkeypatch.setattr(cli, "follow", lambda *_: {"exit_status": 143, "outcome": "stopped"})
+    router = argparse.Namespace(failure=lambda _run: why)
+    args = argparse.Namespace(wait=1800, detach=False)
+    attend = lambda: cli._attend(args, router, full.runner, b"{}", None, 0, None, [], None, clock.now + 1800)
+    if why:
+        with pytest.raises(cli.RunError) as error:
+            attend()
+        assert error.value.code == cli.EX_RUNNER and why in str(error.value)
+    else:
+        assert attend() == 143

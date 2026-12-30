@@ -267,6 +267,7 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // default-branch watches.
 func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
 	go srv.WatchFaults(ctx, signals.OwnerAlert)
+	go srv.WatchPower(ctx)
 	go srv.WatchDefaultBranches(ctx) // a red default branch files a bead (vap-5d5n)
 	go runApprovalSweep(ctx, st)
 	go runDiskWatch(ctx, &diskWatch{dir: cfg.StateDir, st: st, fault: srv.FileAgentFault, page: signals.OwnerAlert,
