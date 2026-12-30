@@ -96,6 +96,12 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err != nil {
 		return envBlocked("git checkout of " + branch + " failed: " + out)
 	}
+	if from := store.StartFrom(item.PayloadJSON); from != "" && itemBench(item) == nil {
+		if problem := g.startFromBranch(ctx, item, repoDir, askpass, branch, from); problem != "" {
+			return envBlocked(problem)
+		}
+		continued = true
+	}
 	if continued {
 		prompt += continuedBranchNote
 	}

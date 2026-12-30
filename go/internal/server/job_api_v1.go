@@ -265,14 +265,16 @@ func (s *Server) handleAPIJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 type apiJobRequest struct {
-	Kind          string `json:"kind"`
-	Contact       string `json:"contact"`
-	Tier          string `json:"tier"`
-	Repo          string `json:"repo"`
-	Instruction   string `json:"instruction"`
-	ClientRef     string `json:"client_ref"`
-	Handoff       bool   `json:"handoff"`
-	BaseBranch    string `json:"base_branch"`
+	Kind        string `json:"kind"`
+	Contact     string `json:"contact"`
+	Tier        string `json:"tier"`
+	Repo        string `json:"repo"`
+	Instruction string `json:"instruction"`
+	ClientRef   string `json:"client_ref"`
+	Handoff     bool   `json:"handoff"`
+	BaseBranch  string `json:"base_branch"`
+	// StartFrom is a branch of repo the job starts from (vap-oedy).
+	StartFrom     string `json:"start_from"`
 	PastUsageGate string `json:"past_usage_gate"`
 	// Large marks a large job, counted against the day's large-job budget
 	// (large_budget.go); it must name a frontier agent.
@@ -372,6 +374,10 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 				return
 			}
 		}
+		if status, msg := s.checkStartFrom(r, repo, body.StartFrom); status != 0 {
+			writeError(w, r, status, msg, store.StartFromKey, nil)
+			return
+		}
 
 		// Asked before the locks too: it runs bd.
 		sizeL := s.namesLargeBead(r.Context(), repo, body.Instruction)
@@ -423,7 +429,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 		}
 		th, err := directSvc.SubmitDirectJob(r.Context(), jobs.DirectJob{
 			Contact: contact, Repo: repo, Instruction: body.Instruction, PastGate: body.PastUsageGate,
-			Client: clientName(r), ClientRef: ref, BaseBranch: body.BaseBranch, Handoff: body.Handoff,
+			Client: clientName(r), ClientRef: ref, BaseBranch: body.BaseBranch, Handoff: body.Handoff, StartFrom: body.StartFrom,
 			ReplacesThread: replaces,
 		})
 		if err != nil {
@@ -479,9 +485,15 @@ func (s *Server) apiContact(r *http.Request, contact, tier string) (string, stri
 // checkBaseBranch asks the forge whether branch exists in repo: 400 when it
 // does not, 503 when the forge cannot say.
 func (s *Server) checkBaseBranch(r *http.Request, repo, branch string) (int, string) {
+	return s.checkBranch(r, repo, branch, "base_branch", "base branch")
+}
+
+// checkBranch says whether branch exists in repo; field and what name it
+// in the refusal.
+func (s *Server) checkBranch(r *http.Request, repo, branch, field, what string) (int, string) {
 	bc, ok := s.forge.(adapters.BranchChecker)
 	if !ok {
-		return http.StatusServiceUnavailable, "this forge cannot check base_branch"
+		return http.StatusServiceUnavailable, "this forge cannot check " + field
 	}
 	target, err := adapters.ParseRepoTarget(repo, "", "", "")
 	if err != nil {
@@ -490,9 +502,9 @@ func (s *Server) checkBaseBranch(r *http.Request, repo, branch string) (int, str
 	exists, err := bc.BranchExists(r.Context(), target.ForgeOwner(), target.Name, branch)
 	switch {
 	case err != nil:
-		return http.StatusServiceUnavailable, fmt.Sprintf("could not verify base branch %q in %s", branch, repo)
+		return http.StatusServiceUnavailable, fmt.Sprintf("could not verify %s %q in %s", what, branch, repo)
 	case !exists:
-		return http.StatusBadRequest, fmt.Sprintf("unknown base branch %q in %s", branch, repo)
+		return http.StatusBadRequest, fmt.Sprintf("unknown %s %q in %s", what, branch, repo)
 	}
 	return 0, ""
 }
