@@ -15,7 +15,7 @@ import (
 
 // PrivateScan is config.json "private_scan": the private data a job's branch
 // must not carry to a repository the public can read: every one the forge does
-// not call private. Patterns and Allow replace the defaults.
+// not call private, and every watcher repair. Patterns and Allow replace the defaults.
 type PrivateScan struct {
 	Patterns map[string]string `json:"patterns,omitempty"` // kind -> regexp
 	Allow    string            `json:"allow,omitempty"`    // matches that may be published
@@ -34,8 +34,8 @@ const privateAllow = `@(?:[\w-]+\.)*(?:example(?:\.com|\.org|\.net)?|test|invali
 
 // mark records, in the git directory the worker cannot reach, that pushes
 // from this checkout are scanned.
-func (p PrivateScan) mark(repoDir, base string, private bool) error {
-	if private {
+func (p PrivateScan) mark(repoDir, base, payload string, private bool) error {
+	if private && !strings.Contains(payload, `"red_repair":true`) {
 		return nil
 	}
 	p.Base = base

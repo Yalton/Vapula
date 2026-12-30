@@ -23,6 +23,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		want                string
 		other               string // a second, empty file
 		held                bool
+		payload             string
 	}{
 		{name: "address", file: "dial " + scanIP, want: "private address in notes.txt"},
 		{name: "home folder", file: scanHome, want: "home folder in notes.txt"},
@@ -32,6 +33,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		{name: "held checkout", file: scanIP, held: true, want: "private address in notes.txt"},
 		{name: "message", file: "clean", message: "see " + scanLAN, want: ".lan name in a commit message"},
 		{name: "documentation examples", file: "a@example.com git@host.org " + "/ho" + "me/user/x 192.0.2.1 icon@2x.png", message: "Co-Authored-By: A <noreply@anthropic.com>"},
+		{name: "repair in a private repository", file: scanIP, private: true, payload: `{"red_repair":true}`, want: "private address in notes.txt"},
 		{name: "private repository", file: scanIP, private: true},
 	}
 	for _, c := range cases {
@@ -56,7 +58,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 			if err := isolateGitDir(ctx, repo); err != nil {
 				t.Fatal(err)
 			}
-			if err := (PrivateScan{}).mark(repo, "main", c.private); err != nil {
+			if err := (PrivateScan{}).mark(repo, "main", c.payload, c.private); err != nil {
 				t.Fatal(err)
 			}
 			run := func(args ...string) {
