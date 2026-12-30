@@ -1016,9 +1016,9 @@ work is held on the host as a git bundle under `held-work/` instead. The WIP com
 is squashed into the job's one commit when it publishes (vap-ozfn). The push
 leaves out any file that holds a credential and the job's record names it. A
 job a restart cut off, whose worker is gone, is saved the same way before it
-is queued again, except that this save replaces only a commit saved earlier:
-a branch holding anything else, such as published work, is left as it is and
-the work is held.
+is queued again. Either save replaces only a commit saved on the branch
+earlier: a branch holding anything else, such as published work, is left as it
+is and the work is held.
 
 **Owner messages.** Headless `agy` takes no input mid-turn, so a message waits
 for the turn to end. The finished turn then continues the same conversation

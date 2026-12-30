@@ -36,6 +36,7 @@ func (g GitPipelineExecutor) startFromBranch(ctx context.Context, item *store.Wo
 		if err := g.Store.StartedFrom(ctx, item.ID, sha); err != nil {
 			return "could not record the start_from commit: " + err.Error()
 		}
+		item.PayloadJSON = store.WithSavedWork(item.PayloadJSON, sha) // this attempt's copy too
 	}
 	return ""
 }
