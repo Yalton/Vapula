@@ -4,6 +4,7 @@ import { AgentSettings, ApiError, api, CliProvider, Contact, CredentialStatus, E
 import { ProviderSignIns, SignedOutNotice } from "./ProviderSignIn";
 import { AgentAvatar } from "./AgentIdentity";
 import { FieldMessage, type FieldError } from "./FieldMessage";
+import { RepairSettings } from "./RepairSettings";
 import { ScannerTrustSettings } from "./ScannerTrustSettings";
 import { DEFAULT_ORDER, OtherConfigOverview, TechnicalDetails } from "./OtherConfiguration";
 import { CredentialSettings } from "./CredentialSettings";
@@ -24,6 +25,7 @@ const idleOf = (agent: AgentSettings) => agent.idle_minutes ?? DEFAULT_IDLE_MINU
 const wholeIn = (value: unknown, low: number, high: number) =>
   typeof value === "number" && Number.isInteger(value) && value >= low && value <= high;
 const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint", "fleet.review_agents",
+  "fleet.watch_default_branch", "fleet.repair_contact",
   ...["claude", "antigravity", "codex"].map((p) => `fleet.review_models.${p}`)];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
 const TABS = { agents: "Agents", fleet: "Fleet", team: "Default team", providers: "Providers", record: "Track record", other: "Other configuration" } as const;
@@ -723,6 +725,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
         })}
         <FieldMessage error={error} field="fleet.drill_frontier_out" name="drill_frontier_out" />
       </fieldset>
+      <RepairSettings fleet={fleet} agents={settings.agents} error={error} input={input} label={label} onChange={setFleet} />
       <button onClick={() => saveFleet()} disabled={busy}
         className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save fleet settings</button>
     </section>}

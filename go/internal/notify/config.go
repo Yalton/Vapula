@@ -23,21 +23,13 @@ type Config struct {
 	// yet or freeing disk space: "Ask <helper> to ...". Empty: "your agent
 	// session".
 	OwnerHelper string `json:"owner_helper,omitempty"`
-	// WatchDefaultBranch names the repositories ("owner/name") whose
-	// default-branch head vapulad watches for failing checks (vap-5d5n,
-	// docs/signals.md). Nothing is watched unless it is listed.
-	WatchDefaultBranch []string `json:"watch_default_branch,omitempty"`
 	// NotRequiredContexts are check contexts that do not make a watched
 	// default branch red, each either a context name or a pattern whose "*"
 	// matches any run of characters ("deploy/*").
 	NotRequiredContexts []string `json:"not_required_contexts,omitempty"`
-	// RepairContact names the agent that repairs a watched branch that stays
-	// red; unset starts no repair. RepairAfterMinutes is how long a head stays
-	// red first (default 20), and RepairPublic lists the watched public
-	// repositories whose checks may be repaired (no other public one is).
-	RepairContact      string   `json:"repair_contact,omitempty"`
-	RepairAfterMinutes float64  `json:"repair_after_minutes,omitempty"`
-	RepairPublic       []string `json:"repair_public,omitempty"`
+	// RepairAfterMinutes is how long a head stays red before its repair
+	// starts (default 20). The rest is in the Fleet settings.
+	RepairAfterMinutes float64 `json:"repair_after_minutes,omitempty"`
 	// WatchMailboxes maps a standing mailbox to the hours it may go unread
 	// before vapulad files a fault bead (vap-m9dal, docs/signals.md).
 	// Unset watches nothing.

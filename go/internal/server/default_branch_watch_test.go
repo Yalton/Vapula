@@ -154,7 +154,7 @@ func TestTheDefaultBranchWatchFilesNotesGreens(t *testing.T) {
 	fb := &watchBeads{}
 	srv.faultBeads = fb
 	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
-	srv.vapulaCfg.Signals.WatchDefaultBranch = []string{"agents/Vapula"}
+	saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = []string{"agents/Vapula"} })
 	srv.vapulaCfg.Signals.NotRequiredContexts = []string{"deploy/*"}
 	ctx := context.Background()
 
@@ -259,7 +259,7 @@ func TestTheDefaultBranchWatchAfterARestart(t *testing.T) {
 	srv.faultBeads = fb
 	db := t.TempDir()
 	srv.vapulaCfg.Canary.FaultDatabase = db
-	srv.vapulaCfg.Signals.WatchDefaultBranch = []string{"agents/Vapula"}
+	saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = []string{"agents/Vapula"} })
 	ctx := context.Background()
 
 	// The bead was filed before the restart; this fresh watch does not remember it.
@@ -329,7 +329,7 @@ func TestTheDefaultBranchWatchWaitsForConfigAndAWorkingForge(t *testing.T) {
 	}
 
 	// Watched, but the repository cannot be read: nothing is filed.
-	srv.vapulaCfg.Signals.WatchDefaultBranch = []string{"agents/Vapula"}
+	saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = []string{"agents/Vapula"} })
 	ff.repoDown = true
 	srv.checkDefaultBranches(ctx)
 	if len(fb.created) != 0 {
@@ -403,5 +403,18 @@ func TestARedBranchBeadNamesItsProject(t *testing.T) {
 	body := agentFaultBody(scheduler.AgentFault{Title: "x", Repo: "org/app", Phase: defaultBranchPhase, Detail: "ci / unit failed"})
 	if got := faultBeadRepo(body); got != "org/app" {
 		t.Fatalf("faultBeadRepo = %q from:\n%s", got, body)
+	}
+}
+
+// saveFleet changes the stored Fleet limits, as a save on the Fleet page does.
+func saveFleet(t *testing.T, srv *Server, change func(*FleetLimits)) {
+	t.Helper()
+	set, err := srv.settings.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(&set.Fleet)
+	if _, _, err := srv.settings.Save(set, set.Version); err != nil {
+		t.Fatal(err)
 	}
 }
