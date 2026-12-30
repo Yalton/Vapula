@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/intake"
+	"vapula.dev/vapula/internal/jobs"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -40,6 +42,90 @@ func (w *watchBeads) Close(_ context.Context, _, beadID, _ string) error {
 		}
 	}
 	return nil
+}
+
+func (w *watchBeads) AddLabel(_ context.Context, _, beadID, label string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := range w.beads {
+		if w.beads[i].ID == beadID {
+			w.beads[i].Labels = append(w.beads[i].Labels, label)
+		}
+	}
+	return nil
+}
+
+func (w *watchBeads) Release(_ context.Context, _, beadID string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := range w.beads {
+		if w.beads[i].ID == beadID {
+			w.beads[i].Status, w.beads[i].Assignee = "open", ""
+		}
+	}
+	return nil
+}
+
+// readyBeads is a beads database whose ready list is what it is given.
+type readyBeads struct {
+	adapters.BeadsSource
+	ready []adapters.SourceBead
+}
+
+func (b readyBeads) ListReady(context.Context, string) ([]adapters.SourceBead, error) {
+	return b.ready, nil
+}
+
+// A repair that ends without a pull request hands its bead back: the answer is
+// noted, the claim released, intake leaves it alone, and no second job starts.
+func TestARepairWithoutAPullRequestReleasesTheBead(t *testing.T) {
+	r := newRepairRig(t)
+	ctx := context.Background()
+	r.red("aaa111")
+	r.pass(0)
+	r.pass(21 * time.Minute)
+	job := r.jobs()[0]
+	said := "No change made: the runner lost the network, see https://ci.example/run/1 token=abc123"
+	if err := r.srv.store.UpdateThreadResult(ctx, job.ID, "blocked", said, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	r.pass(10 * time.Minute)
+	r.pass(10 * time.Minute)
+	r.wantJobs(1, "after the repair changed nothing")
+	b := r.beads.bead(0)
+	if b.Status != "open" || b.Assignee != "" {
+		t.Fatalf("the bead is not released: %+v", b)
+	}
+	notes := strings.Join(r.beads.allNotes(), "\n")
+	if strings.Count(notes, "the runner lost the network") != 1 || strings.Contains(notes, "abc123") || strings.Contains(notes, "ci.example") {
+		t.Fatalf("notes = %q", notes)
+	}
+	report := intake.Watcher{Store: r.srv.store, Beads: readyBeads{ready: []adapters.SourceBead{b}}}.
+		PollOnce(ctx, []intake.EnrolledRepo{{Repo: "agents/Vapula", Database: "vap", DefaultAgent: "local"}})
+	if report.Enqueued != 0 {
+		t.Fatalf("intake took the released bead as new work")
+	}
+	r.green("bbb222")
+	r.pass(10 * time.Minute)
+	if b := r.beads.bead(0); b.Status != "closed" {
+		t.Fatalf("green again leaves the bead open: %+v", b)
+	}
+}
+
+// A pull request that failed review or its checks is still the repair's.
+func TestARepairWithAPullRequestKeepsTheBead(t *testing.T) {
+	r := newRepairRig(t)
+	r.red("aaa111")
+	r.pass(0)
+	r.pass(21 * time.Minute)
+	job := r.jobs()[0]
+	if err := r.srv.store.UpdateThreadResult(context.Background(), job.ID, "needs_owner", "the review failed", 7, ""); err != nil {
+		t.Fatal(err)
+	}
+	r.pass(10 * time.Minute)
+	if b := r.beads.bead(0); b.Assignee != repairClient {
+		t.Fatalf("the claim was released: %+v", b)
+	}
 }
 
 type repairRig struct {
@@ -84,6 +170,16 @@ func newRepairRig(t *testing.T) *repairRig {
 		f.WatchDefaultBranch, f.RepairContact = []string{"agents/Vapula"}, "local"
 	})
 	return r
+}
+
+// finishJobs ends every job, as a scheduler would.
+func (r *repairRig) finishJobs() {
+	r.t.Helper()
+	for _, j := range r.jobs() {
+		if err := r.srv.store.UpdateThreadResult(context.Background(), j.ID, "done", "", 0, ""); err != nil {
+			r.t.Fatal(err)
+		}
+	}
 }
 
 // pass moves the clock on and makes one pass of the watch.
@@ -163,6 +259,7 @@ func TestARedBranchGetsOneRepairJob(t *testing.T) {
 	}
 
 	// A later red spell is a new one and may have its own repair.
+	r.finishJobs()
 	r.red("ddd444")
 	r.pass(time.Hour)
 	r.pass(21 * time.Minute)
@@ -191,14 +288,25 @@ func TestWhenNoRepairStarts(t *testing.T) {
 		jobs int
 		says string
 	}{
-		"no agent named":      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
-		"a wrong agent name":  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
-		"a public repository": {set: func(r *repairRig) { r.private = false }},
-		"a listed public one": {set: func(r *repairRig) { r.private, r.srv.vapulaCfg.Signals.RepairPublic = false, []string{"agents/Vapula"} }, jobs: 1},
-		"an open fix":         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
-		"only bot updates":    {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "dependabot/y"} }, jobs: 1},
-		"a shorter set wait":  {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 5 }, jobs: 1},
-		"a longer set wait":   {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 60 }},
+		"no agent named":                      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
+		"a wrong agent name":                  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
+		"a public repository":                 {set: func(r *repairRig) { r.private = false }, jobs: 1},
+		"an open fix":                         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
+		"only bot updates":                    {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "dependabot/y"} }, jobs: 1},
+		"a shorter set wait":                  {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 5 }, jobs: 1},
+		"a longer set wait":                   {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 60 }},
+		"an unfinished job in the repository": {set: func(r *repairRig) { r.addJob("Agents/vapula", "", "running") }},
+		"a repair unfinished elsewhere":       {set: func(r *repairRig) { r.addJob("agents/other", repairClient, "queued") }},
+		"the day's repairs used up": {set: func(r *repairRig) {
+			for range 4 {
+				r.addJob("agents/other", repairClient, "done")
+			}
+		}},
+		"three repairs today": {set: func(r *repairRig) {
+			for range 3 {
+				r.addJob("agents/other", repairClient, "done")
+			}
+		}, jobs: 1},
 		"someone has claimed it": {set: func(r *repairRig) {
 			r.pass(0)
 			_ = r.beads.Claim(context.Background(), "", "vap-w1", "someone")
@@ -209,8 +317,9 @@ func TestWhenNoRepairStarts(t *testing.T) {
 			r.red("aaa111")
 			c.set(r)
 			r.pass(0)
+			before := len(r.jobs())
 			r.pass(21 * time.Minute)
-			r.wantJobs(c.jobs, name)
+			r.wantJobs(before+c.jobs, name)
 			if !strings.Contains(r.srv.defaultBranch.problem, c.says) {
 				t.Fatalf("problem = %q, want %q", r.srv.defaultBranch.problem, c.says)
 			}
@@ -281,5 +390,20 @@ func TestSavingTheWatchedRepositoriesAndRepairAgent(t *testing.T) {
 	}
 	if set, _ := r.srv.settings.Load(); set.Fleet.WatchDefaultBranch != nil {
 		t.Fatalf("an empty list saved as %q", set.Fleet.WatchDefaultBranch)
+	}
+}
+
+// addJob puts a job in the store, submitted now by client.
+func (r *repairRig) addJob(repo, client, state string) {
+	r.t.Helper()
+	ctx := context.Background()
+	th, err := jobs.DirectService{Store: r.srv.store, Now: r.srv.now}.SubmitDirectJob(ctx, jobs.DirectJob{
+		Contact: "local", Repo: repo, Instruction: "work", Client: client,
+	})
+	if err == nil {
+		err = r.srv.store.UpdateThreadResult(ctx, th.ID, state, "", 0, "")
+	}
+	if err != nil {
+		r.t.Fatal(err)
 	}
 }
