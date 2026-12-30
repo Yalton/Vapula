@@ -20,11 +20,11 @@ export function RepairSettings({ fleet, agents, error, input, label, onChange }:
       <label htmlFor="fleet-repair" className={label}>Agent that repairs it</label>
       <select id="fleet-repair" className={input} aria-describedby="fleet-watch-note" value={fleet.repair_contact ?? ""}
         onChange={(e) => onChange({ ...fleet, repair_contact: e.target.value })}>
-        <option value="">Nobody, only file a bead</option>
+        <option value="">Nobody, only record a task</option>
         {choices.map((a) => <option key={a.id} value={a.id}>{a.name}{a.archived ? " (archived)" : ""}</option>)}
       </select>
       <FieldMessage error={error} field="fleet.repair_contact" name="repair_contact" />
     </div>
-    <p id="fleet-watch-note" className="text-xs text-slate-400">When checks stay red on a listed main branch, Vapula files a bead and starts one repair job; a public repository normally gets only the bead. An empty list is off.</p>
+    <p id="fleet-watch-note" className="text-xs text-slate-400">When checks stay red on a listed main branch, Vapula records a task and, if an agent is chosen, has it try one repair. A public repository gets only the task unless the server setup allows its repair. An empty list is off.</p>
   </div>;
 }

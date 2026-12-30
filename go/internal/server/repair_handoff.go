@@ -158,7 +158,7 @@ func (s *Server) validateRepairSettings(ctx context.Context, next *FleetSettings
 		}
 		if s.forge != nil {
 			if _, err := s.forge.GetRepo(ctx, owner, repo); err != nil {
-				return &settingsError{"Vapula cannot read " + ref + ": check the name and that the bot has access", "fleet.watch_default_branch"}
+				return &settingsError{"Vapula cannot open " + ref + ": check the spelling and that Vapula has access to it", "fleet.watch_default_branch"}
 			}
 		}
 	}
