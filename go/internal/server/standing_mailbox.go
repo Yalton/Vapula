@@ -120,6 +120,9 @@ func (s *Server) callScopedMailTool(ctx context.Context, c *VapulaAPIClient, nam
 	case "list_agents":
 		return s.scopedMailRoster(ctx, now)
 	case "inbox":
+		if err := s.store.SetMeta(ctx, mailboxReadKey+box, s.refusalClock().Unix()); err != nil {
+			return nil, err
+		}
 		msgs, err := s.store.ListInboxMail(ctx, key, 0, now)
 		if err != nil {
 			return nil, err
