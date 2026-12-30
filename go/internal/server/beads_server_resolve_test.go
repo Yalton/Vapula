@@ -52,7 +52,7 @@ func serverBeads(t *testing.T) (root string, bdLog func() string) {
 	}
 	for f, body := range map[string]string{
 		"metadata.json":    `{"backend":"dolt","dolt_mode":"server","dolt_server_host":"10.0.0.1","dolt_server_user":"beads","dolt_database":"tmpl","project_id":"x"}`,
-		"dolt-server.port": "3307",
+		"dolt-server.port": "3307\n",
 	} {
 		if err := os.WriteFile(filepath.Join(tmpl, f), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
@@ -99,8 +99,11 @@ func TestResolveBeadsDirWritesAStubForAServerDatabase(t *testing.T) {
 	if err != nil || meta["dolt_database"] != "LocalIRS" || meta["dolt_server_host"] != "10.0.0.1" || meta["project_id"] != "pid-localirs" {
 		t.Errorf("stub metadata = %v (%v)", meta, err)
 	}
-	if port, _ := os.ReadFile(filepath.Join(dir, ".beads", "dolt-server.port")); string(port) != "3307" {
+	if port, _ := os.ReadFile(filepath.Join(dir, ".beads", "dolt-server.port")); string(port) != "3307\n" {
 		t.Errorf("stub port = %q", port)
+	}
+	if config, _ := os.ReadFile(filepath.Join(dir, ".beads", "config.yaml")); string(config) != "dolt.auto-start: false\ndolt.port: 3307\n" {
+		t.Errorf("stub config = %q", config)
 	}
 	// The next lookup finds the stub without asking the server.
 	before := bdLog()
