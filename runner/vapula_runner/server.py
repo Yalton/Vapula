@@ -86,7 +86,7 @@ _MAX_SKIPPED_LISTED = 50
 _TAIL_BYTES = 64 << 10
 _LABEL = re.compile(r"[a-z0-9][a-z0-9_.-]{0,39}")     # the controller's rule for a host label
 _MAX_LABELS = 32
-_RUNNER_TOKEN = re.compile(r"vaprun_[!-~]{8,248}")      # as python3 -m vapula.apitoken --runner mints it
+_RUNNER_TOKEN = re.compile(r"vaprun_[!-~]{8,248}")      # as made by docs/runbook.md, "Minting a runner token"
 _EXTENDED_TYPES = (tarfile.XHDTYPE, tarfile.SOLARIS_XHDTYPE, tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK)
 
 
@@ -240,8 +240,8 @@ class Config:
             controller_address(self.controller_url)
             # Said without the value: the message must never hold the token.
             need(bool(_RUNNER_TOKEN.fullmatch(self.runner_token)),
-                 "runner_token must be this host's runner token (vaprun_...), from "
-                 "python3 -m vapula.apitoken --runner NAME on the controller")
+                 "runner_token must be this host's runner token (vaprun_...), made as "
+                 "docs/runbook.md, \"Minting a runner token\", says")
         need(isinstance(self.labels, (list, tuple)) and len(self.labels) <= _MAX_LABELS and all(
             isinstance(label, str) and _LABEL.fullmatch(label) for label in self.labels),
             f"labels must be a list of at most {_MAX_LABELS} labels (a lower-case letter or digit, "

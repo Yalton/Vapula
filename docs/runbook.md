@@ -1767,18 +1767,34 @@ load and what is held. "no reading" there means the query gives nothing:
 
 ### Minting a runner token
 
-On `$HOST`, in `~/agent-fleet/controller`:
+On `$HOST`, as Vapula's account. It writes the host's entry into
+`compute.runners` and the two values into `~/runner-secrets`, and shows
+neither:
 
 ```sh
-python3 -m vapula.apitoken --runner NAME      # prints the ticket secret and the runner token, once
+umask 077; python3 - NAME > ~/runner-secrets <<'EOF'
+import hashlib, json, os, secrets, sys
+name, path = sys.argv[1], os.path.expanduser("~/.config/vapula/config.json")
+config = json.load(open(path))
+runners = config.setdefault("compute", {}).setdefault("runners", [])
+entry = next((r for r in runners if r["name"] == name), None)
+if entry is None:
+    runners.append(entry := {"name": name})
+token, secret = "vaprun_" + secrets.token_urlsafe(32), secrets.token_hex(32)
+entry.update(token_sha256=hashlib.sha256(token.encode()).hexdigest(), ticket_secret=secret)
+with open(path + ".new", "w") as handle:
+    handle.write(json.dumps(config, indent=2, ensure_ascii=False) + "\n")
+os.replace(path + ".new", path)
+print(f"ticket_secret={secret}\nrunner_token={token}")
+EOF
 systemctl --user restart vapula
 ```
 
-It writes the host's entry into `compute.runners`. Run again it replaces
-both values, and the host then needs the new pair. `--runner NAME --revoke`
-removes the host. Carry the two values to the host in a file only its
-account can read (`chmod 600`), or pipe the command's output straight into
-the install's `--secrets-stdin`; do not put them on a command line.
+Run again for the same host it replaces both values, and the host then
+needs the new pair. To remove a host, delete its entry from
+`compute.runners` and restart. Carry the file to the host as it is
+(`chmod 600`) for the install's `--secrets-file`, and delete it on both
+machines afterwards; do not put the values on a command line.
 
 ### Adding a host
 
@@ -1912,7 +1928,7 @@ says about once a minute how long it has waited and why each host is
 passed over. To see why a host is passed over:
 
 ```sh
-python3 -m vapula.compute_admin list            # IDLE: idle cores of all the host has; WHY: cores in use by other work
+vapula pool list                                # NOTE: why a host takes no run
 vapula run --dry-run --cpus 4 -- true           # "passed over: NAME (9.6 of 12 cores are in use by other work, 2.4 idle)"
 ```
 
@@ -1952,9 +1968,6 @@ the changed `config.json`.
 
 ### Budgets
 
-- **Per client**, on the controller: `python3 -m vapula.apitoken CLIENT
-  --max-compute-runs N --max-compute-cores N --max-compute-runs-per-hour N`
-  (defaults 2, 8 and 60).
 - **Per host**, in the runner's configuration (`--set`): `max_runs` (runs
   at once), `max_cpus` (the most one run may ask for), `pool_cpus` (cores
   the host gives the pool over all its runs), `default_memory` and
@@ -2011,7 +2024,7 @@ To take a host out of the pool and leave nothing of the runner on it:
 ~/vapula-runner/install.sh uninstall                          # on the host, as the runner's account
 sudo /usr/local/lib/vapula-runner/install.sh root-uninstall   # on the host, as root
 runner/install.sh check-clean                                 # from a copy of the repository: exit 0, "Nothing of the runner is left"
-python3 -m vapula.apitoken --runner NAME --revoke             # on $HOST, then restart vapula
+# on $HOST: delete the entry NAME from compute.runners in config.json, then restart vapula
 ```
 
 `check-clean` lists any file, labelled container or volume, or run network
