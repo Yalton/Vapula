@@ -48,7 +48,7 @@ func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store
 	queued.FinalState = store.WorkStateQueued
 	if out.PRNumber <= 0 && keepsWork(item, js, queued) {
 		var note string
-		note, hold = g.keepWork(ctx, item, js, dir, target)
+		note, hold = g.keepWork(ctx, item, js, dir, target, "--force")
 		fmt.Printf("vapulad kept work item=%s held=%v %s\n", item.ID, hold, note)
 		return hold
 	}
@@ -58,7 +58,7 @@ func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store
 // keepWork saves the job's work in dir as described above. It returns a note
 // for the job's record ("" when there was nothing to save) and whether the
 // checkout must be kept on the host instead.
-func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget) (note string, hold bool) {
+func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget, force string) (note string, hold bool) {
 	repoDir := filepath.Join(dir, "repo")
 	if hostGitEnv(repoDir) == nil {
 		return "", false
@@ -94,7 +94,7 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		}
 	}
 	err = retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
-		return gitOp(runGit(ctx, repoDir, askpass, "push", "--force", "-q", "origin", "HEAD:refs/heads/"+js.Branch))
+		return gitOp(runGit(ctx, repoDir, askpass, "push", force, "-q", "origin", "HEAD:refs/heads/"+js.Branch))
 	})
 	if err != nil {
 		return "The job's unfinished work could not be pushed (" + err.Error() + ").", true
@@ -134,7 +134,10 @@ func (g GitPipelineExecutor) SaveInterrupted(ctx context.Context, item *store.Wo
 		g.ForgeRetryWindow = -1 // startup does not wait for a forge that is down
 		push, cancel := context.WithTimeout(ctx, restartSaveDeadline)
 		defer cancel()
-		note, hold = g.keepWork(push, item, js, dir, target)
+		// The branch may hold what an earlier attempt published, perhaps with a
+		// pull request: replace only what was saved from here, or nothing.
+		ours := "--force-with-lease=refs/heads/" + js.Branch + ":" + store.SavedWork(item.PayloadJSON)
+		note, hold = g.keepWork(push, item, js, dir, target, ours)
 	}
 	if hold {
 		note = strings.TrimSpace(note + " " + g.holdWork(ctx, dir, []string{js.BrokerToken}))

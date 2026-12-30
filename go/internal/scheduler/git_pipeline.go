@@ -139,7 +139,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	g.noteFleetPull(ctx, item, js, dir, out)
 	hold := holdsWork(item, out.FinalState)
 	if keepsWork(item, js, out) && !stopped(ctx) {
-		note, keep := g.keepWork(ctx, item, js, dir, target)
+		note, keep := g.keepWork(ctx, item, js, dir, target, "--force")
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
 		hold = hold || keep
 	}

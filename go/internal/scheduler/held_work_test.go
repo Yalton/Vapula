@@ -263,6 +263,9 @@ func TestACutOffJobIsHeldWhenItCannotBePushed(t *testing.T) {
 			js.Stage, js.Verify.PR = stageCIRepair, &adapters.PullRequest{Number: 7}
 		},
 		"it may be opening one": func(_ *keepWorkFixture, js *jobState, _ string) { js.Stage = stagePublish },
+		"an earlier attempt published its branch": func(f *keepWorkFixture, js *jobState, dir string) {
+			gitIn(f.t, dir, "--git-dir", "git", "push", "-q", "origin", "HEAD:refs/heads/"+js.Branch)
+		},
 		"the forge is down": func(f *keepWorkFixture, _ *jobState, dir string) {
 			f.g.ForgeRetryWindow, f.g.PublishRetryWindow = 0, 0
 			gitIn(f.t, dir, "--git-dir", "git", "config", "remote.origin.url", "http://127.0.0.1:1/r.git")
