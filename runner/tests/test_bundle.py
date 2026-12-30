@@ -30,7 +30,7 @@ def test_the_hash_covers_the_code_and_not_tests_caches_or_docs(tmp_path):
     assert len(first) == 64
     assert [p.as_posix() for p in bundle.files(root)] == [
         "images/run-python/Dockerfile", "install.sh", "systemd/vapula-runner.service", "vapula_runner/__init__.py"]
-    for unrelated in ("tests/test_x.py", "README.md", "vapula_runner/__pycache__/x.cpython-312.pyc"):
+    for unrelated in ("tests/test_x.py", "README.md", "images/README.md", "vapula_runner/__pycache__/x.cpython-312.pyc"):
         (root / unrelated).write_text("changed")
         assert bundle.code_hash(root) == first, unrelated
     (root / "vapula_runner/__init__.py").write_text("__version__ = '0.2'\n")
@@ -46,12 +46,17 @@ def test_the_images_hash_changes_only_with_the_images(tmp_path):
     assert bundle.images_hash(root) != images
 
 
-def test_a_changed_text_does_not_make_the_hosts_build_their_images_again(tmp_path):
-    root = tree(tmp_path)
-    images, code = bundle.images_hash(root), bundle.code_hash(root)
-    (root / "images/README.md").write_text("changed")
-    assert bundle.images_hash(root) == images
-    assert bundle.code_hash(root) != code       # the runner's copy of the text is still replaced
+def test_an_older_runner_counts_the_same_files_in_the_bundle(tmp_path):
+    """It checks the hashes with its own copy of bundle.py, which may leave out less (vap-6h9g)."""
+    root = tree(tmp_path / "src")
+    (root / "images/README.md").write_text("what is in the images")
+    bundle.pack(root, tmp_path / "bundle.tar.gz")
+    out = tmp_path / "out"
+    with tarfile.open(tmp_path / "bundle.tar.gz") as tar:
+        tar.extractall(out, filter="data")
+    everything = sorted((p.relative_to(out) for p in out.rglob("*") if p.is_file()), key=lambda p: p.as_posix())
+    assert bundle._digest(out, everything) == bundle.code_hash(root)
+    assert bundle._digest(out, [p for p in everything if p.parts[0] == "images"]) == bundle.images_hash(root)
 
 
 def test_a_directory_with_no_runner_has_no_hash(tmp_path):
