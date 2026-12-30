@@ -40,14 +40,14 @@ func TestAttemptChangesMoveTheThreadsUpdatedAt(t *testing.T) {
 		t.Fatalf("stage did not move updated_at: %s then %s", before, afterStage)
 	}
 	finish := time.Now().Add(time.Hour)
-	if err := st.FinishAttempt(ctx, id, "failed", "verify failed", finish); err != nil {
+	if err := st.FinishAttempt(ctx, id, AttemptEnd{Status: "failed", Detail: "verify failed"}, finish); err != nil {
 		t.Fatal(err)
 	}
 	if got := updated(); got != finish.UTC().Format(time.RFC3339) {
 		t.Fatalf("after finish: %s", got)
 	}
 	// updated_at never goes back.
-	if err := st.FinishAttempt(ctx, id, "done", "", t0); err != nil {
+	if err := st.FinishAttempt(ctx, id, AttemptEnd{Status: "done"}, t0); err != nil {
 		t.Fatal(err)
 	}
 	if got := updated(); got != finish.UTC().Format(time.RFC3339) {

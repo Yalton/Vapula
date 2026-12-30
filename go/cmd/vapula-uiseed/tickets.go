@@ -84,7 +84,7 @@ func seedStagedTicket(ctx context.Context, st *store.Store) error {
 		if err != nil {
 			return err
 		}
-		if err := st.FinishAttempt(ctx, aid, r.status, r.detail, begin.Add(40*time.Minute)); err != nil {
+		if err := st.FinishAttempt(ctx, aid, store.AttemptEnd{Status: r.status, Detail: r.detail}, begin.Add(40*time.Minute)); err != nil {
 			return err
 		}
 	}
