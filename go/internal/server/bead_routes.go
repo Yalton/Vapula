@@ -96,7 +96,7 @@ func (s *Server) handleListBeads(w http.ResponseWriter, r *http.Request) {
 	var beads []adapters.SourceBead
 	var err error
 	if ready {
-		beads, err = bd.ListEveryReady(r.Context(), db)
+		beads, err = bd.ListReady(r.Context(), db)
 	} else {
 		beads, err = bd.ListAll(r.Context(), db)
 	}
