@@ -46,7 +46,11 @@ func (p PrivateScan) mark(repoDir, base string, private bool) error {
 // scanPush refuses a push whose commits or messages since the base branch
 // hold private data. The error names the kind and the file, never the text.
 func scanPush(ctx context.Context, repoDir, askpass string) error {
-	raw, err := os.ReadFile(filepath.Join(hostGitDir(repoDir), "vapula-private-scan"))
+	gd := filepath.Join(repoDir, ".git") // a held checkout: the host's own
+	if hostGitEnv(repoDir) != nil {
+		gd = hostGitDir(repoDir)
+	}
+	raw, err := os.ReadFile(filepath.Join(gd, "vapula-private-scan"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -60,7 +64,8 @@ func scanPush(ctx context.Context, repoDir, askpass string) error {
 	span := "origin/" + p.Base + "..HEAD"
 	messages, err1 := runGit(ctx, repoDir, askpass, "log", "--format=%B", span)
 	patch, err2 := runGit(ctx, repoDir, askpass, "log", "--format=", "-p", "--diff-merges=remerge", "--text", "--no-color", "--no-textconv", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", span)
-	if err := errors.Join(err1, err2); err != nil {
+	names, err3 := runGit(ctx, repoDir, askpass, "log", "--format=", "--name-only", span)
+	if err := errors.Join(err1, err2, err3); err != nil {
 		return err
 	}
 	allow, err := regexp.Compile(cmp.Or(p.Allow, privateAllow))
@@ -81,6 +86,9 @@ func scanPush(ctx context.Context, repoDir, askpass string) error {
 		}
 		if found(messages) {
 			return errors.New("not pushed: " + kind + " in a commit message")
+		}
+		if found(names) { // first, so that no later error repeats such a name
+			return errors.New("not pushed: " + kind + " in a file name")
 		}
 		file, header := "", false
 		for _, line := range strings.Split(patch, "\n") {

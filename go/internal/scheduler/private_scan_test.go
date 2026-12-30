@@ -21,13 +21,17 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		name, file, message string
 		private             bool
 		want                string
+		other               string // a second, empty file
+		held                bool
 	}{
 		{name: "address", file: "dial " + scanIP, want: "private address in notes.txt"},
 		{name: "home folder", file: scanHome, want: "home folder in notes.txt"},
 		{name: "lan name", file: "http://" + scanLAN, want: ".lan name in notes.txt"},
 		{name: "email", file: scanEmail, want: "email address in notes.txt"},
+		{name: "file name", file: "clean", other: "host-" + scanIP, want: "private address in a file name"},
+		{name: "held checkout", file: scanIP, held: true, want: "private address in notes.txt"},
 		{name: "message", file: "clean", message: "see " + scanLAN, want: ".lan name in a commit message"},
-		{name: "documentation examples", file: "a@example.com git@host.org /home/user/x 192.0.2.1 icon@2x.png", message: "Co-Authored-By: A <noreply@anthropic.com>"},
+		{name: "documentation examples", file: "a@example.com git@host.org " + "/ho" + "me/user/x 192.0.2.1 icon@2x.png", message: "Co-Authored-By: A <noreply@anthropic.com>"},
 		{name: "private repository", file: scanIP, private: true},
 	}
 	for _, c := range cases {
@@ -62,11 +66,26 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 			}
 			write("notes.txt", c.file)
 			run("add", "notes.txt") // the job's own git directory
+			if c.other != "" {
+				if err := os.WriteFile(filepath.Join(repo, c.other), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				run("add", c.other)
+			}
 			run("commit", "-q", "-m", "work "+c.message)
 			// Removing it again does not unpublish it.
 			write("notes.txt", "gone")
 			run("add", "notes.txt")
 			run("commit", "-q", "-m", "tidy")
+			if c.held { // as holdCheckout leaves it for the owner's release
+				for _, step := range []error{os.RemoveAll(filepath.Join(repo, ".git")),
+					os.Rename(hostGitDir(repo), filepath.Join(repo, ".git")), os.Rename(repo, filepath.Join(root, "job-1"))} {
+					if step != nil {
+						t.Fatal(step)
+					}
+				}
+				repo = filepath.Join(root, "job-1")
+			}
 			out, err := runGit(ctx, repo, "", "push", "-q", "origin", "HEAD:refs/heads/job")
 			if c.want == "" {
 				if err != nil {
