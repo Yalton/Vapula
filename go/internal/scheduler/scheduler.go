@@ -74,6 +74,9 @@ type Scheduler struct {
 	// BeadsDirFor is the beads database enrolled for a repository ("" for
 	// none), where the bead a direct job names is closed (named_bead.go).
 	BeadsDirFor func(repo string) string
+	// MaxStarts bounds how often one job is started, whatever queued it again
+	// (start_cap.go).
+	MaxStarts int
 	// MaxInfraRequeues bounds how many times an item is requeued because the
 	// model server or the forge stayed down; past it, the owner is told.
 	// It, LeaseTTL and MaxLaunchFailures use config.DefaultLimits() when zero.
@@ -305,7 +308,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	}()
 
 	jobCtx, untrack := s.Stops.track(ctx, itemThreadID(item))
-	outcome, held := s.handsOnHold(item)
+	outcome, held := s.holdBeforeStart(ctx, item)
 	if !held {
 		outcome = s.Executor.ExecuteWorkItem(jobCtx, item)
 	}
