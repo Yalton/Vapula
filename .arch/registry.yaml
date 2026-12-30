@@ -277,7 +277,7 @@ flags:
     expires: 2027-01-12
   - name: default-branch-watch
     concept: go-core
-    purpose: The red default branch watcher and its repair job ship with no repository list (signals.watch_default_branch, signals.repair_contact); set them or take it out.
+    purpose: The red default branch watcher and its repair job ship with no repository list (set on the Fleet limits tab); set it or take it out.
     expires: 2027-01-12
   - name: maintained-repo-enrollment
     concept: ui
