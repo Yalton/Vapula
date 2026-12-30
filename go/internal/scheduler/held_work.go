@@ -187,16 +187,14 @@ func (g GitPipelineExecutor) heldBundle(job string) (path, fork string) {
 
 // restoreHeld checks a held bundle out on a fresh clone in repo.
 func restoreHeld(ctx context.Context, repo, askpass, cloneURL, bundle, fork string) error {
-	steps := [][]string{{"clone", "-q", cloneURL, repo}, {"config", "user.name", "Vapula Bot"}, {"config", "user.email", "vapula@localhost"}}
-	if _, err := runGit(ctx, filepath.Dir(repo), askpass, steps[0]...); err != nil {
+	if _, err := runGit(ctx, filepath.Dir(repo), askpass, "clone", "-q", cloneURL, repo); err != nil {
 		return fmt.Errorf("git clone of %s failed", cloneURL)
 	}
-	steps = steps[1:]
-	// The branch the work was made on may be gone: ask for its commit.
-	if _, err := runGit(ctx, repo, askpass, "cat-file", "-e", fork+"^{commit}"); err != nil {
-		steps = append(steps, []string{"fetch", "-q", "origin", fork})
-	}
-	for _, args := range append(steps, []string{"fetch", "-q", bundle, heldRef}, []string{"checkout", "-q", "FETCH_HEAD"}) {
+	for _, args := range [][]string{
+		{"config", "user.name", "Vapula Bot"}, {"config", "user.email", "vapula@localhost"},
+		{"fetch", "-q", "origin", fork}, // the branch the work was made on may be gone
+		{"fetch", "-q", bundle, heldRef}, {"checkout", "-q", "FETCH_HEAD"},
+	} {
 		if out, err := runGit(ctx, repo, askpass, args...); err != nil {
 			return fmt.Errorf("git %s: %s", args[0], out)
 		}
@@ -210,28 +208,22 @@ func (g GitPipelineExecutor) PruneHeld(now time.Time) {
 	if g.JobsDir == "" {
 		return
 	}
-	paths, _ := filepath.Glob(filepath.Join(g.heldDir("held-work"), "*.bundle"))
-	held := map[string]os.FileInfo{}
-	for _, p := range paths {
-		if st, err := os.Stat(p); err == nil {
-			held[p] = st
+	root := g.heldDir("held-work")
+	entries, _ := os.ReadDir(root)
+	var held []os.FileInfo
+	for _, e := range entries {
+		if st, err := e.Info(); err == nil && strings.HasSuffix(e.Name(), ".bundle") {
+			held = append(held, st)
 		}
 	}
-	sort.Slice(paths, func(i, j int) bool {
-		a, b := held[paths[i]], held[paths[j]]
-		return a != nil && (b == nil || a.ModTime().After(b.ModTime()))
-	})
+	sort.Slice(held, func(i, j int) bool { return held[i].ModTime().After(held[j].ModTime()) })
 	var total int64
-	for i, p := range paths {
-		st := held[p]
-		if st == nil {
-			continue
-		}
+	for i, st := range held {
 		total += st.Size()
 		if i < heldKeep && total <= heldTotalBytes && now.Sub(st.ModTime()) < heldMaxAge {
 			continue
 		}
-		if err := os.Remove(p); err == nil {
+		if p := filepath.Join(root, st.Name()); os.Remove(p) == nil {
 			fmt.Printf("vapulad: removed held work %s (%d bytes, kept since %s)\n", p, st.Size(), st.ModTime().Format(time.RFC3339))
 		}
 	}
@@ -239,13 +231,12 @@ func (g GitPipelineExecutor) PruneHeld(now time.Time) {
 
 // PruneHeldDaily runs PruneHeld now and once a day until ctx ends.
 func (g GitPipelineExecutor) PruneHeldDaily(ctx context.Context) {
-	for tick := time.NewTicker(24 * time.Hour); ; {
+	for {
 		g.PruneHeld(time.Now())
 		select {
 		case <-ctx.Done():
-			tick.Stop()
 			return
-		case <-tick.C:
+		case <-time.After(24 * time.Hour):
 		}
 	}
 }

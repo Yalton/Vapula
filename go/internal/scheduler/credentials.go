@@ -2,10 +2,8 @@ package scheduler
 
 import (
 	"context"
-	"errors"
 	"path"
 	"regexp"
-	"sort"
 	"strings"
 
 	"vapula.dev/vapula/internal/store"
@@ -46,56 +44,31 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 	if err != nil {
 		return nil, err
 	}
-	found := map[string]bool{}
+	var found []string
 	for _, n := range strings.Split(names, "\x00") {
-		if n != "" && credentialPath(n) {
-			found[n] = true
+		if n == "" {
+			continue
 		}
-	}
-	diff, err := stagedDiff(ctx, repoDir)
-	if err != nil {
-		return nil, err
-	}
-	// Which file a line is in is not read from the diff's headers, which quote
-	// or pad odd names: each file is diffed on its own.
-	if addsCredential(diff, secrets) {
-		located := false
-		for _, n := range strings.Split(strings.TrimSuffix(names, "\x00"), "\x00") {
-			one, err := stagedDiff(ctx, repoDir, ":(literal)"+n)
-			if err != nil {
-				return nil, err
+		if credentialPath(n) {
+			found = append(found, n)
+			continue
+		}
+		// One diff per file: a diff's headers quote or pad odd names, so they
+		// cannot say which file a line is in. --text and --no-textconv: the
+		// agent's .gitattributes must not hide lines.
+		diff, err := gitStdout(ctx, repoDir, "diff", "--cached", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+			"--no-renames", "-U0", "HEAD", "--", ":(literal)"+n)
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range strings.Split(diff, "\n") {
+			if strings.HasPrefix(line, "+") && (googleToken.MatchString(line) || holdsSecret(line, secrets)) {
+				found = append(found, n)
+				break
 			}
-			if addsCredential(one, secrets) {
-				found[n], located = true, true
-			}
-		}
-		if !located {
-			return nil, errors.New("a credential is in the change but in none of its files")
 		}
 	}
-	out := make([]string, 0, len(found))
-	for f := range found {
-		out = append(out, f)
-	}
-	sort.Strings(out)
-	return out, nil
-}
-
-// stagedDiff is the staged change against HEAD, of paths or of everything.
-// --text and --no-textconv: the agent's .gitattributes must not hide lines.
-func stagedDiff(ctx context.Context, repoDir string, paths ...string) (string, error) {
-	return gitStdout(ctx, repoDir, append([]string{"diff", "--cached", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
-		"--no-renames", "--diff-filter=ACMRT", "-U0", "HEAD", "--"}, paths...)...)
-}
-
-// addsCredential reports whether diff adds a token or one of secrets.
-func addsCredential(diff string, secrets []string) bool {
-	for _, line := range strings.Split(diff, "\n") {
-		if strings.HasPrefix(line, "+") && (googleToken.MatchString(line) || holdsSecret(line, secrets)) {
-			return true
-		}
-	}
-	return false
+	return found, nil
 }
 
 func holdsSecret(line string, secrets []string) bool {
