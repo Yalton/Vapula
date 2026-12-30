@@ -54,7 +54,7 @@ func (s *Server) namedModels(providers ...string) map[string][]string {
 	}
 	add := func(p, m string) {
 		p, m = strings.TrimSpace(p), strings.TrimSpace(m)
-		if slices.Contains(providers, p) && m != "" && !slices.Contains(out[p], m) {
+		if slices.Contains(providers, p) && m != "" {
 			out[p] = append(out[p], m)
 		}
 	}

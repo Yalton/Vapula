@@ -153,7 +153,7 @@ func TestTurn(t *testing.T) {
 }
 
 func TestOneModelPerProviderIsATarget(t *testing.T) {
-	got := Targets([]string{"claude", "codex", "local"}, map[string][]string{"codex": {"a", "b"}, "local": {"deep"}})
+	got := Targets([]string{"claude", "codex", "local"}, map[string]string{"codex": "a", "local": "deep"})
 	if want := []string{"codex/a", "local/deep"}; !slices.Equal(got, want) {
 		t.Fatalf("targets = %v", got)
 	}

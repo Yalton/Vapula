@@ -133,11 +133,11 @@ func exitOn(err error) {
 	}
 }
 
-// newRunner builds the run code as vapulad does, and lists the models the
-// fleet's agents name.
-func newRunner(cfg config.Config, image string) (providercheck.Runner, map[string][]string) {
+// newRunner builds the run code as vapulad does, and picks each provider's
+// model.
+func newRunner(cfg config.Config, image string) (providercheck.Runner, map[string]string) {
 	models := server.AgentModels(cfg)
-	models[providercheck.Local] = []string{cfg.ModelID}
+	models[providercheck.Local] = cfg.ModelID
 	return providercheck.Runner{
 		Driver: harnesses.CLIDriver{Backend: harnesses.ACPBackend{
 			ModelBaseURL: cfg.ModelBaseURL, ModelID: cfg.ModelID, ModelAPIKey: cfg.ModelAPIKey,

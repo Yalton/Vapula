@@ -56,15 +56,13 @@ func Providers(changed []string, imageChanged bool) []string {
 	return out
 }
 
-// Targets is one "provider/model" per provider, with the first model named for
-// it: an agent's before a review default. One run per provider is what the
-// owner's daily cap was priced on. No job runs on a provider nothing names a
-// model for.
-func Targets(providers []string, models map[string][]string) []string {
+// Targets is one "provider/model" per provider that has a model: the owner
+// wants one run for each. No job runs on a provider nothing names a model for.
+func Targets(providers []string, models map[string]string) []string {
 	var out []string
 	for _, p := range providers {
-		if len(models[p]) > 0 {
-			out = append(out, p+"/"+models[p][0])
+		if models[p] != "" {
+			out = append(out, p+"/"+models[p])
 		}
 	}
 	return out
