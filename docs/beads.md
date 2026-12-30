@@ -40,8 +40,11 @@ sessions that read them with `bd prime`.
 
 ## Shared server
 
-One Dolt server on the host (SQL on port 3307, remotes API on 50051) holds the
+One Dolt server on the host (SQL on port 3307) holds the
 beads for every enrolled repository. Each repository gets its own database.
+Do not start it with `--remotesapi-port`: Dolt signs a caller without a
+password in as `root`, whose `root@localhost` account has none by default, so
+any account on the host could copy and overwrite every database (vap-nn3f).
 The server, its firewall and the backup timer run on devbox as user units
 (`controller/systemd/beads-dolt.service`, `beads-backup.timer`). The current
 `controller/deploy.sh` deploys only vapulad and its worker image: it no longer
@@ -104,15 +107,14 @@ destination, `fleet-host.example.net` its LAN name or address).
 Install and start `beads-dolt.service` (and its firewall helper) from `controller/systemd/` and `controller/scripts/beads-firewall.sh` by hand; `deploy.sh` no longer does it. Checks:
 
 - `nc -zv fleet-host.example.net 3307` from a workstation succeeds.
-- `ssh $HOST "docker run --rm --network fleet-workers busybox nc -zv -w 3 fleet-host.example.net 3307"` fails (and the same for 50051 and `--network bridge`).
+- `ssh $HOST "docker run --rm --network fleet-workers busybox nc -zv -w 3 fleet-host.example.net 3307"` fails (and the same for `--network bridge`).
 - `ssh $HOST 'sudo iptables -S INPUT'` shows both DROP rules.
 
 ### Step 4 (owner): move an existing repository's beads onto the server
 
 For a repository whose beads already live in an embedded workspace, start on the machine holding the authoritative copy:
 
-- Try a remotes API push first: `bd dolt remote add fleet http://fleet-host.example.net:50051/<database> && DOLT_REMOTE_PASSWORD=<secret> bd dolt push --remote fleet`. Check: `beads-enroll <prefix>` in a scratch clone, then `bd list --all | wc -l` equals the local count.
-- If the push fails (auth, missing database, or unsupported from embedded mode): `bd export --include-memories -o /tmp/<prefix>.jsonl`, then `beads-enroll <prefix>` in the clone, then `bd import -i /tmp/<prefix>.jsonl`. Check the same counts plus `bd memories | wc -l`.
+- `bd export --include-memories -o /tmp/<prefix>.jsonl`, then `beads-enroll <prefix>` in the clone, then `bd import -i /tmp/<prefix>.jsonl`. Check that `bd list --all | wc -l` and `bd memories | wc -l` equal the counts from before.
 - On every other machine with a copy, enroll first, then migrate. `beads-enroll <prefix>` moves the embedded `.beads` aside to `.beads.embedded-<stamp>` and points the clone at the server. Then run `beads-migrate --compare <prefix> --local <the kept .beads.embedded-* copy, or the clone holding it> --dry-run`, then the same command without `--dry-run`, and pick what to import. `beads-enroll` attaches to an existing database without writing to it (see below), is idempotent (a second run prints "already enrolled"), and restores the original `.beads` if it fails partway.
 - Many clones on one machine: `bin/beads-enroll-repos FILE` runs both steps for each clone FILE lists (one path per line, optionally followed by the server database), with `beads-migrate --all` importing every bead and memory the server lacks. It refuses a clone whose `.beads/` files git tracks (a server stub names the server's address, so untrack them in that repository first), a clone an agent session is working in, and a database name the server already has. It names the database after the forge repository when the embedded name differs, so Vapula finds it; compares the issue ids and memory keys before and after; copies `.beads/hooks` back when `core.hooksPath` points there; hides the kept copy through `.git/info/exclude`; and asks Vapula whether it lists the repository's beads. `--dry-run` prints the plan. Keep FILE outside the repository, since it names paths on your machine.
 - The fleet's per-repository memory directories on the host (`~/agent-fleet/beads/<owner>-<repo>`): for each repository being enrolled, `beads-migrate --compare <prefix> --local ~/agent-fleet/beads/<owner>-<repo> --dry-run`, then import. These are embedded copies, so the same rule applies: enroll the repository first, and point `--local` at the old copy.

@@ -57,6 +57,12 @@ type signInAttempt struct {
 	// saved and unusable are the markers a driver that saves its own
 	// login printed (SignInSaved, SignInUnusable).
 	saved, unusable bool
+	// exchanged and noFile are the SignInExchanged and SignInNoFile
+	// markers; toolError is the tool's last error line, cleaned
+	// (toolErrorLine), and exit its exit code: they go to the log.
+	exchanged, noFile bool
+	toolError         string
+	exit              int
 }
 
 // SignIns runs at most one sign-in attempt per provider.
@@ -74,6 +80,8 @@ type SignIns struct {
 	// Installed, if set, is told each provider signed in, so the broker's
 	// cached status of it is read again (CredentialStore.ForgetUsage).
 	Installed func(provider string)
+	// Log, if set, takes each attempt's end line; else it goes to stdout.
+	Log func(map[string]any)
 
 	// startMu keeps two starts for one provider from both running.
 	startMu  sync.Mutex
@@ -275,6 +283,11 @@ func (m *SignIns) scan(a *signInAttempt, d SignInDriver, text []byte) {
 	if d.SavesItself {
 		a.saved = a.saved || bytes.Contains(text, []byte(SignInSaved))
 		a.unusable = a.unusable || bytes.Contains(text, []byte(SignInUnusable))
+		a.exchanged = a.exchanged || bytes.Contains(text, []byte(SignInExchanged))
+		a.noFile = a.noFile || bytes.Contains(text, []byte(SignInNoFile))
+	}
+	if e := toolErrorLine(text); e != "" {
+		a.toolError = e
 	}
 	if d.DeviceCode != nil && v.DeviceCode == "" {
 		if at := d.Link.FindIndex(text); at != nil {
@@ -309,6 +322,9 @@ func (m *SignIns) watch(ctx context.Context, a *signInAttempt, d SignInDriver, s
 				return
 			}
 		case err := <-exited:
+			m.mu.Lock()
+			a.exit = exitCode(err)
+			m.mu.Unlock()
 			if d.SavesItself {
 				// The markers are the last output; read it to the end.
 				select {
@@ -327,6 +343,12 @@ func (m *SignIns) watch(ctx context.Context, a *signInAttempt, d SignInDriver, s
 			switch {
 			case a.view.State == SignInStarting:
 				m.endLocked(a, SignInFailed, msgNoStart)
+			case a.noFile:
+				m.endLocked(a, SignInFailed, msgNoFile)
+			case a.exchanged:
+				m.endLocked(a, SignInFailed, msgNotSaved)
+			case a.view.State == SignInChecking && strings.Contains(a.toolError, "state mismatch"):
+				m.endLocked(a, SignInFailed, msgOtherPage)
 			case a.view.State == SignInChecking:
 				m.endLocked(a, SignInFailed, msgCodeRefused)
 			default:
@@ -396,8 +418,10 @@ func (m *SignIns) endLocked(a *signInAttempt, state, msg string) {
 	if a == nil || finished(a.view.State) {
 		return
 	}
+	step := a.view.State // where the attempt was when it ended
 	a.view.State, a.view.Message, a.view.Link, a.view.DeviceCode = state, msg, "", ""
 	a.cancel()
+	m.logEnd(a, step)
 	if m.live[a.view.Provider] == a.view.ID {
 		delete(m.live, a.view.Provider)
 	}
@@ -463,6 +487,8 @@ const (
 	msgNoStart     = "The sign-in tool stopped before it showed a sign-in page. The old sign-in is unchanged. Try again in a minute."
 	msgNotSaved    = "The provider accepted the sign-in, but it could not be saved. The old sign-in is unchanged. Start again."
 	msgUnusable    = "The provider accepted the sign-in, but the fleet's copy of the tool could not use it, so it was not saved. The old sign-in is unchanged. Ask your agent session to look into it."
+	msgNoFile      = "Google accepted the code, but its sign-in tool saved no sign-in where the fleet reads it. The old sign-in is unchanged. Ask your agent session to look into it."
+	msgOtherPage   = "That address belongs to an older sign-in page. The old sign-in is unchanged. Start again, and paste from the page that opens from the new link."
 	msgExpired     = "The sign-in was not finished in time and was stopped. The old sign-in is unchanged. Start again."
 	msgCancelled   = "The sign-in was cancelled. The old sign-in is unchanged."
 )

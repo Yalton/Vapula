@@ -28,7 +28,7 @@ start at boot without a login), plus Docker containers.
 | Web search | Compose project `fleet-search`: mcp-searxng in front of your SearXNG (`FLEET_SEARXNG_URL`), MCP at `172.17.0.1:8791/mcp`; optional |
 | Gitea catalog | vapulad's own catalog listener, read-only Gitea search for workers on docker0 port 8794 (`VAPULA_CATALOG_LISTEN`) |
 | Shared Beads server | `beads-dolt.service` and `beads-backup.timer`; optional ([beads.md](beads.md#shared-server)) |
-| Compute pool | experimental and off by default: the runner on each pool host, user unit `vapula-runner` there ([Compute pool](#compute-pool-experimental)) |
+| Compute pool | optional: the runner on each pool host, user unit `vapula-runner` there ([Compute pool](#compute-pool)) |
 | Local model | your OpenAI-compatible server (`FLEET_OPENCODE_BASE_URL`), not installed by Vapula |
 | Model proxy | whatever listens at `FLEET_BROKER_UPSTREAM` (default `172.17.0.1:8787`) for frontier traffic, not installed by Vapula |
 
@@ -1707,10 +1707,10 @@ lost piece.
 - A restart keeps merged pieces. Fleet workers keep running and are
   reattached; an interrupted lead run is run again.
 
-## Compute pool (experimental)
+## Compute pool
 
-**This whole section is experimental.** Compute offload is off by default,
-its interfaces may change, and nothing else in Vapula depends on it. It lets
+Compute offload is optional: there is no pool until a host is registered in
+`compute.runners`, and nothing else in Vapula depends on it. It lets
 a client run a command (`vapula run -- COMMAND`) on an idle machine of a
 pool instead of on its own. Design: [compute-offload.md](compute-offload.md).
 The runner's install, configuration and wire protocol:

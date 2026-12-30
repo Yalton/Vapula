@@ -37,50 +37,55 @@ type VapulaPowerConfig struct {
 	NeedReading []string `json:"hosts_that_need_a_reading,omitempty"`
 }
 
-// powerMeter is one way to read the load of the power supply, in percent.
+// powerMeter is one way to read the load of the power supply, in percent, and when it was measured.
 type powerMeter interface {
-	Read(ctx context.Context) (float64, error)
+	Read(ctx context.Context) (load float64, measured time.Time, err error)
 }
 
 // powerMeters are the kinds of reading `source` can name.
 var powerMeters = map[string]func(VapulaPowerConfig) powerMeter{
-	"prometheus": func(c VapulaPowerConfig) powerMeter { return prometheusMeter{url: c.URL, query: c.Query} },
+	"prometheus": func(c VapulaPowerConfig) powerMeter { return prometheusMeter{url: c.URL, series: c.Query} },
 }
 
-// prometheusMeter takes the value of an instant query that gives one series. Prometheus gives
-// none once the exporter stops answering, which then counts as no reading.
-type prometheusMeter struct{ url, query string }
+// prometheusMeter takes the newest sample of the one series a selector names. It asks for the
+// samples of the last five minutes and not for the current value: that one carries the time of
+// the query, so a sample nobody has renewed for minutes would look new (vap-kpp2.3).
+type prometheusMeter struct{ url, series string }
 
-func (m prometheusMeter) Read(ctx context.Context) (float64, error) {
-	target := strings.TrimRight(m.url, "/") + "/api/v1/query?" + url.Values{"query": {m.query}}.Encode()
+func (m prometheusMeter) Read(ctx context.Context) (float64, time.Time, error) {
+	none := time.Time{}
+	target := strings.TrimRight(m.url, "/") + "/api/v1/query?" + url.Values{"query": {m.series + "[5m]"}}.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return 0, err
+		return 0, none, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, none, err
 	}
 	defer resp.Body.Close()
 	var answer struct {
 		Data struct {
 			Result []struct {
-				Value [2]any `json:"value"`
+				Values [][2]any `json:"values"`
 			} `json:"result"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&answer); err != nil {
-		return 0, fmt.Errorf("HTTP %d: %w", resp.StatusCode, err)
+		return 0, none, fmt.Errorf("HTTP %d: %w", resp.StatusCode, err)
 	}
-	if n := len(answer.Data.Result); n != 1 {
-		return 0, fmt.Errorf("HTTP %d: the query gives %d series, not one", resp.StatusCode, n)
+	if n := len(answer.Data.Result); n != 1 || len(answer.Data.Result[0].Values) == 0 {
+		return 0, none, fmt.Errorf("HTTP %d: the query gives %d series with samples, not one", resp.StatusCode, n)
 	}
-	text, _ := answer.Data.Result[0].Value[1].(string)
+	samples := answer.Data.Result[0].Values
+	last := samples[len(samples)-1]
+	seconds, _ := last[0].(float64)
+	text, _ := last[1].(string)
 	load, err := strconv.ParseFloat(text, 64)
 	if err != nil || !(load >= 0 && load <= 1000) { // written so that NaN fails it
-		return 0, fmt.Errorf("the reading is %q, not a percentage", text)
+		return 0, none, fmt.Errorf("the reading is %q, not a percentage", text)
 	}
-	return load, nil
+	return load, time.UnixMilli(int64(seconds * 1000)), nil
 }
 
 // powerGate is what the router knows of the power supply. cp.mu guards it. A nil gate holds nothing.
@@ -88,7 +93,7 @@ type powerGate struct {
 	cfg       VapulaPowerConfig
 	meter     powerMeter
 	load      float64
-	readAt    time.Time // of the last good reading
+	readAt    time.Time // when the last good reading was measured
 	highSince time.Time // since when every reading was above StopAbove; zero when the last was not
 	lastHeavy time.Time // when the last heavy run was given a host
 }
@@ -118,7 +123,7 @@ func orDefault[T int | float64](v *T, usual T) {
 	}
 }
 
-// fresh says whether the last good reading still counts: it is at most four readings old.
+// fresh says whether the last good reading still counts: it was measured at most four readings ago.
 func (g *powerGate) fresh(now time.Time) bool {
 	return !g.readAt.IsZero() && now.Sub(g.readAt) <= 4*time.Duration(g.cfg.ReadEverySeconds)*time.Second
 }
@@ -187,16 +192,21 @@ func (g *powerGate) show(now time.Time) map[string]any {
 	return out
 }
 
-// takeReading records one reading and stops the newest run when the load has been above StopAbove for
-// StopAfterSeconds. It then waits as long again before it stops another. A failed reading ends
-// the count: nothing is stopped on a load nobody saw. The caller holds cp.mu.
-func (cp *computePoolState) takeReading(load float64, err error, now time.Time) {
+// takeReading records one reading and stops the newest run when the load has been above StopAbove
+// for StopAfterSeconds. It then waits as long again before it stops another. A failed or old
+// reading ends the count: nothing is stopped on a load nobody saw. The caller holds cp.mu.
+func (cp *computePoolState) takeReading(load float64, measured time.Time, err error, now time.Time) {
 	g := cp.power
-	if err != nil {
+	if err == nil {
+		g.load, g.readAt = load, measured
+		if measured.After(now) { // the meter's clock is ahead; the reading must still grow old
+			g.readAt = now
+		}
+	}
+	if err != nil || !g.fresh(now) {
 		g.highSince = time.Time{}
 		return
 	}
-	g.load, g.readAt = load, now
 	switch {
 	case load <= g.cfg.StopAbove:
 		g.highSince = time.Time{}
@@ -239,13 +249,17 @@ func (s *Server) WatchPower(ctx context.Context) {
 	failing := false
 	for {
 		one, cancel := context.WithTimeout(ctx, every)
-		load, err := cp.power.meter.Read(one)
+		load, measured, err := cp.power.meter.Read(one)
 		cancel()
 		if ctx.Err() != nil {
 			return
 		}
+		now := time.Now()
 		cp.mu.Lock()
-		cp.takeReading(load, err, time.Now())
+		cp.takeReading(load, measured, err, now)
+		if err == nil && !cp.power.fresh(now) {
+			err = fmt.Errorf("the newest one is from %s", measured.Format(time.RFC3339))
+		}
 		cp.mu.Unlock()
 		if (err != nil) != failing { // said once when it starts to fail, and once when it is back
 			failing = err != nil

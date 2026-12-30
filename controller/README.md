@@ -592,7 +592,7 @@ beads for repositories you enroll one by one. To set it up:
    nightly off-host backup. Keep `/usr/local/sbin/beads-firewall` in the
    sudoers file above.
 3. Deploy. It installs `beads-firewall`, which keeps worker containers off
-   ports 3307 (SQL) and 50051 (remotes API), and starts `beads-dolt.service`
+   port 3307 (SQL), and starts `beads-dolt.service`
    once `~/beads-server` and `dolt` exist; the deploy prints
    `beads-server: enabled`.
 4. Enroll repositories from a workstation with `bin/beads-enroll`, as in

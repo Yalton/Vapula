@@ -555,12 +555,14 @@ every `read_every_seconds` (15), and holds the pool to it:
 - When every reading has been above `stop_above` (95) for
   `stop_after_seconds` (120), the newest run is stopped, and after as long
   again the next. Its client says why and exits 70: the command did not fail.
-- With no reading for four periods, the hosts named in
+- With no reading measured within the last four periods, the hosts named in
   `hosts_that_need_a_reading` are given no run and the others go on without
   the limits above. Nothing is stopped on a load nobody saw.
 
 `source` names the kind of reading. There is one, `prometheus`: `url` is the
-server and `query` an instant query that gives exactly one series. Another
+server and `query` a selector that names exactly one series. The time of its
+newest sample counts, not that of the answer: a sample monitoring still
+serves long after it was measured is no reading. Another
 kind is one more entry in `powerMeters` (`go/internal/server/compute_power.go`).
 Without `source` nothing is read or held. `GET /pool` shows it as `power`:
 the `load`, and in `hold` and `hold_large` why no run, or none of

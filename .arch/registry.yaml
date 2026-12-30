@@ -272,6 +272,22 @@ boundaries: []
 #     purpose: Gate the v2 scheduler during rollout.
 #     expires: 2026-12-01
 flags:
+  - name: rack-power-check
+    concept: go-core
+    purpose: Holding the compute pool to its shared power supply ships off (no config.json compute.power); turn it on or take it out.
+    expires: 2027-01-12
+  - name: default-branch-watch
+    concept: go-core
+    purpose: The red default branch watcher ships with no repository list (signals.watch_default_branch); set the list or take it out.
+    expires: 2027-01-12
+  - name: maintained-repo-enrollment
+    concept: ui
+    purpose: Adding maintained repositories is hidden (ENROLLMENT_OPEN=false) until dependency scans really run (vap-ygek.2).
+    expires: 2027-01-12
+  - name: strict-handoff-pilot
+    concept: opencode-adapter
+    purpose: The strict sender handoff is a pilot and vapulad answers 501 to accept and publish; finish the port or remove it.
+    expires: 2027-01-12
   - name: signals.watch_mailboxes
     concept: go-core
     purpose: Turns on the unread standing mailbox fault (vap-m9dal). Merged unset; the owner sets it on the vapulad host.
