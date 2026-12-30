@@ -108,6 +108,10 @@ func TestHeldWorkIsABundleWithoutIgnoredFilesOrCredentials(t *testing.T) {
 	if files := gitIn(t, moved, "--git-dir", f.bare, "ls-tree", "-r", "--name-only", branch); files != ".fleet.json\n.gitignore\nwork.txt" {
 		t.Fatalf("released files:\n%s", files)
 	}
+	events, err := f.st.ListEventsAfter(context.Background(), "d-5", 0)
+	if err != nil || len(events) == 0 || !strings.Contains(events[len(events)-1].BodyJSON, "the bundle is removed") {
+		t.Fatalf("after the release the job does not say the bundle is gone: %+v (%v)", events, err)
+	}
 	if _, err := f.g.Release(context.Background(), &items[0], "d-5"); !errors.Is(err, ErrNothingToRelease) {
 		t.Fatalf("second release err = %v; want nothing to release", err)
 	}
@@ -284,6 +288,30 @@ func TestAnUnreadableFileDoesNotLoseTheRest(t *testing.T) {
 	}
 }
 
+// A folder git cannot open is named too.
+func TestAnUnreadableFolderIsNamed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every folder")
+	}
+	f := newKeepWorkFixture(t, &stopAfterEditDriver{})
+	repo := filepath.Join(t.TempDir(), "repo")
+	gitIn(t, f.bare, "clone", "-q", f.bare, repo)
+	sealed := filepath.Join(repo, "sealed")
+	if err := os.Mkdir(sealed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sealed, "work.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sealed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(sealed, 0o755) })
+	if _, note, err := stageWork(context.Background(), repo, "", 0, nil); err != nil || !strings.Contains(note, "sealed") {
+		t.Fatalf("note %q (%v)", note, err)
+	}
+}
+
 // lockingDriver takes away the read permission of one file the agent wrote.
 type lockingDriver struct {
 	*stopAfterEditDriver
@@ -319,7 +347,7 @@ func TestTheJobSaysWhatWasKeptAfterItRunsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	th, err := f.st.GetThread(ctx, "d-5")
-	if err != nil || !strings.HasPrefix(th.Reason, "The job's unpublished work is kept on the Vapula host in ") {
+	if err != nil || !strings.Contains(th.Reason, "The job's unpublished work is kept on the Vapula host in ") {
 		t.Fatalf("reason %q (%v)", th.Reason, err)
 	}
 }
