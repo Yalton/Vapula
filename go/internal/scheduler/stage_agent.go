@@ -207,8 +207,11 @@ func workerFailureOutcome(hRes harnesses.RunResult, provider string) ExecutionOu
 // requeued and moves to the next provider (vap-m8ue).
 func providerFailureOutcome(hRes harnesses.RunResult, provider, model string) ExecutionOutcome {
 	frontier := provider != "" && provider != "local"
+	if hRes.Outcome == harnesses.OutcomeUnknown && !frontier {
+		hRes.Outcome = harnesses.OutcomeFailed // the bead ladder takes it
+	}
 	switch hRes.Outcome {
-	case harnesses.OutcomeModelRefused, harnesses.OutcomeSignInFailed, harnesses.OutcomeModelUnavailable:
+	case harnesses.OutcomeModelRefused, harnesses.OutcomeSignInFailed, harnesses.OutcomeModelUnavailable, harnesses.OutcomeUnknown:
 		if !frontier {
 			break // the local model server: as before
 		}

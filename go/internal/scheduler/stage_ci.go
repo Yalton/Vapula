@@ -133,7 +133,9 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 	_ = os.Remove(filepath.Join(run.repoDir, reviewResultFile)) // only the reviewer writes it (stage_review.go)
 	dropCoreDumps(ctx, run.repoDir, run.askpass)
 	dropNestedRepos(ctx, run.repoDir, run.askpass)
-	if st, _ := runGit(ctx, run.repoDir, run.askpass, "status", "--porcelain"); strings.TrimSpace(st) == "" {
+	// A repair round that only touched the job's scratch changed nothing
+	// publishable (job_scratch.go, CIT-694).
+	if st, _ := statusExcludingJobScratch(ctx, run.repoDir, run.askpass); strings.TrimSpace(st) == "" {
 		pr.FinalState, pr.Phase, pr.ErrorKind = store.WorkStateFailed, "ci_failed", "ci_failed"
 		pr.ErrorDetail = fmt.Sprintf("CI failed on PR #%d and repair round %d changed nothing", pr.PRNumber, js.CIRounds)
 		if js.RepairKind == repairReview {
@@ -146,7 +148,7 @@ func (g GitPipelineExecutor) ciRepairStage(ctx context.Context, run *jobRun) Exe
 		}
 		return pr
 	}
-	if out, err := runGit(ctx, run.repoDir, run.askpass, "add", "-A"); err != nil {
+	if out, err := stageJobChanges(ctx, run.repoDir, run.askpass); err != nil {
 		return g.ciRepairGitFailure(pr, "git add", out)
 	}
 	// Faking a test into passing is most tempting when CI is red.

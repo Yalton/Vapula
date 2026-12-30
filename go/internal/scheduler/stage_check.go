@@ -57,8 +57,11 @@ func (g GitPipelineExecutor) checkStage(ctx context.Context, run *jobRun) Execut
 	return g.publishStage(ctx, run)
 }
 
+// collectChangedFiles reports what a job left that could be published: the
+// status leaves both scratch roots out of the pathspecs (job_scratch.go), so
+// a .gitignore negation cannot make a scratch-only turn look like work.
 func collectChangedFiles(ctx context.Context, repoDir, askpass, baseBranch string) (hasDirty, hasCommits bool, changed []string, err error) {
-	statusOut, serr := runGit(ctx, repoDir, askpass, "status", "--porcelain")
+	statusOut, serr := statusExcludingJobScratch(ctx, repoDir, askpass)
 	if serr != nil {
 		return false, false, nil, fmt.Errorf("%s", statusOut)
 	}
@@ -121,6 +124,11 @@ func noChangesOutcome(item *store.WorkItem, repoDir, prompt, answer string) Exec
 	missing := missingNamedFiles(repoDir, prompt)
 	if len(missing) == 0 {
 		detail := "worker exited without modifying any files"
+		// The worker may have written only its own scratch, which the
+		// checkout's excludes keep out of every change (job_scratch.go).
+		if scratch := existingJobScratch(repoDir); len(scratch) > 0 {
+			detail = "the worker's only change was its own scratch (" + strings.Join(scratch, ", ") + "), which is never published"
+		}
 		if answer != "" {
 			detail += "; the agent said: " + answer
 		}

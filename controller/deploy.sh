@@ -48,6 +48,14 @@ if [ -z "$HOST" ]; then
   exit 1
 fi
 
+# run_provider_check <release bin directory under the host's home> [flags].
+run_provider_check() {
+  local bin="$1" quoted=""
+  shift
+  for arg in "$@"; do quoted+=" \"${arg}\""; done
+  ssh "$HOST" "bash -s -- \"\$HOME/${bin}\"${quoted}" < "$SRC/scripts/provider-check.sh"
+}
+
 if [ "$finish_broker" = yes ]; then
   # The Go broker saves its grants, so it restarts without quiescing.
   ssh "$HOST" "systemctl --user restart vapula-broker.service && systemctl --user is-active vapula-broker.service"
@@ -118,6 +126,53 @@ if ssh "$HOST" "docker image inspect ${smoke_image} >/dev/null 2>&1"; then
 else
   echo "warning: ${smoke_image} not present on ${HOST}" >&2
 fi
+
+# 1a. Run the real provider programs with the new build and image before
+# either goes live (vap-pt2ww): the new image is not yet fleet-worker:latest
+# and the new release is not yet current. Only a change that could affect how
+# a provider is driven is checked, at most 4 checks a day. Exit 10 keeps the
+# old version live; any other failure of the check itself only warns.
+# Skip it for an urgent repair with [skip provider check] in a commit message,
+# or FLEET_SKIP_PROVIDER_CHECK=yes.
+SKIP_CHECK="${FLEET_SKIP_PROVIDER_CHECK:-$(read_env_key "$install_config" FLEET_SKIP_PROVIDER_CHECK)}"
+checked_commit="$(ssh "$HOST" "cat \$HOME/.config/agent-fleet/provider-check.commit 2>/dev/null || true")"
+staged_release=""
+checked_pointer=advance # keep: these changes wait for a check that can run
+if [ -n "$checked_commit" ] && git -C "$ROOT" cat-file -e "${checked_commit}^{commit}" 2>/dev/null; then
+  changed="$(git -C "$ROOT" diff --name-only "$checked_commit" HEAD)"
+  messages="$(git -C "$ROOT" log --format=%B "${checked_commit}..HEAD")"
+else
+  changed="go/go.mod" # no record of what was checked: every provider
+  messages="$(git -C "$ROOT" log -1 --format=%B)"
+fi
+# A broker change can only be checked once the new broker runs (deploy_broker).
+changed="$(printf '%s\n' "$changed" | grep -Ev '^go/(internal/broker|cmd/vapula-broker)/' | grep '^go/' | paste -sd, - || true)"
+check_flags=""
+[ -z "$new_image" ] || check_flags="-image-changed"
+if [ "$first_install" = yes ]; then
+  echo "provider check: not on a first install"
+elif [ "$SKIP_CHECK" = yes ] || [[ "$messages" == *"[skip provider check]"* ]]; then
+  echo "provider check: SKIPPED on request"
+  SKIP_CHECK=yes
+elif [ -n "$changed" ] || [ -n "$new_image" ]; then
+  "$ROOT/scripts/deploy-go.sh" --host "$HOST" --stage-only
+  staged_release="$(git -C "$ROOT" rev-parse --short=12 HEAD)"
+  build="$(git -C "$ROOT" rev-parse HEAD:go | cut -c1-12)-${image_hash}"
+  check_rc=0
+  run_provider_check "agent-fleet/releases/${staged_release}/bin" -changed "$changed" $check_flags \
+    -image "${new_image:-fleet-worker:latest}" -build "$build" \
+    -old-bin "\$HOME/agent-fleet/current/bin/vapula-providercheck" || check_rc=$?
+  if [ "$check_rc" = 10 ]; then
+    [ -z "$new_image" ] || ssh "$HOST" "docker rmi ${new_image} >/dev/null" || true
+    echo "refusing to deploy: the provider check failed on this build; the old version stays live" >&2
+    exit 1
+  fi
+  if [ "$check_rc" != 0 ]; then
+    checked_pointer=keep
+    [ "$check_rc" = 11 ] || echo "warning: the provider check did not run (exit ${check_rc}); deploying unchecked" >&2
+  fi
+fi
+
 if [ -n "$new_image" ]; then
   # Keep the replaced image as previous, unless a forced rebuild produced the
   # same image; the build tag is dropped so only latest and previous remain.
@@ -129,7 +184,7 @@ if [ -n "$new_image" ]; then
   echo "fleet-worker:latest is now ${new_image} (rollback: docker tag fleet-worker:previous fleet-worker:latest)"
 fi
 
-# 1a. Prune what earlier builds left (vap-ygek.15.3). The image that was
+# 1b. Prune what earlier builds left (vap-ygek.15.3). The image that was
 # previous before this deploy is now untagged; dangling images carrying the
 # fleet label go. BuildKit cache records carry no labels, so the builder
 # prune runs only when the install configuration sets
@@ -148,7 +203,7 @@ fi
 ssh "$HOST" "{ ${prune}; } || echo 'could not prune the fleet images or build cache' >&2" \
   || echo "warning: could not prune Docker on ${HOST}" >&2
 
-# 1b. Build and atomically deploy Go binaries via release symlink swap, but
+# 1c. Build and atomically deploy Go binaries via release symlink swap, but
 # only when what vapulad runs changed: the Go sources (go/) or its unit. The UI
 # is read from disk on every request and the worker image is taken when a job
 # starts, so neither needs a restart. A merge that touches only docs, the
@@ -197,7 +252,11 @@ if [ "$force" != yes ] && [ "$first_install" != yes ] && [ "$vapulad_hash" = "$r
   restart_vapulad=no
 fi
 if [ "$restart_vapulad" = yes ]; then
-  "$ROOT/scripts/deploy-go.sh" --host "$HOST"
+  if [ -n "$staged_release" ]; then
+    "$ROOT/scripts/deploy-go.sh" --host "$HOST" --switch-only
+  else
+    "$ROOT/scripts/deploy-go.sh" --host "$HOST"
+  fi
   if [ -n "$API_CLIENTS_FILE" ]; then
     # Checked on the host with the vapula just deployed, the same parser
     # vapulad uses, before it replaces the live file. A refused file stops the
@@ -290,10 +349,12 @@ write_deployed_json() {
   if [ -n "$(git -C "$ROOT" status --porcelain)" ]; then dirty="true"; fi
   now_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   payload="{\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"deployed_at\": \"${now_utc}\", \"status\": \"${status}\", \"staged\": {\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"deployed_at\": \"${now_utc}\"}, \"active\": {\"commit\": \"${full_sha}\", \"branch\": \"${branch}\", \"dirty\": ${dirty}, \"status\": \"running\", \"verified_at\": \"${now_utc}\"}, \"pending_restarts\": ${pending_json}}"
+  [ "$checked_pointer" = keep ] \
+    || ssh "$HOST" "mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${full_sha}' > \$HOME/.config/agent-fleet/provider-check.commit"
   ssh "$HOST" "mkdir -p \$HOME/agent-fleet/controller && printf '%s\n' '${payload}' > \$HOME/agent-fleet/controller/DEPLOYED.json && printf '%s\n' '${payload}' > \$HOME/agent-fleet/current/DEPLOYED.json"
 }
 
-# 4. Install Go vapula.service unit and restart it, when step 1b deployed.
+# 4. Install Go vapula.service unit and restart it, when step 1c deployed.
 # Run the Go credential broker (vapula-broker.service) when its code or unit
 # changed, or it is not running yet (vap-4tf6.4). It saves its grants, so a
 # restart keeps running jobs' grants. The first switch from the Python
@@ -326,7 +387,12 @@ deploy_broker() {
   ssh "$HOST" "bash /tmp/vapula-broker-switch.sh; rc=\$?; rm -f /tmp/vapula-broker-switch.sh; exit \$rc" || rc=$?
   case "$rc" in
     0) ssh "$HOST" "mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${hash}' > \$HOME/.config/agent-fleet/vapula-broker.sha256 \
-         && rm -f \$HOME/.config/agent-fleet/vapula-broker.failed" ;;
+         && rm -f \$HOME/.config/agent-fleet/vapula-broker.failed"
+       # Only an alert: there is no old broker left to compare with.
+       if [ -n "$remote" ] && [ "$hash" != "$remote" ] && [ "$first_install" != yes ] && [ "$SKIP_CHECK" != yes ]; then
+         run_provider_check agent-fleet/current/bin -changed go/internal/broker/proxy.go \
+           || echo "warning: the provider check after the broker restart did not run" >&2
+       fi ;;
     3) echo "vapula-broker: switch pending; the Python broker keeps serving" ;;
     *) echo "vapula-broker: failed (exit ${rc}); see journalctl --user -u vapula-broker on ${HOST}" >&2
        ssh "$HOST" "mkdir -p \$HOME/.config/agent-fleet && printf '%s\n' '${hash}' > \$HOME/.config/agent-fleet/vapula-broker.failed"
