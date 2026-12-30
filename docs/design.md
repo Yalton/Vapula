@@ -882,21 +882,20 @@ no Antigravity login, mints no grant, rewrites nothing and forwards nothing.
 - Later sign-ins can come from the page (Settings → Providers → **Sign in
   again**, vap-mcxm). The broker only starts a container from the worker image
   and passes it the code the owner pastes; it never reads, stores, refreshes or
-  forwards the token. In the container, `agy-login login --no-browser` (a
-  newer official `agy`, pinned in the image for sign-in only, since the jobs'
-  `agy` has no `login` command) signs in to a scratch home. The jobs' `agy`
-  then reads the new sign-in with `/credits`; only if it can is the token file
-  moved into the master home, mode 0600. Otherwise the old sign-in stays and
-  the page says the new one could not be used.
-- Each worker gets its own copy of that `.gemini`, in
-  `~/agent-fleet/antigravity-workers/<container>/`. The copy is mounted
-  read-only and copied into the worker's private tmpfs home before `agy`
-  starts, so a token `agy` refreshes inside the container dies with it. The
-  master is never mounted. `isolation.stop_worker` removes the copy once the
-  container is proven gone, and a sweep (each Antigravity launch, Vapula's
-  reaper and each scan) removes any copy whose container vanished, after a
-  two-minute grace for launches in flight. Copies are 0640 in 0750
-  directories: the worker (UID 10001) reads them through GID 1000.
+  forwards the token. In the container, `agy login --no-browser` (the same
+  pinned `agy` the jobs run) signs in to a scratch home and writes two files:
+  `antigravity-oauth-token-unified` and an empty
+  `antigravity-oauth-token-unified-session` marker; `agy` reads the token only
+  when the marker is beside it, and then ignores the older
+  `antigravity-oauth-token`. `agy` then reads the new sign-in with
+  `/credits`; only if it can are both files moved into the master home, mode
+  0600, the token first. Otherwise the old sign-in stays and the page says the
+  new one could not be used. The older file is left in place, so an image
+  with an older `agy` still has a sign-in.
+- Every worker, and the credit and model reads, mount the master `.gemini`
+  itself at `/tmp/.gemini` (`harnesses.AgyAuthDir`), read-write: a token `agy`
+  refreshes in a job is written back to the master, so the next job starts
+  with it.
 - **Trade-off:** the agent inside an Antigravity worker can read that token
   (its refresh token included), and the container has internet egress. A Claude
   or Codex worker holds only a short-lived, budgeted broker grant. Pick
@@ -1041,8 +1040,11 @@ agy argv and never in the host copy of the home.
 
 **Pin.** The worker image installs the official 1.6.5 tarball named by
 Google's update manifest, checked by SHA-512, with
-`AGY_CLI_DISABLE_AUTO_UPDATE=1` (1.4.12 until 2026-12-29: its sign-in and the
-page's `agy-login` sign-in did not match, vap-mcxm). The layer is
+`AGY_CLI_DISABLE_AUTO_UPDATE=1`. It is the only `agy`: jobs, the credit and
+model reads and the page's sign-in all run it, and each deploy removes the
+host copy the retired Python broker used (`~/agent-fleet/bin/agy`). Until
+2026-12-29 the jobs ran 1.4.12 and the sign-in a newer build, and a sign-in
+made by one was one the other could not use (vap-mcxm). The layer is
 optional: when the download or its check fails, the image is built without
 `agy`, and the failing credit check keeps Antigravity gated. An install that never uses Antigravity does not
 depend on Google being reachable.

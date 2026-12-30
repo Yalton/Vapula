@@ -409,6 +409,11 @@ ssh "$HOST" "if [ -f \$HOME/.config/systemd/user/fleet-catalog.service ]; then \
     rm -f \$HOME/.config/systemd/user/fleet-catalog.service \$HOME/.config/agent-fleet/catalog.env; \
     systemctl --user daemon-reload; echo 'retired fleet-catalog.service'; fi"
 
+# agy runs only in the worker image, at the build its Dockerfile pins. The
+# host copy the retired Python broker ran updated itself and fell out of step
+# with the image (vap-mcxm), so each deploy removes it.
+ssh "$HOST" "rm -f \$HOME/agent-fleet/bin/agy \$HOME/agent-fleet/bin/agy.*.old"
+
 # bd 1.4 no longer reads a workspace's port file for a server on another
 # machine. dolt.port in the account's own bd config covers every workspace on
 # the host; bd 1.3 accepts it too. Only with a shared beads server.

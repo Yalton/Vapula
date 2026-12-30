@@ -169,7 +169,10 @@ RUN apt-get update \
 # install script (antigravity.google/cli/install.sh) reads the manifest at
 # antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json,
 # which names this tarball and its SHA-512. Bump the version, URL and hash
-# together, here and for agy-login below.
+# together. This is the only agy the fleet runs: jobs, the credit and model
+# reads, and the page's Gemini sign-in (`agy login --no-browser`) all use it,
+# and nothing on the host has its own copy (vap-mcxm); a broker test fails if
+# the image names a second build.
 # AGY_CLI_DISABLE_AUTO_UPDATE keeps it from replacing itself.
 # Optional: when the download or its check fails, the image is built without agy
 # (and Antigravity stays unavailable), so an install that never uses Antigravity
@@ -183,19 +186,6 @@ RUN if curl -fsSL --retry 2 -o /tmp/agy.tar.gz \
     then echo "agy installed"; \
     else rm -f /usr/local/bin/agy; echo "warning: agy not installed; Antigravity is unavailable in this image" >&2; fi \
     && rm -rf /tmp/agy /tmp/agy.tar.gz
-# The same agy for the page's Gemini sign-in only (vap-mcxm):
-# `agy-login login --no-browser` prints the Google sign-in link and reads the
-# code back. Jobs never run it. Same manifest, same rules; optional the same
-# way.
-RUN if curl -fsSL --retry 2 -o /tmp/agy-login.tar.gz \
-        https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.5-6320729260687360/linux-x64/cli_linux_x64.tar.gz \
-    && echo "3b9749fb83e1b10b22aa168449467d417b216a1dac595d574453f86c7f8022c46004381f9d5bf8898b44dd5bbc6cbacc9abc3c4b338dbcafb02f4962f36bb1f8  /tmp/agy-login.tar.gz" \
-        | sha512sum -c - \
-    && mkdir /tmp/agy-login && tar -xzf /tmp/agy-login.tar.gz -C /tmp/agy-login \
-    && install -m 0755 "$(find /tmp/agy-login -type f -name antigravity | head -n 1)" /usr/local/bin/agy-login; \
-    then echo "agy-login installed"; \
-    else rm -f /usr/local/bin/agy-login; echo "warning: agy-login not installed; the page cannot sign Gemini in" >&2; fi \
-    && rm -rf /tmp/agy-login /tmp/agy-login.tar.gz
 # Playwright MCP (installed with the agent CLIs above): its headless Chromium
 # and system libraries, installed by the Playwright copy it bundles so the
 # browser build matches.
