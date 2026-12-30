@@ -294,8 +294,10 @@ there when a job failed or a worker was killed.
 
 A job that ends unfinished (`failed`, `needs_owner`, `blocked`, stopped) also
 has its unpublished work held, and so does one whose work could not be pushed
-when it went back to the queue. A benchmark or a walk keeps none. A retry of a
-failed job starts from the base branch, not from the held work. Its outcome names the file, `<state dir>/held-work/<job>@<commit>.bundle`:
+when it went back to the queue. A benchmark or a walk keeps none. A person's
+retry of an ended job starts from the base branch, not from the held work; the
+automatic retry of a failed bead still pushes its work to the job's branch and
+continues from it. Its outcome names the file, `<state dir>/held-work/<job>@<commit>.bundle`:
 a git bundle of one commit on `<commit>`, which the forge holds. Nothing in it
 is pushed, so a change the tamper guard stopped stays on the host. It has no
 ignored files, and a file holding a credential is left out and named on the
