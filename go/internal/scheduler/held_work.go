@@ -150,7 +150,8 @@ func (g GitPipelineExecutor) bundleWork(ctx context.Context, dir string, secrets
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return "", err
 	}
-	tmp := filepath.Join(root, filepath.Base(dir)+".tmp")
+	// Named so that PruneHeld also removes one a crash left half-written.
+	tmp := filepath.Join(root, filepath.Base(dir)+".tmp.bundle")
 	defer os.Remove(tmp)
 	if out, err := runGit(ctx, repoDir, "", "bundle", "create", "-q", tmp, fork+".."+heldRef); err != nil {
 		return "", fmt.Errorf("git bundle: %s", out)
