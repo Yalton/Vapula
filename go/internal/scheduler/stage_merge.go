@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -17,6 +18,18 @@ import (
 func canAutoMerge(auth adapters.GitAuthority) bool {
 	mode := strings.ToLower(strings.TrimSpace(auth.Merge))
 	return (mode == "agent" || mode == "auto") && auth.CanMergePR(auth.DefaultBranch, true)
+}
+
+// repairAuthority lets the watcher's repair merge its pull request into a listed
+// repository's default branch, unless .fleet.json is unreadable or says "owner".
+func (g GitPipelineExecutor) repairAuthority(item *store.WorkItem, vs *verifySession, baseBranch string) (adapters.GitAuthority, bool) {
+	var job map[string]any
+	_ = json.Unmarshal([]byte(item.PayloadJSON), &job)
+	policy := ReadRepoPolicy([]byte(vs.baseFleet), func(string) bool { return false })
+	listed := func() bool { return g.RepairListed != nil && g.RepairListed(item.Repo) }
+	ok := job["red_repair"] == true && vs.integrationBranch == "" && g.ReviewAgent != nil && g.Driver != nil && listed() &&
+		(vs.baseFleet == "" || !policy.Invalid) && !strings.EqualFold(strings.TrimSpace(policy.GitAuthority.Merge), "owner")
+	return adapters.GitAuthority{Merge: "agent", DefaultBranch: baseBranch, OnlyIf: listed}, ok
 }
 
 func loadGitAuthority(repoDir string) adapters.GitAuthority {
@@ -144,7 +157,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		if out, stop := gate(); stop {
 			return out
 		}
-		if ownerMerges {
+		if ownerMerges || auth.OnlyIf != nil && (ciState != adapters.CISuccess || !auth.OnlyIf()) {
 			return g.ownerHandOver(ctx, hold, owner, repoName, handOver)
 		}
 		if held, ok := g.heldForReview(ctx, hold, owner, repoName, handOver); ok {

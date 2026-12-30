@@ -97,6 +97,7 @@ func main() {
 		CatalogURL:        startCatalog(ctx, cfg), // vap-y6sk
 		ResolveAgent:      srv.ResolveAgent,
 		ReviewAgent:       srv.ReviewAgent,
+		RepairListed:      srv.RepairListed,
 		ReviewModels:      srv.ReviewModels,      // vap-52rg
 		ProviderSignedOut: srv.ProviderSignedOut, // vap-tbsm
 		UsageHandover:     srv.UsageHandover,     // vap-lgmp

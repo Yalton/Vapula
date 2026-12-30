@@ -47,7 +47,8 @@ type DirectJob struct {
 	StartFrom string
 	Handoff   bool
 	// Drill marks a test run (store.DrillKey).
-	Drill bool
+	Drill  bool
+	Repair bool // the watcher's repair; no API or MCP caller sets it
 }
 
 // SubmitDirectJob is SubmitDirect with the job API's fields. A BaseBranch
@@ -81,6 +82,9 @@ func (d DirectService) SubmitDirectJob(ctx context.Context, j DirectJob) (store.
 	}
 	if j.StartFrom != "" {
 		body[store.StartFromKey] = j.StartFrom
+	}
+	if j.Repair {
+		body["red_repair"] = true
 	}
 	if j.Drill {
 		body[store.DrillKey] = true
