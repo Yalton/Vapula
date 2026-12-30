@@ -61,7 +61,7 @@ func (c *shallowCheck) Start(ctx context.Context, spec harnesses.RunSpec) error 
 func TestHeldWorkIsABundleWithoutIgnoredFilesOrCredentials(t *testing.T) {
 	const token = "ya29.abcdefghijklmnopqrstuvwxyz012345"
 	f, _ := heldFixture(t, map[string]string{
-		".gitignore": ".env\n", ".env": "IGNORED=1\n", "work.txt": "the work\n",
+		".gitignore": ".env\n!/.scratch/\n", ".scratch/notes.md": "job notes\n", ".env": "IGNORED=1\n", "work.txt": "the work\n",
 		"oauth_creds.json": `{"t":"signin-file-body"}` + "\n", "my notes.txt": "key " + token + "\n",
 	})
 	out := f.attempt()

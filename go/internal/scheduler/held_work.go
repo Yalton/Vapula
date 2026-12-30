@@ -68,7 +68,7 @@ func stageWork(ctx context.Context, repoDir, askpass string, secrets []string) (
 	}
 	dropCoreDumps(ctx, repoDir, askpass)
 	dropNestedRepos(ctx, repoDir, askpass)
-	if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+	if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
 		return "", nil, fmt.Errorf("git add: %s", out)
 	}
 	if dropped, err = stagedCredentialLeaks(ctx, repoDir, secrets); err != nil {
