@@ -14,10 +14,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/broker"
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/providercheck"
@@ -45,6 +47,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), providercheck.Deadline)
 	defer cancel()
 	if *probe != "" {
+		if strings.HasPrefix(*probe, "antigravity/") {
+			exitOn(providercheck.NoPaidCredits(ctx, runner.ReadCredits, "fleet-worker:latest", *image))
+		}
 		exitOn(json.NewEncoder(os.Stdout).Encode(runner.Turn(ctx, *probe)))
 		return
 	}
@@ -60,17 +65,29 @@ func main() {
 	}
 	statePath := filepath.Join(cfg.StateDir, "provider-check.json")
 	state, err := providercheck.LoadState(statePath)
-	exitOn(err)
-	for _, b := range state.Failed {
-		if b == *build && b != "" {
-			fmt.Println("provider check: this build already failed; not checked again, the old version stays")
-			os.Exit(exitBlocked)
+	if err != nil {
+		fileFault("Provider check: its record could not be read",
+			"The check ran with an empty record: today's checks and the failed builds are forgotten.\n"+err.Error())
+	}
+	if *build != "" && slices.Contains(state.Failed, *build) {
+		fmt.Println("provider check: this build already failed; not checked again, the old version stays")
+		os.Exit(exitBlocked)
+	}
+	if slices.Contains(providers, "antigravity") {
+		if err := providercheck.NoPaidCredits(ctx, runner.ReadCredits, "fleet-worker:latest", *image); err != nil {
+			fmt.Println("provider check: antigravity SKIPPED,", err)
+			providers = slices.DeleteFunc(providers, func(p string) bool { return p == "antigravity" })
 		}
 	}
 	now := time.Now()
 	if providercheck.HasPaid(providers) {
 		if state.OverCap(now) {
 			fmt.Printf("provider check: SKIPPED, %d checks ran in the last 24 hours\n", providercheck.DailyChecks)
+			if state.AlertCap(now) {
+				exitOn(state.Save(statePath))
+				fileFault("Provider check: skipped over the daily cap",
+					"A change was deployed without the check; a later deploy checks it. See what is deploying this often.")
+			}
 			os.Exit(exitOverCap) // deploys, and leaves the change to be checked
 		}
 		state.Checks = append(state.Checks, now)
@@ -94,7 +111,12 @@ func main() {
 		exitOn(state.Save(statePath))
 	}
 	if faults := providercheck.Faults(results); faults != "" {
-		fileFault(blocked, faults)
+		title, what := "Provider check: a provider program failed before a deploy", "The deploy went ahead."
+		if blocked {
+			title = "Provider check: a new build was kept from going live"
+			what = "The old version is still live. Fix the fault and merge; the same build is not checked again."
+		}
+		fileFault(title, what+"\n"+faults)
 	}
 	if blocked {
 		os.Exit(exitBlocked)
@@ -104,15 +126,18 @@ func main() {
 func exitOn(err error) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "provider check:", err)
+		if flag.Lookup("probe").Value.String() == "" {
+			fileFault("Provider check: it could not run", "The deploy went ahead unchecked.\n"+err.Error())
+		}
 		os.Exit(1)
 	}
 }
 
-// newRunner builds the run code as vapulad does, and lists the models the
-// fleet's agents name.
-func newRunner(cfg config.Config, image string) (providercheck.Runner, map[string][]string) {
+// newRunner builds the run code as vapulad does, and picks each provider's
+// model.
+func newRunner(cfg config.Config, image string) (providercheck.Runner, map[string]string) {
 	models := server.AgentModels(cfg)
-	models[providercheck.Local] = []string{cfg.ModelID}
+	models[providercheck.Local] = cfg.ModelID
 	return providercheck.Runner{
 		Driver: harnesses.CLIDriver{Backend: harnesses.ACPBackend{
 			ModelBaseURL: cfg.ModelBaseURL, ModelID: cfg.ModelID, ModelAPIKey: cfg.ModelAPIKey,
@@ -142,17 +167,11 @@ func oldBuild(bin string) providercheck.RunFunc {
 }
 
 // fileFault hands the failure to an agent: a bead in the fault database.
-func fileFault(blocked bool, faults string) {
-	title := "Provider check: a provider program failed before a deploy"
-	what := "The deploy went ahead."
-	if blocked {
-		title = "Provider check: a new build was kept from going live"
-		what = "The old version is still live. Fix the fault and merge; the same build is not checked again."
-	}
+func fileFault(title, detail string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	err := server.FileFaultBead(ctx, config.DefaultVapulaConfigPath(), adapters.CLIBeadsClient{},
-		scheduler.AgentFault{Title: title, Phase: "provider_check", Detail: what + "\n" + faults})
+		scheduler.AgentFault{Title: title, Phase: "provider_check", Detail: broker.Redact(detail)})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "provider check: could not file the fault:", err)
 	}

@@ -9,12 +9,17 @@ import (
 	"vapula.dev/vapula/internal/scheduler"
 )
 
-// AgentModels is, per frontier provider, the models jobs and reviews run on,
-// for the check before a deploy (cmd/vapula-providercheck). It only reads.
-func AgentModels(cfg config.Config) map[string][]string {
+// AgentModels is, per frontier provider, the model the check before a deploy
+// runs (cmd/vapula-providercheck): the first an agent names, else the review
+// model. It only reads.
+func AgentModels(cfg config.Config) map[string]string {
 	s := &Server{cfg: cfg, settings: NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json"))}
 	s.models = s.newModelSubstitutes() // its tier table holds the default review models
-	return s.namedModels(reviewProviders...)
+	models := map[string]string{}
+	for p, named := range s.namedModels(reviewProviders...) {
+		models[p] = named[0]
+	}
+	return models
 }
 
 // FileFaultBead files an agent fault from outside vapulad, as vapulad files
