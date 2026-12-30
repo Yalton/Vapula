@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"path"
 	"strconv"
 	"strings"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // API client scoping (vap-g83q). A bearer token in config.json's
@@ -22,96 +22,38 @@ type clientCtxKey struct{}
 
 // requestClient is the API client a request authenticated as; nil is the
 // owner.
-func requestClient(r *http.Request) *VapulaAPIClient {
-	c, _ := r.Context().Value(clientCtxKey{}).(*VapulaAPIClient)
+func requestClient(r *http.Request) *hostconfig.VapulaAPIClient {
+	c, _ := r.Context().Value(clientCtxKey{}).(*hostconfig.VapulaAPIClient)
 	return c
 }
 
-func withClient(r *http.Request, c *VapulaAPIClient) *http.Request {
+func withClient(r *http.Request, c *hostconfig.VapulaAPIClient) *http.Request {
 	if c == nil {
 		return r
 	}
 	return r.WithContext(context.WithValue(r.Context(), clientCtxKey{}, c))
 }
 
-// scoped reports whether c is held to its own jobs and limits.
-func (c *VapulaAPIClient) scoped() bool { return c != nil && !c.Owner }
-
 // clientName is the name recorded on the jobs a request submits ("" for the
 // owner and owner tokens, whose jobs everyone with the owner's view sees).
 func clientName(r *http.Request) string {
-	if c := requestClient(r); c.scoped() {
+	if c := requestClient(r); c.Scoped() {
 		return c.Name
 	}
 	return ""
-}
-
-func (c *VapulaAPIClient) allowsRepo(repo string) bool {
-	for _, glob := range c.Repos {
-		if ok, _ := path.Match(glob, repo); ok {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *VapulaAPIClient) allowsContact(id string) bool {
-	for _, x := range c.Contacts {
-		if x == id {
-			return true
-		}
-	}
-	return false
 }
 
 // defaultMaxOpenJobs is a scoped client's cap when its entry sets none.
 const defaultMaxOpenJobs = 10
 
 // openJobs is how many of c's jobs are queued or running, and its cap.
-func (s *Server) openJobs(r *http.Request, c *VapulaAPIClient) (open, limit int, err error) {
+func (s *Server) openJobs(r *http.Request, c *hostconfig.VapulaAPIClient) (open, limit int, err error) {
 	limit = c.MaxOpenJobs
 	if limit <= 0 {
 		limit = defaultMaxOpenJobs
 	}
 	open, err = s.store.OpenThreadsOfClient(r.Context(), c.Name)
 	return open, limit, err
-}
-
-// maySubmitJobs reports whether c may submit a job: the owner (a nil client)
-// and owner tokens always may; a scoped client only when its entry does not
-// set may_submit_jobs false and grants at least one contact to submit to
-// (without contacts, submitRefusal refuses every submission; vap-fhkk).
-func (c *VapulaAPIClient) maySubmitJobs() bool {
-	if !c.scoped() {
-		return true
-	}
-	if c.MaySubmitJobs != nil && !*c.MaySubmitJobs {
-		return false
-	}
-	for _, contact := range c.Contacts {
-		if strings.TrimSpace(contact) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-// submitRefusal is why c may not submit a job to contact in repo ("" when
-// it may). newRepo is a job that creates its repository.
-func (c *VapulaAPIClient) submitRefusal(contact, repo string, newRepo bool) string {
-	switch {
-	case !c.scoped():
-		return ""
-	case c.MaySubmitJobs != nil && !*c.MaySubmitJobs:
-		return "this token may not submit jobs"
-	case !c.allowsContact(contact):
-		return "this token may not use agent " + contact
-	case newRepo && !c.MayCreateRepo:
-		return "this token may not create repositories"
-	case !newRepo && !c.allowsRepo(repo):
-		return "this token may not work in " + repo
-	}
-	return ""
 }
 
 // guardScope checks a scoped client's request against its scope before the
@@ -124,7 +66,7 @@ func (c *VapulaAPIClient) submitRefusal(contact, repo string, newRepo bool) stri
 // each call held to them (standing_mailbox.go); every other authenticated
 // route (settings, agents, maintenance, alerts, mail, benchmarks) is the
 // owner's (vap-pb5u).
-func (s *Server) guardScope(r *http.Request, c *VapulaAPIClient) (int, string) {
+func (s *Server) guardScope(r *http.Request, c *hostconfig.VapulaAPIClient) (int, string) {
 	_, route, _ := strings.Cut(r.Pattern, " ")
 	switch {
 	case strings.HasPrefix(route, "/api/threads/{id}"):

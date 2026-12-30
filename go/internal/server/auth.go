@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/scrypt"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 const sessionCookieName = "vapula_session"
@@ -158,11 +160,11 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			name, okHash := s.auth.tokenHashes[hashHex]
 			s.auth.mu.RUnlock()
 			if okRaw || okHash {
-				var c *VapulaAPIClient
+				var c *hostconfig.VapulaAPIClient
 				if okHash {
 					c = s.apiClient(name)
 				}
-				if c.scoped() {
+				if c.Scoped() {
 					if status, msg := s.guardScope(r, c); status != 0 {
 						writeError(w, r, status, msg, "", nil)
 						return
@@ -177,7 +179,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 }
 
 // apiClient is the api_clients entry named name, or nil.
-func (s *Server) apiClient(name string) *VapulaAPIClient {
+func (s *Server) apiClient(name string) *hostconfig.VapulaAPIClient {
 	for i := range s.vapulaCfg.APIClients {
 		if s.vapulaCfg.APIClients[i].Name == name {
 			return &s.vapulaCfg.APIClients[i]

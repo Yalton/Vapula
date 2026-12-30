@@ -5,7 +5,7 @@ import (
 	"io"
 	"os"
 
-	"vapula.dev/vapula/internal/server"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // apiClientsCommand is `vapula api-clients check FILE`: it parses an
@@ -22,7 +22,7 @@ func apiClientsCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "vapula api-clients: %v\n", err)
 		return 1
 	}
-	clients, err := server.ParseAPIClientPolicy(raw)
+	clients, err := hostconfig.ParseAPIClientPolicy(raw)
 	if err != nil {
 		fmt.Fprintf(stderr, "vapula api-clients: %s: %v\n", args[1], err)
 		return 1

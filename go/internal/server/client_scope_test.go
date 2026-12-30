@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -24,10 +25,10 @@ func scopeFixture(t *testing.T) (*Server, string, *store.Store) {
 	t.Helper()
 	yes := true
 	srv, ts, st := newTestServer(t, WithPassword("s3cr3t"), WithAPIClients(
-		VapulaAPIClient{Name: "me", TokenSHA256: tokenHash("tok-owner"), Owner: true},
-		VapulaAPIClient{Name: "paperclip", TokenSHA256: tokenHash("tok-pc"), Contacts: []string{"local"},
+		hostconfig.VapulaAPIClient{Name: "me", TokenSHA256: tokenHash("tok-owner"), Owner: true},
+		hostconfig.VapulaAPIClient{Name: "paperclip", TokenSHA256: tokenHash("tok-pc"), Contacts: []string{"local"},
 			Repos: []string{"vapula-bot/*"}, MaySubmitJobs: &yes, MaxOpenJobs: 2},
-		VapulaAPIClient{Name: "other", TokenSHA256: tokenHash("tok-other"), Contacts: []string{"local"}, Repos: []string{"*/*"}},
+		hostconfig.VapulaAPIClient{Name: "other", TokenSHA256: tokenHash("tok-other"), Contacts: []string{"local"}, Repos: []string{"*/*"}},
 	))
 	writeAgents(t, srv.cfg.StateDir)
 	ctx := context.Background()

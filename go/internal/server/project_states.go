@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/intake"
 )
 
@@ -19,14 +20,6 @@ import (
 // knowledge store; intake drops a repository whose project is in one of the
 // skipped states. Stolas is the one store implemented; another can stand
 // behind projectStateSource.
-
-// ProjectStatesCfg is config.json "project_states". With no stolas_url the
-// filter is off and every repository is offered, as before.
-type ProjectStatesCfg struct {
-	StolasURL string   `json:"stolas_url,omitempty"`  // the store's /mcp endpoint
-	TokenFile string   `json:"token_file,omitempty"`  // default ~/.config/vapula/stolas-token
-	Skip      []string `json:"skip_states,omitempty"` // default archived, abandoned
-}
 
 // projectStateSource gives each repository's project state, keyed by
 // lower-case owner/name.
@@ -50,7 +43,7 @@ type projectStatesCache struct {
 	dropped map[string]string // repo -> state, as last logged
 }
 
-func newProjectStatesCache(cfg ProjectStatesCfg) *projectStatesCache {
+func newProjectStatesCache(cfg hostconfig.ProjectStatesCfg) *projectStatesCache {
 	if cfg.StolasURL == "" {
 		return nil
 	}

@@ -184,7 +184,7 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			return
 		}
 		var own map[string]bool // a scoped client lists only its own jobs
-		if c := requestClient(r); c.scoped() {
+		if c := requestClient(r); c.Scoped() {
 			if own, err = s.store.ThreadIDsOfClient(r.Context(), c.Name); err != nil {
 				writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 				return
@@ -601,7 +601,7 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 		repo := strings.TrimSpace(body.Repo)
 		newRepo := repo == "" || !strings.Contains(repo, "/")
 		contact := r.PathValue("contact")
-		if why := requestClient(r).submitRefusal(contact, repo, newRepo); why != "" {
+		if why := requestClient(r).SubmitRefusal(contact, repo, newRepo); why != "" {
 			writeError(w, r, http.StatusForbidden, why, "", nil)
 			return
 		}
@@ -625,7 +625,7 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 				return
 			}
 		}
-		if c := requestClient(r); c.scoped() {
+		if c := requestClient(r); c.Scoped() {
 			s.submitMu.Lock()
 			defer s.submitMu.Unlock()
 			open, limit, err := s.openJobs(r, c)

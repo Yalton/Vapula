@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/scheduler"
 )
 
@@ -25,7 +26,7 @@ func AgentModels(cfg config.Config) map[string]string {
 // FileFaultBead files an agent fault from outside vapulad, as vapulad files
 // its own: a bead in the fault database config.json names at path.
 func FileFaultBead(ctx context.Context, path string, beads faultBeads, f scheduler.AgentFault) error {
-	cfg, ok := LoadVapulaConfig(path)
+	cfg, ok := hostconfig.LoadVapulaConfig(path)
 	if !ok {
 		return errors.New("config.json could not be read")
 	}

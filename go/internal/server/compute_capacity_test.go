@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -18,12 +19,12 @@ import (
 // "<name>-tok") and an API client (token "client-tok").
 func poolTestServer(t *testing.T, names ...string) func(path, token, body string) (int, http.Header, map[string]any) {
 	t.Helper()
-	_, call := poolTestServerWith(t, VapulaComputeConfig{}, names...)
+	_, call := poolTestServerWith(t, hostconfig.VapulaComputeConfig{}, names...)
 	return call
 }
 
 // poolTestServerWith is poolTestServer with more of the pool's configuration, and the server.
-func poolTestServerWith(t *testing.T, compute VapulaComputeConfig, names ...string) (*Server, func(path, token, body string) (int, http.Header, map[string]any)) {
+func poolTestServerWith(t *testing.T, compute hostconfig.VapulaComputeConfig, names ...string) (*Server, func(path, token, body string) (int, http.Header, map[string]any)) {
 	t.Helper()
 	st, err := store.Open(t.TempDir() + "/vapula.db")
 	if err != nil {
@@ -31,16 +32,16 @@ func poolTestServerWith(t *testing.T, compute VapulaComputeConfig, names ...stri
 	}
 	t.Cleanup(func() { st.Close() })
 	clientSum := sha256.Sum256([]byte("client-tok"))
-	runners := []VapulaComputeRunner{}
+	runners := []hostconfig.VapulaComputeRunner{}
 	for _, name := range names {
 		sum := sha256.Sum256([]byte(name + "-tok"))
-		runners = append(runners, VapulaComputeRunner{Name: name, TokenSHA256: hex.EncodeToString(sum[:]),
+		runners = append(runners, hostconfig.VapulaComputeRunner{Name: name, TokenSHA256: hex.EncodeToString(sum[:]),
 			TicketSecret: "0123456789abcdef0123456789abcdef"})
 	}
 	compute.Enabled, compute.Runners = true, runners
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
-		s.vapulaCfg = VapulaConfig{
-			APIClients: []VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(clientSum[:])}},
+		s.vapulaCfg = hostconfig.VapulaConfig{
+			APIClients: []hostconfig.VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(clientSum[:])}},
 			Compute:    compute,
 		}
 		s.auth.AddBearerHash(hex.EncodeToString(clientSum[:]), "cli")
@@ -192,7 +193,7 @@ func TestARunWaitsForFreeCores(t *testing.T) {
 // A lease its runner never lists stops holding a place once its ticket could no longer start it;
 // one the runner listed and then no longer lists holds none either.
 func TestALeaseNotTakenUpStopsCounting(t *testing.T) {
-	cp := newComputePoolState(VapulaComputeConfig{})
+	cp := newComputePoolState(hostconfig.VapulaComputeConfig{})
 	now := time.Now()
 	cp.hosts["box"] = &computeHostState{Name: "box", Cores: 4, listed: map[string]bool{"r-listed": true}}
 	cp.runs["r-fresh"] = &computeRunRecord{ID: "r-fresh", Host: "box", State: "leased", Created: now.Unix(), CPUs: 1}

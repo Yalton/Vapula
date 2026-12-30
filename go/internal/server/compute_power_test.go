@@ -8,12 +8,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // powerPool is a pool of an old and a new host; only the new one needs a reading.
 func powerPool(t *testing.T) (*Server, func(path, token, body string) (int, http.Header, map[string]any)) {
 	t.Helper()
-	srv, call := poolTestServerWith(t, VapulaComputeConfig{Power: VapulaPowerConfig{
+	srv, call := poolTestServerWith(t, hostconfig.VapulaComputeConfig{Power: hostconfig.VapulaPowerConfig{
 		Source: "prometheus", NeedReading: []string{"new"}}}, "old", "new")
 	for name, cores := range map[string]string{"old": "8", "new": "16"} {
 		if code, _, answer := call("/api/v1/compute/hosts/register", name+"-tok", `{"data_url":"http://`+name+
@@ -169,7 +171,7 @@ func TestThePrometheusReading(t *testing.T) {
 		_, _ = w.Write([]byte(answer))
 	}))
 	defer ts.Close()
-	meter := powerMeters["prometheus"](VapulaPowerConfig{URL: ts.URL + "/", Query: `load{job="ups"}`})
+	meter := powerMeters["prometheus"](hostconfig.VapulaPowerConfig{URL: ts.URL + "/", Query: `load{job="ups"}`})
 	series := func(value string) string {
 		return `{"metric":{},"values":[[1700000000.5,"20"],[1700000030.5,"` + value + `"]]}`
 	}
@@ -199,7 +201,7 @@ func TestThePrometheusReading(t *testing.T) {
 }
 
 func TestAPoolWithNoPowerSourceHoldsNothing(t *testing.T) {
-	srv, call := poolTestServerWith(t, VapulaComputeConfig{}, "box")
+	srv, call := poolTestServerWith(t, hostconfig.VapulaComputeConfig{}, "box")
 	srv.WatchPower(context.Background()) // returns at once
 	if _, _, pool := call("/api/v1/compute/pool", "client-tok", ""); pool["power"] != nil {
 		t.Fatalf("pool says %v of the power supply, want nothing", pool["power"])

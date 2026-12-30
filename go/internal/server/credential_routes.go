@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // The owner changes secrets from Settings (owner, 2026-12-13, vap-dqju.7),
@@ -83,7 +84,7 @@ func (s *Server) handleCredentialChange(w http.ResponseWriter, r *http.Request) 
 	reply := map[string]any{"pending_restart": true}
 	switch req.Kind {
 	case "password":
-		err = SetOwnerPassword(path, req.NewPassword)
+		err = hostconfig.SetOwnerPassword(path, req.NewPassword)
 	case "forge", "owner_forge":
 		file := s.cfg.ForgeTokenFile
 		if req.Kind == "owner_forge" {
@@ -95,24 +96,24 @@ func (s *Server) handleCredentialChange(w http.ResponseWriter, r *http.Request) 
 		}
 		var login string
 		if login, err = s.checkForgeToken(r.Context(), req.Token); err == nil {
-			err = WriteTokenFile(file, req.Token)
+			err = hostconfig.WriteTokenFile(file, req.Token)
 			reply["login"] = login
 		}
 	case "api-client":
 		if req.Owner || req.Repos != nil || req.Contacts != nil {
-			if onDisk, _ := LoadVapulaConfig(""); fromPolicyFile(onDisk, req.Name) {
+			if onDisk, _ := hostconfig.LoadVapulaConfig(""); fromPolicyFile(onDisk, req.Name) {
 				writeError(w, r, http.StatusConflict, "the deployed api-clients.json sets what this client may do; only its token can change here", "", nil)
 				return
 			}
 		}
 		var token string
-		token, err = EditAPIClient(path, APIClientEdit{Name: req.Name, Owner: req.Owner, Repos: req.Repos, Contacts: req.Contacts, Revoke: req.Revoke})
+		token, err = hostconfig.EditAPIClient(path, hostconfig.APIClientEdit{Name: req.Name, Owner: req.Owner, Repos: req.Repos, Contacts: req.Contacts, Revoke: req.Revoke})
 		if token != "" {
 			reply["token"] = token
 		}
 	case "coordination":
 		var token string
-		token, err = EditCoordPrincipal(path, CoordPrincipalEdit{ID: req.Name, Repos: req.Repos, Scopes: req.Scopes, BeadsActor: req.BeadsActor, Revoke: req.Revoke})
+		token, err = hostconfig.EditCoordPrincipal(path, hostconfig.CoordPrincipalEdit{ID: req.Name, Repos: req.Repos, Scopes: req.Scopes, BeadsActor: req.BeadsActor, Revoke: req.Revoke})
 		if token != "" {
 			reply["token"] = token
 		}
@@ -149,7 +150,7 @@ func (s *Server) checkForgeToken(ctx context.Context, token string) (string, err
 func (s *Server) applyCredentialChange(r *http.Request, req credentialRequest, reply map[string]any) {
 	switch req.Kind {
 	case "password":
-		if cfg, ok := LoadVapulaConfig(""); ok {
+		if cfg, ok := hostconfig.LoadVapulaConfig(""); ok {
 			keep := ""
 			if c, err := r.Cookie(sessionCookieName); err == nil {
 				keep = c.Value
@@ -181,7 +182,7 @@ func (s *Server) applyCredentialChange(r *http.Request, req credentialRequest, r
 }
 
 // fromPolicyFile reports whether api-clients.json names the client.
-func fromPolicyFile(cfg VapulaConfig, name string) bool {
+func fromPolicyFile(cfg hostconfig.VapulaConfig, name string) bool {
 	for _, c := range cfg.APIClients {
 		if c.Name == name {
 			return c.FromPolicyFile

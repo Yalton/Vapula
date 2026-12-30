@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // Shared Beads through the coordinator (vap-ygek.8.1; spec:
@@ -114,7 +115,7 @@ func (s *Server) coordBeadsBegin(w http.ResponseWriter, r *http.Request, cv *coo
 		return coordBeadsCall{}, false
 	}
 	p, ok := cv.principalOf(sess)
-	if !ok || !p.allows(scopeBeadsClaim) || strings.TrimSpace(p.BeadsActor) == "" || cv.actorShared(p) {
+	if !ok || !p.Allows(hostconfig.ScopeBeadsClaim) || strings.TrimSpace(p.BeadsActor) == "" || cv.actorShared(p) {
 		writeCoordError(w, r, http.StatusForbidden, "BEADS_NOT_ALLOWED", "Beads access not allowed")
 		return coordBeadsCall{}, false
 	}
@@ -141,7 +142,7 @@ func (s *Server) coordBeadsBegin(w http.ResponseWriter, r *http.Request, cv *coo
 		writeError(w, r, http.StatusBadRequest, "repository must be owner/name", "repository", nil)
 		return coordBeadsCall{}, false
 	}
-	if !p.mayUseRepo(repo) {
+	if !p.MayUseRepo(repo) {
 		writeRepoError(w, r, repo)
 		return coordBeadsCall{}, false
 	}
@@ -180,7 +181,7 @@ func (s *Server) coordBeadsBegin(w http.ResponseWriter, r *http.Request, cv *coo
 
 // actorShared reports whether another principal has p's Beads actor: two
 // principals claiming as one assignee could not tell their claims apart.
-func (c *coordV1State) actorShared(p CoordPrincipalSpec) bool {
+func (c *coordV1State) actorShared(p hostconfig.CoordPrincipalSpec) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for id, other := range c.principalIDs {

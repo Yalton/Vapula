@@ -1,4 +1,4 @@
-package server
+package hostconfig
 
 import (
 	"errors"
@@ -23,8 +23,8 @@ var coordPrincipalID = regexp.MustCompile(`^[a-z0-9-]{1,40}$`)
 
 // coordScopes are the scopes a principal may hold.
 var coordScopes = map[string]bool{
-	scopeRegister: true, scopeDiscover: true, scopeMessage: true, scopeMessageAny: true,
-	scopeBeadsClaim: true, scopeDelegOffer: true, scopeDelegTake: true,
+	ScopeRegister: true, ScopeDiscover: true, ScopeMessage: true, ScopeMessageAny: true,
+	ScopeBeadsClaim: true, ScopeDelegOffer: true, ScopeDelegTake: true,
 }
 
 // EditCoordPrincipal applies e to the config.json at path, keeping every
@@ -71,7 +71,7 @@ func EditCoordPrincipal(path string, e CoordPrincipalEdit) (string, error) {
 				if len(e.Repos) == 0 {
 					return errors.New("a new principal needs at least one --repo")
 				}
-				entry = map[string]any{"id": e.ID, "scopes": []any{scopeRegister, scopeDiscover}}
+				entry = map[string]any{"id": e.ID, "scopes": []any{ScopeRegister, ScopeDiscover}}
 				list = append(list, entry)
 			} else {
 				entry = list[at].(map[string]any)

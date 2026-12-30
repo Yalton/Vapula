@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -35,9 +36,9 @@ func TestThePoolShowsHostsWithAnOlderRunnerAsStale(t *testing.T) {
 	write("images.sha256", "img-1")
 	secret := "0123456789abcdef0123456789abcdef"
 	srv := New(config.Config{StateDir: t.TempDir()}, st, WithPassword("s3cr3t"), func(s *Server) {
-		s.vapulaCfg = VapulaConfig{
-			APIClients: []VapulaAPIClient{{Name: "ops", TokenSHA256: sum("ops-tok"), MayRunCompute: true}},
-			Compute: VapulaComputeConfig{Enabled: true, RunnerBundleDir: bundle, Runners: []VapulaComputeRunner{
+		s.vapulaCfg = hostconfig.VapulaConfig{
+			APIClients: []hostconfig.VapulaAPIClient{{Name: "ops", TokenSHA256: sum("ops-tok"), MayRunCompute: true}},
+			Compute: hostconfig.VapulaComputeConfig{Enabled: true, RunnerBundleDir: bundle, Runners: []hostconfig.VapulaComputeRunner{
 				{Name: "a", TokenSHA256: sum("a-tok"), TicketSecret: secret},
 				{Name: "b", TokenSHA256: sum("b-tok"), TicketSecret: secret},
 				{Name: "c", TokenSHA256: sum("c-tok"), TicketSecret: secret},
@@ -106,9 +107,9 @@ func TestRunnersGetTheBundleAndTheWantedHashesFromTheController(t *testing.T) {
 	bundle := t.TempDir()
 	secret := "0123456789abcdef0123456789abcdef"
 	srv := New(config.Config{StateDir: t.TempDir()}, st, WithPassword("s3cr3t"), func(s *Server) {
-		s.vapulaCfg = VapulaConfig{
-			APIClients: []VapulaAPIClient{{Name: "ops", TokenSHA256: sum("ops-tok"), MayRunCompute: true}},
-			Compute: VapulaComputeConfig{Enabled: true, RunnerBundleDir: bundle, Runners: []VapulaComputeRunner{
+		s.vapulaCfg = hostconfig.VapulaConfig{
+			APIClients: []hostconfig.VapulaAPIClient{{Name: "ops", TokenSHA256: sum("ops-tok"), MayRunCompute: true}},
+			Compute: hostconfig.VapulaComputeConfig{Enabled: true, RunnerBundleDir: bundle, Runners: []hostconfig.VapulaComputeRunner{
 				{Name: "a", TokenSHA256: sum("a-tok"), TicketSecret: secret},
 			}},
 		}

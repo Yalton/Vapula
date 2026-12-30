@@ -16,7 +16,7 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
-	"vapula.dev/vapula/internal/server"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // Secrets are changed here, on the host, and never through the web UI,
@@ -78,7 +78,7 @@ func passwordCommand(args []string, stdin *os.File, stderr io.Writer) int {
 		}
 	}
 	if err == nil {
-		err = server.SetOwnerPassword(*path, password)
+		err = hostconfig.SetOwnerPassword(*path, password)
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "vapula password: %v\n", err)
@@ -120,21 +120,21 @@ func clientTokenCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		*path = p
 	}
-	edit := server.APIClientEdit{Name: name, Owner: *owner, Revoke: *revoke}
+	edit := hostconfig.APIClientEdit{Name: name, Owner: *owner, Revoke: *revoke}
 	if len(repos) > 0 {
 		edit.Repos = repos
 	}
 	if len(contacts) > 0 {
 		edit.Contacts = contacts
 	}
-	token, err := server.EditAPIClient(*path, edit)
+	token, err := hostconfig.EditAPIClient(*path, edit)
 	if err != nil {
 		fmt.Fprintf(stderr, "vapula client-token: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stderr, "updated %s in %s; restart vapula.service to apply\n", name, *path)
 	if *owner || len(repos) > 0 || len(contacts) > 0 {
-		if cfg, ok := server.LoadVapulaConfig(*path); ok {
+		if cfg, ok := hostconfig.LoadVapulaConfig(*path); ok {
 			for _, c := range cfg.APIClients {
 				if c.Name == name && c.FromPolicyFile {
 					fmt.Fprintf(stderr, "note: the deployed api-clients.json sets what %s may do, so it overrides --owner, --repo and --contact; only the new token takes effect\n", name)
@@ -184,7 +184,7 @@ func forgeTokenCommand(args []string, stdin *os.File, stderr io.Writer) int {
 	} else if token != "" {
 		fmt.Fprintln(stderr, "no forge URL given; the token was not checked")
 	}
-	if err := server.WriteTokenFile(*file, token); err != nil {
+	if err := hostconfig.WriteTokenFile(*file, token); err != nil {
 		fmt.Fprintf(stderr, "vapula forge-token: %v\n", err)
 		return 1
 	}

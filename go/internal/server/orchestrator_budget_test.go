@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -17,7 +18,7 @@ import (
 func TestOrchestratorBudgetMeasuresTheDaysBurn(t *testing.T) {
 	srv, url, st := jobAPIFixture(t)
 	two := 2
-	srv.vapulaCfg.Orchestrator = OrchestratorBudgetCfg{DailyCap: &two, MaxDailyWeeklyPct: 5, Timezone: "America/Chicago"}
+	srv.vapulaCfg.Orchestrator = hostconfig.OrchestratorBudgetCfg{DailyCap: &two, MaxDailyWeeklyPct: 5, Timezone: "America/Chicago"}
 	now := time.Date(2026, 12, 12, 16, 0, 0, 0, time.UTC) // 10:00 AM CST
 	srv.now = func() time.Time { return now }
 	claude := 40.0

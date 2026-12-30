@@ -42,7 +42,7 @@ func (s *Server) handleSetUsageGate(w http.ResponseWriter, r *http.Request) {
 	switch *body.PastGate {
 	case "inherit", "off":
 	case "on":
-		if requestClient(r).scoped() {
+		if requestClient(r).Scoped() {
 			writeError(w, r, http.StatusForbidden, "past_usage_gate on is the owner's", "past_usage_gate", nil)
 			return
 		}
@@ -69,7 +69,7 @@ func (s *Server) handleSetUsageGate(w http.ResponseWriter, r *http.Request) {
 // changes: a new stall or question brings it back. The Inbox is the owner's,
 // so a scoped API client may not dismiss.
 func (s *Server) handleDismissThread(w http.ResponseWriter, r *http.Request) {
-	if requestClient(r).scoped() {
+	if requestClient(r).Scoped() {
 		writeError(w, r, http.StatusForbidden, "the Inbox is the owner's", "", nil)
 		return
 	}
