@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -59,13 +60,15 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 		if err != nil {
 			return false, err
 		}
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
 		if err := cmd.Start(); err != nil {
 			return false, err
 		}
 		hit, err := addsCredential(out, secrets)
 		_, _ = io.Copy(io.Discard, out)
-		if waitErr := cmd.Wait(); err == nil {
-			err = waitErr
+		if waitErr := cmd.Wait(); err == nil && waitErr != nil {
+			err = fmt.Errorf("git diff: %w: %s", waitErr, stderr.String())
 		}
 		return hit, err
 	}
