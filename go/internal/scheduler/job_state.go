@@ -122,6 +122,9 @@ type verifySnapshot struct {
 	BaseChecked bool     `json:"base_checked"`
 	BasePasses  bool     `json:"base_passes"`
 	BaseOutput  string   `json:"base_output"`
+	// EnvMissing names what the worker lacks for the verify command
+	// (verify_env.go, vap-i355).
+	EnvMissing string `json:"env_missing,omitempty"`
 	// PR is the job's pull request once it is open, so a restart picks it
 	// up instead of opening a second one.
 	PR *adapters.PullRequest `json:"pr,omitempty"`
