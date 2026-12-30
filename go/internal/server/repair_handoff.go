@@ -48,12 +48,17 @@ func (s *Server) handOffRepair(ctx context.Context, contact, repo, clientRef, fa
 func repairKey(ref string) string { return "branch-repair:" + ref }
 
 // repairRedBranch hands the red head sha of ref to a repair job when one is
-// due: signals.repair_contact names an agent, the head has stayed red for the
+// due: the Fleet settings name a repair agent, the head has stayed red for the
 // wait, the spell has had no repair yet, a public repository is listed in
 // signals.repair_public, and no open pull request may already be the fix.
 func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, meta adapters.RepoMeta, sha string, failures []adapters.CommitStatus) error {
 	cfg := s.SignalsConfig()
-	if cfg.RepairContact == "" || meta.Archived {
+	set, err := s.settings.Load()
+	if err != nil {
+		return fmt.Errorf("the settings were not read: %w", err)
+	}
+	contact := set.Fleet.RepairContact
+	if contact == "" || meta.Archived {
 		return nil
 	}
 	after := defaultRepairAfter
@@ -88,8 +93,8 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 		}
 	}
 	// The scheduler runs an unknown agent on the default model without a word.
-	if set, err := s.settings.Load(); err == nil && !slices.ContainsFunc(set.Agents, func(a AgentSettings) bool { return a.ID == cfg.RepairContact }) {
-		return fmt.Errorf("signals.repair_contact names no agent: %q", cfg.RepairContact)
+	if !slices.ContainsFunc(set.Agents, func(a AgentSettings) bool { return a.ID == contact }) {
+		return fmt.Errorf("the repair agent in the settings names no agent: %q", contact)
 	}
 	db, beads := s.faultStore()
 	beadID := ""
@@ -112,7 +117,7 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 		"Change nothing else, and never disable, skip or loosen a check to make it pass. "+
 		"If someone already fixed it or has a fix open, change nothing and say so.",
 		ref, sha, strings.Join(defaultBranchFailureLines(failures), "\n- "))
-	id, started, err := s.handOffRepair(ctx, cfg.RepairContact, ref, "default-branch-red:"+ref+"@"+sha, beadID, instruction)
+	id, started, err := s.handOffRepair(ctx, contact, ref, "default-branch-red:"+ref+"@"+sha, beadID, instruction)
 	if err != nil {
 		return fmt.Errorf("the repair job was not started: %w", err)
 	}
@@ -132,4 +137,37 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 		}
 	}
 	return beads.Note(ctx, db, beadID, "Vapula started repair job "+id)
+}
+
+// validateRepairSettings tidies the watched repositories and refuses one the
+// forge cannot read, or a repair agent that could not take a job. Only what
+// changed is checked, so an old entry never blocks an unrelated save.
+func (s *Server) validateRepairSettings(ctx context.Context, next *FleetSettings, current FleetSettings) *settingsError {
+	var repos []string
+	for _, ref := range next.Fleet.WatchDefaultBranch {
+		if ref = strings.TrimSpace(ref); ref == "" || slices.Contains(repos, ref) {
+			continue
+		}
+		repos = append(repos, ref)
+		if slices.Contains(current.Fleet.WatchDefaultBranch, ref) {
+			continue
+		}
+		owner, repo, ok := splitWatchedRepo(ref)
+		if !ok {
+			return &settingsError{ref + " is not an owner/name repository", "fleet.watch_default_branch"}
+		}
+		if s.forge != nil {
+			if _, err := s.forge.GetRepo(ctx, owner, repo); err != nil {
+				return &settingsError{"Vapula cannot read " + ref + ": check the name and that the bot has access", "fleet.watch_default_branch"}
+			}
+		}
+	}
+	next.Fleet.WatchDefaultBranch = repos
+	contact := next.Fleet.RepairContact
+	if contact != "" && contact != current.Fleet.RepairContact && !slices.ContainsFunc(next.Agents, func(a AgentSettings) bool {
+		return a.ID == contact && !a.Archived && hasMode(a, "direct")
+	}) {
+		return &settingsError{"choose an active agent that can take a job directly", "fleet.repair_contact"}
+	}
+	return nil
 }

@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +45,7 @@ func (w *watchBeads) Close(_ context.Context, _, beadID, _ string) error {
 type repairRig struct {
 	t       *testing.T
 	srv     *Server
+	url     string
 	forge   *fakeBranchForge
 	beads   *watchBeads
 	now     time.Time
@@ -51,8 +54,8 @@ type repairRig struct {
 }
 
 func newRepairRig(t *testing.T) *repairRig {
-	srv, _, _ := newTestServer(t)
-	r := &repairRig{t: t, srv: srv, forge: &fakeBranchForge{}, beads: &watchBeads{},
+	srv, web, _ := newTestServer(t)
+	r := &repairRig{t: t, srv: srv, url: web.URL, forge: &fakeBranchForge{}, beads: &watchBeads{},
 		now: time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC), private: true}
 	base := r.forge.handler()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
@@ -77,8 +80,9 @@ func newRepairRig(t *testing.T) *repairRig {
 	srv.faultBeads = r.beads
 	srv.now = func() time.Time { return r.now }
 	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
-	srv.vapulaCfg.Signals.WatchDefaultBranch = []string{"agents/Vapula"}
-	srv.vapulaCfg.Signals.RepairContact = "local"
+	saveFleet(t, srv, func(f *FleetLimits) {
+		f.WatchDefaultBranch, f.RepairContact = []string{"agents/Vapula"}, "local"
+	})
 	return r
 }
 
@@ -187,8 +191,8 @@ func TestWhenNoRepairStarts(t *testing.T) {
 		jobs int
 		says string
 	}{
-		"no agent named":      {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairContact = "" }},
-		"a wrong agent name":  {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairContact = "locl" }, says: "names no agent"},
+		"no agent named":      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
+		"a wrong agent name":  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
 		"a public repository": {set: func(r *repairRig) { r.private = false }},
 		"a listed public one": {set: func(r *repairRig) { r.private, r.srv.vapulaCfg.Signals.RepairPublic = false, []string{"agents/Vapula"} }, jobs: 1},
 		"an open fix":         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
@@ -211,5 +215,71 @@ func TestWhenNoRepairStarts(t *testing.T) {
 				t.Fatalf("problem = %q, want %q", r.srv.defaultBranch.problem, c.says)
 			}
 		})
+	}
+}
+
+// A save refuses a repository or a repair agent the watcher could not use, and
+// what it accepts is what the next pass reads.
+func TestSavingTheWatchedRepositoriesAndRepairAgent(t *testing.T) {
+	r := newRepairRig(t)
+	saveFleet(t, r.srv, func(f *FleetLimits) { f.WatchDefaultBranch, f.RepairContact = nil, "" })
+	put := func(repos []string, contact string) (int, string) {
+		t.Helper()
+		set, err := r.srv.settings.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		set.Agents = []AgentSettings{
+			{ID: "local", Name: "Local", Handle: "local", Engine: EngineSettings{Runtime: "opencode", Provider: "local", Model: "m1"}, Modes: []string{"direct"}, MaxConcurrent: 1},
+			{ID: "old", Name: "Old", Handle: "old", Engine: EngineSettings{Runtime: "opencode", Provider: "local", Model: "m1"}, Modes: []string{"direct"}, MaxConcurrent: 1, Archived: true},
+		}
+		if _, _, err := r.srv.settings.Save(set, set.Version); err != nil {
+			t.Fatal(err)
+		}
+		set.Version++
+		set.Fleet.WatchDefaultBranch, set.Fleet.RepairContact = repos, contact
+		body, err := json.Marshal(map[string]any{"settings": set, "version": set.Version})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPut, r.url+"/api/settings", strings.NewReader(string(body)))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		reply, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(reply)
+	}
+	for name, c := range map[string]struct {
+		repos   []string
+		contact string
+		field   string
+	}{
+		"not owner/name":     {[]string{"Vapula"}, "", "fleet.watch_default_branch"},
+		"no such repository": {[]string{"agents/Vapla"}, "", "fleet.watch_default_branch"},
+		"no such agent":      {nil, "locl", "fleet.repair_contact"},
+		"an archived agent":  {nil, "old", "fleet.repair_contact"},
+	} {
+		if code, reply := put(c.repos, c.contact); code != http.StatusBadRequest || !strings.Contains(reply, c.field) {
+			t.Fatalf("%s: %d %s", name, code, reply)
+		}
+	}
+	if code, reply := put([]string{" agents/Vapula ", "", "agents/Vapula"}, "local"); code != http.StatusOK {
+		t.Fatalf("a good save: %d %s", code, reply)
+	}
+	set, err := r.srv.settings.Load()
+	if err != nil || !slices.Equal(set.Fleet.WatchDefaultBranch, []string{"agents/Vapula"}) || set.Fleet.RepairContact != "local" {
+		t.Fatalf("saved %v %q (%v)", set.Fleet.WatchDefaultBranch, set.Fleet.RepairContact, err)
+	}
+	r.red("aaa111")
+	r.pass(0)
+	r.pass(21 * time.Minute)
+	r.wantJobs(1, "after the save")
+	if code, reply := put([]string{""}, ""); code != http.StatusOK {
+		t.Fatalf("switching off: %d %s", code, reply)
+	}
+	if set, _ := r.srv.settings.Load(); set.Fleet.WatchDefaultBranch != nil {
+		t.Fatalf("an empty list saved as %q", set.Fleet.WatchDefaultBranch)
 	}
 }
