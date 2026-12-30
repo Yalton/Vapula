@@ -137,26 +137,26 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	}
 	g.finishAttempt(ctx, js, out)
 	g.noteFleetPull(ctx, item, js, dir, out)
-	hold := g.holdsCheckout(out, dir)
+	hold := out.FinalState == store.WorkStateNeedsOwner
 	if keepsWork(item, js, out) && !stopped(ctx) {
 		note, keep := g.keepWork(ctx, item, js, dir, target)
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
-		hold = hold || (keep && g.heldCheckoutsDir() != "")
+		hold = hold || keep
 	}
 	if hold {
-		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.heldCheckoutNote(dir))
+		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.holdWork(context.WithoutCancel(ctx), dir, []string{js.BrokerToken}))
 	}
 	out.Cleanup = func(stored string) {
 		// A message that waited for this end queued the job instead.
 		if stored == store.WorkStateQueued && out.FinalState != store.WorkStateQueued {
-			hold = g.keepForNextAttempt(context.WithoutCancel(ctx), item, js, dir, target, out)
+			ctx := context.WithoutCancel(ctx)
+			if g.keepForNextAttempt(ctx, item, js, dir, target, out) && !hold {
+				fmt.Printf("vapulad kept work item=%s %s\n", item.ID, g.holdWork(ctx, dir, []string{js.BrokerToken}))
+			}
 		}
 		revokeGrant(js)
 		g.containers().Remove(js.WorkerName)
 		g.keepTranscript(dir, js.BrokerToken)
-		if hold {
-			g.holdCheckout(dir)
-		}
 		_ = os.RemoveAll(dir)
 	}
 	return out

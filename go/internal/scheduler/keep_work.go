@@ -21,8 +21,8 @@ import (
 // and pushed to the job's branch. The commit is recorded on the work item
 // (store.SavedWorkKey), so the next attempt continues from it
 // (checkoutJobBranch) and is told so (continuedBranchNote). When a guard
-// stops the change or the push fails, the checkout is kept on the host
-// (holdCheckout) and nothing is pushed.
+// stops the change or the push fails, the work is held on the host
+// (holdWork) and nothing is pushed.
 
 // savedWorkMessage heads the commit that saves a job's unfinished work.
 const savedWorkMessage = "WIP: unfinished work of %s, saved when the job went back to the queue (not verified)"

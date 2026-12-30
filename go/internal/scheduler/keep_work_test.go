@@ -179,12 +179,13 @@ func TestStoppedEditsOfARequeuedJobAreHeldNotPushed(t *testing.T) {
 	if files := f.branchFiles(); files != "" {
 		t.Fatalf("stopped edits were pushed: %q", files)
 	}
-	held, _ := filepath.Glob(filepath.Join(f.state, "held-checkouts", "*"))
+	held := heldBundles(f.state)
 	if len(held) != 1 {
-		t.Fatalf("held checkouts %v; want the job's", held)
+		t.Fatalf("held bundles %v; want the job's", held)
 	}
-	if b, err := os.ReadFile(filepath.Join(held[0], "tests", "test_x.py")); err != nil || string(b) != hashlibFake {
-		t.Fatalf("the stopped edit is not in the kept checkout: %v", err)
+	restored := restoreBundle(t, f.bare, held[0])
+	if b, err := os.ReadFile(filepath.Join(restored, "tests", "test_x.py")); err != nil || string(b) != hashlibFake {
+		t.Fatalf("the stopped edit is not in the held work: %v", err)
 	}
 	items, _ := f.st.ListWorkItemsByEpic(context.Background(), "ep")
 	if store.SavedWork(items[0].PayloadJSON) != "" {

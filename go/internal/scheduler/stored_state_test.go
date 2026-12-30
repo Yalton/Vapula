@@ -2,8 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -94,7 +92,7 @@ func TestAMessageToARunningJobLeavesItQueuedWithItsEdits(t *testing.T) {
 }
 
 // A change a guard stopped is never pushed, message or no message: its
-// checkout is kept on the host instead.
+// work is held on the host instead.
 func TestAMessageDoesNotPushAGuardStoppedChange(t *testing.T) {
 	d := &stopAfterEditDriver{
 		edits:    []map[string]string{{"test_x.py": "import hashlib\nsetattr(hashlib, 'sha256', None)\n"}},
@@ -109,10 +107,8 @@ func TestAMessageDoesNotPushAGuardStoppedChange(t *testing.T) {
 	if files := f.branchFiles(); files != "" {
 		t.Errorf("a guard-stopped change was pushed: %s", files)
 	}
-	held, _ := filepath.Glob(filepath.Join(f.state, "held-checkouts", "*", "test_x.py"))
-	if len(held) != 1 {
-		entries, _ := os.ReadDir(filepath.Join(f.state, "held-checkouts"))
-		t.Errorf("the checkout was not kept: %v", entries)
+	if held := heldBundles(f.state); len(held) != 1 {
+		t.Errorf("the work was not kept: %v", held)
 	}
 }
 

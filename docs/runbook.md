@@ -292,13 +292,22 @@ the worker's broker grant replaced by `[redacted]`. It keeps the newest 300,
 none older than 14 days, and at most 8 MB per job, newest files first. Look
 there when a job failed or a worker was killed.
 
-A job that ends waiting for the owner (`needs_owner`) also keeps its checkout
-in `<state dir>/held-checkouts/<job>/`, and its outcome names that path. This
-covers, for example, a change the tamper guard stopped, which is never pushed.
-Its `.git` is vapulad's own git directory, not the one the worker could
-write, so `git status` and `git diff` there run nothing the agent planted. The
-work-tree files are the agent's, unchanged, so do not run them. It keeps the
-newest 20, none older than 14 days.
+A job that ends waiting for the owner (`needs_owner`) also has its unpublished
+work held, and so does one whose work could not be pushed when it went back to
+the queue. Its outcome names the file, `<state dir>/held-work/<job>@<commit>.bundle`:
+a git bundle of one commit on `<commit>`, which the forge holds. Nothing in it
+is pushed, so a change the tamper guard stopped stays on the host. It has no
+ignored files, and a file holding a credential is left out and named on the
+job's record. To look at it, in a clone of the repository run
+`git fetch <file> refs/vapula/held && git checkout FETCH_HEAD`; do not run the
+files. A bundle is at most 50 MB (over that nothing is kept, and the record
+lists the files). Vapula keeps at most 100 bundles and 1 GB, none older than 14
+days, removes the oldest first, and logs each removal. It prunes at start, once
+a day and after each new bundle.
+
+A vapulad before this one kept whole checkouts in `<state dir>/held-checkouts/`.
+Vapula no longer adds to or prunes that directory; releasing a chat still reads
+it.
 
 Each deploy that rebuilds vapulad puts its binaries in
 `~/agent-fleet/releases/<commit>/` and points `~/agent-fleet/current` at it.
