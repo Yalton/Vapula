@@ -38,7 +38,9 @@ func isMergeConflictErr(err error) bool {
 // publishAndMergePR waits for CI and merges only when auth, the base
 // branch's git_authority read before the agent ran (verifySession.
 // baseAuthority), allows it: the job's own .fleet.json cannot grant its PR
-// auto-merge (vap-ygek.26).
+// auto-merge (vap-ygek.26). A PR no check ran on at all is never merged by
+// Vapula whatever the authority says: it waits for the owner with why
+// (CIT-762), as one whose base declares no verify_command does (vap-yk2y.4).
 //
 // It waits for CI and auto-merges the PR while the scheduler
 // still holds resource_locks, preventing sibling beads from branching off an
@@ -150,6 +152,17 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		if held, ok := g.heldForReview(ctx, hold, owner, repoName, handOver); ok {
 			return held
 		}
+		if ciState == adapters.CINone {
+			// No check ran at all on this head — the repository has no CI
+			// workflow, or none reported a status for it — so nothing here
+			// verified the change. Vapula merges only work a check passed
+			// (CIT-762): the PR waits for the owner with why instead of going
+			// in unverified. A hold above still gets its say first: a held PR
+			// is queued for a frontier review, which is more than the note.
+			out := handOver
+			out.ErrorDetail = ciNoneNote(hasCI)
+			return out
+		}
 
 		mergeErr := g.mergePR(ctx, owner, repoName, branch, baseBranch, pr.Number, headSHA, auth)
 		if mergeErr == nil {
@@ -190,6 +203,17 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		PRNumber:   pr.Number,
 		PRURL:      pr.URL,
 	}
+}
+
+// ciNoneNote says why a PR no check ran on waits for the owner: Vapula does
+// not merge work nothing verified (CIT-762). hasCI tells the two ways a PR
+// comes back CINone — the repository has no CI workflow at all, or one exists
+// but reported no status on this head within the polls.
+func ciNoneNote(hasCI bool) string {
+	if hasCI {
+		return "Left for the owner to merge: no CI check reported a status on this PR's commit, so nothing verified the change and Vapula will not merge it."
+	}
+	return "Left for the owner to merge: the repository has no CI workflow, so no check ran on this PR and Vapula will not merge unverified work."
 }
 
 // mergePR merges the PR at headSHA, riding out a forge that is down; a merge
