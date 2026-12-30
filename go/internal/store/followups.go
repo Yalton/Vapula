@@ -113,10 +113,14 @@ func takeFollowUpPending(ctx context.Context, tx *sql.Tx, id string) (bool, erro
 	return err == nil, err
 }
 
-// FollowUpPending reports whether work item id took an owner's message while
-// its attempt ran, so that the attempt's end queues it again (vap-wulp: such
-// an end is not handed on). It does not clear the mark.
-func (s *Store) FollowUpPending(ctx context.Context, id string) (bool, error) {
+// FollowUpWillOverride reports whether TransitionWorkItem would now store
+// work item id as queued in place of this end, so that what is done about the
+// end can follow the state that will be stored (vap-logpj). It changes
+// nothing.
+func (s *Store) FollowUpWillOverride(ctx context.Context, id, state, phase, errKind string) (bool, error) {
+	if !followUpCanOverride(state, phase, errKind) {
+		return false, nil
+	}
 	var payload string
 	if err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM work_items WHERE id = ?`, id).Scan(&payload); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

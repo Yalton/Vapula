@@ -390,6 +390,18 @@ func (s *Store) HeartbeatWorkItem(ctx context.Context, id, owner string, leaseTT
 	return tx.Commit()
 }
 
+// ends reports whether state is one an attempt ends in, other than queued.
+func ends(state string) bool {
+	return state == WorkStateDone || state == WorkStateBlocked || state == WorkStateFailed ||
+		state == WorkStateHeld || state == WorkStateNeedsOwner
+}
+
+// followUpCanOverride reports whether an owner's message that waited for this
+// end queues the job instead: a job the owner stopped or one that merged stays.
+func followUpCanOverride(state, phase, errKind string) bool {
+	return ends(state) && errKind != "stopped" && phase != "merged"
+}
+
 // TransitionWorkItem moves a WorkItem to newState. Any terminal or parked state
 // (done, blocked, failed, held, needs_owner, queued) atomically releases all resource_locks.
 //
@@ -409,11 +421,10 @@ func (s *Store) TransitionWorkItem(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	release := newState == WorkStateDone || newState == WorkStateBlocked || newState == WorkStateFailed ||
-		newState == WorkStateHeld || newState == WorkStateNeedsOwner || newState == WorkStateQueued
+	release := newState == WorkStateQueued || ends(newState)
 
 	overridden := false
-	if release && newState != WorkStateQueued && errKind != "stopped" && phase != "merged" {
+	if followUpCanOverride(newState, phase, errKind) {
 		// The owner wrote while this attempt ran: run again with the message (vap-ygek.36).
 		again, err := takeFollowUpPending(ctx, tx, id)
 		if err != nil {

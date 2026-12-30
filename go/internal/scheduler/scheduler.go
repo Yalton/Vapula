@@ -76,7 +76,7 @@ type Scheduler struct {
 	BeadsDirFor func(repo string) string
 	// settling are the jobs whose end is being stored and cleaned up after:
 	// none is claimed meanwhile (settle.go).
-	settling settling
+	settling sync.Map
 	// MaxStarts bounds how often one job is started, whatever queued it again
 	// (start_cap.go).
 	MaxStarts int
@@ -178,7 +178,7 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 
 	launched := 0
 	for i := 0; i < maxBatch; i++ {
-		item, ok, err := s.Store.ClaimNextWorkItemHolding(ctx, s.OwnerID, slots, holds, leaseTTL, nowFn(), s.settling.ids()...)
+		item, ok, err := s.Store.ClaimNextWorkItemHolding(ctx, s.OwnerID, slots, holds, leaseTTL, nowFn(), s.skippedBySettling()...)
 		if err != nil {
 			return launched, err
 		}
@@ -398,8 +398,9 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if outcome.FinalState == store.WorkStateDone && outcome.Phase == "merged" {
 		s.settleNamedBead(ctx, item, true, outcome.PRNumber, outcome.PRURL)
 	}
-	if namedBeadEnded(outcome) {
-		s.releaseNamedBead(ctx, item, outcome)
+	// What is done about the end follows the state that will be stored.
+	if stored := s.asStored(ctx, item, outcome); namedBeadEnded(stored) {
+		s.releaseNamedBead(ctx, item, stored)
 	}
 	if outcome.Phase == PhasePreflightDenied {
 		// The job was refused before its worker started: the bead it stands
@@ -412,11 +413,12 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 			outcome.ErrorDetail += " The bead is labelled " + s.preflightLabel() + " for a session that has this access."
 		}
 	}
-	s.recordBeadOutcome(ctx, item, outcome, nowFn)
+	stored := s.asStored(ctx, item, outcome)
+	s.recordBeadOutcome(ctx, item, stored, nowFn)
 
-	s.alertGaveUp(ctx, item, outcome, nowFn())
-	s.signalEnd(ctx, item, outcome)
-	s.settleWalk(ctx, item, outcome)
+	s.alertGaveUp(ctx, item, stored, nowFn())
+	s.signalEnd(ctx, item, stored)
+	s.settleWalk(ctx, item, stored)
 
 	s.settle(ctx, item, outcome, executorState, nowFn())
 }

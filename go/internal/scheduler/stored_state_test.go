@@ -115,3 +115,61 @@ func TestAMessageDoesNotPushAGuardStoppedChange(t *testing.T) {
 		t.Errorf("the checkout was not kept: %v", entries)
 	}
 }
+
+// messagedExecutor takes an owner's message during the run and ends it as out.
+type messagedExecutor struct {
+	st  *store.Store
+	t   *testing.T
+	out ExecutionOutcome
+}
+
+func (e messagedExecutor) ExecuteWorkItem(ctx context.Context, item *store.WorkItem) ExecutionOutcome {
+	if _, ok, err := e.st.AddFollowUpForThread(ctx, "t-9", "org/r", item.ExternalID, "one more thing", time.Now()); !ok || err != nil {
+		e.t.Errorf("the message was not taken: ok=%v err=%v", ok, err)
+	}
+	return e.out
+}
+
+// The fault, the page, the alert and what happens to the bead follow the state
+// that is stored, not the one the run ended in (vap-logpj).
+func TestAMessagedJobIsNotReportedAsEnded(t *testing.T) {
+	for name, end := range map[string]ExecutionOutcome{
+		"gave up":          {FinalState: store.WorkStateNeedsOwner, Phase: "forge_unavailable_exhausted", ErrorDetail: "stopped here"},
+		"no change needed": {FinalState: store.WorkStateBlocked, Phase: PhaseNoChangeNeeded, ErrorDetail: "a token is missing"},
+	} {
+		t.Run(name, func(t *testing.T) { messagedEndIsQueued(t, end) })
+	}
+}
+
+func messagedEndIsQueued(t *testing.T, end ExecutionOutcome) {
+	t.Helper()
+	ctx := context.Background()
+	f := newKeepWorkFixture(t, nil)
+	if err := f.st.EnqueueWorkItem(ctx, store.WorkItem{ID: "bead:org/r:r-9", SourceKind: "bead", ExternalID: "r-9", Repo: "org/r",
+		EpicID: "ep2", AgentID: "local", PayloadJSON: `{"thread_id":"t-9","title":"Add","description":"Add it."}`}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if err := f.st.CreateThread(ctx, store.Thread{ID: "t-9", Kind: "direct", Contact: "local", Repo: "org/r",
+		Instruction: "i", State: "queued", CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	beads := &labellingBeads{}
+	var faults []AgentFault
+	s := &Scheduler{OwnerID: "o", Store: f.st, Beads: beads, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute,
+		Executor:       messagedExecutor{f.st, t, end},
+		FileAgentFault: func(_ context.Context, a AgentFault) error { faults = append(faults, a); return nil }}
+	tickOnce(t, s)
+	if len(faults) != 0 {
+		t.Errorf("a fault was filed for a job that is queued again: %+v", faults)
+	}
+	if alerts, err := f.st.ListAlerts(ctx); err != nil || len(alerts) != 0 {
+		t.Errorf("alerts %v %v, want none", alerts, err)
+	}
+	if len(beads.notes) != 0 {
+		t.Errorf("the bead carries a stop note: %v", beads.notes)
+	}
+	if len(beads.released) != 1 {
+		t.Errorf("released %v, want once, as for any requeue", beads.released)
+	}
+}
