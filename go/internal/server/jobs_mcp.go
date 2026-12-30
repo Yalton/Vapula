@@ -433,7 +433,7 @@ func jobView(th map[string]any) map[string]any {
 	done := state != "" && state != "publishing" && !apiJobOpen(state)
 	return map[string]any{
 		"job_id": id, "kind": th["kind"], "contact": th["contact"], "repo": th["repo"],
-		"title": th["title"], "state": state, "done": done, "reason": th["reason"],
+		"title": th["title"], "state": state, "done": done, "reason": th["reason"], "kept": th["kept"],
 		"branch": branch, "pr_number": th["pr_number"], "pr_url": th["pr_url"],
 		"created_at": th["created_at"], "updated_at": th["updated_at"],
 		"queue": th["queue"], "pr_state": th["pr_state"],
