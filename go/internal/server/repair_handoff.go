@@ -1,0 +1,135 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/jobs"
+)
+
+// repairClient is the API client name the hand-off submits under, so its
+// client_refs are never the owner's or a token's, and the assignee it claims
+// a fault bead with.
+const repairClient = "vapula-repair"
+
+// defaultRepairAfter is how long a head stays red before a repair starts, so
+// that an ordinary fix in progress comes first.
+const defaultRepairAfter = 20 * time.Minute
+
+// handOffRepair starts one direct repair job in repo, once per clientRef
+// however often it is asked and across restarts. faultID, when known, opens
+// the instruction as "fault: <id>". It reports whether this call started it.
+func (s *Server) handOffRepair(ctx context.Context, contact, repo, clientRef, faultID, instruction string) (string, bool, error) {
+	if faultID != "" {
+		instruction = "fault: " + faultID + "\n" + instruction
+	}
+	s.submitMu.Lock()
+	defer s.submitMu.Unlock()
+	existing, err := s.store.ThreadByClientRef(ctx, repairClient, clientRef)
+	if err != nil {
+		return "", false, err
+	}
+	if existing != nil {
+		return existing.ID, false, nil
+	}
+	th, err := jobs.DirectService{Store: s.store, Now: s.now}.SubmitDirectJob(ctx, jobs.DirectJob{
+		Contact: contact, Repo: repo, Instruction: instruction, Client: repairClient, ClientRef: clientRef,
+	})
+	return th.ID, err == nil, err
+}
+
+// repairKey marks, in the store, a watched branch whose present red spell
+// already has its repair job; a green head clears it. A failed repair is
+// therefore not tried again, at this commit or a later red one.
+func repairKey(ref string) string { return "branch-repair:" + ref }
+
+// repairRedBranch hands the red head sha of ref to a repair job when one is
+// due: signals.repair_contact names an agent, the head has stayed red for the
+// wait, the spell has had no repair yet, a public repository is listed in
+// signals.repair_public, and no open pull request may already be the fix.
+func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, meta adapters.RepoMeta, sha string, failures []adapters.CommitStatus) error {
+	cfg := s.SignalsConfig()
+	if cfg.RepairContact == "" || meta.Archived {
+		return nil
+	}
+	after := defaultRepairAfter
+	if cfg.RepairAfterMinutes > 0 {
+		after = time.Duration(cfg.RepairAfterMinutes * float64(time.Minute))
+	}
+	w := &s.defaultBranch
+	w.mu.Lock()
+	seen := w.red[ref]
+	w.mu.Unlock()
+	if s.refusalClock().Sub(seen.at) < after {
+		return nil
+	}
+	if done, err := s.store.Meta(ctx, repairKey(ref)); err != nil || done != 0 {
+		return err
+	}
+	if !meta.Private && !slices.Contains(cfg.RepairPublic, ref) {
+		return nil
+	}
+	lister, ok := s.forge.(adapters.OpenPRLister)
+	if !ok {
+		return fmt.Errorf("the forge cannot list open pull requests")
+	}
+	prs, err := lister.OpenPRs(ctx, owner, repo, meta.DefaultBranch)
+	if err != nil {
+		return fmt.Errorf("open pull requests were not read: %w", err)
+	}
+	for _, pr := range prs {
+		// A dependency bot's standing pull request is not a fix.
+		if !strings.HasPrefix(pr.HeadRef, "renovate/") && !strings.HasPrefix(pr.HeadRef, "dependabot/") {
+			return nil
+		}
+	}
+	// The scheduler runs an unknown agent on the default model without a word.
+	if set, err := s.settings.Load(); err == nil && !slices.ContainsFunc(set.Agents, func(a AgentSettings) bool { return a.ID == cfg.RepairContact }) {
+		return fmt.Errorf("signals.repair_contact names no agent: %q", cfg.RepairContact)
+	}
+	db, beads := s.faultStore()
+	beadID := ""
+	if db != "" {
+		open, err := beads.WithLabel(ctx, db, agentFaultLabel+":"+defaultBranchPhase, false)
+		if err != nil {
+			return fmt.Errorf("list agent faults: %w", err)
+		}
+		for _, b := range open {
+			if b.Title == defaultBranchRedTitle(repo) {
+				if strings.TrimSpace(b.Assignee) != "" {
+					return nil // someone has claimed it: the fix is theirs
+				}
+				beadID = b.ID
+			}
+		}
+	}
+	instruction := fmt.Sprintf("The checks fail on the default branch of %s at %s:\n- %s\n\n"+
+		"Find the cause and fix it, so that these checks pass, in one pull request. "+
+		"Change nothing else, and never disable, skip or loosen a check to make it pass. "+
+		"If someone already fixed it or has a fix open, change nothing and say so.",
+		ref, sha, strings.Join(defaultBranchFailureLines(failures), "\n- "))
+	id, started, err := s.handOffRepair(ctx, cfg.RepairContact, ref, "default-branch-red:"+ref+"@"+sha, beadID, instruction)
+	if err != nil {
+		return fmt.Errorf("the repair job was not started: %w", err)
+	}
+	if err := s.store.SetMeta(ctx, repairKey(ref), 1); err != nil {
+		return err
+	}
+	if !started || beadID == "" {
+		return nil
+	}
+	// The claim keeps another agent off the fault while the job runs; a claim
+	// that goes stale pages like any other (fault_watch.go).
+	if claimer, ok := beads.(interface {
+		Claim(ctx context.Context, database, beadID, assignee string) error
+	}); ok {
+		if err := claimer.Claim(ctx, db, beadID, repairClient); err != nil {
+			return fmt.Errorf("the bead was not claimed: %w", err)
+		}
+	}
+	return beads.Note(ctx, db, beadID, "Vapula started repair job "+id)
+}

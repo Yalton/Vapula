@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"vapula.dev/vapula/internal/broker"
 	"vapula.dev/vapula/internal/harnesses"
 )
 
@@ -97,12 +98,47 @@ func (r Runner) Turn(ctx context.Context, target string) Turn {
 	return t
 }
 
+// tail is the end of s with tokens removed, redacted before the cut so that
+// no token loses the start that marks it.
 func tail(s string) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(broker.Redact(s))
 	if len(s) > 600 {
 		s = s[len(s)-600:]
 	}
 	return strings.ToValidUTF8(s, "")
+}
+
+// CreditReader reads the Google AI credit balance through image.
+type CreditReader func(ctx context.Context, image string) (float64, error)
+
+// NoPaidCredits is nil when an Antigravity turn cannot cost money: the balance
+// reads 0, as jobs require (vap-j235). The images are tried in order until one
+// can read it, since the program under check may be the one that cannot.
+func NoPaidCredits(ctx context.Context, read CreditReader, images ...string) error {
+	var err error
+	for _, image := range images {
+		var balance float64
+		if balance, err = read(ctx, image); err == nil {
+			if balance != 0 {
+				return fmt.Errorf("the account has %g paid AI credits", balance)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("the AI credit balance could not be read: %s", tail(fmt.Sprint(err)))
+}
+
+// ReadCredits reads the balance with a copy of the sign-in.
+func (r Runner) ReadCredits(ctx context.Context, image string) (float64, error) {
+	auth, err := os.MkdirTemp("", "providercheck-credits-")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(auth)
+	if err := copyAgySignIn(r.AgyAuthDir, auth); err != nil {
+		return 0, err
+	}
+	return harnesses.ReadAgyCredits(ctx, "docker", image, auth)
 }
 
 // copyAgySignIn copies what agy needs to be signed in from its home at from.
