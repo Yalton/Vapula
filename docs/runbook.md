@@ -1139,6 +1139,14 @@ the idle stop. Tracked and untracked files the run left are then removed
 (`git checkout -- .` and `git clean -fd`); ignored files such as installed
 dependencies stay.
 
+A job's own working notes never enter a commit of any target repository,
+whatever that repository's `.gitignore` says: `.scratch/` (the agent's working
+space) and `.fleet-evidence/` are excluded from the checkout's status at job
+start, unstaged by every commit step, and left out of the "did the worker
+change anything" checks. A job whose only change was such files ends `no
+changes` and opens no pull request (CIT-694: a run of 269 `.scratch/` files
+once became yalt/orchestrator PR 166).
+
 - **It passes:** the work-in-progress commits are squashed into one commit,
   force-pushed to `vapula/<bead>`, and the PR goes through the normal CI and
   merge path.
