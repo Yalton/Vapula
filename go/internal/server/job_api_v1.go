@@ -274,7 +274,9 @@ type apiJobRequest struct {
 	Handoff     bool   `json:"handoff"`
 	BaseBranch  string `json:"base_branch"`
 	// StartFrom is a branch of repo the job starts from (vap-oedy).
-	StartFrom     string `json:"start_from"`
+	StartFrom string `json:"start_from"`
+	// Drill marks a test run: its end reaches only the submitter (store.DrillKey).
+	Drill         bool   `json:"drill"`
 	PastUsageGate string `json:"past_usage_gate"`
 	// Large marks a large job, counted against the day's large-job budget
 	// (large_budget.go); it must name a frontier agent.
@@ -429,7 +431,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 		}
 		th, err := directSvc.SubmitDirectJob(r.Context(), jobs.DirectJob{
 			Contact: contact, Repo: repo, Instruction: body.Instruction, PastGate: body.PastUsageGate,
-			Client: clientName(r), ClientRef: ref, BaseBranch: body.BaseBranch, Handoff: body.Handoff, StartFrom: body.StartFrom,
+			Client: clientName(r), ClientRef: ref, BaseBranch: body.BaseBranch, Handoff: body.Handoff, StartFrom: body.StartFrom, Drill: body.Drill,
 			ReplacesThread: replaces,
 		})
 		if err != nil {

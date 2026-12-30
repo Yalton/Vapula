@@ -7,10 +7,13 @@ import (
 
 // Kinds of stop, each with its fixed sentence.
 const (
-	KindNoChange      = "no_change"
-	KindBlocked       = "blocked"
-	KindConflict      = "conflict"
-	KindChecks        = "checks"
+	KindNoChange = "no_change"
+	KindBlocked  = "blocked"
+	KindConflict = "conflict"
+	KindChecks   = "checks"
+	// KindTestSetup: the project's test command needs something Vapula's
+	// workers lack, so the tests could not run (scheduler verify_env.go).
+	KindTestSetup     = "test_setup"
 	KindReview        = "review"
 	KindNoAccess      = "no_access"
 	KindCannotStart   = "cannot_start"
@@ -54,6 +57,8 @@ func Kind(f Facts) string {
 		return KindConflict
 	case phase == "review_changes_requested" || phase == "review_failed":
 		return KindReview
+	case phase == "verify_failed_pr_open" && strings.HasPrefix(detail, "the verify command needs "):
+		return KindTestSetup
 	case phase == "verify_failed" || phase == "smoke_failed" || phase == "verify_failed_pr_open" || phase == "ci_failed" ||
 		phase == "ci_wait_failed" || strings.HasSuffix(phase, "_repair_failed"):
 		return KindChecks
@@ -203,6 +208,8 @@ func happened(f Facts, kind string) string {
 		return "made a change that clashes with newer work on the main branch"
 	case KindChecks:
 		return "made a change whose tests or checks fail"
+	case KindTestSetup:
+		return "could not run the project's tests, because " + testNeed(f.Detail) + "; nothing in the project is broken"
 	case KindReview:
 		return "made a change the reviewer still rejects after every repair round"
 	case KindCannotStart:
@@ -230,6 +237,7 @@ var action = map[string]string{
 	KindNoAccess:      "Grant that access and press Retry, or reply with a narrower task.",
 	KindConflict:      "Press Retry to redo it, or delete the job if the work is no longer wanted.",
 	KindChecks:        "Details shows what failed; press Retry, or reply with what to change.",
+	KindTestSetup:     "Ask an agent to change the project's test command so it runs on Vapula's workers.",
 	KindReview:        "Details has the review; decide whether to merge, fix or drop the change.",
 	KindCannotStart:   "Fix the cause shown under Details, then press Retry.",
 	KindProviders:     "Press Retry later, or check the providers on the settings page.",
@@ -289,3 +297,22 @@ func subject(f Facts) string {
 	}
 	return "The job “" + t + "”" + project
 }
+
+// testNeed says in plain words what the project's test command needs that
+// the workers lack, from the verify note (scheduler envFailureSummary).
+func testNeed(detail string) string {
+	d := strings.ToLower(detail)
+	switch {
+	case strings.Contains(d, "docker"):
+		return "they need Docker, which Vapula's workers do not have"
+	case strings.Contains(d, "network access"):
+		return "they need the internet, which Vapula's workers cannot reach"
+	case strings.Contains(d, "the tool `"):
+		if m := toolName.FindStringSubmatch(detail); m != nil {
+			return "they need the program " + m[1] + ", which Vapula's workers do not have"
+		}
+	}
+	return "they need something Vapula's workers do not have"
+}
+
+var toolName = regexp.MustCompile("the tool `([A-Za-z0-9_.+-]+)`")

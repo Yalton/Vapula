@@ -161,7 +161,9 @@ func TestALaterOwnerStopClearsTheRoute(t *testing.T) {
 	if r := fx.end(t, store.WorkStateBlocked, PhaseNoChangeNeeded, missingHost); r == nil {
 		t.Fatal("want the third stop sent to an agent")
 	}
-	if r := fx.end(t, store.WorkStateNeedsOwner, "verify_failed", "tests failed"); r != nil {
+	// An operator's stop files no fault bead, so it is the owner's. (A
+	// needs-owner end filed as a fault bead is an agent's: RouteFault.)
+	if r := fx.end(t, store.WorkStateNeedsOwner, "stopped", "stopped by the operator"); r != nil {
 		t.Fatalf("route = %+v after a needs-owner end, want cleared", r)
 	}
 	// RoutedNow holds only while the thread is still in the routed state.

@@ -591,6 +591,8 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			Large bool `json:"large"`
 			// StartFrom is a branch of repo the job starts from (vap-oedy).
 			StartFrom string `json:"start_from"`
+			// Drill marks a test run (store.DrillKey).
+			Drill bool `json:"drill"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
@@ -646,7 +648,7 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			repo, created = createdRepo, made
 		}
 		th, err := directSvc.SubmitDirectJob(r.Context(), jobs.DirectJob{Contact: contact, Repo: repo, Instruction: body.Instruction,
-			PastGate: body.PastGate, Client: clientName(r), StartFrom: body.StartFrom})
+			PastGate: body.PastGate, Client: clientName(r), StartFrom: body.StartFrom, Drill: body.Drill})
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return

@@ -69,3 +69,16 @@ func (s *Store) SetStartFromForThread(ctx context.Context, threadID, repo, exter
 		  )`, branch, WorkStateQueued, threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
 	return err
 }
+
+// DrillKey marks a job as a drill: a test run whose end reaches no Inbox,
+// page, feed or fault bead, only the session that submitted it, which reads
+// it through the job API (vap-i355).
+const DrillKey = "drill"
+
+// IsDrill reports whether the job's payload marks it a drill.
+func IsDrill(payloadJSON string) bool {
+	var p map[string]any
+	_ = json.Unmarshal([]byte(payloadJSON), &p)
+	d, _ := p[DrillKey].(bool)
+	return d
+}
