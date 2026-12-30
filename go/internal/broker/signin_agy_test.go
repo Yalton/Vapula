@@ -22,6 +22,14 @@ if [ "$code" = "good#code" ]; then
   printf '{"auth_method":"consumer","token":{"access_token":"ACCESS-MARKER","refresh_token":"REFRESH-MARKER"}}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
   exit 0
 fi
+if [ "$code" = "nofile#code" ]; then
+  exit 0
+fi
+case "$code" in https://*)
+  echo 'Error: oauth callback state mismatch'
+  exit 1
+esac
+echo 'E1230 02:37:26.411858       1 unified_oauth.go:278] unifiedOAuth: token exchange failed'
 echo 'Error: token exchange failed: oauth2: "invalid_grant" "Malformed auth code."'
 exit 1
 `
