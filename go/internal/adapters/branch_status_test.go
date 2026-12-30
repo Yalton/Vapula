@@ -37,6 +37,12 @@ func branchStatusForge(t *testing.T, github bool) *httptest.Server {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"state": "failure", "statuses": statuses})
 	})
+	if github {
+		// GitHub Actions reports check runs (vap-6b5hq); this commit has none.
+		mux.HandleFunc("/repos/agents/Vapula/commits/68bec8af0123/check-runs", func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 0, "check_runs": []any{}})
+		})
+	}
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	return ts
