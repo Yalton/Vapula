@@ -24,6 +24,11 @@ the section.
 | go-cmd (Go binary entrypoints) | `go/cmd/**` |  |  | Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core. *Why:* Separate thin main-package binaries so go-core libraries remain reusable and testable without CLI/daemon startup side effects. |
 | deploy (Deployment and operations) | `controller/deploy.sh`, `controller/docker-entrypoint.sh`, `controller/scripts/**`, `controller/systemd/**`, `controller/search/**`, `controller/worker-image/**`, `controller/*.txt`, `controller/install.env.example`, `scripts/*` |  | VAPULA_KEEP_RELEASES, FLEET_SKIP_PROVIDER_CHECK | Docker, systemd units, install and deploy scripts, firewall, backup and test-runner shell scripts. *Why:* Packaging and host operations, not application logic. |
 
+### Boundaries
+
+- **cli-not-web-server**: `go/cmd/vapula/**/*{[!t],[!s]t,[!e]st,[!t]est,[!_]test}.go`, `go/internal/cli/**/*{[!t],[!s]t,[!e]st,[!t]est,[!_]test}.go` must not import `go/internal/server/**`, `go/cmd/vapulad/**`. The vapula command must not carry the whole web server; put code that both need, such as editing config.json, in a small package of its own that both import.
+- **broker-stands-alone**: `go/internal/broker/**`, `go/cmd/vapula-broker/**` must not import `go/internal/[!bc]*/**`, `go/internal/b[!r]*/**`, `go/internal/c[!o]*/**`, `go/internal/co[!n]*/**`. The broker holds the provider logins and is restarted only when its own code or go/internal/config changes, so code from any other package would go live unnoticed; keep what it needs in go/internal/broker.
+
 ### Flags
 
 | Flag | Concept | Purpose | Expires | Bead |
