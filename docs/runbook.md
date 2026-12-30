@@ -325,6 +325,7 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `lease_ttl` | `5m` | how long a claimed work item's lease lasts |
 | `max_batch` | `4` | most work items one scheduler tick (every 3 s) claims |
 | `max_launch_failures` | `3` | failed worker launches before the item goes to the owner |
+| `max_starts` | `10` | starts one job gets, across provider changes, the ladder, reviews and restarts, before it stops and goes to an agent; a wait for a provider does not count, and Retry gives the starts back |
 | `max_infra_requeues` | `3` | requeues for a model server or forge that stays down before the owner is told |
 | `model_retry_window` | `20m` | how long a turn retries a failing model server; keep it below `idle_timeout` |
 | `frontier_retry_window` | `3m` | how long a turn retries a failing frontier provider before the job moves to the next provider (vap-m8ue) |

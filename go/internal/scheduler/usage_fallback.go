@@ -87,6 +87,7 @@ func (s *Scheduler) runAgainOnAnotherProvider(ctx context.Context, item *store.W
 	if who == "" {
 		who = "its provider"
 	}
+	s.uncountStartIfWaiting(ctx, item)
 	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s %s; %s runs the job again on its next provider.", who, failureReason(*outcome), item.AgentID))
 }
 
@@ -116,10 +117,11 @@ func (s *Scheduler) waitForFrontier(ctx context.Context, item *store.WorkItem, o
 // UsageHolds). The owner is paged only for a sign-in, by the sign-in alert,
 // never for the job (vap-i6ch). It reports whether the job waits.
 func (s *Scheduler) waitForProviders(ctx context.Context, item *store.WorkItem, now time.Time) bool {
-	signIn := s.WaitsForSignIn != nil && s.WaitsForSignIn(item.AgentID)
-	if !signIn && (s.WaitsForProviders == nil || !s.WaitsForProviders(item.AgentID)) {
+	away, signIn := s.providersAway(item.AgentID)
+	if !away {
 		return false
 	}
+	_ = s.Store.UncountStart(ctx, item.ID)
 	text := "Every provider this job may use is out of usage or signed out; the job waits and starts by itself when one is back."
 	if signIn {
 		text = "Every provider this job may use needs the owner to sign in again; the job waits and starts by itself afterwards."
@@ -151,6 +153,7 @@ func heldReviewOf(item *store.WorkItem) bool {
 // maxFrontierReviews: the next frontier recovery queues it again.
 func (s *Scheduler) backToHeld(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
 	_ = s.Store.UncountFrontierReview(ctx, item.ID)
+	s.uncountStartIfWaiting(ctx, item)
 	outcome.FinalState = store.WorkStateDone
 	outcome.Phase = "pr_opened"
 	outcome.ErrorKind = store.ErrorKindHeldForReview

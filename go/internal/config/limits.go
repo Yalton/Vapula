@@ -20,6 +20,9 @@ type Limits struct {
 	// MaxLaunchFailures is how many failed worker launches an item gets
 	// before it goes to the owner.
 	MaxLaunchFailures int
+	// MaxStarts is how often one job is started, whatever queued it again,
+	// before it stops (vap-oxa29).
+	MaxStarts int
 	// MaxInfraRequeues is how many times an item is requeued because the
 	// model server or the forge stayed down; each requeue already retried
 	// for ModelRetryWindow or ForgeRetryWindow.
@@ -60,6 +63,7 @@ func DefaultLimits() Limits {
 		LeaseTTL:            5 * time.Minute,
 		MaxBatch:            4,
 		MaxLaunchFailures:   3,
+		MaxStarts:           10,
 		MaxInfraRequeues:    3,
 		ModelRetryWindow:    20 * time.Minute,
 		FrontierRetryWindow: 3 * time.Minute,
@@ -128,6 +132,7 @@ func LimitFields() []LimitField {
 		durationField("lease_ttl", "how long a claimed work item's lease lasts", false, func(l *Limits) *time.Duration { return &l.LeaseTTL }),
 		countField("max_batch", "most work items one scheduler tick claims", func(l *Limits) *int { return &l.MaxBatch }),
 		countField("max_launch_failures", "failed worker launches before the item goes to the owner", func(l *Limits) *int { return &l.MaxLaunchFailures }),
+		countField("max_starts", "starts one job gets, across provider changes, the ladder, reviews and restarts, before it stops", func(l *Limits) *int { return &l.MaxStarts }),
 		countField("max_infra_requeues", "requeues for a model server or forge that stays down before the owner is told", func(l *Limits) *int { return &l.MaxInfraRequeues }),
 		durationField("model_retry_window", "how long a turn retries a failing model server", false, func(l *Limits) *time.Duration { return &l.ModelRetryWindow }),
 		durationField("frontier_retry_window", "how long a turn retries a failing frontier provider before the job moves to the next one", false, func(l *Limits) *time.Duration { return &l.FrontierRetryWindow }),
