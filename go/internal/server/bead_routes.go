@@ -28,8 +28,9 @@ type beadListItem struct {
 	IssueType string   `json:"issue_type"`
 	Labels    []string `json:"labels"`
 	Parent    string   `json:"parent,omitempty"`
-	// Assignee is null when nobody holds the bead.
-	Assignee *string `json:"assignee"`
+	// Assignee is left out when nobody holds the bead, except with full,
+	// which sets a nil *string so that it is written as null.
+	Assignee any `json:"assignee,omitempty"`
 	// Left out of the reply unless full is asked for.
 	*beadFullFields
 }
@@ -109,8 +110,12 @@ func (s *Server) handleListBeads(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		item := beadListItem{ID: b.ID, Title: b.Title, Status: b.Status, Priority: b.Priority,
-			IssueType: b.IssueType, Labels: b.Labels, Parent: b.Parent, Assignee: nullIfZero(b.Assignee)}
+			IssueType: b.IssueType, Labels: b.Labels, Parent: b.Parent}
+		if b.Assignee != "" {
+			item.Assignee = b.Assignee
+		}
 		if full {
+			item.Assignee = nullIfZero(b.Assignee)
 			item.beadFullFields = &beadFullFields{Description: nullIfZero(b.Description),
 				CreatedAt: nullIfZero(b.CreatedAt), UpdatedAt: nullIfZero(b.UpdatedAt), DeferUntil: b.DeferUntil}
 		}

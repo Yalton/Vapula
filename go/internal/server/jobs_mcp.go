@@ -94,7 +94,7 @@ func jobsMCPTools() []map[string]any {
 			"name":  "list_beads",
 			"title": "List a repository's beads",
 			"description": "Read-only. The beads (work items) of a repository enrolled with Vapula: id, title, status, " +
-				"priority, issue_type, labels, parent epic and assignee (null when unassigned). By default every bead that is " +
+				"priority, issue_type, labels, parent epic and assignee (left out when unassigned, null with full). By default every bead that is " +
 				"not closed; ready true lists only the beads ready to work, status only beads in that status (e.g. closed). " +
 				"Without full, at most 100 ready beads are shown and truncated says when some were left out. " +
 				"ready true leaves out blocked beads and direct children of an epic deferred to a future date, but not other " +

@@ -89,8 +89,9 @@ func TestBeadToolsReadARepositorysBeads(t *testing.T) {
 	}
 }
 
-// list_beads always says who holds a bead; description and dates come only
-// with full, always present and null when empty (vap-1vo4t).
+// list_beads names who holds a bead; description and dates come only with
+// full, which also writes every empty one as null, assignee included. The
+// default reply leaves an empty assignee out, to stay small (vap-1vo4t).
 func TestListBeadsFields(t *testing.T) {
 	fakeBeads(t)
 	_, url, _ := scopeFixture(t)
@@ -120,6 +121,12 @@ func TestListBeadsFields(t *testing.T) {
 		"created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-03T03:04:05Z", "defer_until": "2026-01-04T03:04:05Z"} {
 		if got[k] != want {
 			t.Errorf("full %s = %v, want %s", k, got[k], want)
+		}
+	}
+
+	for _, row := range rows(map[string]any{"repo": "vapula-bot/r"}) {
+		if v, ok := row.(map[string]any)["assignee"]; ok {
+			t.Errorf("default reply carries an empty assignee: %v", v)
 		}
 	}
 
