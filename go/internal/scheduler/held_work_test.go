@@ -6,11 +6,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/store"
 )
 
 // heldBundles lists the bundles held under the state directory.
@@ -126,8 +128,8 @@ func TestHeldWorkOverTheByteLimitIsNotKept(t *testing.T) {
 	}
 }
 
-// The oldest bundles go first: past the age, the total size or the number.
-func TestPruneHeldRemovesTheOldestFirst(t *testing.T) {
+// Bundles past the age go, and a crash's half-written file.
+func TestPruneHeldRemovesOldWork(t *testing.T) {
 	state := t.TempDir()
 	g := GitPipelineExecutor{JobsDir: filepath.Join(state, "jobs")}
 	now := time.Now()
@@ -148,14 +150,12 @@ func TestPruneHeldRemovesTheOldestFirst(t *testing.T) {
 	if err := os.Chtimes(filepath.Join(state, "held-work", "old.tmp"), old, old); err != nil {
 		t.Fatal(err)
 	}
-	defer func(n int64) { heldTotalBytes = n }(heldTotalBytes)
-	heldTotalBytes = 25
 	g.PruneHeld(now)
 	var left []string
 	for _, p := range heldBundles(state) {
 		left = append(left, filepath.Base(p))
 	}
-	if strings.Join(left, " ") != "newer.bundle newest.bundle" {
+	if strings.Join(left, " ") != "newer.bundle newest.bundle older.bundle" {
 		t.Fatalf("left %v", left)
 	}
 	if tmp, _ := filepath.Glob(filepath.Join(state, "held-work", "*.tmp")); len(tmp) != 1 || filepath.Base(tmp[0]) != "new.tmp" {
@@ -195,17 +195,98 @@ func TestAnEmptyOrFailedSaveKeepsTheEarlierBundle(t *testing.T) {
 	check("a save over the limit")
 }
 
-// The byte limit stops the writing; it is not checked afterwards.
-func TestABundleStopsBeingWrittenAtTheLimit(t *testing.T) {
-	_, bare := seedRepo(t, `{}`)
-	path := filepath.Join(t.TempDir(), "b")
-	defer func(n int64) { heldMaxBytes = n }(heldMaxBytes)
-	for limit, want := range map[int64]bool{10: true, 1 << 20: false} {
-		heldMaxBytes = limit
-		over, err := writeBundle(context.Background(), bare, path, "main")
-		st, statErr := os.Stat(path)
-		if err != nil || over != want || statErr != nil || st.Size() > limit {
-			t.Fatalf("limit %d: over=%v err=%v size=%v", limit, over, err, st)
-		}
+// Every attempt's work keeps its own bundle (fault: a second failure replaced
+// the first one's work).
+func TestASecondFailedAttemptKeepsTheFirstOnesWork(t *testing.T) {
+	oom := harnesses.RunResult{Outcome: harnesses.OutcomeOOM, ErrorDetail: "out of memory"}
+	d := &stopAfterEditDriver{edits: []map[string]string{{"work.txt": "real\n"}, {"other.txt": "one line\n"}},
+		outcomes: []harnesses.RunResult{oom, oom}}
+	f := newKeepWorkFixture(t, d)
+	f.attempt()
+	f.attempt()
+	var kept []string
+	for _, b := range heldBundles(f.state) {
+		kept = append(kept, gitIn(t, restoreBundle(t, f.bare, b), "ls-tree", "-r", "--name-only", "HEAD"))
+	}
+	sort.Strings(kept)
+	if strings.Join(kept, ";") != ".fleet.json\nother.txt;.fleet.json\nwork.txt" {
+		t.Fatalf("kept %q", kept)
+	}
+}
+
+// A file over the limit is left out by name; the rest is kept.
+func TestALargeFileDoesNotLoseTheRest(t *testing.T) {
+	defer func(n int64) { heldMaxFile = n }(heldMaxFile)
+	heldMaxFile = 4000
+	f, _ := heldFixture(t, map[string]string{"small.go": "package x\n", "huge.log": strings.Repeat("x\n", 4000),
+		"keys/ya29.abcdefghijklmnopqrstuvwxyz012345": ""})
+	out := f.attempt()
+	held := heldBundles(f.state)
+	if len(held) != 1 || !strings.Contains(out.ErrorDetail, "huge.log") {
+		t.Fatalf("held %v, record %q", held, out.ErrorDetail)
+	}
+	// The empty file whose name is a credential is neither kept nor repeated.
+	if files := gitIn(t, restoreBundle(t, f.bare, held[0]), "ls-tree", "-r", "--name-only", "HEAD"); files != ".fleet.json\nsmall.go" {
+		t.Fatalf("held files:\n%s", files)
+	}
+	if strings.Contains(out.ErrorDetail, "ya29.") {
+		t.Fatalf("the record holds the credential: %q", out.ErrorDetail)
+	}
+}
+
+// A file git cannot read is named, and the others are kept.
+func TestAnUnreadableFileDoesNotLoseTheRest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	f, d := heldFixture(t, map[string]string{"small.go": "package x\n", "locked.txt": "x\n"})
+	f.g.Driver = &lockingDriver{d, "locked.txt"}
+	out := f.attempt()
+	held := heldBundles(f.state)
+	if len(held) != 1 || !strings.Contains(out.ErrorDetail, "locked.txt") {
+		t.Fatalf("held %v, record %q", held, out.ErrorDetail)
+	}
+	if files := gitIn(t, restoreBundle(t, f.bare, held[0]), "ls-tree", "-r", "--name-only", "HEAD"); files != ".fleet.json\nsmall.go" {
+		t.Fatalf("held files:\n%s", files)
+	}
+}
+
+// lockingDriver takes away the read permission of one file the agent wrote.
+type lockingDriver struct {
+	*stopAfterEditDriver
+	name string
+}
+
+func (d *lockingDriver) Run(ctx context.Context, spec harnesses.RunSpec, sink harnesses.EventSink) harnesses.RunResult {
+	res := d.stopAfterEditDriver.Run(ctx, spec, sink)
+	_ = os.Chmod(filepath.Join(spec.WorkspaceDir, d.name), 0)
+	return res
+}
+
+// The reviewer's grant stays out of held work, as the job's own does.
+func TestTheReviewersGrantIsNotKept(t *testing.T) {
+	js := &jobState{BrokerToken: "job-grant-0123456789", Review: &reviewState{GrantToken: "review-grant-0123456789"}}
+	got := jobSecrets(js)
+	if len(got) != 2 || !holdsSecret("x=review-grant-0123456789", got) {
+		t.Fatalf("secrets %v", got)
+	}
+}
+
+// What was kept stands first in the reason the job page and the job API read,
+// also after the job was queued and run again.
+func TestTheJobSaysWhatWasKeptAfterItRunsAgain(t *testing.T) {
+	needPython(t)
+	f, _ := heldFixture(t, map[string]string{"tests/test_x.py": hashlibFake})
+	ctx := context.Background()
+	if err := f.st.CreateThread(ctx, store.Thread{ID: "d-5", Kind: "direct", Repo: "org/r", State: "queued"}); err != nil {
+		t.Fatal(err)
+	}
+	f.attempt()
+	if err := f.st.UpdateThreadResult(ctx, "d-5", "running", "", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	th, err := f.st.GetThread(ctx, "d-5")
+	if err != nil || !strings.HasPrefix(th.Reason, "The job's unpublished work is kept on the Vapula host in ") {
+		t.Fatalf("reason %q (%v)", th.Reason, err)
 	}
 }

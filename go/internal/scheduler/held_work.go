@@ -2,12 +2,10 @@ package scheduler
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -22,8 +20,8 @@ import (
 // bundle holds one commit on a commit the forge already has, so it has no
 // ignored file and, by stageWork, no credential.
 var (
-	heldMaxBytes   int64 = 50 << 20 // one bundle
-	heldTotalBytes int64 = 1 << 30  // all of them
+	heldMaxBytes int64 = 50 << 20 // one job's kept work
+	heldMaxFile  int64 = 10 << 20 // one file in it
 )
 
 const (
@@ -42,47 +40,92 @@ func (g GitPipelineExecutor) heldDir(name string) string {
 
 // hasCheckout reports whether dir holds a checkout whose work can be held.
 func (g GitPipelineExecutor) hasCheckout(dir string) bool {
-	repo := filepath.Join(dir, "repo")
-	if st, err := os.Lstat(repo); g.JobsDir == "" || err != nil || !st.IsDir() {
-		return false
-	}
-	return hostGitEnv(repo) != nil
+	return g.JobsDir != "" && hostGitEnv(filepath.Join(dir, "repo")) != nil
 }
 
 // stageWork makes repoDir's index hold what may leave the job: everything the
 // forge does not have, as one change on fork, without try-it evidence, core
 // dumps, generated files, nested repositories or files holding a credential.
-func stageWork(ctx context.Context, repoDir, askpass string, secrets []string) (fork string, dropped []string, err error) {
+// With maxFile above 0 every file larger than that is left out.
+// note names what was left out, for the job's record.
+func stageWork(ctx context.Context, repoDir, askpass string, maxFile int64, secrets []string) (fork, note string, err error) {
 	// vapulad's own git may have been killed mid-command (runJob does the same).
 	_ = os.Remove(filepath.Join(hostGitDir(repoDir), "index.lock"))
 	_ = os.Remove(filepath.Join(repoDir, reviewResultFile))
 	removeTryItEvidence(repoDir)
 	if fork, err = forkPoint(ctx, repoDir, askpass); err != nil {
-		return "", nil, err
+		return "", "", err
 	}
 	if fork, err = runGit(ctx, repoDir, askpass, "rev-parse", "--verify", fork); err != nil {
-		return "", nil, fmt.Errorf("git rev-parse: %s", fork)
+		return "", "", fmt.Errorf("git rev-parse: %s", fork)
 	}
 	if out, err := runGit(ctx, repoDir, askpass, "reset", "-q", "--soft", fork); err != nil {
-		return "", nil, fmt.Errorf("git reset: %s", out)
+		return "", "", fmt.Errorf("git reset: %s", out)
 	}
 	dropCoreDumps(ctx, repoDir, askpass)
 	dropNestedRepos(ctx, repoDir, askpass)
+	// A file git cannot read is named, and the rest is still taken.
 	if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
-		return "", nil, fmt.Errorf("git add: %s", out)
+		note = " Not all of it could be read: " + out + "."
 	}
-	if dropped, err = stagedCredentialLeaks(ctx, repoDir, secrets); err != nil {
-		return "", nil, err
+	// Before the scan: a huge file makes the diff itself fail.
+	if maxFile > 0 {
+		names, err := gitStdout(ctx, repoDir, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD")
+		if err != nil {
+			return "", "", err
+		}
+		var large []string
+		for _, f := range strings.Split(names, "\x00") {
+			if st, err := os.Lstat(filepath.Join(repoDir, f)); f == "" || err != nil || st.Size() <= maxFile {
+				continue
+			}
+			if out, err := runGit(ctx, repoDir, askpass, "reset", "-q", "HEAD", "--", ":(literal)"+f); err != nil {
+				return "", "", fmt.Errorf("git reset: %s", out)
+			}
+			large = append(large, f)
+		}
+		if len(large) > 0 {
+			note += fmt.Sprintf(" Left out because they are over %d bytes: %s.", maxFile, fileList(large, secrets))
+		}
+	}
+	dropped, err := stagedCredentialLeaks(ctx, repoDir, secrets)
+	if err != nil {
+		return "", "", err
 	}
 	for _, f := range dropped {
 		if out, err := runGit(ctx, repoDir, askpass, "reset", "-q", "HEAD", "--", ":(literal)"+f); err != nil {
-			return "", nil, fmt.Errorf("git reset: %s", out)
+			return "", "", fmt.Errorf("git reset: %s", out)
 		}
 	}
 	if left, err := stagedCredentialLeaks(ctx, repoDir, secrets); err != nil || len(left) > 0 {
-		return "", nil, fmt.Errorf("a credential could not be taken out of the change (%v)", err)
+		return "", "", fmt.Errorf("a credential could not be taken out of the change (%v)", err)
 	}
-	return fork, dropped, nil
+	if len(dropped) > 0 {
+		note += " Left out because they hold a credential: " + fileList(dropped, secrets) + "."
+	}
+	return fork, strings.TrimSpace(redact(note, secrets)), nil
+}
+
+// jobSecrets are the job's own credentials, which must not leave it: its
+// broker grant and, while a review runs, the reviewer's.
+func jobSecrets(js *jobState) []string {
+	secrets := []string{js.BrokerToken}
+	if js.Review != nil {
+		secrets = append(secrets, js.Review.GrantToken)
+	}
+	return secrets
+}
+
+// recordKept puts what was kept or lost on the job's thread as an event, which
+// the job page and the job API show with the reason (store.ThreadReason) even
+// after the job has run again.
+func (g GitPipelineExecutor) recordKept(ctx context.Context, threadID, note string) {
+	if g.Store == nil || threadID == "" || note == "" {
+		return
+	}
+	body, _ := json.Marshal(map[string]string{"type": "kept", "text": note})
+	_, _ = g.Store.AddEvent(context.WithoutCancel(ctx), store.ThreadEvent{ThreadID: threadID,
+		EventID: fmt.Sprintf("%s%d", store.KeptEventPrefix, time.Now().UnixNano()), BodyJSON: string(body)})
 }
 
 // fileList names files for a job's record, at most 50 of them. A name that is
@@ -102,34 +145,37 @@ func fileList(files []string, secrets []string) string {
 	return strings.Join(names, ", ")
 }
 
-// holdWork holds the unpublished work of the checkout in dir as a bundle and
-// returns what the job's record says about it ("" when there was none). It
-// never fails a job.
-func (g GitPipelineExecutor) holdWork(ctx context.Context, dir string, secrets []string) string {
+// holdWork holds the unpublished work of the checkout in dir as a bundle,
+// records what was kept and returns that sentence ("" when there was no work).
+// It never fails a job.
+func (g GitPipelineExecutor) holdWork(ctx context.Context, dir string, js *jobState) (note string) {
 	if !g.hasCheckout(dir) {
 		return ""
 	}
-	note, err := g.bundleWork(ctx, dir, secrets)
+	note, err := g.bundleWork(ctx, dir, jobSecrets(js))
 	if err != nil {
-		return "The job's unpublished work could not be kept: " + err.Error() + "."
+		note = redact("The job's unpublished work could not be kept: "+err.Error()+".", jobSecrets(js))
 	}
+	g.recordKept(ctx, js.ThreadID, note)
 	g.PruneHeld(time.Now())
 	return note
 }
 
 func (g GitPipelineExecutor) bundleWork(ctx context.Context, dir string, secrets []string) (string, error) {
 	repoDir := filepath.Join(dir, "repo")
-	fork, dropped, err := stageWork(ctx, repoDir, "", secrets)
+	fork, note, err := stageWork(ctx, repoDir, "", heldMaxFile, secrets)
 	if err != nil {
 		return "", err
 	}
-	note := ""
-	if len(dropped) > 0 {
-		note = " Left out because they hold a credential: " + fileList(dropped, secrets) + "."
-	}
 	names, err := gitStdout(ctx, repoDir, "diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD")
-	if err != nil || names == "" {
-		return strings.TrimSpace(note), err
+	if err != nil {
+		return "", err
+	}
+	if names == "" {
+		if note != "" {
+			note = "Nothing was kept of the job's unpublished work. " + note
+		}
+		return note, nil
 	}
 	// The commit is made beside HEAD, never on it: a push that follows must
 	// still find the whole change staged, for its guards to see.
@@ -154,71 +200,37 @@ func (g GitPipelineExecutor) bundleWork(ctx context.Context, dir string, secrets
 	}
 	tmp := filepath.Join(root, filepath.Base(dir)+".tmp")
 	defer os.Remove(tmp)
-	over, err := writeBundle(ctx, repoDir, tmp, fork+".."+heldRef)
+	if out, err := runGit(ctx, repoDir, "", "bundle", "create", "-q", tmp, fork+".."+heldRef); err != nil {
+		return "", fmt.Errorf("git bundle: %s", out)
+	}
+	st, err := os.Stat(tmp)
 	if err != nil {
 		return "", err
 	}
-	if over {
+	if st.Size() > heldMaxBytes {
 		files := strings.Split(strings.TrimSuffix(names, "\x00"), "\x00")
-		return fmt.Sprintf("Nothing was kept: the job's unpublished work is over the limit of %d bytes. Its files: %s.%s",
-			heldMaxBytes, fileList(files, secrets), note), nil
+		return strings.TrimSpace(fmt.Sprintf("Nothing was kept: the job's unpublished work is over the limit of %d bytes. Its files: %s. %s",
+			heldMaxBytes, fileList(files, secrets), note)), nil
 	}
-	// One bundle per job: a new one replaces the last, once it is in place.
-	old, _ := g.heldBundle(filepath.Base(dir))
-	path := filepath.Join(root, filepath.Base(dir)+"@"+fork+".bundle")
+	// The tree is in the name: each attempt's work keeps its own bundle.
+	path := filepath.Join(root, filepath.Base(dir)+"@"+fork+"@"+tree+".bundle")
 	if err := os.Rename(tmp, path); err != nil {
 		return "", err
 	}
-	if old != "" && old != path {
-		_ = os.Remove(old)
-		fmt.Printf("vapulad: removed held work %s: this job's newer work replaces it\n", old)
-	}
-	return "The job's unpublished work is kept on the Vapula host in " + path + " for 14 days." + note, nil
+	return strings.TrimSpace("The job's unpublished work is kept on the Vapula host in " + path + " for up to 14 days. " + note), nil
 }
 
-// limitedFile takes at most left bytes, then refuses the rest.
-type limitedFile struct {
-	f    *os.File
-	left int64
-	over bool
-}
-
-func (l *limitedFile) Write(p []byte) (int, error) {
-	if int64(len(p)) > l.left {
-		l.over = true
-		return 0, errors.New("over the byte limit")
-	}
-	l.left -= int64(len(p))
-	return l.f.Write(p)
-}
-
-// writeBundle writes the bundle of revs to path and stops at heldMaxBytes,
-// which over reports.
-func writeBundle(ctx context.Context, repoDir, path, revs string) (over bool, err error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	out := &limitedFile{f: f, left: heldMaxBytes}
-	var stderr strings.Builder
-	cmd := exec.CommandContext(ctx, "git", "bundle", "create", "-q", "-", revs)
-	cmd.Dir, cmd.Stdout, cmd.Stderr = repoDir, out, &stderr
-	cmd.Env = append(os.Environ(), hostGitCmdEnv(repoDir)...)
-	if err := cmd.Run(); err != nil && !out.over {
-		return false, fmt.Errorf("git bundle: %v: %s", err, stderr.String())
-	}
-	return out.over, nil
-}
-
-// heldBundle is the job's bundle and the commit it applies to ("" for none).
+// heldBundle is the job's newest bundle and the commit it applies to ("" for none).
 func (g GitPipelineExecutor) heldBundle(job string) (path, fork string) {
 	found, _ := filepath.Glob(filepath.Join(g.heldDir("held-work"), job+"@*.bundle"))
-	if g.JobsDir == "" || len(found) == 0 {
-		return "", ""
+	var newest time.Time
+	for _, p := range found {
+		if st, err := os.Stat(p); g.JobsDir != "" && err == nil && st.ModTime().After(newest) {
+			path, newest = p, st.ModTime()
+			fork = strings.Split(filepath.Base(p), "@")[1]
+		}
 	}
-	_, fork, _ = strings.Cut(strings.TrimSuffix(filepath.Base(found[0]), ".bundle"), "@")
-	return found[0], fork
+	return path, fork
 }
 
 // restoreHeld checks a held bundle out on a fresh clone in repo.
@@ -233,6 +245,8 @@ func restoreHeld(ctx context.Context, repo, askpass, cloneURL, bundle, fork stri
 	for _, args := range [][]string{
 		{"config", "user.name", "Vapula Bot"}, {"config", "user.email", "vapula@localhost"},
 		{"fetch", "-q", bundle, heldRef}, {"checkout", "-q", "FETCH_HEAD"},
+		// So forkPoint counts it as the forge's, even with its branch gone.
+		{"update-ref", "refs/remotes/held/fork", fork},
 	} {
 		if out, err := runGit(ctx, repo, askpass, args...); err != nil {
 			return fmt.Errorf("git %s: %s", args[0], out)
@@ -241,36 +255,17 @@ func restoreHeld(ctx context.Context, repo, askpass, cloneURL, bundle, fork stri
 	return nil
 }
 
-// PruneHeld removes bundles past 14 days, and the oldest beyond 100 bundles
-// or 1 GB in all.
+// PruneHeld removes bundles past 14 days and the oldest beyond 100, and the
+// half-written ones a crash left.
 func (g GitPipelineExecutor) PruneHeld(now time.Time) {
 	if g.JobsDir == "" {
 		return
 	}
-	root := g.heldDir("held-work")
-	entries, _ := os.ReadDir(root)
-	var held []os.FileInfo
-	for _, e := range entries {
-		st, err := e.Info()
-		switch {
-		case err != nil:
-		case strings.HasSuffix(e.Name(), ".bundle"):
-			held = append(held, st)
-		case strings.HasSuffix(e.Name(), ".tmp") && now.Sub(st.ModTime()) > time.Hour:
-			_ = os.Remove(filepath.Join(root, e.Name())) // a crash left it half-written
-		}
+	ending := func(suffix string) func(os.DirEntry) bool {
+		return func(e os.DirEntry) bool { return strings.HasSuffix(e.Name(), suffix) }
 	}
-	sort.Slice(held, func(i, j int) bool { return held[i].ModTime().After(held[j].ModTime()) })
-	var total int64
-	for i, st := range held {
-		total += st.Size()
-		if i < heldKeep && total <= heldTotalBytes && now.Sub(st.ModTime()) < heldMaxAge {
-			continue
-		}
-		if p := filepath.Join(root, st.Name()); os.Remove(p) == nil {
-			fmt.Printf("vapulad: removed held work %s (%d bytes, kept since %s)\n", p, st.Size(), st.ModTime().Format(time.RFC3339))
-		}
-	}
+	pruneOldest(g.heldDir("held-work"), heldKeep, heldMaxAge, now, ending(".bundle"))
+	pruneOldest(g.heldDir("held-work"), heldKeep, time.Hour, now, ending(".tmp"))
 }
 
 // PruneHeldDaily runs PruneHeld now and once a day until ctx ends.

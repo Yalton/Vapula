@@ -294,16 +294,22 @@ there when a job failed or a worker was killed.
 
 A job that ends waiting for the owner (`needs_owner`) also has its unpublished
 work held, and so does one whose work could not be pushed when it went back to
-the queue. Its outcome names the file, `<state dir>/held-work/<job>@<commit>.bundle`:
-a git bundle of one commit on `<commit>`, which the forge holds. Nothing in it
-is pushed, so a change the tamper guard stopped stays on the host. It has no
-ignored files, and a file holding a credential is left out and named on the
-job's record. To look at it, in a clone of the repository run
+the queue. Its outcome, job page and job API name the file,
+`<state dir>/held-work/<job>@<commit>@<tree>.bundle`: a git bundle of one commit
+on `<commit>`, which the forge holds. Each attempt's work has its own bundle.
+Nothing in it is pushed, so a change the tamper guard stopped stays on the host.
+It has no ignored files. To look at it, in a clone of the repository run
 `git fetch <file> refs/vapula/held && git checkout FETCH_HEAD`; do not run the
-files. A bundle is at most 50 MB (over that nothing is kept, and the record
-lists the files). Vapula keeps at most 100 bundles and 1 GB, none older than 14
-days, removes the oldest first, and logs each removal. It prunes at start, once
-a day and after each new bundle.
+files.
+
+The record also names what was left out: each file over 10 MB, a file git could
+not read, and a file holding a credential. The credential check knows sign-in
+files, Google tokens and the job's own broker grants, in file text and file
+names. It does not find other kinds of key, so treat a bundle as private. A
+bundle is at most 50 MB (over that nothing is kept, and the record lists the
+files). Vapula keeps at most 100 bundles for up to 14 days, removes the oldest
+first, and logs each removal. It prunes at start, once a day and after each new
+bundle.
 
 A vapulad before this one kept whole checkouts in `<state dir>/held-checkouts/`.
 Vapula no longer adds to or prunes that directory; releasing a chat still reads

@@ -58,6 +58,7 @@ func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store
 // for the job's record ("" when there was nothing to save) and whether the
 // checkout must be kept on the host instead.
 func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget) (note string, hold bool) {
+	defer func() { note = redact(note, jobSecrets(js)) }() // git names files
 	repoDir := filepath.Join(dir, "repo")
 	if hostGitEnv(repoDir) == nil {
 		return "", false
@@ -82,7 +83,7 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		return "", false
 	}
 	if staged {
-		if stop, ok := publicationGuard(ctx, repoDir, []string{js.BrokerToken}); !ok {
+		if stop, ok := publicationGuard(ctx, repoDir, jobSecrets(js)); !ok {
 			return "The job's unfinished work was not pushed: " + stop.ErrorDetail, true
 		}
 		if out, err := runGit(ctx, repoDir, askpass, "commit", "-q", "-m", fmt.Sprintf(savedWorkMessage, item.ExternalID)); err != nil {
