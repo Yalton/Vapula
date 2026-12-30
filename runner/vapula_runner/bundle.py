@@ -3,8 +3,13 @@
 A pool host and the controller compute the same hash from the same files, so
 the controller can tell which hosts run an older runner (vap-mqap). The hash
 covers the runner's code, its systemd unit, install.sh and the run images'
-build contexts; tests, caches and README.md are left out, so a change to them
+build contexts; tests, caches and Markdown are left out, so a change to them
 does not mark every host stale.
+
+An installed runner checks a new bundle with its own, older copy of these
+functions. What is left out must therefore be left out of the bundle itself
+(`_skipped`), not only of one hash: a file that is packed but not counted gives
+the older runner another hash, and it refuses the bundle for good (vap-6h9g).
 
     python3 -m vapula_runner.bundle hash DIR          # code hash of DIR
     python3 -m vapula_runner.bundle images-hash DIR   # hash of DIR/images
@@ -25,7 +30,7 @@ IMAGES_HASH_FILE = "images.sha256"
 
 
 def _skipped(rel: Path) -> bool:
-    return any(p == "__pycache__" or p == "tests" for p in rel.parts) or rel.suffix in (".pyc", ".pyo")
+    return any(p == "__pycache__" or p == "tests" for p in rel.parts) or rel.suffix in (".pyc", ".pyo", ".md")
 
 
 def files(root: Path, parts=PARTS) -> List[Path]:
@@ -62,9 +67,8 @@ def code_hash(root: Path) -> str:
 
 
 def images_hash(root: Path) -> str:
-    """The hash of the run images' build contexts under root/images. Markdown is left out: no
-    image is built from it, and a changed text must not make every host build its images again."""
-    rels = [rel for rel in files(Path(root), ("images",)) if rel.suffix != ".md"]
+    """The hash of the run images' build contexts under root/images."""
+    rels = files(Path(root), ("images",))
     return _digest(Path(root), rels) if rels else ""
 
 
