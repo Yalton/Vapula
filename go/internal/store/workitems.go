@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -109,9 +110,10 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 		UPDATE work_items
 		SET state = ?, phase = 'requeued', error_kind = '', error_detail = '',
 		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?,
-		    -- a retry reruns the whole job, also after Review again (review_again.go)
+		    -- a retry reruns the whole job, also after Review again
+		    -- (review_again.go), with every provider to choose from again
 		    payload_json = CASE WHEN json_valid(payload_json)
-		                        THEN json_remove(payload_json, '$.`+ReviewOnlyKey+`') ELSE payload_json END
+		                        THEN json_remove(payload_json, '$.`+ReviewOnlyKey+`', '$.`+ProviderFailuresKey+`') ELSE payload_json END
 		WHERE state IN (?, ?, ?, ?)
 		  AND (
 		    external_id = ?
@@ -197,10 +199,10 @@ func (s *Store) ReassignWorkItemForThread(ctx context.Context, threadID, repo, e
 	return n > 0, nil
 }
 
-// SetWorkItemAgent moves a work item to agentID, keeping its state, and
-// resets its attempts: the next agent starts afresh.
+// SetWorkItemAgent moves a work item to agentID, keeping its state and its
+// count of starts: a move is not a fresh job (vap-oxa29).
 func (s *Store) SetWorkItemAgent(ctx context.Context, id, agentID string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE work_items SET agent_id = ?, attempts = 0, updated_at = ? WHERE id = ?`,
+	_, err := s.db.ExecContext(ctx, `UPDATE work_items SET agent_id = ?, updated_at = ? WHERE id = ?`,
 		agentID, now.Unix(), id)
 	return err
 }
@@ -257,7 +259,7 @@ func (s *Store) ClaimNextWorkItem(
 // ClaimNextWorkItemHolding is ClaimNextWorkItem that also passes over the
 // queued items holds keeps waiting for their provider's usage (vap-dqju.1).
 // A passed-over item stays queued, untouched, and is claimed on a later
-// tick once its agent no longer holds.
+// tick once its agent no longer holds. The skip ids are passed over too.
 func (s *Store) ClaimNextWorkItemHolding(
 	ctx context.Context,
 	owner string,
@@ -265,6 +267,7 @@ func (s *Store) ClaimNextWorkItemHolding(
 	holds UsageHolds,
 	leaseTTL time.Duration,
 	now time.Time,
+	skip ...string,
 ) (*WorkItem, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -315,7 +318,7 @@ func (s *Store) ClaimNextWorkItemHolding(
 		if anyLocked(c.LockKeys, heldLocks) {
 			continue
 		}
-		if holds.reason(c, gates) != "" {
+		if holds.reason(c, gates) != "" || slices.Contains(skip, c.ID) {
 			continue
 		}
 		chosen = c
@@ -388,29 +391,48 @@ func (s *Store) HeartbeatWorkItem(ctx context.Context, id, owner string, leaseTT
 	return tx.Commit()
 }
 
+// ends reports whether state is one an attempt ends in, other than queued.
+func ends(state string) bool {
+	return state == WorkStateDone || state == WorkStateBlocked || state == WorkStateFailed ||
+		state == WorkStateHeld || state == WorkStateNeedsOwner
+}
+
+// followUpCanOverride reports whether an owner's message that waited for this
+// end queues the job instead: a job the owner stopped or one that merged stays.
+func followUpCanOverride(state, phase, errKind string) bool {
+	return ends(state) && errKind != "stopped" && phase != "merged"
+}
+
 // TransitionWorkItem moves a WorkItem to newState. Any terminal or parked state
 // (done, blocked, failed, held, needs_owner, queued) atomically releases all resource_locks.
+//
+// It returns the state it stored, which is not newState when an owner's
+// message waited for the attempt's end, and writes the job's thread from that
+// state in the same transaction (vap-96by2). Callers act on the returned
+// state, not on the one they asked for.
 func (s *Store) TransitionWorkItem(
 	ctx context.Context,
 	id, newState, phase, errKind, errDetail string,
 	now time.Time,
-) error {
+	thread ...ThreadEnd,
+) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	release := newState == WorkStateDone || newState == WorkStateBlocked || newState == WorkStateFailed ||
-		newState == WorkStateHeld || newState == WorkStateNeedsOwner || newState == WorkStateQueued
+	release := newState == WorkStateQueued || ends(newState)
 
-	if release && newState != WorkStateQueued && errKind != "stopped" && phase != "merged" {
+	overridden := false
+	if followUpCanOverride(newState, phase, errKind) {
 		// The owner wrote while this attempt ran: run again with the message (vap-ygek.36).
 		again, err := takeFollowUpPending(ctx, tx, id)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if again {
+			overridden = true
 			newState, phase, errKind, errDetail = WorkStateQueued, "follow_up", "", ""
 		}
 	}
@@ -422,10 +444,10 @@ func (s *Store) TransitionWorkItem(
 			WHERE id = ?
 		`, newState, phase, errKind, errDetail, now.Unix(), id)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM resource_locks WHERE work_item_id = ?`, id); err != nil {
-			return err
+			return "", err
 		}
 	} else {
 		_, err = tx.ExecContext(ctx, `
@@ -434,10 +456,23 @@ func (s *Store) TransitionWorkItem(
 			WHERE id = ?
 		`, newState, phase, errKind, errDetail, now.Unix(), id)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
-	return tx.Commit()
+	for _, t := range thread {
+		if overridden {
+			err = requeueThreadTx(ctx, tx, t.ID)
+		} else if t.State != "" {
+			err = updateThreadResult(ctx, tx, t)
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return newState, nil
 }
 
 // ExpireStaleLeases requeues expired claimed/running items and frees their resource locks.
@@ -657,6 +692,13 @@ func nonNilSlice(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// UncountStart takes back one of item id's starts (attempts), for a run that
+// ended with the job waiting for a provider.
+func (s *Store) UncountStart(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE work_items SET attempts = MAX(attempts - 1, 0) WHERE id = ?`, id)
+	return err
 }
 
 // BumpAgentFailures adds one to the count of failed attempts item id has had

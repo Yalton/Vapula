@@ -24,7 +24,9 @@ import (
 // with a required check still pending is neither red nor green: nothing happens
 // for it. Contexts listed in signals.not_required_contexts (for example
 // "deploy/*") never make a branch red. Nothing is watched unless
-// signals.watch_default_branch names the repository.
+// signals.watch_default_branch names the repository. With
+// signals.repair_contact set, a branch that stays red also gets one repair job
+// (repair_handoff.go).
 
 // defaultBranchCheckEvery is how often the watched heads are read.
 const defaultBranchCheckEvery = 10 * time.Minute
@@ -43,9 +45,15 @@ const defaultBranchPhase = "default_branch_red"
 // again" note.
 type defaultBranchWatch struct {
 	mu      sync.Mutex
-	red     map[string]string
+	red     map[string]redHead // the head filed or noted for, and since when
 	green   map[string]string
 	problem string
+}
+
+// redHead is a red head and when the watch first filed it.
+type redHead struct {
+	sha string
+	at  time.Time
 }
 
 // WatchDefaultBranches files a bead when the checks fail on a watched
@@ -131,28 +139,31 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 	switch {
 	case len(failures) > 0:
 		w.mu.Lock()
-		reported := w.red[ref]
+		reported := w.red[ref].sha
 		w.mu.Unlock()
-		if reported == sha {
-			return false // this head was already filed; a repeat adds nothing
+		if reported != sha { // a head already filed adds nothing to the bead
+			f := scheduler.AgentFault{Title: defaultBranchRedTitle(repo), Repo: ref, Phase: defaultBranchPhase,
+				Detail:   defaultBranchDetail(sha, failures),
+				Failures: defaultBranchFailureLines(failures)}
+			if err := s.FileAgentFault(ctx, f); err != nil {
+				s.noteBranchProblem(fmt.Sprintf("%s: the bead was not filed: %v", ref, err))
+				return true // not remembered, so the next pass files it again
+			}
+			// A head that is still red after a restart goes through FileAgentFault's
+			// title dedup: one repeat note on the bead already open for this repo,
+			// never a second bead, and the sha below holds further passes back.
+			w.mu.Lock()
+			if w.red == nil {
+				w.red = map[string]redHead{}
+			}
+			w.red[ref] = redHead{sha: sha, at: s.refusalClock()}
+			delete(w.green, ref) // this head's last green memory is stale now
+			w.mu.Unlock()
 		}
-		f := scheduler.AgentFault{Title: defaultBranchRedTitle(repo), Repo: ref, Phase: defaultBranchPhase,
-			Detail:   defaultBranchDetail(sha, failures),
-			Failures: defaultBranchFailureLines(failures)}
-		if err := s.FileAgentFault(ctx, f); err != nil {
-			s.noteBranchProblem(fmt.Sprintf("%s: the bead was not filed: %v", ref, err))
-			return true // not remembered, so the next pass files it again
+		if err := s.repairRedBranch(ctx, ref, owner, repo, meta, sha, failures); err != nil {
+			s.noteBranchProblem(fmt.Sprintf("%s: %v", ref, err))
+			return true
 		}
-		// A head that is still red after a restart goes through FileAgentFault's
-		// title dedup: one repeat note on the bead already open for this repo,
-		// never a second bead, and the sha below holds further passes back.
-		w.mu.Lock()
-		if w.red == nil {
-			w.red = map[string]string{}
-		}
-		w.red[ref] = sha
-		delete(w.green, ref) // this head's last green memory is stale now
-		w.mu.Unlock()
 	case len(pendings) == 0 && len(passes) > 0:
 		// Green: every required check has run and none failed. A head with a
 		// required check still pending is not green (the case above did not
@@ -166,7 +177,14 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 		// Whether this branch was red here is not asked: a restart forgets it,
 		// and noteDefaultBranchGreen does nothing when no bead of this title
 		// is open. So a green head notes on the bead filed before the restart.
-		if err := s.noteDefaultBranchGreen(ctx, repo, sha); err != nil {
+		repaired, err := s.store.Meta(ctx, repairKey(ref))
+		if err == nil {
+			err = s.noteDefaultBranchGreen(ctx, repo, sha, repaired != 0)
+		}
+		if err == nil && repaired != 0 {
+			err = s.store.SetMeta(ctx, repairKey(ref), 0)
+		}
+		if err != nil {
 			s.noteBranchProblem(fmt.Sprintf("%s: the note was not added: %v", ref, err))
 			return true // not remembered, so the next pass tries again
 		}
@@ -182,9 +200,9 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 }
 
 // noteDefaultBranchGreen writes "green again at <sha>" on the open bead for
-// repo, when one is open. It does not close it: the agent who fixed the
-// branch closes it.
-func (s *Server) noteDefaultBranchGreen(ctx context.Context, repo, sha string) error {
+// repo, when one is open. The agent who fixed the branch closes it; after a
+// repair job, which cannot, a bead nobody else claimed is closed here.
+func (s *Server) noteDefaultBranchGreen(ctx context.Context, repo, sha string, repaired bool) error {
 	db := s.CanaryConfig().FaultDatabase
 	if db == "" {
 		return nil // no fault database: there was never a bead to note on
@@ -200,7 +218,16 @@ func (s *Server) noteDefaultBranchGreen(ctx context.Context, repo, sha string) e
 	title := defaultBranchRedTitle(repo)
 	for _, b := range open {
 		if b.Title == title {
-			return beads.Note(ctx, db, b.ID, "green again at "+sha)
+			if err := beads.Note(ctx, db, b.ID, "green again at "+sha); err != nil {
+				return err
+			}
+			closer, ok := beads.(interface {
+				Close(ctx context.Context, database, beadID, reason string) error
+			})
+			if ok && repaired && (b.Assignee == "" || b.Assignee == repairClient) {
+				return closer.Close(ctx, db, b.ID, "green again at "+sha)
+			}
+			return nil
 		}
 	}
 	return nil // closed, or never filed: nothing is open to say it on

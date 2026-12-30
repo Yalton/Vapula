@@ -59,7 +59,7 @@ func newRestartFixtureWithFleet(t *testing.T, fleetJSON string, d *turnDriver) *
 	if _, ok, err := st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"local": 1}, time.Minute, time.Now()); !ok || err != nil {
 		t.Fatalf("claim: %v %v", ok, err)
 	}
-	_ = st.TransitionWorkItem(ctx, f.item.ID, store.WorkStateRunning, "running", "", "", time.Now())
+	_, _ = st.TransitionWorkItem(ctx, f.item.ID, store.WorkStateRunning, "running", "", "", time.Now())
 
 	target, err := adapters.ParseRepoTarget(f.item.Repo, f.forgeRoot, "", "")
 	if err != nil {

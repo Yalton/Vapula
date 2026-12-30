@@ -16,6 +16,7 @@ the older runner another hash, and it refuses the bundle for good (vap-6h9g).
     python3 -m vapula_runner.bundle pack DIR OUT.tar.gz
 """
 
+import gzip
 import hashlib
 import io
 import os
@@ -84,7 +85,9 @@ def pack(root: Path, out: Path) -> str:
     """Write the bundle as a gzip tar with fixed metadata; return its code hash."""
     root = Path(root)
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tar:
+    # mtime=0: the gzip header would otherwise carry the time of the pack.
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9, mtime=0) as zipped, \
+            tarfile.open(fileobj=zipped, mode="w") as tar:
         for rel in files(root):
             data = (root / rel).read_bytes()
             info = tarfile.TarInfo(rel.as_posix())

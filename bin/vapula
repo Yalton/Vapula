@@ -5,7 +5,7 @@
     vapula run [options] -- COMMAND [ARGS]  run a command on a pool host (experimental)
     vapula config show [REPO] [--json]     what the fleet will do, and where each setting comes from
 
-The token is a job API client's (python3 -m vapula.apitoken on the
+The token is a job API client's (vapula client-token on the
 controller; see docs/job-api.md), read from $VAPULA_TOKEN or, failing that,
 ~/.config/vapula/token. Vapula's address is $VAPULA_URL, else VAPULA_URL in
 ~/.config/vapula/client.env ($VAPULA_CLIENT_CONFIG overrides the path), else

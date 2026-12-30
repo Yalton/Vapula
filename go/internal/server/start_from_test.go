@@ -44,7 +44,7 @@ func TestStartFromReachesTheWorkItem(t *testing.T) {
 
 	// Retry with a start_from: the stopped job runs again from that branch.
 	id := th["id"].(string)
-	if err := st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateNeedsOwner, "no_change_needed", "blocked", "x", time.Now()); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateNeedsOwner, "no_change_needed", "blocked", "x", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.StartedFrom(ctx, "direct:"+id, "0123456789abcdef0123456789abcdef01234567"); err != nil {

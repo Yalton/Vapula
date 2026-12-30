@@ -16,13 +16,6 @@ import (
 // worked, so the owner's Inbox skips it; any other end, or a hand-off that
 // failed, clears the record and leaves the job with the owner.
 func (s *Scheduler) routeStop(ctx context.Context, item *store.WorkItem, e *notify.JobEnd) {
-	if e.FinalState == store.WorkStateBlocked {
-		// The owner wrote while this attempt ran: the job runs again with the
-		// message, so this end is not one to hand on.
-		if pending, err := s.Store.FollowUpPending(ctx, item.ID); err != nil || pending {
-			return
-		}
-	}
 	threadID := itemThreadID(item)
 	if e.FinalState == store.WorkStateBlocked && s.SenderOf != nil && threadID != "" {
 		if th, err := s.Store.GetThread(ctx, threadID); err == nil && th != nil && th.Client != "" {

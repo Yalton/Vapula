@@ -36,7 +36,7 @@ func TestAMessageToAParkedJobQueuesItAgain(t *testing.T) {
 		ExternalID: "d-p1", AgentID: "local", PayloadJSON: `{"thread_id":"d-p1","instruction":"Fix it"}`}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-p1", store.WorkStateNeedsOwner, "verify_failed_pr_open", "code_fail", "x", time.Now()); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-p1", store.WorkStateNeedsOwner, "verify_failed_pr_open", "code_fail", "x", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if code := postMessage(t, ts.URL+"/api/threads/d-p1/messages", "Docker is there now"); code != http.StatusOK {
@@ -46,7 +46,7 @@ func TestAMessageToAParkedJobQueuesItAgain(t *testing.T) {
 	if err != nil || !ok || got.ID != "direct:d-p1" || !strings.Contains(got.PayloadJSON, "Docker is there now") {
 		t.Fatalf("after the message the job claims as %+v ok=%v err=%v", got, ok, err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-p1", store.WorkStateDone, "merged", "", "", time.Now()); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-p1", store.WorkStateDone, "merged", "", "", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if code := postMessage(t, ts.URL+"/api/threads/d-nope/messages", "more"); code != http.StatusNotFound {
@@ -70,7 +70,7 @@ func TestAMessageToAJobWhosePRClosedIsRefused(t *testing.T) {
 		ExternalID: "d-c1", AgentID: "local", PayloadJSON: `{"thread_id":"d-c1"}`}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-c1", store.WorkStateDone, "pr_opened", "", "", time.Now()); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-c1", store.WorkStateDone, "pr_opened", "", "", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if code := postMessage(t, ts.URL+"/api/threads/d-c1/messages", "again"); code != http.StatusConflict {
@@ -108,7 +108,7 @@ func TestOwnerMessagesAreListedAndTaggedAndRefusedOnesAreDropped(t *testing.T) {
 		ExternalID: "d-m1", AgentID: "local", PayloadJSON: `{"thread_id":"d-m1","instruction":"Fix it"}`}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-m1", store.WorkStateNeedsOwner, "x", "code_fail", "x", time.Now()); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-m1", store.WorkStateNeedsOwner, "x", "code_fail", "x", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if code := postMessage(t, ts.URL+"/api/threads/d-m1/messages", "Docker is there now"); code != http.StatusOK {

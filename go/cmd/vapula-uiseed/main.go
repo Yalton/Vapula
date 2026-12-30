@@ -155,7 +155,8 @@ func seedDirectThread(ctx context.Context, st *store.Store) error {
 		ExternalID: id, AgentID: "local", PayloadJSON: `{"thread_id":"d-seeded","instruction":"Seeded direct task"}`}, at); err != nil {
 		return err
 	}
-	return st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateNeedsOwner, "seeded", "seeded", "seeded stall reason", at)
+	_, err := st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateNeedsOwner, "seeded", "seeded", "seeded stall reason", at)
+	return err
 }
 
 // seedAPIJob: a job an API client submitted; stalled so the engine leaves it alone.
@@ -180,7 +181,8 @@ func seedBlockedJob(ctx context.Context, st *store.Store) error {
 		ExternalID: id, AgentID: "local", PayloadJSON: `{"thread_id":"` + id + `","instruction":"Seeded blocked task"}`}, at); err != nil {
 		return err
 	}
-	return st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateBlocked, "no_change_needed", "", reason, at)
+	_, err := st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateBlocked, "no_change_needed", "", reason, at)
+	return err
 }
 
 // seedRoutedJobs: two blocked jobs whose stops went elsewhere than the
@@ -200,7 +202,7 @@ func seedRoutedJobs(ctx context.Context, st *store.Store) error {
 			ExternalID: j.id, AgentID: "local", PayloadJSON: `{"thread_id":"` + j.id + `","instruction":"` + j.title + `"}`}, at); err != nil {
 			return err
 		}
-		if err := st.TransitionWorkItem(ctx, "direct:"+j.id, store.WorkStateBlocked, "no_change_needed", "", j.reason, at); err != nil {
+		if _, err := st.TransitionWorkItem(ctx, "direct:"+j.id, store.WorkStateBlocked, "no_change_needed", "", j.reason, at); err != nil {
 			return err
 		}
 		if err := st.SetThreadStopRoute(ctx, j.id, store.ThreadStopRoute{Route: j.route, Target: j.client, Lacking: j.lacking,
@@ -230,7 +232,8 @@ func seedReviewFailedJob(ctx context.Context, st *store.Store) error {
 	if err := st.SetWorkItemPR(ctx, "direct:"+id, 7, prURL, at); err != nil {
 		return err
 	}
-	return st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateNeedsOwner, "review_failed", "review_failed", reason, at)
+	_, err := st.TransitionWorkItem(ctx, "direct:"+id, store.WorkStateNeedsOwner, "review_failed", "review_failed", reason, at)
+	return err
 }
 
 // seedCreatedRepo: a merged job that created its own repository, which the

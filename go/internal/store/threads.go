@@ -174,12 +174,39 @@ func (s *Store) GetThread(ctx context.Context, id string) (*Thread, error) {
 
 // UpdateThreadResult updates a thread's state, reason, and PR metadata.
 func (s *Store) UpdateThreadResult(ctx context.Context, id, state, reason string, prNumber int, prURL string) error {
+	return updateThreadResult(ctx, s.db, ThreadEnd{ID: id, State: state, Reason: reason, PRNumber: prNumber, PRURL: prURL})
+}
+
+// ThreadEnd is what a job's thread says once TransitionWorkItem has stored
+// the job's state. State "" changes nothing unless the stored state is not the
+// one asked for.
+type ThreadEnd struct {
+	ID, State, Reason string
+	PRNumber          int
+	PRURL             string
+}
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func updateThreadResult(ctx context.Context, db execer, t ThreadEnd) error {
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 		UPDATE vap_threads
 		SET state = ?, reason = ?, pr_number = ?, pr_url = ?, updated_at = ?, version = version + 1
 		WHERE id = ?
-	`, state, reason, prNumber, prURL, now, id)
+	`, t.State, t.Reason, t.PRNumber, t.PRURL, now, t.ID)
+	return err
+}
+
+// requeueThreadTx marks a thread queued again, keeping its pull request.
+func requeueThreadTx(ctx context.Context, tx *sql.Tx, id string) error {
+	_, err := tx.ExecContext(ctx, `
+		UPDATE vap_threads
+		SET state = ?, reason = '', updated_at = ?, version = version + 1
+		WHERE id = ?
+	`, WorkStateQueued, time.Now().UTC().Format(time.RFC3339), id)
 	return err
 }
 

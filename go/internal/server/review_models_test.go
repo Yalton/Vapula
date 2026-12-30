@@ -75,8 +75,8 @@ func TestReviewsRunOnTheMediumModelUntilTheOwnerPicksOne(t *testing.T) {
 	if got["claude"] != "claude-haiku-5-5" || got["codex"] != srv.Models().Tiers.Medium("codex")[0] {
 		t.Fatalf("review models = %v", got)
 	}
-	if !strings.Contains(strings.Join(srv.namedModels()["claude"], ","), "claude-haiku-5-5") {
-		t.Fatalf("the periodic model check misses the review model: %v", srv.namedModels())
+	if !strings.Contains(strings.Join(srv.namedModels("claude")["claude"], ","), "claude-haiku-5-5") {
+		t.Fatalf("the periodic model check misses the review model: %v", srv.namedModels("claude"))
 	}
 }
 

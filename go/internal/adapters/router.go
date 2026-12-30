@@ -255,3 +255,16 @@ func (r *ForgeRouter) LabelPR(ctx context.Context, owner, repo string, number in
 	}
 	return l.LabelPR(ctx, realOwner, repo, number, label)
 }
+
+// OpenPRs lists open pull requests on the repository's forge.
+func (r *ForgeRouter) OpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return nil, err
+	}
+	l, ok := f.(OpenPRLister)
+	if !ok {
+		return nil, fmt.Errorf("forge for %s cannot list pull requests", owner)
+	}
+	return l.OpenPRs(ctx, realOwner, repo, base)
+}

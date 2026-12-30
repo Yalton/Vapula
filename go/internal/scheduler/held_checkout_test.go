@@ -31,7 +31,7 @@ func TestAJobWaitingForTheOwnerKeepsItsCheckout(t *testing.T) {
 	if out.FinalState != store.WorkStateNeedsOwner || out.Cleanup == nil {
 		t.Fatalf("outcome %+v; want needs_owner from the tamper guard", out)
 	}
-	out.Cleanup()
+	out.Cleanup(out.FinalState)
 	if left, _ := os.ReadDir(g.JobsDir); len(left) != 0 {
 		t.Fatalf("job directories left: %v", left)
 	}

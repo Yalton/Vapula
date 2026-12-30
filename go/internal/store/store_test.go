@@ -51,7 +51,7 @@ func TestExpireAndReleaseResourceLocks(t *testing.T) {
 	}
 
 	// Transition w1 to held: MUST release lockKey immediately (vap-8lo2 regression guard).
-	if err := st.TransitionWorkItem(ctx, "w1", WorkStateHeld, "held", "", "owner held", t0.Add(10*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "w1", WorkStateHeld, "held", "", "owner held", t0.Add(10*time.Second)); err != nil {
 		t.Fatalf("hold w1: %v", err)
 	}
 
@@ -89,7 +89,7 @@ func TestClaimRespectsAgentSlotsAndDependencies(t *testing.T) {
 	if err != nil || !ok || got.ID != "parent" {
 		t.Fatalf("first claim = (%v, %v, %v), want parent", got, ok, err)
 	}
-	if err := st.TransitionWorkItem(ctx, "parent", WorkStateDone, "merged", "", "", t0.Add(time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "parent", WorkStateDone, "merged", "", "", t0.Add(time.Second)); err != nil {
 		t.Fatalf("complete parent: %v", err)
 	}
 

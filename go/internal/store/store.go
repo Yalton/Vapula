@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -44,7 +45,27 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply schema: %w", err)
 	}
+	if err := addColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply schema: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// addedColumns are the columns a table gained after databases were made with
+// it: SchemaSQL creates only what is missing as a whole.
+var addedColumns = []string{
+	"vap_attempts ADD COLUMN outcome TEXT NOT NULL DEFAULT ''",
+	"vap_attempts ADD COLUMN phase TEXT NOT NULL DEFAULT ''",
+}
+
+func addColumns(db *sql.DB) error {
+	for _, c := range addedColumns {
+		if _, err := db.Exec("ALTER TABLE " + c); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite connection.

@@ -73,6 +73,7 @@ func (g *GitHubClient) GetRepo(ctx context.Context, owner, repo string) (RepoMet
 		FullName      string `json:"full_name"`
 		DefaultBranch string `json:"default_branch"`
 		Archived      bool   `json:"archived"`
+		Private       bool   `json:"private"`
 		CloneURL      string `json:"clone_url"`
 		HTMLURL       string `json:"html_url"`
 	}
@@ -83,6 +84,7 @@ func (g *GitHubClient) GetRepo(ctx context.Context, owner, repo string) (RepoMet
 		FullName:      raw.FullName,
 		DefaultBranch: raw.DefaultBranch,
 		Archived:      raw.Archived,
+		Private:       raw.Private,
 		CloneURL:      raw.CloneURL,
 		HTMLURL:       raw.HTMLURL,
 	}, nil
@@ -277,4 +279,13 @@ func (g *GitHubClient) LabelPR(ctx context.Context, owner, repo string, number i
 func (g *GitHubClient) CommentPR(ctx context.Context, owner, repo string, number int, body string) error {
 	_, err := g.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, number), map[string]string{"body": body}, nil)
 	return err
+}
+
+// OpenPRs lists the open pull requests into base (the newest page).
+func (g *GitHubClient) OpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
+	var raw []forgejoPR
+	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls?state=open&per_page=100", owner, repo), nil, &raw); err != nil {
+		return nil, err
+	}
+	return openPRsInto(raw, base), nil
 }

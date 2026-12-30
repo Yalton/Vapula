@@ -146,7 +146,11 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	if hold {
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.heldCheckoutNote(dir))
 	}
-	out.Cleanup = func() {
+	out.Cleanup = func(stored string) {
+		// A message that waited for this end queued the job instead.
+		if stored == store.WorkStateQueued && out.FinalState != store.WorkStateQueued {
+			hold = g.keepForNextAttempt(context.WithoutCancel(ctx), item, js, dir, target, out)
+		}
 		revokeGrant(js)
 		g.containers().Remove(js.WorkerName)
 		g.keepTranscript(dir, js.BrokerToken)

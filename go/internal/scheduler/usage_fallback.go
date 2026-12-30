@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -23,11 +24,19 @@ const PhaseBrokerRefused = "broker_refused"
 // agent, requeued, and says so in the job's thread. With no agent left, the
 // job goes to the owner instead of failing.
 func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
+	threadID := itemThreadID(item)
+	unknown := unknownEnds(item.PayloadJSON)
+	if unknown > 1 && outcome.ErrorKind == string(harnesses.OutcomeUnknown) {
+		// One other provider was tried: the cause may well be the job.
+		outcome.FinalState, outcome.Phase = store.WorkStateNeedsOwner, exhaustedPhase(*outcome)
+		outcome.ErrorDetail = allProvidersFailedDetail(item.AgentID, item.PayloadJSON, outcome.ErrorDetail)
+		s.usageNotice(ctx, threadID, item, now, outcome.ErrorDetail)
+		return
+	}
 	next := ""
 	if s.NextAgent != nil {
-		next = s.NextAgent(item.AgentID, s.Store.WorkItemSafeForLocal(ctx, item))
+		next = s.NextAgent(item.AgentID, s.localOK(ctx, item))
 	}
-	threadID := itemThreadID(item)
 	if next == item.AgentID {
 		s.runAgainOnAnotherProvider(ctx, item, outcome, now)
 		return
@@ -55,6 +64,12 @@ func (s *Scheduler) fallBack(ctx context.Context, item *store.WorkItem, outcome 
 		_ = s.Store.ReassignThread(ctx, threadID, next, "queued", "")
 	}
 	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s's provider %s; the job moves to %s and starts again.", item.AgentID, failureReason(*outcome), next))
+}
+
+// localOK reports whether item may move to the local model: it is safe for
+// it and no provider ended for an unknown reason on it.
+func (s *Scheduler) localOK(ctx context.Context, item *store.WorkItem) bool {
+	return unknownEnds(item.PayloadJSON) == 0 && s.Store.WorkItemSafeForLocal(ctx, item)
 }
 
 // maxProviderSwitches bounds how often an agent that picks its provider
@@ -87,6 +102,7 @@ func (s *Scheduler) runAgainOnAnotherProvider(ctx context.Context, item *store.W
 	if who == "" {
 		who = "its provider"
 	}
+	s.uncountStartIfWaiting(ctx, item)
 	s.usageNotice(ctx, threadID, item, now, fmt.Sprintf("%s %s; %s runs the job again on its next provider.", who, failureReason(*outcome), item.AgentID))
 }
 
@@ -116,10 +132,11 @@ func (s *Scheduler) waitForFrontier(ctx context.Context, item *store.WorkItem, o
 // UsageHolds). The owner is paged only for a sign-in, by the sign-in alert,
 // never for the job (vap-i6ch). It reports whether the job waits.
 func (s *Scheduler) waitForProviders(ctx context.Context, item *store.WorkItem, now time.Time) bool {
-	signIn := s.WaitsForSignIn != nil && s.WaitsForSignIn(item.AgentID)
-	if !signIn && (s.WaitsForProviders == nil || !s.WaitsForProviders(item.AgentID)) {
+	away, signIn := s.providersAway(item.AgentID)
+	if !away {
 		return false
 	}
+	_ = s.Store.UncountStart(ctx, item.ID)
 	text := "Every provider this job may use is out of usage or signed out; the job waits and starts by itself when one is back."
 	if signIn {
 		text = "Every provider this job may use needs the owner to sign in again; the job waits and starts by itself afterwards."
@@ -151,6 +168,7 @@ func heldReviewOf(item *store.WorkItem) bool {
 // maxFrontierReviews: the next frontier recovery queues it again.
 func (s *Scheduler) backToHeld(ctx context.Context, item *store.WorkItem, outcome *ExecutionOutcome, now time.Time) {
 	_ = s.Store.UncountFrontierReview(ctx, item.ID)
+	s.uncountStartIfWaiting(ctx, item)
 	outcome.FinalState = store.WorkStateDone
 	outcome.Phase = "pr_opened"
 	outcome.ErrorKind = store.ErrorKindHeldForReview
@@ -223,7 +241,7 @@ func (s *Scheduler) moveUsageHeld(ctx context.Context, holds store.UsageHolds, n
 	}
 	for _, h := range held {
 		item := h.Item
-		localOK := s.Store.WorkItemSafeForLocal(ctx, &item)
+		localOK := s.localOK(ctx, &item)
 		next := s.NextAgent(item.AgentID, localOK)
 		// The fallback order is short (fleet.fallback_order); the bound
 		// guards a settings loop.

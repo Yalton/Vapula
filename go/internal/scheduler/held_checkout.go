@@ -35,7 +35,12 @@ func (g GitPipelineExecutor) heldCheckoutsDir() string {
 // at: the job waits for the owner and its checkout with vapulad's git
 // directory exists.
 func (g GitPipelineExecutor) holdsCheckout(out ExecutionOutcome, dir string) bool {
-	if out.FinalState != store.WorkStateNeedsOwner || g.heldCheckoutsDir() == "" {
+	return out.FinalState == store.WorkStateNeedsOwner && g.hasCheckout(dir)
+}
+
+// hasCheckout reports whether dir holds a checkout that can be kept.
+func (g GitPipelineExecutor) hasCheckout(dir string) bool {
+	if g.heldCheckoutsDir() == "" {
 		return false
 	}
 	repo := filepath.Join(dir, "repo")

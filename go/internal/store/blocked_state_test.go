@@ -25,7 +25,7 @@ func TestBlockedWorkItemReleasesItsLocks(t *testing.T) {
 	if _, ok, _ := st.ClaimNextWorkItem(ctx, "other", map[string]int{"local": 2}, 5*time.Minute, t0); ok {
 		t.Fatal("b claimed while a holds the repo lock")
 	}
-	if err := st.TransitionWorkItem(ctx, "a", WorkStateBlocked, "no_change_needed", "", "No change made.", t0.Add(time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "a", WorkStateBlocked, "no_change_needed", "", "No change made.", t0.Add(time.Second)); err != nil {
 		t.Fatalf("TransitionWorkItem: %v", err)
 	}
 	got, ok, err := st.ClaimNextWorkItem(ctx, "other", map[string]int{"local": 2}, 5*time.Minute, t0.Add(2*time.Second))
@@ -47,7 +47,7 @@ func TestBlockedWorkItemIsRequeuedAndReassigned(t *testing.T) {
 	}, t0); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-blocked", WorkStateBlocked, "no_change_needed", "", "No change made.", t0.Add(time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-blocked", WorkStateBlocked, "no_change_needed", "", "No change made.", t0.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -59,7 +59,7 @@ func TestBlockedWorkItemIsRequeuedAndReassigned(t *testing.T) {
 	if err != nil || !ok || got.ID != "direct:d-blocked" {
 		t.Fatalf("claim after requeue = (%+v, %v, %v)", got, ok, err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-blocked", WorkStateBlocked, "no_change_needed", "", "No change made.", t0.Add(4*time.Second)); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-blocked", WorkStateBlocked, "no_change_needed", "", "No change made.", t0.Add(4*time.Second)); err != nil {
 		t.Fatal(err)
 	}
 

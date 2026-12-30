@@ -2,6 +2,7 @@ package maintenance
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -25,6 +27,9 @@ type CanaryConfig struct {
 	FaultDatabase string `json:"fault_database"`
 	// EveryHours is how often a canary bead is filed (default 24).
 	EveryHours int `json:"every_hours"`
+	// Agents are pinned to canary beads in turn, so each provider is run
+	// between deploys; unset, one pinned agent per provider (vap-pt2ww).
+	Agents []string `json:"agents"`
 }
 
 // Enabled reports whether the canary runs.
@@ -77,6 +82,11 @@ var factoryFaults = map[string]bool{
 	"env_error": true, "git": true, "forge_unavailable": true, "credential": true,
 	"config": true, "tamper": true, "files_missing": true, "integration_branch": true,
 	"ci_error": true,
+	// A provider program that no longer runs: a retired model, a sign-in it
+	// cannot read, a crash. Running out of usage is not one.
+	"failed": true, "startup_env_error": true, "provider_failed": true,
+	"model_refused": true, "sign_in_failed": true, "model_unavailable": true,
+	"broker_refused": true, "broker_policy": true, "unknown": true,
 }
 
 var canaryStamp = regexp.MustCompile(canaryStampTitle + `(\d{8}T\d{4}Z)`)
@@ -101,13 +111,14 @@ func (c Canary) Pass(ctx context.Context) (CanaryReport, error) {
 		return rep, fmt.Errorf("list canary beads: %w", err)
 	}
 	sort.Slice(canaries, func(i, j int) bool { return canaries[i].ID < canaries[j].ID })
-	inFlight := false
+	inFlight, filed := false, 0
 	var last time.Time
 	for _, b := range canaries {
 		started, ok := stampOf(b.Title)
 		if !ok {
 			continue // not one this code filed
 		}
+		filed++
 		if started.After(last) {
 			last = started
 		}
@@ -128,7 +139,11 @@ func (c Canary) Pass(ctx context.Context) (CanaryReport, error) {
 	if !last.IsZero() && now.Sub(last) < c.Cfg.every() {
 		return rep, nil
 	}
-	id, err := c.Beads.Create(ctx, c.Cfg.Database, canaryBead(now))
+	agent := ""
+	if n := len(c.Cfg.Agents); n > 0 {
+		agent = c.Cfg.Agents[filed%n]
+	}
+	id, err := c.Beads.Create(ctx, c.Cfg.Database, canaryBead(now, agent))
 	if err != nil {
 		return rep, fmt.Errorf("file canary bead: %w", err)
 	}
@@ -145,6 +160,13 @@ func (c Canary) check(ctx context.Context, b adapters.SourceBead, started, now t
 	ended, kind, detail := canaryVerdict(item, found, started, now, c.Cfg.every())
 	if !ended {
 		return false, nil
+	}
+	// The canary tests the agent it names: work another one did proves
+	// nothing about that provider.
+	if want := pinnedAgent(b.Labels); kind == "" && want != "" && found && item.AgentID != want {
+		if said := providerFailed(item.PayloadJSON); said != "" {
+			kind, detail = "other_agent", fmt.Sprintf("job %s was named for %s and ran on %s: %s", item.ID, want, item.AgentID, said)
+		}
 	}
 	reason := "canary passed"
 	if kind != "" {
@@ -238,8 +260,38 @@ func stampOf(title string) (time.Time, bool) {
 	return t, err == nil
 }
 
-// canaryBead is the fixed small task: a value and the test that checks it.
-func canaryBead(now time.Time) adapters.NewBead {
+// providerFailed is what a provider said that moved the job off its agent,
+// or "" when it moved only for usage (the scheduler records a usage refusal
+// as such, and a usage handover not at all).
+func providerFailed(payloadJSON string) string {
+	var p struct {
+		Fails []harnesses.ProviderFailure `json:"provider_failures"`
+	}
+	_ = json.Unmarshal([]byte(payloadJSON), &p)
+	for _, f := range p.Fails {
+		if f.Outcome != harnesses.OutcomeUsageLimit {
+			return fmt.Sprintf("%s %s: %s", f.Provider, f.Outcome, f.Detail)
+		}
+	}
+	return ""
+}
+
+func pinnedAgent(labels []string) string {
+	for _, l := range labels {
+		if agent, ok := strings.CutPrefix(l, "agent:"); ok {
+			return agent
+		}
+	}
+	return ""
+}
+
+// canaryBead is the fixed small task: a value and the test that checks it,
+// for agent when one is named.
+func canaryBead(now time.Time, agent string) adapters.NewBead {
+	labels := []string{"fleet", canaryLabel}
+	if agent != "" {
+		labels = append(labels, "agent:"+agent)
+	}
 	stamp := now.Format(canaryStampFmt)
 	p := 2
 	return adapters.NewBead{
@@ -255,6 +307,6 @@ func canaryBead(now time.Time) adapters.NewBead {
 		}, "\n"),
 		IssueType: "task",
 		Priority:  &p,
-		Labels:    []string{"fleet", canaryLabel},
+		Labels:    labels,
 	}
 }

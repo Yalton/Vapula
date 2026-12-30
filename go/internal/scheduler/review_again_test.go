@@ -44,7 +44,7 @@ func TestReviewAgainRunsOnlyTheReview(t *testing.T) {
 	before := len(d.runs)
 	out := f.g.ExecuteWorkItem(ctx, item)
 	if out.Cleanup != nil {
-		out.Cleanup()
+		out.Cleanup(out.FinalState)
 	}
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" {
 		t.Fatalf("review again = %s/%s %s; want merged", out.FinalState, out.Phase, out.ErrorDetail)

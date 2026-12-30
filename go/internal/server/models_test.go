@@ -84,10 +84,10 @@ func TestModelsAsksTheBrokerForTheVendorsModels(t *testing.T) {
 	}
 }
 
-// vap-xkla: Antigravity's models are agy's Gemini models, cached, followed by
-// the known ones agy runs but does not list. When agy cannot be read the
-// known models are still offered, with the reason.
-func TestModelsListsAgysGeminiModelsAndTheKnownOnes(t *testing.T) {
+// vap-xkla, vap-n4x3d: Antigravity's models are agy's Gemini models, cached,
+// and nothing else, since agy refuses a model its list lacks. When agy cannot
+// be read no model is offered, and the reason says a name can be typed.
+func TestModelsListsOnlyAgysGeminiModels(t *testing.T) {
 	srv, ts, _ := newTestServer(t)
 	reads := 0
 	var readErr error
@@ -99,7 +99,7 @@ func TestModelsListsAgysGeminiModelsAndTheKnownOnes(t *testing.T) {
 		}
 		return []harnesses.ModelInfo{{ID: "gemini-4-neon-medium", Name: "Gemini Neon (Medium)"}}, nil
 	}}
-	want := "gemini-4-neon-medium=Gemini Neon (Medium),gemini-3.8-flash-medium=gemini-3.8-flash-medium"
+	want := "gemini-4-neon-medium=Gemini Neon (Medium)"
 	for range 2 {
 		if reply := getModels(t, ts.URL, "antigravity"); ids(reply) != want || reply["error"] != "" {
 			t.Fatalf("antigravity = %+v; want %s", reply, want)
@@ -109,19 +109,19 @@ func TestModelsListsAgysGeminiModelsAndTheKnownOnes(t *testing.T) {
 		t.Fatalf("agy was read %d times for two page loads; want once", reads)
 	}
 
-	// Once the list is old it is read again; a failed read still offers the known models.
+	// Once the list is old it is read again; a failed read offers no model.
 	now = now.Add(agyModelsFresh)
 	readErr = harnesses.ErrAgyNotSignedIn
 	reply := getModels(t, ts.URL, "antigravity")
-	if ids(reply) != "gemini-3.8-flash-medium=gemini-3.8-flash-medium" {
-		t.Fatalf("agy unreadable: models = %q; want the known models", ids(reply))
+	if ids(reply) != "" {
+		t.Fatalf("agy unreadable: models = %q; want none", ids(reply))
 	}
-	if msg, _ := reply["error"].(string); !strings.Contains(msg, "is not signed in on the computer that runs the fleet.") || !strings.Contains(msg, "choose Other… to type another name") || reply["signed_out"] != true {
+	if msg, _ := reply["error"].(string); !strings.Contains(msg, "is not signed in on the computer that runs the fleet.") || !strings.Contains(msg, "choose Other… to type a model name") || reply["signed_out"] != true {
 		t.Fatalf("agy unreadable: error = %q; want the reason and that a name can be typed", msg)
 	}
 	readErr = errors.New("agy models failed: exit status 1")
 	now = now.Add(agyModelsRetry)
-	if reply := getModels(t, ts.URL, "antigravity"); !strings.Contains(reply["error"].(string), "list: agy models failed: exit status 1. The models known") || reply["signed_out"] != false {
+	if reply := getModels(t, ts.URL, "antigravity"); !strings.Contains(reply["error"].(string), "list: agy models failed: exit status 1. Choose Other…") || reply["signed_out"] != false {
 		t.Fatalf("agy failed: %+v; want agy's reason, not a sign-in", reply)
 	}
 	// A failure is retried sooner, and a new sign-in reads at once.
@@ -185,7 +185,7 @@ func TestRunningThreadShowsItsWorkersLiveUsage(t *testing.T) {
 			AgentID: "claude", PayloadJSON: `{"thread_id":"` + id + `"}`}, time.Now()); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.TransitionWorkItem(ctx, "w-"+id, store.WorkStateRunning, "agent", "", "", time.Now()); err != nil {
+		if _, err := st.TransitionWorkItem(ctx, "w-"+id, store.WorkStateRunning, "agent", "", "", time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}

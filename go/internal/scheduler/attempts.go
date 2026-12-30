@@ -61,7 +61,11 @@ func (g GitPipelineExecutor) finishAttempt(ctx context.Context, js *jobState, ou
 	if g.Store == nil || js.AttemptID == 0 {
 		return
 	}
-	_ = g.Store.FinishAttempt(ctx, js.AttemptID, out.FinalState, out.ErrorDetail, time.Now())
+	end := store.AttemptEnd{Status: out.FinalState, Phase: out.Phase, Detail: out.ErrorDetail}
+	if js.AgentResult != nil {
+		end.Outcome = string(js.AgentResult.Outcome)
+	}
+	_ = g.Store.FinishAttempt(ctx, js.AttemptID, end, time.Now())
 }
 
 // shownCommand is a verify command as the owner wrote it: a shell script

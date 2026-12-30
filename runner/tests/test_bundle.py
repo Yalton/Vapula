@@ -1,6 +1,7 @@
 """The runner bundle hash and pack (vapula_runner/bundle.py, vap-mqap)."""
 
 import tarfile
+import time
 from pathlib import Path
 
 from vapula_runner import bundle
@@ -64,10 +65,13 @@ def test_a_directory_with_no_runner_has_no_hash(tmp_path):
     assert bundle.built_images_hash(tmp_path) == ""
 
 
-def test_a_pack_unpacks_to_the_same_hash_and_is_the_same_bytes_each_time(tmp_path):
+def test_a_pack_unpacks_to_the_same_hash_and_is_the_same_bytes_each_time(tmp_path, monkeypatch):
     root = tree(tmp_path / "src")
     one, two = tmp_path / "one.tar.gz", tmp_path / "two.tar.gz"
     assert bundle.pack(root, one) == bundle.code_hash(root)
+    # A second later the bytes are still the same: the gzip header carries no time.
+    later = time.time() + 1
+    monkeypatch.setattr(time, "time", lambda: later)
     bundle.pack(root, two)
     assert one.read_bytes() == two.read_bytes()
     out = tmp_path / "out"
