@@ -94,12 +94,17 @@ func jobsMCPTools() []map[string]any {
 			"name":  "list_beads",
 			"title": "List a repository's beads",
 			"description": "Read-only. The beads (work items) of a repository enrolled with Vapula: id, title, status, " +
-				"priority, issue_type, labels and parent epic. By default every bead that is not closed; ready true lists only " +
-				"the beads ready to work, status only beads in that status (e.g. closed).",
+				"priority, issue_type, labels, parent epic and assignee (null when unassigned). By default every bead that is " +
+				"not closed; ready true lists only the beads ready to work, status only beads in that status (e.g. closed). " +
+				"Without full, at most 100 ready beads are shown and truncated says when some were left out. " +
+				"ready true leaves out blocked beads and direct children of an epic deferred to a future date, but not other " +
+				"descendants of a deferred epic, so check the parents' status and defer_until (list without ready, full true).",
 			"inputSchema": obj(map[string]any{
 				"repo":   str("owner/name"),
 				"status": str("Only beads in this status: open, in_progress, blocked, deferred or closed"),
 				"ready":  map[string]any{"type": "boolean", "description": "Only beads ready to work (no open blockers)"},
+				"full": map[string]any{"type": "boolean", "description": "Also return description (never cut), created_at, updated_at and " +
+					"defer_until (null when empty), and every ready bead. The reply can be large: hundreds of KB"},
 			}, "repo"),
 		},
 		{

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,7 +26,7 @@ case "$*" in
   "label add -- r-1 "*) ;;
   "update --append-notes="*" -- r-1") ;;
   "show r-4 --json") echo '[{"id":"r-4","title":"New one","status":"open","labels":["order:PC-7"]}]' ;;
-  "ready --json") echo '[{"id":"r-1","title":"Ready one","status":"open","priority":1,"issue_type":"task","labels":["size:l"],"parent":"r-e"}]' ;;
+  "ready --json --limit 0") if [ -f "$HOME/ready.json" ]; then cat "$HOME/ready.json"; else echo '[{"id":"r-1","title":"Ready one","description":"Do the thing","assignee":"someone","created_at":"2026-01-02T03:04:05Z","updated_at":"2026-01-03T03:04:05Z","defer_until":"2026-01-04T03:04:05Z","status":"open","priority":1,"issue_type":"task","labels":["size:l"],"parent":"r-e"}]'; fi ;;
   "list --json --status closed --limit 0") echo '[{"id":"r-3","title":"Done","status":"closed","priority":2}]' ;;
   "list --json --limit 0") echo '[{"id":"r-1","title":"Ready one","status":"open","priority":1,"parent":"r-e"},{"id":"r-2","title":"Blocked","status":"blocked","priority":2}]' ;;
   "show r-1 --json") echo '[{"id":"r-1","title":"Ready one","description":"Do the thing","status":"open","dependencies":[{"issue_id":"r-1","depends_on_id":"r-e","type":"parent-child"}]}]' ;;
@@ -85,6 +86,81 @@ func TestBeadToolsReadARepositorysBeads(t *testing.T) {
 	owner := &mcpClient{t: t, url: url + "/mcp", token: "tok-owner"}
 	if _, text, isErr := owner.call("list_beads", map[string]any{"repo": "yalt/r"}); isErr {
 		t.Errorf("owner list_beads yalt/r = %s, want the beads", text)
+	}
+}
+
+// list_beads always says who holds a bead; description and dates come only
+// with full, always present and null when empty (vap-1vo4t).
+func TestListBeadsFields(t *testing.T) {
+	fakeBeads(t)
+	_, url, _ := scopeFixture(t)
+	pc := &mcpClient{t: t, url: url + "/mcp", token: "tok-pc"}
+	rows := func(args map[string]any) []any {
+		t.Helper()
+		out, text, isErr := pc.call("list_beads", args)
+		if isErr {
+			t.Fatalf("list_beads %v = %s", args, text)
+		}
+		return out["beads"].([]any)
+	}
+	full := []string{"description", "created_at", "updated_at", "defer_until"}
+
+	short := rows(map[string]any{"repo": "vapula-bot/r", "ready": true})[0].(map[string]any)
+	if short["assignee"] != "someone" {
+		t.Errorf("assignee = %v, want someone", short["assignee"])
+	}
+	for _, k := range full {
+		if _, ok := short[k]; ok {
+			t.Errorf("default reply carries %s", k)
+		}
+	}
+
+	got := rows(map[string]any{"repo": "vapula-bot/r", "ready": true, "full": true})[0].(map[string]any)
+	for k, want := range map[string]string{"assignee": "someone", "description": "Do the thing",
+		"created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-03T03:04:05Z", "defer_until": "2026-01-04T03:04:05Z"} {
+		if got[k] != want {
+			t.Errorf("full %s = %v, want %s", k, got[k], want)
+		}
+	}
+
+	// r-1 and r-2 of the full list carry none of them: null, not absent.
+	for _, row := range rows(map[string]any{"repo": "vapula-bot/r", "full": true}) {
+		for _, k := range append(full, "assignee") {
+			if v, ok := row.(map[string]any)[k]; !ok || v != nil {
+				t.Errorf("empty %s = %v (present %v), want null", k, v, ok)
+			}
+		}
+	}
+}
+
+// The default reply keeps at most 100 ready beads and says how many it left
+// out; full lists them all (vap-1vo4t).
+func TestListBeadsSaysWhenReadyBeadsAreLeftOut(t *testing.T) {
+	fakeBeads(t)
+	var many []string
+	for i := range 101 {
+		many = append(many, fmt.Sprintf(`{"id":"r-%d","title":"t","status":"open"}`, i))
+	}
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "ready.json"), []byte("["+strings.Join(many, ",")+"]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, url, _ := scopeFixture(t)
+	pc := &mcpClient{t: t, url: url + "/mcp", token: "tok-pc"}
+	for _, c := range []struct {
+		full      bool
+		rows      int
+		truncated any
+	}{
+		{false, 100, "100 of 101 beads shown; full: true lists them all"},
+		{true, 101, nil},
+	} {
+		out, text, isErr := pc.call("list_beads", map[string]any{"repo": "vapula-bot/r", "ready": true, "full": c.full})
+		if isErr {
+			t.Fatalf("list_beads = %s", text)
+		}
+		if n := len(out["beads"].([]any)); n != c.rows || out["truncated"] != c.truncated {
+			t.Errorf("full %v: %d beads, truncated %v; want %d, %v", c.full, n, out["truncated"], c.rows, c.truncated)
+		}
 	}
 }
 
