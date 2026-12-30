@@ -231,7 +231,10 @@ def write(root, *, host, port, user, database, prefix=None):
         # The port lives in the port file: in metadata bd warns on every call.
         (staged / "dolt-server.port").write_text(f"{port}\n")
         # Never fork the database: a down server must fail, not start a private one.
-        (staged / "config.yaml").write_text(f"dolt.auto-start: false\nissue-prefix: {prefix or database}\n")
+        # bd 1.4 no longer reads the port file for a server on another machine;
+        # it takes dolt.port from the config, which bd 1.3 accepts too.
+        (staged / "config.yaml").write_text(
+            f"dolt.auto-start: false\nissue-prefix: {prefix or database}\ndolt.port: {port}\n")
         try:
             os.rename(staged, root / ".beads")
         except OSError:
@@ -243,9 +246,22 @@ def write(root, *, host, port, user, database, prefix=None):
     return root
 
 
+def set_config_port(beads_dir, port):
+    """Put `dolt.port` in .beads/config.yaml, where bd 1.4 looks for the port of
+    a server on another machine. Every other line stays as it is."""
+    path = Path(beads_dir) / "config.yaml"
+    text = path.read_text() if path.exists() else ""
+    line = f"dolt.port: {port}"
+    text, found = re.subn(r"(?m)^dolt\.port[ \t]*:.*$", line, text)
+    if not found:
+        text += ("\n" if text and not text.endswith("\n") else "") + line + "\n"
+    path.write_text(text)
+
+
 def move_port_to_port_file(beads_dir):
-    """bd warns on every call while dolt_server_port sits in metadata.json;
-    .beads/dolt-server.port is where it now looks first."""
+    """bd warns on every call while dolt_server_port sits in metadata.json.
+    bd 1.3 looks in .beads/dolt-server.port first, bd 1.4 at dolt.port in the
+    config, so the port goes to both."""
     beads_dir = Path(beads_dir)
     meta_path = beads_dir / "metadata.json"
     meta = json.loads(meta_path.read_text())
@@ -254,6 +270,7 @@ def move_port_to_port_file(beads_dir):
     port = meta.pop("dolt_server_port")
     # Port file first: a crash in between leaves a warning, never no port.
     (beads_dir / "dolt-server.port").write_text(f"{port}\n")
+    set_config_port(beads_dir, port)
     staged = meta_path.with_name(meta_path.name + ".tmp")
     staged.write_text(json.dumps(meta, indent=2) + "\n")
     shutil.copymode(meta_path, staged)

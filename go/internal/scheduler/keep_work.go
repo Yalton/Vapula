@@ -35,6 +35,25 @@ func keepsWork(item *store.WorkItem, js *jobState, out ExecutionOutcome) bool {
 		item.PRNumber <= 0 && itemBench(item) == nil && itemWalk(item) == nil
 }
 
+// keepForNextAttempt saves the work of a job that ended as out but was stored
+// as queued, and reports whether its checkout must be kept on the host: when
+// the work could not be pushed, or a pull request already holds its branch.
+// A change a guard stopped is stopped again by keepWork's guards.
+func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget, out ExecutionOutcome) (hold bool) {
+	if out.FinalState == store.WorkStateDone || js.AgentResult == nil {
+		return false
+	}
+	queued := out
+	queued.FinalState = store.WorkStateQueued
+	if out.PRNumber <= 0 && keepsWork(item, js, queued) {
+		var note string
+		note, hold = g.keepWork(ctx, item, js, dir, target)
+		fmt.Printf("vapulad kept work item=%s held=%v %s\n", item.ID, hold, note)
+		return hold
+	}
+	return g.hasCheckout(dir)
+}
+
 // keepWork saves the job's work in dir as described above. It returns a note
 // for the job's record ("" when there was nothing to save) and whether the
 // checkout must be kept on the host instead.
@@ -50,9 +69,10 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		return "", false
 	}
 	_ = os.Remove(filepath.Join(repoDir, reviewResultFile))
-	dropCoreDumps(ctx, repoDir, askpass) // stages every change
+	dropCoreDumps(ctx, repoDir, askpass) // stages every change but the job's scratch
 	dropNestedRepos(ctx, repoDir, askpass)
-	if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+	// The job's scratch roots stay out of the saved work (job_scratch.go).
+	if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
 		return "The job's unfinished work could not be saved (git add: " + out + ").", true
 	}
 	_, diffErr := runGit(ctx, repoDir, askpass, "diff", "--cached", "--quiet", "HEAD")

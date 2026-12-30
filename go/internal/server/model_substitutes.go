@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,21 +45,23 @@ func (s *Server) Models() *harnesses.ModelSubstitutes {
 	return s.models
 }
 
-// namedModels is the frontier models the agents and reviews name, per
-// provider.
-func (s *Server) namedModels() map[string][]string {
+// namedModels is the models the agents and reviews name, per provider.
+func (s *Server) namedModels(providers ...string) map[string][]string {
+	out := map[string][]string{}
 	cfg, err := s.settings.Load()
 	if err != nil {
-		return nil
+		return out
 	}
-	out := map[string][]string{}
 	add := func(p, m string) {
 		p, m = strings.TrimSpace(p), strings.TrimSpace(m)
-		if (p == "claude" || p == "codex") && m != "" {
+		if slices.Contains(providers, p) && m != "" {
 			out[p] = append(out[p], m)
 		}
 	}
 	for _, a := range cfg.Agents {
+		if a.Archived {
+			continue
+		}
 		for p, m := range a.Engine.Models {
 			add(p, m)
 		}
@@ -74,7 +77,7 @@ func (s *Server) namedModels() map[string][]string {
 // then every modelCheckInterval, until ctx ends.
 func (s *Server) CheckModels(ctx context.Context) {
 	for {
-		s.models.Check(ctx, s.namedModels())
+		s.models.Check(ctx, s.namedModels("claude", "codex"))
 		select {
 		case <-ctx.Done():
 			return

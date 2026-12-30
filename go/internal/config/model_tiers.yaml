@@ -11,7 +11,7 @@ sources:
   claude:
     - https://platform.claude.com/docs/en/models/overview
   # Antigravity's ids come from `agy models` on the fleet's sign-in
-  # (2026-12-29); gemini-3.8-flash-medium runs though agy leaves it out.
+  # (2026-12-29). agy refuses any model that list lacks (vap-n4x3d).
   antigravity:
     - agy models
 tiers:
@@ -24,4 +24,4 @@ tiers:
     medium: [claude-sonnet-5-6, claude-sonnet-5-5]
     low: [claude-haiku-5-5]
   antigravity:
-    medium: [gemini-4-neon-medium, gemini-3.8-flash-medium]
+    medium: [gemini-4-neon-medium]

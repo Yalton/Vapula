@@ -29,7 +29,7 @@ func blockedFixture(t *testing.T) (*Server, *httptest.Server, *store.Store) {
 		ExternalID: "d-blocked", AgentID: "local", PayloadJSON: `{"thread_id":"d-blocked","instruction":"Run the smoke test; change nothing."}`}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.TransitionWorkItem(ctx, "direct:d-blocked", store.WorkStateBlocked, "no_change_needed", "", reason, time.Now()); err != nil {
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-blocked", store.WorkStateBlocked, "no_change_needed", "", reason, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	return srv, ts, st

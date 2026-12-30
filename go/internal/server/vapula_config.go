@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"vapula.dev/vapula/internal/maintenance"
 	"vapula.dev/vapula/internal/notify"
@@ -183,5 +184,31 @@ func (s *Server) CanaryConfig() maintenance.CanaryConfig {
 	}
 	c.Database = resolve(c.Repo, c.Database)
 	c.FaultDatabase = resolve("agents/Vapula", c.FaultDatabase)
+	if len(c.Agents) == 0 {
+		c.Agents = s.onePinnedAgentPerProvider()
+	}
 	return c
+}
+
+// onePinnedAgentPerProvider names the canary's agents when config.json names
+// none: the first agent pinned to each provider, in settings order.
+func (s *Server) onePinnedAgentPerProvider() []string {
+	if s.settings == nil {
+		return nil
+	}
+	cfg, err := s.settings.Load()
+	if err != nil {
+		return nil
+	}
+	var agents []string
+	seen := map[string]bool{}
+	for _, a := range cfg.Agents {
+		rt, p := a.Engine.Runtime, strings.ToLower(strings.TrimSpace(a.Engine.Provider))
+		if a.Archived || rt == "" || rt == "auto" || p == "" || p == "frontier" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		agents = append(agents, a.ID)
+	}
+	return agents
 }

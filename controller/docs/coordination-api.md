@@ -63,50 +63,32 @@ publication stage, PR URL, CI state, and any error. A PR remains for normal
 review and merge; green CI alone does not merge it. Handoffs bound before the
 origin branch and starting commit were recorded cannot publish automatically.
 
-## Shared Beads claims
+## Shared Beads
 
 For an enrolled repository, principals with `beads:claim` and a unique operator-set
-`beads_actor` can use the coordinator as their Beads client. Every call resolves the
-origin repository and uses its **existing shared server database**. A local Beads
-copy that syncs later does not provide the same immediate claim visibility.
+`beads_actor` can read its shared Beads and renew their leases through the
+coordinator. Every call resolves the origin repository and uses its **existing
+shared server database**. The coordinator claims nothing: an agent claims with
+`bd update <id> --claim` or `bd ready --claim` as that actor.
 
 - `GET /api/v1/coordination/beads/ready?repository=owner/name` lists ready tasks.
-- `POST /api/v1/coordination/beads/claim` with
-  `{"repository":"owner/name","clientRef":"unique-request-id"}` atomically claims the
-  first ready non-epic task for the trusted actor. It returns `{"bead":null}` when
-  none is ready. Reuse the same `clientRef` after a lost response; it will not
-  claim another task.
 - `GET /api/v1/coordination/beads/{beadId}?repository=owner/name` reads the
   authoritative status and assignee, visible to every authorized session.
 - While working, `POST /api/v1/coordination/beads/{beadId}/heartbeat` with
   `{"repository":"owner/name"}` renews that actor's Beads lease. A `BEAD_NOT_HELD`
   response means the agent must stop editing and reconcile ownership.
 
-The session must be live and registered to that repository, and claims require
-repository write authorization. Vapula reserves a random request token before
-calling Beads `ready --claim --claim-request-id`; Beads records the token and
-selected issue in the same transaction as the blocker-aware claim and lease.
-If the reply is lost, a retry of the same `clientRef` reads that exact receipt
-and returns the original Bead if still held. It never issues a second claim.
-Without a matching receipt, the coordinator returns `CLAIM_UNCERTAIN`; a pending
-result also blocks that principal's new claim requests. The ledger is the
-`vap_coord_claims` table in vapulad's database (`principal_id`, `client_ref`, `state`,
-`request_token`, `database_name`). To resolve a pending row by hand, read the receipt in
-the origin database with ``bd sql "SELECT value FROM metadata WHERE `key` =
-'claim.receipt.TOKEN'"`` and the Beads the actor holds with `bd list --status in_progress
---assignee ACTOR`. Then set the row's `state` to `claimed` with its `bead_id`, or to `empty`,
-or delete the row. The server never claims, releases or clears a pending row itself. A
-direct Beads client using the same actor has no matching receipt and cannot resolve that
-request. Code: `go/internal/server/coord_v1_beads.go` (vap-ygek.8.1).
+The session must be live and registered to that repository, and a heartbeat
+requires repository write authorization. Code:
+`go/internal/server/coord_v1_beads.go` (vap-ygek.8.1).
 
 Errors carry a `code`: `BEADS_NOT_ALLOWED` (no `beads:claim`, no `beads_actor`, or an
 actor another principal shares), `REPOSITORY_UNAVAILABLE` (the session is registered to
 another repository, or Vapula cannot push to it), `BEADS_NOT_ENROLLED` (the repository's
 `.fleet.json` names no `beads.database`, or it has no server stub), `BEADS_UNAVAILABLE`,
-`CLIENT_REF_CONFLICT`, `CLAIM_UNCERTAIN`, `CLAIM_NO_LONGER_HELD`, `BEAD_UNAVAILABLE` and
-`BEAD_NOT_HELD`.
+`BEAD_UNAVAILABLE` and `BEAD_NOT_HELD`.
 Presence heartbeats and Beads lease heartbeats are separate. External harnesses
-must call the latter while editing. A claim does not enable live handoff:
+must call the latter while editing.
 `/delegations/{id}/accept` remains unsupported until the strict sender drain is proven.
 
 ## Managed help (not offered)

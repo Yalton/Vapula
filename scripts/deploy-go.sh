@@ -8,12 +8,17 @@ export PATH="/usr/local/go/bin:${HOME:-/root}/go/bin:$PATH"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST="${FLEET_HOST:-}"
 DRY_RUN=no
+STAGE_ONLY=no
+SWITCH_ONLY=no
 
-usage="usage: deploy-go.sh --host user@host [--dry-run]"
+usage="usage: deploy-go.sh --host user@host [--dry-run | --stage-only | --switch-only]"
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --host) HOST="$2"; shift 2 ;;
     --dry-run) DRY_RUN=yes; shift ;;
+    # deploy.sh checks a staged release before it goes live.
+    --stage-only) STAGE_ONLY=yes; shift ;;
+    --switch-only) SWITCH_ONLY=yes; shift ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
 done
@@ -25,6 +30,15 @@ fi
 
 SHA="$(git -C "$ROOT" rev-parse --short=12 HEAD)"
 REMOTE_REL="\$HOME/agent-fleet/releases/${SHA}/bin"
+
+switch_release() {
+  ssh "$HOST" "ln -sfn \$HOME/agent-fleet/releases/${SHA} \$HOME/agent-fleet/current.next && mv -Tf \$HOME/agent-fleet/current.next \$HOME/agent-fleet/current"
+  echo "deployed ${SHA} atomically to ${HOST}:~/agent-fleet/current"
+}
+if [ "$SWITCH_ONLY" = yes ]; then
+  switch_release
+  exit 0
+fi
 
 if command -v go >/dev/null 2>&1; then
   STAGE="$(mktemp -d)"
@@ -57,5 +71,8 @@ else
     && rm -rf ${REMOTE_SRC}"
 fi
 
-ssh "$HOST" "ln -sfn \$HOME/agent-fleet/releases/${SHA} \$HOME/agent-fleet/current.next && mv -Tf \$HOME/agent-fleet/current.next \$HOME/agent-fleet/current"
-echo "deployed ${SHA} atomically to ${HOST}:~/agent-fleet/current"
+if [ "$STAGE_ONLY" = yes ]; then
+  echo "staged ${SHA} on ${HOST}; not live yet"
+  exit 0
+fi
+switch_release

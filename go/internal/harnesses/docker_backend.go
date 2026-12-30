@@ -293,7 +293,7 @@ func workerExitError(err error, exit agentExit, dockerBin, workerName, logTail s
 	} else {
 		parts = append(parts, "the agent recorded no exit code (its process is still running, or was killed with its wrapper)")
 	}
-	oom := false
+	oom, endedItself := false, false
 	if workerName != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -314,6 +314,8 @@ func workerExitError(err error, exit agentExit, dockerBin, workerName, logTail s
 				oom = true
 				parts = append(parts, fmt.Sprintf("memory cgroup oom_kill +%d during this run", n))
 			}
+			// Not a signal, nor a command that could not start.
+			endedItself = !oom && exit.known && exit.code > 0 && exit.code < 126
 		default:
 			parts = append(parts, "the worker container itself stopped: "+state)
 			oom = strings.Contains(state, "oom=true")
@@ -329,8 +331,17 @@ func workerExitError(err error, exit agentExit, dockerBin, workerName, logTail s
 	if oom {
 		return fmt.Errorf("%w: the kernel killed a process at the container's %s memory limit (%v; %s)", ErrWorkerOOM, WorkerMemoryLimit, err, diag)
 	}
+	if endedItself {
+		return selfExit{fmt.Errorf("%w (%s)", err, diag)}
+	}
 	return fmt.Errorf("%w (%s)", err, diag)
 }
+
+// selfExit marks the error of an agent that ended by itself while its
+// container kept running, with memory not the cause.
+type selfExit struct{ error }
+
+func (e selfExit) Unwrap() error { return e.error }
 
 // parseOOMKills reads the oom_kill counter from a cgroup v2 memory.events file.
 func parseOOMKills(memoryEvents string) int {

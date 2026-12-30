@@ -47,7 +47,7 @@ type ExecutionOutcome struct {
 	// Cleanup removes what the job kept for a restart (its directory,
 	// container and grant). The scheduler calls it once the outcome is
 	// recorded, so a vapulad stopped before then finds the job's outcome.
-	Cleanup func() `json:"-"`
+	Cleanup func(stored string) `json:"-"`
 }
 
 // Scheduler dispatches queued WorkItems asynchronously under unified per-agent
@@ -74,6 +74,12 @@ type Scheduler struct {
 	// BeadsDirFor is the beads database enrolled for a repository ("" for
 	// none), where the bead a direct job names is closed (named_bead.go).
 	BeadsDirFor func(repo string) string
+	// settling are the jobs whose end is being stored and cleaned up after:
+	// none is claimed meanwhile (settle.go).
+	settling sync.Map
+	// MaxStarts bounds how often one job is started, whatever queued it again
+	// (start_cap.go).
+	MaxStarts int
 	// MaxInfraRequeues bounds how many times an item is requeued because the
 	// model server or the forge stayed down; past it, the owner is told.
 	// It, LeaseTTL and MaxLaunchFailures use config.DefaultLimits() when zero.
@@ -172,7 +178,7 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 
 	launched := 0
 	for i := 0; i < maxBatch; i++ {
-		item, ok, err := s.Store.ClaimNextWorkItemHolding(ctx, s.OwnerID, slots, holds, leaseTTL, nowFn())
+		item, ok, err := s.Store.ClaimNextWorkItemHolding(ctx, s.OwnerID, slots, holds, leaseTTL, nowFn(), s.skippedBySettling()...)
 		if err != nil {
 			return launched, err
 		}
@@ -283,7 +289,7 @@ func (s *Scheduler) Wait() {
 }
 
 func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time) {
-	_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateRunning, "running", "", "", nowFn())
+	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateRunning, "running", "", "", nowFn())
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
 	defer hbCancel()
@@ -305,13 +311,16 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	}()
 
 	jobCtx, untrack := s.Stops.track(ctx, itemThreadID(item))
-	outcome, held := s.handsOnHold(item)
+	outcome, held := s.holdBeforeStart(ctx, item)
 	if !held {
 		outcome = s.Executor.ExecuteWorkItem(jobCtx, item)
 	}
 	untrack()
 	hbCancel()
 	executorState := outcome.FinalState
+	if held {
+		executorState = "" // no executor ran, so none wrote the thread
+	}
 
 	maxLaunch := s.MaxLaunchFailures
 	if maxLaunch <= 0 {
@@ -389,8 +398,9 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if outcome.FinalState == store.WorkStateDone && outcome.Phase == "merged" {
 		s.settleNamedBead(ctx, item, true, outcome.PRNumber, outcome.PRURL)
 	}
-	if namedBeadEnded(outcome) {
-		s.releaseNamedBead(ctx, item, outcome)
+	// What is done about the end follows the state that will be stored.
+	if stored := s.asStored(ctx, item, outcome); namedBeadEnded(stored) {
+		s.releaseNamedBead(ctx, item, stored)
 	}
 	if outcome.Phase == PhasePreflightDenied {
 		// The job was refused before its worker started: the bead it stands
@@ -403,33 +413,14 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 			outcome.ErrorDetail += " The bead is labelled " + s.preflightLabel() + " for a session that has this access."
 		}
 	}
-	s.recordBeadOutcome(ctx, item, outcome, nowFn)
+	stored := s.asStored(ctx, item, outcome)
+	s.recordBeadOutcome(ctx, item, stored, nowFn)
 
-	s.alertGaveUp(ctx, item, outcome, nowFn())
-	s.signalEnd(ctx, item, outcome)
-	s.settleWalk(ctx, item, outcome)
+	s.alertGaveUp(ctx, item, stored, nowFn())
+	s.signalEnd(ctx, item, stored)
+	s.settleWalk(ctx, item, stored)
 
-	// A requeued job is cleaned up before it is queued: once queued, the
-	// next attempt can start in the same job directory, and a cleanup
-	// running after it deleted that attempt's clone half way (vap-iexu).
-	// If vapulad stops in between, the restart finds no job and starts it
-	// afresh, as the requeue would have. Any other outcome is recorded
-	// first, so a restart never runs a finished job again.
-	if outcome.FinalState != executorState && outcome.PRNumber == 0 {
-		// The job page shows the thread's state: one the executor recorded
-		// as queued that went to the owner here must not still say queued
-		// (vap-rsir).
-		if threadID := itemThreadID(item); threadID != "" {
-			_ = s.Store.UpdateThreadResult(ctx, threadID, outcome.FinalState, outcome.ErrorDetail, 0, "")
-		}
-	}
-	requeue := outcome.FinalState == store.WorkStateQueued
-	if requeue && outcome.Cleanup != nil {
-		outcome.Cleanup()
-	}
-	if err := s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind, outcome.ErrorDetail, nowFn()); err == nil && !requeue && outcome.Cleanup != nil {
-		outcome.Cleanup()
-	}
+	s.settle(ctx, item, outcome, executorState, nowFn())
 }
 
 // recordBeadOutcome records how a bead job ended on the bead itself: closed
@@ -514,17 +505,11 @@ func (s *Scheduler) settleClaimConflict(ctx context.Context, item *store.WorkIte
 	threadID := itemThreadID(item)
 	if r, ok := s.Beads.(adapters.BeadReader); ok {
 		if b, err := r.Get(ctx, db, bead); err == nil && strings.EqualFold(b.Status, "closed") {
-			_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, "bead-closed", "", "", now)
-			if threadID != "" {
-				_ = s.Store.UpdateThreadResult(ctx, threadID, "stopped",
-					"Bead "+bead+" was closed outside Vapula before this job started, so there was nothing left to do.", item.PRNumber, item.PRURL)
-			}
+			_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, "bead-closed", "", "", now, store.ThreadEnd{ID: threadID, State: "stopped",
+				Reason: "Bead " + bead + " was closed outside Vapula before this job started, so there was nothing left to do.", PRNumber: item.PRNumber, PRURL: item.PRURL})
 			return
 		}
 	}
-	_ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateHeld, "claim-conflict", "claim_conflict", claimErr.Error(), now)
-	if threadID != "" {
-		_ = s.Store.UpdateThreadResult(ctx, threadID, store.WorkStateNeedsOwner,
-			"Vapula could not claim bead "+bead+", so the job did not start: "+claimErr.Error(), item.PRNumber, item.PRURL)
-	}
+	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateHeld, "claim-conflict", "claim_conflict", claimErr.Error(), now, store.ThreadEnd{ID: threadID, State: store.WorkStateNeedsOwner,
+		Reason: "Vapula could not claim bead " + bead + ", so the job did not start: " + claimErr.Error(), PRNumber: item.PRNumber, PRURL: item.PRURL})
 }

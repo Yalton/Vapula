@@ -33,6 +33,7 @@ type RepoMeta struct {
 	FullName      string
 	DefaultBranch string
 	Archived      bool
+	Private       bool // false also when the forge did not say
 	CloneURL      string
 	HTMLURL       string
 }
@@ -142,6 +143,12 @@ type BranchStatusReader interface {
 	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error)
 }
 
+// OpenPRLister is an optional capability on Forge implementations that lists
+// the open pull requests into one branch.
+type OpenPRLister interface {
+	OpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error)
+}
+
 // PRCommenter is an optional capability on Forge implementations that adds
 // a comment to a pull request, used for the reviewer agent's verdict
 // (vap-fx5p). A plain comment, not a forge review: the reviewer posts with
@@ -179,4 +186,15 @@ func splitOwnerRepo(full string) (string, string, error) {
 		return "", "", fmt.Errorf("invalid repository %q: expected owner/name", full)
 	}
 	return owner, repo, nil
+}
+
+// openPRsInto keeps of raw the pull requests into base.
+func openPRsInto(raw []forgejoPR, base string) []PullRequest {
+	var out []PullRequest
+	for _, p := range raw {
+		if p.Base.Ref == base {
+			out = append(out, p.toPullRequest())
+		}
+	}
+	return out
 }

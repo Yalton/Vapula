@@ -81,7 +81,7 @@ func (s *Store) QueueFrontierReview(ctx context.Context, id, agentID, instructio
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE work_items
 		SET payload_json = ?, agent_id = ?, state = ?, phase = ?, error_kind = '', error_detail = '',
-		    attempts = 0, infra_attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?
+		    infra_attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?
 		WHERE id = ?`, string(raw), agentID, WorkStateQueued, PhaseFrontierReview, now.Unix(), id); err != nil {
 		return false, err
 	}

@@ -68,7 +68,8 @@ func isCoreDump(path string) bool {
 // overwritten with an ELF core is restored from HEAD; a tracked file merely
 // named core keeps its change, since it was source before the agent ran.
 func dropCoreDumps(ctx context.Context, repoDir, askpass string) []string {
-	if _, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+	// Stages every change except the job's scratch roots (job_scratch.go).
+	if _, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
 		return nil
 	}
 	out, err := runGit(ctx, repoDir, askpass, "diff", "--cached", "--name-status", "--no-renames", "--diff-filter=AMT", "-z", "HEAD")

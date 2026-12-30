@@ -69,6 +69,7 @@ func (f *ForgejoClient) GetRepo(ctx context.Context, owner, repo string) (RepoMe
 		FullName      string `json:"full_name"`
 		DefaultBranch string `json:"default_branch"`
 		Archived      bool   `json:"archived"`
+		Private       bool   `json:"private"`
 		CloneURL      string `json:"clone_url"`
 		HTMLURL       string `json:"html_url"`
 	}
@@ -79,6 +80,7 @@ func (f *ForgejoClient) GetRepo(ctx context.Context, owner, repo string) (RepoMe
 		FullName:      raw.FullName,
 		DefaultBranch: raw.DefaultBranch,
 		Archived:      raw.Archived,
+		Private:       raw.Private,
 		CloneURL:      raw.CloneURL,
 		HTMLURL:       raw.HTMLURL,
 	}, nil
@@ -374,4 +376,13 @@ func (f *ForgejoClient) LabelPR(ctx context.Context, owner, repo string, number 
 func (f *ForgejoClient) CommentPR(ctx context.Context, owner, repo string, number int, body string) error {
 	_, err := f.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, number), map[string]string{"body": body}, nil)
 	return err
+}
+
+// OpenPRs lists the open pull requests into base (the newest page).
+func (f *ForgejoClient) OpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error) {
+	var raw []forgejoPR
+	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/pulls?state=open&limit=50", owner, repo), nil, &raw); err != nil {
+		return nil, err
+	}
+	return openPRsInto(raw, base), nil
 }

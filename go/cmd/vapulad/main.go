@@ -142,6 +142,7 @@ func main() {
 	}
 	go srv.CheckModels(ctx)
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
+	sched.MaxStarts = lim.MaxStarts
 	if prs, ok := forge.(adapters.PRReader); ok {
 		sched.PRs = prs
 	}

@@ -147,18 +147,10 @@ func (c CLIBeadsClient) RunAs(ctx context.Context, dir, actor string, args ...st
 	return c.run(ctx, dir, args...)
 }
 
-// ListReady lists the first 100 ready beads, bd ready's own limit.
+// ListReady lists every ready bead. bd ready stops at 100 rows by default,
+// which would hide the beads sorted past them from intake (vap-t60hc).
 func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]SourceBead, error) {
-	return c.ready(ctx, database)
-}
-
-// ListEveryReady lists all the ready beads.
-func (c CLIBeadsClient) ListEveryReady(ctx context.Context, database string) ([]SourceBead, error) {
-	return c.ready(ctx, database, "--limit", "0")
-}
-
-func (c CLIBeadsClient) ready(ctx context.Context, database string, limit ...string) ([]SourceBead, error) {
-	out, err := c.run(ctx, database, append([]string{"ready", "--json"}, limit...)...)
+	out, err := c.run(ctx, database, "ready", "--json", "--limit", "0")
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +171,7 @@ func (c CLIBeadsClient) ready(ctx context.Context, database string, limit ...str
 func (c CLIBeadsClient) ListAll(ctx context.Context, database string) ([]SourceBead, error) {
 	out, err := c.run(ctx, database, "list", "--json", "--limit", "0")
 	if err != nil {
-		return c.ListEveryReady(ctx, database)
+		return c.ListReady(ctx, database)
 	}
 	beads, err := decodeBeadList(out)
 	if err != nil {

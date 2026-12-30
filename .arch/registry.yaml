@@ -172,8 +172,6 @@ concepts:
       # vap_coord_mail_refs: which message a sender's clientRef named, kept a week,
       # so a retried send is stored once (vap-ygek.9).
       - vap_coord_mail_refs
-      # vap_coord_claims: the durable ledger of shared-Beads claims a coordination principal asked for by clientRef, so a lost reply is never claimed twice (vap-ygek.8.1)
-      - vap_coord_claims
       # vap_coord_delegations: offers to hand a held shared bead to another live coordination session, one live offer per bead (vap-ygek.8.2)
       - vap_coord_delegations
       # vap_coord_mail_meta: a signed message's envelope, returned to the recipient whose
@@ -190,7 +188,7 @@ concepts:
       - vap_thread_api  # a job API submission's client_ref, base_branch and handoff flag, so a resent POST /api/v1/jobs returns its job (vap-ygek.10)
       - vap_thread_releases  # the branch a released chat's unpublished work was pushed to (vap-dqju.5)
       - vap_thread_created_repos  # the repository a direct job created for itself, so the job page marks it new (vap-wbar.6)
-      - vap_attempts  # one row per agent run of a job: its agent, model, stage and outcome, for the job page (vap-dqju.11)
+      - vap_attempts  # one row per agent run of a job: its agent, model, stage and outcome, for the job page (vap-dqju.11), with the typed run outcome and phase that the provider repair counts
       - vap_fleet_pulls  # each pull request the fleet opened and how the owner treated it, for the track record (vap-dqju.10)
       - vap_thread_dismissals  # the state and reason an owner dismissed a thread from the Inbox at; a new state or reason brings it back (vap-dqju.4)
       - vap_thread_stop_routes  # where a blocked job's end went instead of the owner's Inbox (an agent bead, or the API client that sent it), so the Inbox skips it while it stays in that state (vap-wulp)
@@ -258,6 +256,7 @@ concepts:
       - "scripts/*"
     env:
       - VAPULA_KEEP_RELEASES  # how many release directories controller/deploy.sh keeps on the host, newest first; the live one is always kept; unset, 5
+      - FLEET_SKIP_PROVIDER_CHECK  # yes: controller/deploy.sh puts an urgent repair live without the real-provider check
 
 # Import restrictions: files matching from may not depend on files matching deny.
 #   - id: writes-through-actions
@@ -278,7 +277,7 @@ flags:
     expires: 2027-01-12
   - name: default-branch-watch
     concept: go-core
-    purpose: The red default branch watcher ships with no repository list (signals.watch_default_branch); set the list or take it out.
+    purpose: The red default branch watcher and its repair job ship with no repository list (signals.watch_default_branch, signals.repair_contact); set them or take it out.
     expires: 2027-01-12
   - name: maintained-repo-enrollment
     concept: ui

@@ -45,7 +45,7 @@ func TestResolveRuntimeAllFiveAgents(t *testing.T) {
 		t.Fatalf("agy cmd mismatch: %#v", got)
 	}
 	// An id from `agy models` is passed on, as a review model or an agent's model is (vap-52rg).
-	for _, m := range []string{"gemini-4-neon-medium", "gemini-3.8-flash-medium"} {
+	for _, m := range []string{"gemini-4-neon-medium", "gemini-4-carbon-high"} {
 		if got := BuildRuntimeCommand("antigravity", m, "fix"); got[len(got)-2] != "--model" || got[len(got)-1] != m {
 			t.Fatalf("agy cmd for %s: %#v", m, got)
 		}

@@ -186,11 +186,8 @@ def test_no_secret_is_printed_or_passed_to_a_program(host):
     assert '"ticket_secret": "<hidden>"' in dry.stdout and '"runner_token": "<hidden>"' in dry.stdout
 
 
-def test_secrets_come_from_standard_input_as_the_controller_prints_them(host):
-    printed = ("updated compute runner hostb in /x/config.json; restart vapula.service to apply\n"
-               "ticket secret (shown once; the runner on that host checks tickets with it):\n" + SECRET + "\n"
-               "runner token (shown once; for the runner on that host only):\n" + TOKEN + "\n")
-    done = host.install("--secrets-stdin", stdin=printed, secrets=False)
+def test_secrets_come_from_standard_input(host):
+    done = host.install("--secrets-stdin", stdin=f"ticket_secret={SECRET}\nrunner_token={TOKEN}\n", secrets=False)
     assert done.returncode == 0, said(done)
     raw = json.loads(host.config.read_text())
     assert (raw["ticket_secret"], raw["runner_token"]) == (SECRET, TOKEN)

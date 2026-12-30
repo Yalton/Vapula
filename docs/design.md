@@ -552,8 +552,7 @@ Writing reports needs the client grant `may_report_outcomes` (off by default):
 an agent holding an ordinary job API token must not be able to inflate the
 record. The owner grants it once to the scanner's client, by adding
 `"may_report_outcomes": true` to that client in Vapula's `config.json` and
-restarting Vapula (`python3 -m vapula.apitoken <client> --may-report-outcomes`
-does the same but also replaces the token). Until then the scanner logs one
+restarting Vapula. Until then the scanner logs one
 line per scan and records nothing. Reading the summary needs no grant.
 
 Compatibility: `fleet_pulls` is a new table and the grant a new optional key,

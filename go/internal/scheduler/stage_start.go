@@ -105,7 +105,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if continued {
 		prompt += continuedBranchNote
 	}
-	if err := excludeTryItEvidence(repoDir); err != nil {
+	if err := excludeJobScratch(repoDir); err != nil {
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
 	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
@@ -297,7 +297,9 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 	// The usage holds keep an unsafe job off an agent whose frontier
 	// providers are all out; this catches the rest (the broker unreadable,
 	// a provider that went out since the claim).
-	if picks && provName == "local" && g.Store != nil && !g.Store.WorkItemSafeForLocal(ctx, item) {
+	// An unknown end never moves a job to the local model.
+	unknown := unknownEnds(item.PayloadJSON) > 0
+	if picks && provName == "local" && g.Store != nil && (unknown || !g.Store.WorkItemSafeForLocal(ctx, item)) {
 		if named > 0 && len(eng.Models) == 0 {
 			return preparedRuntime{}, func() {}, fmt.Errorf("%w: %s", errAllProvidersFailed, allProvidersFailedDetail(item.AgentID, item.PayloadJSON, "no provider is left"))
 		}

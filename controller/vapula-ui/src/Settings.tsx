@@ -33,6 +33,14 @@ const input = "mt-1 w-full rounded-xl border border-white/10 bg-(--surface-input
 const label = "block text-xs font-medium text-slate-300";
 const button = "inline-flex items-center gap-1.5 rounded-xl border border-white/10 px-3 py-2 text-xs text-slate-200 hover:bg-white/5 disabled:opacity-50";
 
+// An agent's fields in one order, without empty ones, so a draft compares equal to what was saved.
+const sameAgent = (a: AgentSettings, b: AgentSettings) => {
+  const plain = (value: unknown): unknown => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined && v !== "").sort(([x], [y]) => x.localeCompare(y)).map(([k, v]) => [k, plain(v)]))
+    : value;
+  return JSON.stringify(plain(a)) === JSON.stringify(plain(b));
+};
+
 const engineKey = (engine: EngineSettings) => `${engine.runtime}/${engine.provider}`;
 
 const DEFAULT_FRONTIER_PROVIDERS: FrontierProviderOption[] = [
@@ -404,6 +412,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
   // A file from before the team has none until its first save; start from the server's default.
   const shownTeam = team ?? defaultTeam(contacts, limits.builders);
   const placed = error !== null && (rendered.includes(error.field) || (tab === "team" && error.field.startsWith("team.builders.")));
+  const saved = draft?.id ? settings.agents.find((a) => a.id === draft.id) : undefined;
+  const unsaved = draft !== null && (!saved || !sameAgent(saved, draft));
   const update = (change: Partial<AgentSettings>) => { if (draft) setDraft({ ...draft, ...change }); };
   const toggleMode = (mode: string, on: boolean) => {
     if (draft) update({ modes: MODES.map((m) => m.value).filter((m) => (m === mode ? on : draft.modes.includes(m))) });
@@ -471,7 +481,8 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <div className="mt-2 space-y-1.5">{archived.map(card)}</div>
         </details>}
       </section>
-      {draft ? <section aria-label="Edit agent" className="max-w-xl space-y-4">
+      {/* Fields scroll clear of the save row that stays in view while there are changes. */}
+      {draft ? <section aria-label="Edit agent" className="max-w-xl space-y-4 [&_input]:scroll-mb-32 [&_select]:scroll-mb-32">
         <div className="flex items-center gap-4">
           <AgentAvatar contact={face(draft)} size={64} />
           {draft.id ? <div className="space-y-2">
@@ -584,7 +595,9 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
           <FieldMessage error={error} field={at("modes")} name="modes" />
           <FieldMessage error={error} field={at("archived")} name="archived" />
         </fieldset>
-        <div className="flex flex-wrap gap-2 pt-2">
+        {/* While there are changes the save row stays in view at the bottom of the window. */}
+        <div className={`flex flex-wrap items-center gap-2 pt-2 ${unsaved ? "sticky bottom-0 z-10 -mx-3 border-t border-white/20 bg-(--surface-card) px-3 pb-3 shadow-[0_-10px_20px_rgba(0,0,0,.5)]" : ""}`}>
+          {unsaved && <p data-testid="agent-save-status" aria-live="polite" className="basis-full text-sm font-medium text-amber-200">Unsaved changes</p>}
           <button onClick={() => saveAgent(draft)} disabled={busy}
             className="rounded-xl bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-50">Save agent</button>
           {draft.id && <button onClick={() => saveAgent({ ...draft, archived: !draft.archived })} disabled={busy} className={button}>
