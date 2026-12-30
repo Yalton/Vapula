@@ -108,10 +108,10 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 		}
 	}
 	instruction := fmt.Sprintf("The checks fail on the default branch of %s at %s:\n- %s\n\n"+
-		"Find the cause and fix it, so that these checks pass, in one pull request against %s. "+
+		"Find the cause and fix it, so that these checks pass, in one pull request. "+
 		"Change nothing else, and never disable, skip or loosen a check to make it pass. "+
 		"If someone already fixed it or has a fix open, change nothing and say so.",
-		ref, sha, strings.Join(defaultBranchFailureLines(failures), "\n- "), meta.DefaultBranch)
+		ref, sha, strings.Join(defaultBranchFailureLines(failures), "\n- "))
 	id, started, err := s.handOffRepair(ctx, cfg.RepairContact, ref, "default-branch-red:"+ref+"@"+sha, beadID, instruction)
 	if err != nil {
 		return fmt.Errorf("the repair job was not started: %w", err)

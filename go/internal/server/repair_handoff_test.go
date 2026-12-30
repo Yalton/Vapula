@@ -128,7 +128,7 @@ func TestARedBranchGetsOneRepairJob(t *testing.T) {
 	if job.Repo != "agents/Vapula" || job.Contact != "local" || job.State != "queued" {
 		t.Fatalf("job = %+v", job)
 	}
-	for _, want := range []string{"fault: vap-w1\n", "aaa111", "ci/unit", "against master"} {
+	for _, want := range []string{"fault: vap-w1\n", "aaa111", "ci/unit", "never disable"} {
 		if !strings.Contains(job.Instruction, want) {
 			t.Fatalf("instruction lacks %q:\n%s", want, job.Instruction)
 		}
