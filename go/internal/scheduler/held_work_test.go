@@ -298,3 +298,28 @@ func TestACutOffJobIsHeldWhenItCannotBePushed(t *testing.T) {
 		})
 	}
 }
+
+// Work saved twice is one commit each time: the second save keeps the first
+// attempt's edit, and the third attempt starts from both.
+func TestWorkSavedTwiceKeepsBothAttempts(t *testing.T) {
+	d := &stopAfterEditDriver{
+		edits: []map[string]string{{"first.txt": "1\n"}, {"second.txt": "2\n"}, {}},
+		outcomes: []harnesses.RunResult{{Outcome: harnesses.OutcomeUsageLimit, ErrorDetail: "usage limit reached"},
+			{Outcome: harnesses.OutcomeUsageLimit, ErrorDetail: "usage limit reached"},
+			{Outcome: harnesses.OutcomeCompleted, FinalMessage: "done"}},
+	}
+	f := newKeepWorkFixture(t, d)
+	saved := func() string {
+		items, _ := f.st.ListWorkItemsByEpic(context.Background(), "ep")
+		return store.SavedWork(items[0].PayloadJSON)
+	}
+	f.attempt()
+	first := saved()
+	f.attempt()
+	if files := f.branchFiles(); files != ".fleet.json\nfirst.txt\nsecond.txt\n" || saved() == first || first == "" {
+		t.Fatalf("branch:\n%ssaved %q then %q", files, first, saved())
+	}
+	if out := f.attempt(); out.FinalState != store.WorkStateDone || !d.found[2]["first.txt"] || !d.found[2]["second.txt"] {
+		t.Fatalf("third attempt: %+v, saw %v", out, d.found[2])
+	}
+}
