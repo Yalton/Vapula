@@ -1,8 +1,12 @@
 package scheduler
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
+	"os"
+	"os/exec"
 	"path"
 	"regexp"
 	"strings"
@@ -47,14 +51,23 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 	}
 	// --text and --no-textconv: the agent's .gitattributes must not hide lines.
 	added := func(path ...string) (bool, error) {
-		diff, err := gitStdout(ctx, repoDir, append([]string{"diff", "--cached", "--text", "--no-color", "--no-ext-diff",
+		cmd := exec.CommandContext(ctx, "git", append([]string{"diff", "--cached", "--text", "--no-color", "--no-ext-diff",
 			"--no-textconv", "--no-renames", "--diff-filter=ACMRT", "-U0", "HEAD", "--"}, path...)...)
-		for _, line := range strings.Split(diff, "\n") {
-			if strings.HasPrefix(line, "+") && (googleToken.MatchString(line) || holdsSecret(line, secrets)) {
-				return true, err
-			}
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(), hostGitCmdEnv(repoDir)...)
+		out, err := cmd.StdoutPipe()
+		if err != nil {
+			return false, err
 		}
-		return false, err
+		if err := cmd.Start(); err != nil {
+			return false, err
+		}
+		hit, err := addsCredential(out, secrets)
+		_, _ = io.Copy(io.Discard, out)
+		if waitErr := cmd.Wait(); err == nil {
+			err = waitErr
+		}
+		return hit, err
 	}
 	// Each file is diffed on its own only when the whole change holds a
 	// credential: a diff's headers quote or pad odd names, so they cannot say
@@ -81,6 +94,37 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 		return nil, errors.New("a credential is in the change but in none of its files")
 	}
 	return found, nil
+}
+
+// addsCredential reports whether a diff read from r adds a token or one of
+// secrets. It holds one piece of a line at a time, so a large file costs no
+// memory.
+func addsCredential(r io.Reader, secrets []string) (bool, error) {
+	br := bufio.NewReaderSize(r, 64<<10)
+	tail, adding, start := "", false, true
+	for {
+		piece, err := br.ReadSlice('\n')
+		if len(piece) > 0 {
+			if start {
+				adding, tail = piece[0] == '+', ""
+			}
+			if adding {
+				line := tail + string(piece)
+				if googleToken.MatchString(line) || holdsSecret(line, secrets) {
+					return true, nil
+				}
+				// Enough of it to complete a credential the next piece ends.
+				tail = line[max(0, len(line)-4096):]
+			}
+		}
+		start = err == nil
+		switch {
+		case err == io.EOF:
+			return false, nil
+		case err != nil && err != bufio.ErrBufferFull:
+			return false, err
+		}
+	}
 }
 
 func holdsSecret(line string, secrets []string) bool {
