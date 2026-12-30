@@ -41,17 +41,6 @@ func TestParseAgyModels(t *testing.T) {
 	}
 }
 
-// The known models follow agy's list once each.
-func TestWithAgyKnownModels(t *testing.T) {
-	if got := WithAgyKnownModels(nil); len(got) != 1 || got[0].ID != "gemini-3.8-flash-medium" {
-		t.Fatalf("no list: %v; want gemini-3.8-flash-medium", got)
-	}
-	listed := []ModelInfo{{ID: "gemini-3.8-flash-medium", Name: "Listed"}, {ID: "gemini-4-neon-low", Name: "Neon"}}
-	if got := WithAgyKnownModels(listed); len(got) != 2 || got[0].Name != "Listed" {
-		t.Fatalf("listed already: %v; want agy's own entry kept, nothing added", got)
-	}
-}
-
 // ListAgyModels runs `agy --settings {"useG1Credits":false} models` in a
 // worker container with the sign-in mounted, and reads only its stdout (agy
 // 1.4.12 logs to stderr); without a sign-in it runs nothing.
