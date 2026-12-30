@@ -57,8 +57,11 @@ func (g GitPipelineExecutor) checkStage(ctx context.Context, run *jobRun) Execut
 	return g.publishStage(ctx, run)
 }
 
+// collectChangedFiles reports what a job left that could be published: the
+// status leaves both scratch roots out of the pathspecs (job_scratch.go), so
+// a .gitignore negation cannot make a scratch-only turn look like work.
 func collectChangedFiles(ctx context.Context, repoDir, askpass, baseBranch string) (hasDirty, hasCommits bool, changed []string, err error) {
-	statusOut, serr := runGit(ctx, repoDir, askpass, "status", "--porcelain")
+	statusOut, serr := statusExcludingJobScratch(ctx, repoDir, askpass)
 	if serr != nil {
 		return false, false, nil, fmt.Errorf("%s", statusOut)
 	}

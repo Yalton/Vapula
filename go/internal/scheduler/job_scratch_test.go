@@ -117,6 +117,47 @@ func TestStageJobChangesNeverStagesTheScratchRoots(t *testing.T) {
 	}
 }
 
+// collectChangedFiles reads status through the scratch pathspecs, so a
+// negation in the repository's .gitignore cannot make a scratch-only write
+// look like dirty work: raw git status reports it (info/exclude loses to
+// .gitignore), which would run verify and cleanTree — deleting the agent's
+// notes — on a turn that changed nothing publishable (CIT-694).
+func TestCollectChangedFilesIgnoresScratchWhateverTheGitignoreSays(t *testing.T) {
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q", "-b", "main")
+	for name, body := range map[string]string{
+		"base.txt":   "base\n",
+		".gitignore": "!.scratch\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitIn(t, dir, "add", ".")
+	gitIn(t, dir, "commit", "-q", "-m", "init")
+	// The job's checkout tracks origin/main; collectChangedFiles counts the
+	// branch against it.
+	gitIn(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+	// The job start writes the excludes; the committed negation above
+	// outranks them, so .scratch is untracked and not ignored.
+	if err := excludeJobScratch(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, ".scratch"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".scratch", "x"), []byte("run config\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hasDirty, hasCommits, changed, err := collectChangedFiles(context.Background(), dir, "", "main")
+	if err != nil {
+		t.Fatalf("collectChangedFiles: %v", err)
+	}
+	if hasDirty || hasCommits || len(changed) != 0 {
+		t.Fatalf("a scratch-only write read as work: hasDirty=%v hasCommits=%v changed=%v", hasDirty, hasCommits, changed)
+	}
+}
+
 // A job whose only change is its own scratch opens no PR and commits nothing
 // (CIT-694 / CIT-695: the hands-on job for orchestrator-370 opened
 // yalt/orchestrator PR 166 whose only change was 269 files under .scratch/,
