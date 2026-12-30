@@ -92,6 +92,8 @@ type GitPipelineExecutor struct {
 	// JobsDir holds one directory per job (see job_state.go); a job keeps
 	// it across vapulad restarts.
 	JobsDir string
+
+	PrivateScan PrivateScan // checked before a push to a public repository
 }
 
 // ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.

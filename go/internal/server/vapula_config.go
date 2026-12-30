@@ -9,6 +9,7 @@ import (
 
 	"vapula.dev/vapula/internal/maintenance"
 	"vapula.dev/vapula/internal/notify"
+	"vapula.dev/vapula/internal/scheduler"
 )
 
 // VapulaConfig mirrors ~/.config/vapula/config.json for seamless drop-in cutover.
@@ -38,6 +39,8 @@ type VapulaConfig struct {
 	// the owner, a post per job outcome (vap-yk2y.3, docs/signals.md). Off
 	// unless set.
 	Signals notify.Config `json:"signals"`
+	// PrivateScan is what a job's branch must not publish (private_scan.go).
+	PrivateScan scheduler.PrivateScan `json:"private_scan"`
 }
 
 // LargeJobsBudgetCfg sizes the daily large-job budget:
@@ -159,6 +162,11 @@ func LoadVapulaConfig(path string) (VapulaConfig, bool) {
 // SignalsConfig is config.json "signals", read when vapulad started.
 func (s *Server) SignalsConfig() notify.Config {
 	return s.vapulaCfg.Signals
+}
+
+// PrivateScanConfig is config.json "private_scan", read when vapulad started.
+func (s *Server) PrivateScanConfig() scheduler.PrivateScan {
+	return s.vapulaCfg.PrivateScan
 }
 
 // CanaryConfig is config.json "canary", read when vapulad started, with

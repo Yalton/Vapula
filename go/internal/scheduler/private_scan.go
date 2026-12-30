@@ -1,0 +1,100 @@
+package scheduler
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+)
+
+// PrivateScan is config.json "private_scan": the private data a job's branch
+// must not carry to a repository the public can read: every one the forge does
+// not call private. Patterns and Allow replace the defaults.
+type PrivateScan struct {
+	Patterns map[string]string `json:"patterns,omitempty"` // kind -> regexp
+	Allow    string            `json:"allow,omitempty"`    // matches that may be published
+	Base     string            `json:"base,omitempty"`     // set per job
+}
+
+var privateDefaults = map[string]string{
+	"private address": `\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b`,
+	".lan name":       `\b[A-Za-z0-9][A-Za-z0-9-]*\.lan\b`,
+	"home folder":     `(?:/home/|/Users/|\\Users\\)[A-Za-z0-9._-]+`,
+	"email address":   `\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b`,
+}
+
+// Documentation and placeholder values (RFC 2606 names, noreply senders).
+const privateAllow = `@(?:[\w-]+\.)*(?:example(?:\.com|\.org|\.net)?|test|invalid)$|^(?:noreply|git)@|@users\.noreply\.|@\dx\.|(?:/home/|/Users/|\\Users\\)(?:user|username|you|example|runner)$|^example\.lan$`
+
+// mark records, in the git directory the worker cannot reach, that pushes
+// from this checkout are scanned.
+func (p PrivateScan) mark(repoDir, base string, private bool) error {
+	if private {
+		return nil
+	}
+	p.Base = base
+	raw, _ := json.Marshal(p)
+	return os.WriteFile(filepath.Join(hostGitDir(repoDir), "vapula-private-scan"), raw, 0o600)
+}
+
+// scanPush refuses a push whose commits or messages since the base branch
+// hold private data. The error names the kind and the file, never the text.
+func scanPush(ctx context.Context, repoDir, askpass string) error {
+	raw, err := os.ReadFile(filepath.Join(hostGitDir(repoDir), "vapula-private-scan"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	var p PrivateScan
+	if err := errors.Join(err, json.Unmarshal(raw, &p)); err != nil {
+		return err
+	}
+	if err := reviewHistory(ctx, repoDir, askpass, p.Base, "HEAD"); err != nil {
+		return err
+	}
+	span := "origin/" + p.Base + "..HEAD"
+	messages, err1 := runGit(ctx, repoDir, askpass, "log", "--format=%B", span)
+	patch, err2 := runGit(ctx, repoDir, askpass, "log", "--format=", "-p", "--diff-merges=remerge", "--text", "--no-color", "--no-textconv", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", span)
+	if err := errors.Join(err1, err2); err != nil {
+		return err
+	}
+	allow, err := regexp.Compile(cmp.Or(p.Allow, privateAllow))
+	if err != nil {
+		return err
+	}
+	kinds := p.Patterns
+	if len(kinds) == 0 {
+		kinds = privateDefaults
+	}
+	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
+		re, err := regexp.Compile(kinds[kind])
+		if err != nil {
+			return err
+		}
+		found := func(text string) bool {
+			return slices.ContainsFunc(re.FindAllString(text, -1), func(m string) bool { return !allow.MatchString(m) })
+		}
+		if found(messages) {
+			return errors.New("not pushed: " + kind + " in a commit message")
+		}
+		file, header := "", false
+		for _, line := range strings.Split(patch, "\n") {
+			switch {
+			case strings.HasPrefix(line, "diff --git "):
+				header = true
+			case header && strings.HasPrefix(line, "+++ "):
+				file = strings.TrimPrefix(line[4:], "b/")
+			case strings.HasPrefix(line, "@@"):
+				header = false
+			case !header && strings.HasPrefix(line, "+") && found(line[1:]):
+				return errors.New("not pushed: " + kind + " in " + file)
+			}
+		}
+	}
+	return nil
+}

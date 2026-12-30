@@ -1,0 +1,82 @@
+package scheduler
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Private values are joined at run time: this file is published too.
+var (
+	scanIP    = strings.Join([]string{"192", "168", "7", "9"}, ".")
+	scanHome  = "/ho" + "me/somebody/notes"
+	scanLAN   = "nas" + ".lan"
+	scanEmail = "somebody" + "@" + "mail.invalid-host.io"
+)
+
+func TestAPushWithPrivateDataIsRefused(t *testing.T) {
+	cases := []struct {
+		name, file, message string
+		private             bool
+		want                string
+	}{
+		{name: "address", file: "dial " + scanIP, want: "private address in notes.txt"},
+		{name: "home folder", file: scanHome, want: "home folder in notes.txt"},
+		{name: "lan name", file: "http://" + scanLAN, want: ".lan name in notes.txt"},
+		{name: "email", file: scanEmail, want: "email address in notes.txt"},
+		{name: "message", file: "clean", message: "see " + scanLAN, want: ".lan name in a commit message"},
+		{name: "documentation examples", file: "a@example.com git@host.org /home/user/x 192.0.2.1 icon@2x.png", message: "Co-Authored-By: A <noreply@anthropic.com>"},
+		{name: "private repository", file: scanIP, private: true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, root := context.Background(), t.TempDir()
+			origin, repo := filepath.Join(root, "origin.git"), filepath.Join(root, "repo")
+			gitIn(t, root, "init", "-q", "--bare", "-b", "main", origin)
+			gitIn(t, root, "clone", "-q", origin, repo)
+			// The author line is not part of the scan.
+			gitIn(t, repo, "config", "user.email", scanEmail)
+			gitIn(t, repo, "config", "user.name", "t")
+			// Already published lines are not scanned either.
+			write := func(name, text string) {
+				if err := os.WriteFile(filepath.Join(repo, name), []byte(text+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				gitIn(t, repo, "add", name)
+			}
+			write("old.txt", scanIP)
+			gitIn(t, repo, "commit", "-q", "-m", "base")
+			gitIn(t, repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+			if err := isolateGitDir(ctx, repo); err != nil {
+				t.Fatal(err)
+			}
+			if err := (PrivateScan{}).mark(repo, "main", c.private); err != nil {
+				t.Fatal(err)
+			}
+			run := func(args ...string) {
+				if out, err := runGit(ctx, repo, "", args...); err != nil {
+					t.Fatal(out)
+				}
+			}
+			write("notes.txt", c.file)
+			run("add", "notes.txt") // the job's own git directory
+			run("commit", "-q", "-m", "work "+c.message)
+			// Removing it again does not unpublish it.
+			write("notes.txt", "gone")
+			run("add", "notes.txt")
+			run("commit", "-q", "-m", "tidy")
+			out, err := runGit(ctx, repo, "", "push", "-q", "origin", "HEAD:refs/heads/job")
+			if c.want == "" {
+				if err != nil {
+					t.Fatalf("push refused: %s", out)
+				}
+				return
+			}
+			if err == nil || out != "not pushed: "+c.want {
+				t.Fatalf("got %q, %v; want %q", out, err, c.want)
+			}
+		})
+	}
+}
