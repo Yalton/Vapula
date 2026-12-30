@@ -49,6 +49,54 @@ func (s *Server) handOffRepair(ctx context.Context, contact, repo, clientRef, fa
 // therefore not tried again, at this commit or a later red one.
 func repairKey(ref string) string { return "branch-repair:" + ref }
 
+// unfinished reports whether a job in state still has work ahead of it.
+func unfinished(state string) bool {
+	return state == "queued" || state == "held" || state == "running"
+}
+
+// settleRepair hands a red branch back once its repair job has ended without
+// a pull request: the job's answer goes on the bead and the claim is released,
+// so the unclaimed fault is seen (fault_watch.go). fleet:held keeps intake off.
+func (s *Server) settleRepair(ctx context.Context, ref, repo string) error {
+	db, beads := s.faultStore()
+	releaser, ok := beads.(interface {
+		AddLabel(ctx context.Context, database, beadID, label string) error
+		Release(ctx context.Context, database, beadID string) error
+	})
+	if db == "" || !ok {
+		return nil
+	}
+	all, err := s.store.ListAPIJobs(ctx, store.APIJobFilter{All: true})
+	if err != nil {
+		return fmt.Errorf("the jobs were not read: %w", err)
+	}
+	i := slices.IndexFunc(all, func(j store.Thread) bool { // newest first
+		return j.Client == repairClient && strings.EqualFold(j.Repo, ref)
+	})
+	if i < 0 || unfinished(all[i].State) || all[i].PRNumber > 0 {
+		return nil
+	}
+	open, err := beads.WithLabel(ctx, db, agentFaultLabel+":"+defaultBranchPhase, false)
+	if err != nil {
+		return fmt.Errorf("list agent faults: %w", err)
+	}
+	for _, b := range open {
+		if b.Title != defaultBranchRedTitle(repo) || b.Assignee != repairClient {
+			continue
+		}
+		if err := releaser.AddLabel(ctx, db, b.ID, "fleet:held"); err != nil {
+			return fmt.Errorf("the bead was not held: %w", err)
+		}
+		note := fmt.Sprintf("Repair job %s ended %s without a pull request, and the branch is still red. It said: %s",
+			all[i].ID, all[i].State, store.CleanDetailText(all[i].Reason, maxFaultDetail))
+		if err := beads.Note(ctx, db, b.ID, note); err != nil {
+			return err
+		}
+		return releaser.Release(ctx, db, b.ID)
+	}
+	return nil
+}
+
 // repairBusy says why no repair may start in ref now, "" when one may.
 func (s *Server) repairBusy(ctx context.Context, ref string) string {
 	all, err := s.store.ListAPIJobs(ctx, store.APIJobFilter{All: true})
@@ -57,8 +105,7 @@ func (s *Server) repairBusy(ctx context.Context, ref string) string {
 	}
 	today, since := 0, s.now().Add(-24*time.Hour).UTC().Format(time.RFC3339)
 	for _, j := range all {
-		unfinished := j.State == "queued" || j.State == "held" || j.State == "running"
-		if unfinished && (j.Client == repairClient || strings.EqualFold(j.Repo, ref)) { // one repair at a time
+		if unfinished(j.State) && (j.Client == repairClient || strings.EqualFold(j.Repo, ref)) { // one repair at a time
 			return "job " + j.ID + " in " + j.Repo + " is unfinished"
 		}
 		if j.Client == repairClient && j.CreatedAt > since {
@@ -80,6 +127,14 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 		fmt.Fprintf(os.Stderr, "default branch watch: %s at %s: no repair started: %s\n", ref, shortSHA(sha), why)
 		return nil
 	}
+	if done, err := s.store.Meta(ctx, repairKey(ref)); err != nil {
+		return err
+	} else if done != 0 {
+		if err := s.settleRepair(ctx, ref, repo); err != nil {
+			return err
+		}
+		return skip("this red spell already had its repair")
+	}
 	set, err := s.settings.Load()
 	if err != nil {
 		return fmt.Errorf("the settings were not read: %w", err)
@@ -98,11 +153,6 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 	w.mu.Unlock()
 	if s.refusalClock().Sub(seen.at) < after {
 		return skip("red for less than " + after.String())
-	}
-	if done, err := s.store.Meta(ctx, repairKey(ref)); err != nil {
-		return err
-	} else if done != 0 {
-		return skip("this red spell already had its repair")
 	}
 	lister, ok := s.forge.(adapters.OpenPRLister)
 	if !ok {
@@ -144,6 +194,9 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 	instruction := fmt.Sprintf("The checks fail on the default branch of %s at %s:\n- %s\n\n"+
 		"Find the cause and fix it, so that these checks pass, in one pull request. "+
 		"Change nothing else, and never disable, skip or loosen a check to make it pass. "+
+		"Read the failed check first: if the cause is the runner or the network and not the code, "+
+		"change nothing, open no pull request, and say so with the cause in your answer. "+
+		"Before you push to a public repository, scan the diff and the commit messages for private data. "+
 		"If someone already fixed it or has a fix open, change nothing and say so.",
 		ref, sha, strings.Join(defaultBranchFailureLines(failures), "\n- "))
 	id, started, err := s.handOffRepair(ctx, contact, ref, "default-branch-red:"+ref+"@"+sha, beadID, instruction)

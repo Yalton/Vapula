@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/jobs"
 	"vapula.dev/vapula/internal/store"
 )
@@ -41,6 +42,90 @@ func (w *watchBeads) Close(_ context.Context, _, beadID, _ string) error {
 		}
 	}
 	return nil
+}
+
+func (w *watchBeads) AddLabel(_ context.Context, _, beadID, label string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := range w.beads {
+		if w.beads[i].ID == beadID {
+			w.beads[i].Labels = append(w.beads[i].Labels, label)
+		}
+	}
+	return nil
+}
+
+func (w *watchBeads) Release(_ context.Context, _, beadID string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := range w.beads {
+		if w.beads[i].ID == beadID {
+			w.beads[i].Status, w.beads[i].Assignee = "open", ""
+		}
+	}
+	return nil
+}
+
+// readyBeads is a beads database whose ready list is what it is given.
+type readyBeads struct {
+	adapters.BeadsSource
+	ready []adapters.SourceBead
+}
+
+func (b readyBeads) ListReady(context.Context, string) ([]adapters.SourceBead, error) {
+	return b.ready, nil
+}
+
+// A repair that ends without a pull request hands its bead back: the answer is
+// noted, the claim released, intake leaves it alone, and no second job starts.
+func TestARepairWithoutAPullRequestReleasesTheBead(t *testing.T) {
+	r := newRepairRig(t)
+	ctx := context.Background()
+	r.red("aaa111")
+	r.pass(0)
+	r.pass(21 * time.Minute)
+	job := r.jobs()[0]
+	said := "No change made: the runner lost the network, see https://ci.example/run/1 token=abc123"
+	if err := r.srv.store.UpdateThreadResult(ctx, job.ID, "blocked", said, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	r.pass(10 * time.Minute)
+	r.pass(10 * time.Minute)
+	r.wantJobs(1, "after the repair changed nothing")
+	b := r.beads.bead(0)
+	if b.Status != "open" || b.Assignee != "" {
+		t.Fatalf("the bead is not released: %+v", b)
+	}
+	notes := strings.Join(r.beads.allNotes(), "\n")
+	if strings.Count(notes, "the runner lost the network") != 1 || strings.Contains(notes, "abc123") || strings.Contains(notes, "ci.example") {
+		t.Fatalf("notes = %q", notes)
+	}
+	report := intake.Watcher{Store: r.srv.store, Beads: readyBeads{ready: []adapters.SourceBead{b}}}.
+		PollOnce(ctx, []intake.EnrolledRepo{{Repo: "agents/Vapula", Database: "vap", DefaultAgent: "local"}})
+	if report.Enqueued != 0 {
+		t.Fatalf("intake took the released bead as new work")
+	}
+	r.green("bbb222")
+	r.pass(10 * time.Minute)
+	if b := r.beads.bead(0); b.Status != "closed" {
+		t.Fatalf("green again leaves the bead open: %+v", b)
+	}
+}
+
+// A pull request that failed review or its checks is still the repair's.
+func TestARepairWithAPullRequestKeepsTheBead(t *testing.T) {
+	r := newRepairRig(t)
+	r.red("aaa111")
+	r.pass(0)
+	r.pass(21 * time.Minute)
+	job := r.jobs()[0]
+	if err := r.srv.store.UpdateThreadResult(context.Background(), job.ID, "needs_owner", "the review failed", 7, ""); err != nil {
+		t.Fatal(err)
+	}
+	r.pass(10 * time.Minute)
+	if b := r.beads.bead(0); b.Assignee != repairClient {
+		t.Fatalf("the claim was released: %+v", b)
+	}
 }
 
 type repairRig struct {
