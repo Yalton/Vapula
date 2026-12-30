@@ -471,7 +471,7 @@ func (s *Server) handleDismissAlerts(w http.ResponseWriter, r *http.Request) {
 
 // handleModels lists the models Settings offers for an agent: the local
 // model server's for "local", the vendor's (through the credential broker)
-// for claude and codex, agy's and the known Gemini models for antigravity
+// for claude and codex, agy's own Gemini models for antigravity
 // (agy_models.go). A list that cannot be read comes back empty with
 // the reason, so the owner can still type a model by hand.
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -503,7 +503,7 @@ func (s *Server) listModels(ctx context.Context, provider string) ([]harnesses.M
 		return s.broker.Models(provider)
 	case "antigravity":
 		if s.agyModels == nil {
-			return harnesses.WithAgyKnownModels(nil), nil
+			return nil, fmt.Errorf("Vapula has no model list for %s, so type the model name.", providerLabels[provider])
 		}
 		return s.agyModels.list(ctx)
 	default:

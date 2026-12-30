@@ -383,13 +383,13 @@ test("the ticket hint names both ticket tiers", async ({ page }) => {
   await expect(page.getByText("only the local and frontier ticket tiers exist today")).toBeVisible();
 });
 
-test("an agent can run on Gemini (Google Antigravity), picking a known model, under the same ticket hint", async ({ page }) => {
+test("an agent can run on Gemini (Google Antigravity), starting on the default model, under the same ticket hint", async ({ page }) => {
   await editAnvil(page);
   await expect(page.getByLabel("Engine").locator("option[value='antigravity/antigravity']")).toHaveText("Gemini (Google Antigravity)");
   await page.getByLabel("Engine").selectOption("antigravity/antigravity");
   await expect(page.getByText("only the local and frontier ticket tiers exist today")).toBeVisible();
-  await expect(page.getByLabel("Model", { exact: true })).toHaveValue("gemini-3.8-flash-medium");
-  await expect(page.getByLabel("Custom model ID")).toHaveCount(0);
+  // The test backend has no Antigravity sign-in, so no Gemini model is listed and the default is typed in.
+  await expect(page.getByLabel("Custom model ID")).toHaveValue("gemini-4-neon-medium");
 });
 
 test("upload a picture, cropped to a 256 pixel square", async ({ page }) => {

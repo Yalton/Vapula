@@ -10,11 +10,12 @@ import (
 	"vapula.dev/vapula/internal/harnesses"
 )
 
-// agyModels is the Gemini model list Settings offers for Antigravity:
-// `agy models` (harnesses.ListAgyModels) followed by the models agy runs but
-// does not list (harnesses.AgyKnownModels). Each read starts a container, so
-// a list is kept for agyModelsFresh, and a failed read for agyModelsRetry.
-// When agy cannot be read the known models are still offered, with the reason.
+// agyModels is the Gemini model list Settings offers for Antigravity: only
+// what `agy models` lists (harnesses.ListAgyModels), since agy checks a model
+// against the list Google serves and refuses any other (vap-n4x3d). Each read
+// starts a container, so a list is kept for agyModelsFresh, and a failed read
+// for agyModelsRetry. When agy cannot be read no model is offered, and the
+// reason says a name can be typed.
 type agyModels struct {
 	mu   sync.Mutex
 	read func(ctx context.Context) ([]harnesses.ModelInfo, error)
@@ -58,15 +59,14 @@ func (a *agyModels) list(ctx context.Context) ([]harnesses.ModelInfo, error) {
 			a.at = a.now()
 		}
 	}
-	models := harnesses.WithAgyKnownModels(a.models)
 	switch {
 	case errors.Is(a.err, harnesses.ErrAgyNotSignedIn):
-		return models, fmt.Errorf("Vapula could not read the full Gemini model list: %w. "+
-			"The models known to work are listed; choose Other… to type another name.", harnesses.ErrAgyNotSignedIn)
+		return nil, fmt.Errorf("Vapula could not read the Gemini model list: %w. "+
+			"Sign in again, or choose Other… to type a model name.", harnesses.ErrAgyNotSignedIn)
 	case a.err != nil:
-		return models, fmt.Errorf("Vapula could not read the full Gemini model list: %v. The models known to work are listed; choose Other… to type another name.", a.err)
+		return nil, fmt.Errorf("Vapula could not read the Gemini model list: %v. Choose Other… to type a model name.", a.err)
 	}
-	return models, nil
+	return a.models, nil
 }
 
 // forget has the next list read agy again, as after a new sign-in.

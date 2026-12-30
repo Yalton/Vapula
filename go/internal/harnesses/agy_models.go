@@ -11,16 +11,6 @@ import (
 	"time"
 )
 
-// AgyKnownModels are the Gemini models Settings always offers for
-// Antigravity, whether or not `agy models` can be read or lists them. agy
-// runs some models its catalogue does not list: gemini-3.8-flash-medium is
-// the model agreed for Nova and the one Gem's jobs finish on, yet agy 1.4.12
-// and 1.5.29 leave it out of `agy models`. Add a model here only when agy
-// is known to run it.
-var AgyKnownModels = []ModelInfo{
-	{ID: "gemini-3.8-flash-medium", Name: "gemini-3.8-flash-medium"},
-}
-
 // ErrAgyNotSignedIn is why `agy models` cannot be read when the fleet has no
 // Antigravity sign-in or agy asks for one.
 var ErrAgyNotSignedIn = errors.New("Gemini (Google Antigravity) is not signed in on the computer that runs the fleet")
@@ -88,20 +78,4 @@ func ParseAgyModels(out []byte) ([]ModelInfo, error) {
 		return nil, fmt.Errorf("agy models listed no Gemini model: %s", tail(out, 300))
 	}
 	return models, nil
-}
-
-// WithAgyKnownModels is models followed by each AgyKnownModels entry it does
-// not already hold.
-func WithAgyKnownModels(models []ModelInfo) []ModelInfo {
-	out := append([]ModelInfo(nil), models...)
-	for _, known := range AgyKnownModels {
-		held := false
-		for _, m := range models {
-			held = held || m.ID == known.ID
-		}
-		if !held {
-			out = append(out, known)
-		}
-	}
-	return out
 }

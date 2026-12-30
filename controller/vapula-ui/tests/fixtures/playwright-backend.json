@@ -88,7 +88,7 @@
   "default_models": {
     "claude": "opus",
     "codex": "gpt-5.6-terra",
-    "antigravity": "gemini-3.8-flash-medium"
+    "antigravity": "gemini-4-neon-medium"
   },
   "local_model": "test-local-model"
 }
