@@ -36,10 +36,6 @@ type Turn struct {
 	Detail  string               `json:"detail,omitempty"`
 	Model   string               `json:"model,omitempty"`
 	Seconds int                  `json:"seconds"`
-	// InputTokens and OutputTokens are what the broker counted, or what the
-	// program reported; zero when neither does.
-	InputTokens  int64 `json:"input_tokens,omitempty"`
-	OutputTokens int64 `json:"output_tokens,omitempty"`
 }
 
 // Result is one provider's verdict and the turns it took.

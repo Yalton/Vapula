@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,7 +35,6 @@ func main() {
 	imageChanged := flag.Bool("image-changed", false, "the worker image was rebuilt")
 	image := flag.String("image", "fleet-worker:latest", "the worker image to check")
 	oldBin := flag.String("old-bin", "", "the live build's vapula-providercheck, to compare a failure with")
-	oldImage := flag.String("old-image", "fleet-worker:latest", "the live worker image")
 	build := flag.String("build", "", "the new build's identity; a failed one is not checked again")
 	probe := flag.String("probe", "", "run one turn on this provider/model, print it as JSON and exit")
 	flag.Parse()
@@ -81,22 +79,20 @@ func main() {
 
 	var old providercheck.RunFunc
 	if *oldBin != "" {
-		if _, err := os.Stat(*oldBin); err == nil {
-			old = oldBuild(*oldBin, *oldImage)
-		}
+		old = oldBuild(*oldBin)
 	}
-	before := windows(runner.Broker)
 	results := providercheck.Compare(ctx, providercheck.Targets(providers, models), runner.Turn, old)
 	report, err := json.MarshalIndent(map[string]any{
 		"seconds": int(time.Since(now).Seconds()), "results": results,
-		"usage_before": before, "usage_after": windows(runner.Broker),
 	}, "", " ")
 	exitOn(err)
 	fmt.Println(string(report))
 
 	blocked := providercheck.Blocks(results)
-	state.Record(*build, blocked)
-	exitOn(state.Save(statePath))
+	if blocked {
+		state.Failed = append(state.Failed, *build)
+		exitOn(state.Save(statePath))
+	}
 	if faults := providercheck.Faults(results); faults != "" {
 		fileFault(blocked, faults)
 	}
@@ -129,11 +125,11 @@ func newRunner(cfg config.Config, image string) (providercheck.Runner, map[strin
 	}, models
 }
 
-// oldBuild runs a turn with the live build and image.
-func oldBuild(bin, image string) providercheck.RunFunc {
+// oldBuild runs a turn with the live build and the live image.
+func oldBuild(bin string) providercheck.RunFunc {
 	return func(ctx context.Context, provider string) providercheck.Turn {
 		var t providercheck.Turn
-		out, err := exec.CommandContext(ctx, bin, "-probe", provider, "-image", image).Output()
+		out, err := exec.CommandContext(ctx, bin, "-probe", provider, "-image", "fleet-worker:latest").Output()
 		if err == nil {
 			err = json.Unmarshal(out, &t)
 		}
@@ -143,19 +139,6 @@ func oldBuild(bin, image string) providercheck.RunFunc {
 		}
 		return t
 	}
-}
-
-// windows is each metered provider's usage window, as the broker reports it.
-func windows(broker harnesses.BrokerAdminClient) map[string]any {
-	out := map[string]any{}
-	status, err := broker.Status()
-	if err != nil {
-		return out
-	}
-	for name, s := range status {
-		out[name] = s.Window
-	}
-	return out
 }
 
 // fileFault hands the failure to an agent: a bead in the fault database.
@@ -171,6 +154,6 @@ func fileFault(blocked bool, faults string) {
 	err := server.FileFaultBead(ctx, config.DefaultVapulaConfigPath(), adapters.CLIBeadsClient{},
 		scheduler.AgentFault{Title: title, Phase: "provider_check", Detail: what + "\n" + faults})
 	if err != nil {
-		fmt.Fprintln(io.Writer(os.Stderr), "provider check: could not file the fault:", err)
+		fmt.Fprintln(os.Stderr, "provider check: could not file the fault:", err)
 	}
 }
