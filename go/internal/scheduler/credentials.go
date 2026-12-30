@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"path"
 	"regexp"
 	"strings"
@@ -44,29 +45,40 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 	if err != nil {
 		return nil, err
 	}
-	var found []string
-	for _, n := range strings.Split(names, "\x00") {
-		if n == "" {
-			continue
-		}
-		if credentialPath(n) {
-			found = append(found, n)
-			continue
-		}
-		// One diff per file: a diff's headers quote or pad odd names, so they
-		// cannot say which file a line is in. --text and --no-textconv: the
-		// agent's .gitattributes must not hide lines.
-		diff, err := gitStdout(ctx, repoDir, "diff", "--cached", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
-			"--no-renames", "-U0", "HEAD", "--", ":(literal)"+n)
-		if err != nil {
-			return nil, err
-		}
+	// --text and --no-textconv: the agent's .gitattributes must not hide lines.
+	added := func(path ...string) (bool, error) {
+		diff, err := gitStdout(ctx, repoDir, append([]string{"diff", "--cached", "--text", "--no-color", "--no-ext-diff",
+			"--no-textconv", "--no-renames", "--diff-filter=ACMRT", "-U0", "HEAD", "--"}, path...)...)
 		for _, line := range strings.Split(diff, "\n") {
 			if strings.HasPrefix(line, "+") && (googleToken.MatchString(line) || holdsSecret(line, secrets)) {
-				found = append(found, n)
-				break
+				return true, err
 			}
 		}
+		return false, err
+	}
+	// Each file is diffed on its own only when the whole change holds a
+	// credential: a diff's headers quote or pad odd names, so they cannot say
+	// which file a line is in.
+	any, err := added()
+	if err != nil {
+		return nil, err
+	}
+	var found []string
+	located := false
+	for _, n := range strings.Split(names, "\x00") {
+		hit := false
+		if any && n != "" {
+			if hit, err = added(":(literal)" + n); err != nil {
+				return nil, err
+			}
+		}
+		located = located || hit
+		if hit || (n != "" && credentialPath(n)) {
+			found = append(found, n)
+		}
+	}
+	if any && !located {
+		return nil, errors.New("a credential is in the change but in none of its files")
 	}
 	return found, nil
 }
