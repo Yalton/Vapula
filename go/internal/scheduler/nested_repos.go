@@ -16,7 +16,8 @@ import (
 // dropNestedRepos unstages gitlinks the worker added against HEAD in
 // repoDir, keeps them out of later commits, and returns their paths.
 func dropNestedRepos(ctx context.Context, repoDir, askpass string) []string {
-	if _, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+	// Stages every change except the job's scratch roots (job_scratch.go).
+	if _, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
 		return nil
 	}
 	// Plumbing: the host's diff.ignoreSubmodules=all (git_helpers.go) hides

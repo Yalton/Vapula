@@ -382,11 +382,14 @@ func (v *verifySession) checkBase(ctx context.Context, emit func(harnesses.Event
 }
 
 func (v *verifySession) commitWIP(ctx context.Context) bool {
-	if out, err := runGit(ctx, v.repoDir, v.askpass, "add", "-A"); err != nil {
+	// The job's scratch roots stay out of the commit whatever the repo's
+	// .gitignore says (job_scratch.go), and so out of "is there anything to
+	// commit": a change that is only scratch must not fail the run.
+	if out, err := stageJobChanges(ctx, v.repoDir, v.askpass); err != nil {
 		v.lastOutput = "could not commit the workspace before verify: git add: " + out
 		return false
 	}
-	status, _ := runGit(ctx, v.repoDir, v.askpass, "status", "--porcelain")
+	status, _ := statusExcludingJobScratch(ctx, v.repoDir, v.askpass)
 	if strings.TrimSpace(status) == "" {
 		return true
 	}
