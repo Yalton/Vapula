@@ -21,7 +21,7 @@ func TestAWatchersRepairMergesItsOwnPullRequest(t *testing.T) {
 		name, fleet, payload, integration string
 		ci                                adapters.CIState
 		noCI, unlisted, delisted, noCheck bool
-		reviewStops                       bool
+		reviewStops, noRef                bool
 		branchFleet                       string // what the job left in its checkout
 		merges                            int
 	}
@@ -35,6 +35,7 @@ func TestAWatchersRepairMergesItsOwnPullRequest(t *testing.T) {
 		{name: "owner waits", fleet: owner, payload: mark, ci: ok},
 		{name: "the job cannot drop \"owner\"", fleet: owner, branchFleet: pr, payload: mark, ci: ok},
 		{name: "unreadable .fleet.json waits", fleet: "{", payload: mark, ci: ok},
+		{name: "a main branch that cannot be read waits", fleet: pr, payload: mark, ci: ok, noRef: true},
 		{name: "no check at all waits", payload: mark, noCI: true, ci: adapters.CINone},
 		{name: "a check that never appears waits", payload: mark, ci: adapters.CINone},
 		{name: "a red check is not merged", payload: mark, ci: adapters.CIFailure},
@@ -56,6 +57,9 @@ func TestAWatchersRepairMergesItsOwnPullRequest(t *testing.T) {
 				}}
 			vs := &verifySession{state: verifyPassed, repoDir: repoWithBaseFleet(t, tc.fleet), baseFleet: cmp.Or(tc.branchFleet, tc.fleet), baseCommand: []string{"true"},
 				baseAuthority: ReadRepoPolicy([]byte(tc.fleet), func(string) bool { return false }).GitAuthority, integrationBranch: tc.integration}
+			if tc.noRef {
+				gitIn(t, vs.repoDir, "update-ref", "-d", "refs/remotes/origin/main")
+			}
 			if tc.noCheck {
 				vs.baseCommand = nil
 			}

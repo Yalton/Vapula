@@ -26,11 +26,13 @@ func (g GitPipelineExecutor) repairAuthority(item *store.WorkItem, vs *verifySes
 	var job map[string]any
 	_ = json.Unmarshal([]byte(item.PayloadJSON), &job)
 	fleet := baseBranchFleetJSON(vs.repoDir, baseBranch)
+	there, err := runGit(context.Background(), vs.repoDir, "", "ls-tree", "--name-only", "refs/remotes/origin/"+baseBranch, "--", ".fleet.json")
+	unread := err != nil || (there != "" && fleet == "") // only a missing file is no file
 	policy := ReadRepoPolicy([]byte(fleet), func(string) bool { return false })
 	listed := func() bool { return g.RepairListed != nil && g.RepairListed(item.Repo) }
 	auth := adapters.GitAuthority{Merge: "agent", DefaultBranch: baseBranch, OnlyIf: listed}
 	if vs.integrationBranch != "" || g.ReviewAgent == nil || g.Driver == nil || !listed() ||
-		(fleet != "" && policy.Invalid) || strings.EqualFold(strings.TrimSpace(policy.GitAuthority.Merge), "owner") {
+		unread || (fleet != "" && policy.Invalid) || strings.EqualFold(strings.TrimSpace(policy.GitAuthority.Merge), "owner") {
 		auth.Merge = "owner"
 	}
 	return auth, job["red_repair"] == true
