@@ -66,28 +66,22 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 		if err := restoreHeld(ctx, repo, askpass, target.CloneURL, bundle, fork); err != nil {
 			return "", err
 		}
-	} else if fork, err = forkPoint(ctx, repo, askpass); err != nil {
+	}
+	// The job's broker grant was revoked when it ended, so no secret of its
+	// own is left to look for; sign-in files and tokens still are.
+	_, leftOut, err := stageWork(ctx, repo, askpass, 0, nil)
+	if err != nil {
 		return "", err
 	}
-	if out, err := runGit(ctx, repo, askpass, "reset", "-q", "--soft", fork); err != nil {
-		return "", fmt.Errorf("git reset: %s", out)
-	}
-	removeTryItEvidence(repo)
-	dropCoreDumps(ctx, repo, askpass)
-	dropNestedRepos(ctx, repo, askpass)
-	// The job's scratch roots are never part of the released work (CIT-694,
-	// job_scratch.go), whatever a held checkout from before that says.
-	if out, err := stageJobChanges(ctx, repo, askpass); err != nil {
-		return "", fmt.Errorf("git add: %s", out)
+	if leftOut != "" {
+		return "", fmt.Errorf("%w (%s)", ErrReleaseRefused, leftOut)
 	}
 	if staged, err := runGit(ctx, repo, askpass, "diff", "--cached", "--name-only", "HEAD"); err != nil {
 		return "", fmt.Errorf("git diff: %s", staged)
 	} else if strings.TrimSpace(staged) == "" {
 		return "", ErrNothingToRelease
 	}
-	// The job's broker grant was revoked when it ended, so no secret of its
-	// own is left to look for; sign-in files and tokens still are.
-	if stop, ok := publicationGuard(ctx, repo, nil); !ok {
+	if stop, ok := tamperOutcome(ctx, repo); !ok {
 		return "", fmt.Errorf("%w (%s)", ErrReleaseRefused, stop.ErrorDetail)
 	}
 	if out, err := runGit(ctx, repo, askpass, "commit", "-q", "-m", "Vapula: unpublished work of "+threadID); err != nil {

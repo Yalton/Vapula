@@ -151,7 +151,7 @@ func BeadThreadID(beadID string) string {
 func (s *Store) GetThread(ctx context.Context, id string) (*Thread, error) {
 	var th Thread
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, kind, contact, repo, title, instruction, state, reason,
+		SELECT id, kind, contact, repo, title, instruction, state, `+threadReason+`,
 			pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
 			created_at, updated_at, version,
 			COALESCE((SELECT client FROM vap_thread_clients WHERE thread_id = vap_threads.id), ''),
@@ -171,6 +171,17 @@ func (s *Store) GetThread(ctx context.Context, id string) (*Thread, error) {
 	}
 	return &th, nil
 }
+
+// KeptEventPrefix starts the id of a thread event that says what was kept or
+// lost of a job's unpublished work.
+const KeptEventPrefix = "kept-"
+
+const keptText = `COALESCE((SELECT json_extract(body_json, '$.text') FROM vap_events
+	WHERE thread_id = vap_threads.id AND event_id LIKE '` + KeptEventPrefix + `%' ORDER BY seq DESC LIMIT 1), '')`
+
+// threadReason is a thread's reason with the newest such sentence first: it
+// stays when the job is queued or run again, which empties the reason itself.
+const threadReason = `TRIM(` + keptText + ` || ' ' || REPLACE(reason, ` + keptText + `, ''))`
 
 // UpdateThreadResult updates a thread's state, reason, and PR metadata.
 func (s *Store) UpdateThreadResult(ctx context.Context, id, state, reason string, prNumber int, prURL string) error {
@@ -225,7 +236,7 @@ func (s *Store) ReassignThread(ctx context.Context, id, contact, state, reason s
 // ListThreadsByContact returns all threads for a contact ordered newest first.
 func (s *Store) ListThreadsByContact(ctx context.Context, contact string) ([]Thread, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, contact, repo, title, instruction, state, reason,
+		SELECT id, kind, contact, repo, title, instruction, state, `+threadReason+`,
 		       pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
 		       created_at, updated_at, version,
 		       COALESCE((SELECT client FROM vap_thread_clients WHERE thread_id = vap_threads.id), ''),
@@ -252,7 +263,7 @@ func (s *Store) ListThreadsByContact(ctx context.Context, contact string) ([]Thr
 // ListThreadsByKind returns all threads matching kind ordered newest first.
 func (s *Store) ListThreadsByKind(ctx context.Context, kind string) ([]Thread, error) {
 	q := `
-		SELECT id, kind, contact, repo, title, instruction, state, reason,
+		SELECT id, kind, contact, repo, title, instruction, state, ` + threadReason + `,
 		       pr_number, pr_url, past_gate, standing_team_id, ticket_bead,
 		       created_at, updated_at, version,
 		       EXISTS (SELECT 1 FROM vap_thread_created_repos WHERE thread_id = vap_threads.id)

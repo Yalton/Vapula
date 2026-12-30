@@ -18,9 +18,15 @@ func TestACredentialIsFoundAcrossPiecesOfALongLine(t *testing.T) {
 		"in a removed long line":    {"-" + strings.Repeat("x", 1<<20) + token + "\n+clean\n", false},
 		"after a long added line":   {"+" + strings.Repeat("x", 1<<20) + "\n " + token + "\n", false},
 	} {
-		got, err := addsCredential(strings.NewReader(c.diff), nil)
-		if err != nil || got != c.want {
-			t.Errorf("%s: found=%v err=%v, want %v", name, got, err, c.want)
+		scan := &credentialScan{}
+		// In pieces of 32 KiB, as a pipe delivers them.
+		for d := c.diff; d != ""; {
+			n := min(len(d), 32<<10)
+			_, _ = scan.Write([]byte(d[:n]))
+			d = d[n:]
+		}
+		if scan.hit != c.want {
+			t.Errorf("%s: found=%v, want %v", name, scan.hit, c.want)
 		}
 	}
 }
