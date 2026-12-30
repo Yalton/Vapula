@@ -346,12 +346,14 @@ ssh "$HOST" "if [ -f \$HOME/.config/systemd/user/fleet-catalog.service ]; then \
 # bd 1.4 no longer reads a workspace's port file for a server on another
 # machine. dolt.port in the account's own bd config covers every workspace on
 # the host; bd 1.3 accepts it too. Only with a shared beads server.
-beads_host="${BEADS_SERVER_HOST:-$(read_env_key "$install_config" BEADS_SERVER_HOST)}"
-if [ -z "$beads_host" ]; then
-  beads_host="$(ssh "$HOST" "sed -n 's/^BEADS_SERVER_HOST=//p' \$HOME/.config/agent-fleet/install.env 2>/dev/null | head -n1")"
-fi
-if [ -n "$beads_host" ]; then
-  ssh "$HOST" "sh -s -- ${BEADS_SERVER_PORT:-3307}" < "$SRC/scripts/bd-user-port.sh"
+beads_setting() { # KEY: environment, then install config, then the host's install.env
+  local value="${!1:-$(read_env_key "$install_config" "$1")}"
+  [ -n "$value" ] || value="$(ssh "$HOST" "sed -n 's/^$1=//p' \$HOME/.config/agent-fleet/install.env 2>/dev/null | head -n1")"
+  printf '%s' "$value"
+}
+if [ -n "$(beads_setting BEADS_SERVER_HOST)" ]; then
+  beads_port="$(beads_setting BEADS_SERVER_PORT)"
+  ssh "$HOST" "sh -s -- ${beads_port:-3307}" < "$SRC/scripts/bd-user-port.sh"
 fi
 
 if [ "$restart_vapulad" = no ]; then
