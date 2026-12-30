@@ -109,10 +109,9 @@ owner runs himself with `sudo`: `root-install`, `root-check`,
 
 Build or pull the run images first (`images/README.md`; `--build-images`
 builds each `--image` named `NAME:local` from `images/NAME`). The secrets
-are the two that `python3 -m vapula.apitoken --runner NAME` printed on the
+are the two that `docs/runbook.md`, "Minting a runner token", makes on the
 controller. They are read from a file (mode 600) or from standard input,
-as `ticket_secret=...` and `runner_token=...` lines or as that command's
-output unchanged; they are never taken from the command line or the
+as `ticket_secret=...` and `runner_token=...` lines; they are never taken from the command line or the
 environment, and never printed, also not by `--dry-run`.
 
 ```sh
@@ -330,7 +329,7 @@ are open to change once step 1 has been measured.
 | `sweep_interval` | 300 | Seconds between two passes of the crash sweeper, at least 1. The first pass runs when the daemon starts. |
 | `sweep_min_age` | 60 | Seconds a leftover first seen after start-up must have been seen before the sweeper removes it. What the first pass finds is removed at once. |
 | `controller_url` | none | The controller's address, `http://HOST:PORT` (`https` works too; a path prefix is kept). With it the runner joins the pool (below). A URL with a user name, password, query or fragment is refused. Goes with `runner_token`: one without the other is refused. |
-| `runner_token` | none | This runner's token, `vaprun_...`, as printed once by `python3 -m vapula.apitoken --runner NAME` on the controller. |
+| `runner_token` | none | This runner's token, `vaprun_...`, made on the controller (`docs/runbook.md`, "Minting a runner token"). |
 | `labels` | none | What this host offers, such as `["linux", "python", "dotnet8"]`: at most 32 names of lower-case letters, digits, `_`, `.` and `-`. A run goes only to a host that has every label it requires. Label `X` is not offered while the image `run-X:TAG` named in `images` is missing from Docker on the host (checked at most once a minute); the runner logs a warning and registers again without it, then again with it once the image is built. |
 | `self_update` | `false` | With the controller, update this runner to the one the controller last deployed, when no run is going (`docs/compute-offload.md`, "Which runner a host runs"). |
 | `controller_timeout` | 5 | Seconds, in all, one call to the controller may take. |
@@ -482,8 +481,8 @@ process namespace, so the runner must run where the other work does. The runner 
 becomes busy and one when it no longer is.
 
 For a host that should take no run for a while whatever runs on it, the
-owner disables it on the controller instead: `python3 -m
-vapula.compute_admin disable NAME --reason "..."`, and `enable NAME`.
+owner disables it instead: `vapula pool disable NAME --reason "..."`, and
+`vapula pool enable NAME`.
 
 ### Adding a host to the pool
 
@@ -491,9 +490,9 @@ Three things, and no code. `NAME` is the host's name in the pool (lower-case
 letters, digits and `-`).
 
 1. On the controller's machine, mint the runner's token and ticket secret:
-   `python3 -m vapula.apitoken --runner NAME`. It prints both once and writes
-   the host's entry into the controller's `config.json`. Run again it
-   replaces both, so the host then needs the new pair.
+   `docs/runbook.md`, "Minting a runner token". That writes the host's entry
+   into the controller's `config.json` and the two values into a file for the
+   host. Run again it replaces both, so the host then needs the new pair.
 2. The controller's `config.json` then holds, under `compute`, one entry per
    host; set `enabled`, and `images`, the allowlist a request's image must be
    on, and restart the controller:
@@ -539,7 +538,7 @@ host's `max_cpus` is not sent to it. The data
 port must be reachable from the client machines (a host firewall such as
 ufw must allow it: `root-install --allow-from`, and "Running it" has the
 check), and the controller from the host. A client needs a job API token with `may_run_compute`
-(`python3 -m vapula.apitoken NAME --may-run-compute`), in `VAPULA_TOKEN` or
+(set in its `api_clients` entry), in `VAPULA_TOKEN` or
 `~/.config/vapula/token`, and `VAPULA_URL` if the controller is not at the
 default address; that is all of its configuration.
 
