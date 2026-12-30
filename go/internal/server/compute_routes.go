@@ -93,6 +93,8 @@ type computeRunRecord struct {
 	Created int64    `json:"created_at"`
 	// CPUs is the cores the run is counted for on its host (runSize.promise).
 	CPUs float64 `json:"cpus,omitempty"`
+	// FailureReason is why Vapula itself ended the run; bin/vapula says it.
+	FailureReason string `json:"failure_reason,omitempty"`
 	// seen is whether its runner has listed it in a heartbeat.
 	seen bool
 }
@@ -108,6 +110,7 @@ type computePoolState struct {
 	// (compute_manage.go).
 	disabled map[string]string
 	prunes   map[string]*computePrune
+	power    *powerGate
 }
 
 func newComputePoolState(cfg VapulaComputeConfig) *computePoolState {
@@ -118,6 +121,7 @@ func newComputePoolState(cfg VapulaComputeConfig) *computePoolState {
 		runs:     make(map[string]*computeRunRecord),
 		disabled: make(map[string]string),
 		prunes:   make(map[string]*computePrune),
+		power:    newPowerGate(cfg.Power),
 	}
 	for _, r := range cfg.Runners {
 		if r.TokenSHA256 != "" {
@@ -145,6 +149,7 @@ func (cp *computePoolState) authRunner(r *http.Request) (VapulaComputeRunner, bo
 
 func (s *Server) registerComputePoolRoutes() {
 	cp := newComputePoolState(s.vapulaCfg.Compute)
+	s.computePool = cp
 	if disabled, err := s.store.DisabledComputeHosts(context.Background()); err != nil {
 		log.Printf("compute pool: reading the disabled hosts: %v; every host starts enabled", err)
 	} else {
@@ -261,16 +266,20 @@ func (s *Server) registerComputePoolRoutes() {
 			c := *h
 			c.showLoad(loads[h.Name])
 			c.Live = h.live(now)
+			if why := cp.power.bars(h.Name, now); why != "" && !c.Busy {
+				c.Busy, c.BusyReason = true, why
+			}
 			c.Slot, c.SlotRoom = slot.heldBy(h), slot.roomOn(h)
 			c.Runner, c.Images = staleness(h.CodeHash, wantCode), staleness(h.ImagesHash, wantImages)
 			hosts = append(hosts, c)
 		}
-		configured := len(cp.secrets)
+		configured, power := len(cp.secrets), cp.power.show(now)
 		cp.mu.RUnlock()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"enabled":            s.vapulaCfg.Compute.Enabled,
 			"configured_runners": configured,
 			"hosts":              hosts,
+			"power":              power,
 		})
 	})))
 
@@ -375,12 +384,19 @@ func (s *Server) registerComputeRunRoutes(cp *computePoolState) {
 	s.mux.Handle("GET /api/v1/compute/runs/{id}", s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cp.mu.RLock()
 		rec := cp.runs[r.PathValue("id")]
+		var shown computeRunRecord
+		if rec != nil {
+			shown = *rec
+		}
 		cp.mu.RUnlock()
 		if rec == nil {
 			writeError(w, r, http.StatusNotFound, "run not found", "id", nil)
 			return
 		}
-		writeJSON(w, http.StatusOK, rec)
+		if shown.FailureReason != "" {
+			shown.State = "failed"
+		}
+		writeJSON(w, http.StatusOK, shown)
 	})))
 
 	s.mux.HandleFunc("POST /api/v1/compute/runs/{id}/result", func(w http.ResponseWriter, r *http.Request) {

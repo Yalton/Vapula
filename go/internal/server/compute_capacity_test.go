@@ -18,6 +18,13 @@ import (
 // "<name>-tok") and an API client (token "client-tok").
 func poolTestServer(t *testing.T, names ...string) func(path, token, body string) (int, http.Header, map[string]any) {
 	t.Helper()
+	_, call := poolTestServerWith(t, VapulaComputeConfig{}, names...)
+	return call
+}
+
+// poolTestServerWith is poolTestServer with more of the pool's configuration, and the server.
+func poolTestServerWith(t *testing.T, compute VapulaComputeConfig, names ...string) (*Server, func(path, token, body string) (int, http.Header, map[string]any)) {
+	t.Helper()
 	st, err := store.Open(t.TempDir() + "/vapula.db")
 	if err != nil {
 		t.Fatal(err)
@@ -30,14 +37,15 @@ func poolTestServer(t *testing.T, names ...string) func(path, token, body string
 		runners = append(runners, VapulaComputeRunner{Name: name, TokenSHA256: hex.EncodeToString(sum[:]),
 			TicketSecret: "0123456789abcdef0123456789abcdef"})
 	}
+	compute.Enabled, compute.Runners = true, runners
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
 		s.vapulaCfg = VapulaConfig{
 			APIClients: []VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(clientSum[:])}},
-			Compute:    VapulaComputeConfig{Enabled: true, Runners: runners},
+			Compute:    compute,
 		}
 		s.auth.AddBearerHash(hex.EncodeToString(clientSum[:]), "cli")
 	})
-	return func(path, token, body string) (int, http.Header, map[string]any) {
+	return srv, func(path, token, body string) (int, http.Header, map[string]any) {
 		method := http.MethodPost
 		if body == "" {
 			method = http.MethodGet

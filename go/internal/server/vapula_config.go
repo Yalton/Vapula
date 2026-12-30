@@ -123,6 +123,8 @@ type VapulaComputeConfig struct {
 	// RunnerBundleDir is where controller/deploy.sh puts the runner bundle
 	// and its hashes; empty means ~/agent-fleet/runner-bundle (vap-mqap).
 	RunnerBundleDir string `json:"runner_bundle_dir,omitempty"`
+	// Power is the reading of the power supply the hosts share (compute_power.go).
+	Power VapulaPowerConfig `json:"power,omitzero"`
 }
 
 // VapulaComputeRunner describes one compute pool host runner.

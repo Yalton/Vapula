@@ -155,6 +155,7 @@ The routes are always registered; `compute.enabled` is only reported by `GET /ap
 | `runners` | One entry per pool host: `name`, `token_sha256` (the hash of its runner token) and `ticket_secret` (signs that host's tickets). The secret is never logged or returned |
 | `images` | Read but not enforced by vapulad: a run may name any image, and the runner decides what it pulls |
 | `exclusive_labels` | Read but not used |
+| `power` | The reading of the power supply the hosts share, and the limits held to it (`docs/compute-offload.md`, "Power") |
 
 ### Who may call what
 
@@ -190,6 +191,7 @@ Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ti
 | --- | --- |
 | 400 | Invalid JSON, or a `cpus` or `memory` that does not parse (`field` is `request`) |
 | 503 | No online host can take it now, but a configured host that could is offline or has not registered since vapulad started (as right after a restart): `{"error": "no online compute pool host can take this run yet", "reason": "no host free"}` with `Retry-After: 5`. `vapula run` asks again until its `--wait` runs out, then exits 75 |
+| 503 | The power supply's load is above the start limit, or a large run started too shortly before this one: `error` says which, `"reason": "no host free"` |
 | 503 | No configured host could take it: every one with the labels (and the `host` pin) allows less in one run, or none has the labels: `{"error": "no pool host allows N cpus in one run", "reason": "no host can take the run"}` (or `no enabled pool host has labels [...]`). `vapula run` exits 75 at once |
 
 ### Warm slots in host choice
@@ -198,7 +200,7 @@ Not used. A `warm` key in `request` reaches the runner unchanged (`runner/README
 
 ### GET /api/v1/compute/runs/{id}
 
-The run as recorded: `{"id", "host", "data_url", "state", "command", "exit_code", "created_at"}`. `state` is `leased` when the run was handed out, `stopped` after a stop, and then whatever the runner's result says. 404 for a run vapulad does not hold: one from before its last restart is held again once its runner lists it in a heartbeat or reports its result.
+The run as recorded: `{"id", "host", "data_url", "state", "command", "exit_code", "created_at"}`. `state` is `leased` when the run was handed out, `stopped` after a stop, and then whatever the runner's result says. 404 for a run vapulad does not hold: one from before its last restart is held again once its runner lists it in a heartbeat or reports its result. A run Vapula stopped itself, to protect the power supply, reads `failed` with the reason in `failure_reason`.
 
 ### POST /api/v1/compute/runs/{id}/stop
 
@@ -210,7 +212,7 @@ A fresh five-minute ticket for an existing run, signed for no run request, so th
 
 ### GET /api/v1/compute/pool
 
-`{"enabled": <compute.enabled>, "configured_runners": N, "hosts": [...]}`, one entry per registered host: `name`, `data_url`, `labels`, `cores`, `memory_mb`, `active_runs`, `free_cores`, `load_1m`, `runner_version`, `enabled`, `last_seen_at`, `max_run_cpus`, `max_run_memory_bytes`.
+`{"enabled": <compute.enabled>, "configured_runners": N, "hosts": [...], "power": ...}`. `power` is null when `compute.power` is not configured, and otherwise `{"load": <percent or null>, "hold", "hold_large", "large_cpus"}`: `hold` says why no run starts now and `hold_large` why none of `large_cpus` cores or more does, each empty when nothing is held. `hosts` has one entry per registered host: `name`, `data_url`, `labels`, `cores`, `memory_mb`, `active_runs`, `free_cores`, `load_1m`, `runner_version`, `enabled`, `last_seen_at`, `max_run_cpus`, `max_run_memory_bytes`.
 
 ### POST /api/v1/compute/hosts/register
 

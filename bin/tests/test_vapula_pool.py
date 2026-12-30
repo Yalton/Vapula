@@ -36,3 +36,15 @@ def test_pool_list_shows_running_runs_and_stale_runners(capsys):
     assert " ".join(lines["beta"]).endswith("update failed: install.sh exited 1")
     assert lines["gamma"][1:6] == ["ready", "4/4", "0", "images", "stale"]
     assert lines["delta"][1:5] == ["disabled", "4/4", "0", "unknown"] and lines["delta"][-1] == "updating"
+
+
+def test_pool_list_says_the_power_supplys_load_and_what_it_holds(capsys):
+    cli = load_cli()
+
+    def last_line(power):
+        cli.pool_list(argparse.Namespace(json=False), lambda path: {"queue": 0, "hosts": [], "power": power})
+        return capsys.readouterr().out.splitlines()[-1]
+
+    assert last_line({"load": 90.4, "hold": "no run starts", "hold_large": ""}) == "power supply: 90%; no run starts"
+    assert last_line({"load": None, "hold": "", "hold_large": ""}) == "power supply: no reading"
+    assert last_line(None) == "0 run(s) queued"

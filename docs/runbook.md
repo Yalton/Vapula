@@ -1743,6 +1743,27 @@ and `enabled` is only reported by `GET /api/v1/compute/pool`: the routes
 are always registered. A scoped client that may use the pool needs
 `"may_run_compute": true` in its `api_clients` entry.
 
+### Holding the pool to its power supply
+
+Optional, for hosts that share one UPS or power supply. In `compute`, then
+restart `vapula`:
+
+```json
+"power": {
+  "source": "prometheus",
+  "url": "http://PROMETHEUS:9090",
+  "query": "network_ups_tools_ups_load{job=\"ups\"}",
+  "hosts_that_need_a_reading": ["NAME"]
+}
+```
+
+The query must give one series, the load in percent. The limits have
+defaults (no start above 80, the newest run stopped after two minutes above
+95, runs of four cores or more two minutes apart); `docs/compute-offload.md`,
+"Power", lists the keys that change them. `vapula pool list` ends with the
+load and what is held. "no reading" there means the query gives nothing:
+`journalctl --user -u vapula | grep 'power supply'` says why.
+
 ### Minting a runner token
 
 On `$HOST`, in `~/agent-fleet/controller`:
