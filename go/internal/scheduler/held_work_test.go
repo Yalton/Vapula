@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -265,8 +267,16 @@ func TestACutOffJobIsHeldWhenItCannotBePushed(t *testing.T) {
 			f.g.ForgeRetryWindow, f.g.PublishRetryWindow = 0, 0
 			gitIn(f.t, dir, "--git-dir", "git", "config", "remote.origin.url", "http://127.0.0.1:1/r.git")
 		},
+		"the forge hangs": func(f *keepWorkFixture, _ *jobState, dir string) {
+			release := make(chan struct{})
+			forge := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+			f.t.Cleanup(func() { close(release); forge.Close() })
+			gitIn(f.t, dir, "--git-dir", "git", "config", "remote.origin.url", forge.URL+"/r.git")
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			defer func(d time.Duration) { restartSaveDeadline = d }(restartSaveDeadline)
+			restartSaveDeadline = 3 * time.Second
 			d := &killedDriver{stopAfterEditDriver{edits: []map[string]string{{"work.txt": "half done\n"}},
 				outcomes: []harnesses.RunResult{{}}}}
 			f := newKeepWorkFixture(t, d)

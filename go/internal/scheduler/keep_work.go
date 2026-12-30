@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/store"
@@ -110,6 +111,10 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 	return fmt.Sprintf("Its unfinished work is saved on branch %s (%s); the next attempt continues from it.", js.Branch, shortSHA(sha)), false
 }
 
+// restartSaveDeadline is how long startup spends saving one cut-off job's
+// work to its branch before it is held instead.
+var restartSaveDeadline = 30 * time.Second
+
 // SaveInterrupted saves the work of item's job, which a restart cut off and
 // whose folder is about to be removed, and returns what the job's record says
 // about it.
@@ -127,7 +132,9 @@ func (g GitPipelineExecutor) SaveInterrupted(ctx context.Context, item *store.Wo
 	early := js.Stage == "" || js.Stage == stageAgent || js.Stage == stageAgentDone || js.Stage == stageVerify
 	if err == nil && item.PRNumber <= 0 && early && js.Verify.PR == nil {
 		g.ForgeRetryWindow = -1 // startup does not wait for a forge that is down
-		note, hold = g.keepWork(ctx, item, js, dir, target)
+		push, cancel := context.WithTimeout(ctx, restartSaveDeadline)
+		defer cancel()
+		note, hold = g.keepWork(push, item, js, dir, target)
 	}
 	if hold {
 		note = strings.TrimSpace(note + " " + g.holdWork(ctx, dir, []string{js.BrokerToken}))

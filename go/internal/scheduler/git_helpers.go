@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 )
 
 func writeAskPass(dir, user, token string) (string, error) {
@@ -100,6 +102,11 @@ func runGit(ctx context.Context, dir, askpass string, args ...string) (string, e
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+askpass)
 	cmd.Env = append(cmd.Env, hostGitCmdEnv(dir)...)
+	// A cancelled git takes its transport helpers with it: one left talking to
+	// a forge that hangs would hold the output open, and the caller with it.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
