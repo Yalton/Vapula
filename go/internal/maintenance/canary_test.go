@@ -193,3 +193,49 @@ func TestCanaryOffWithoutRepo(t *testing.T) {
 		t.Fatalf("%+v %v", rep, err)
 	}
 }
+
+// The canary runs each provider in turn, and work another agent did does not
+// count for the one it named (vap-pt2ww).
+func TestCanaryTakesAgentsInTurnAndFaultsAnotherAgentsWork(t *testing.T) {
+	beads, items := newFakeBeads(), fakeItems{}
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	held := false
+	c := Canary{
+		Cfg:   CanaryConfig{Repo: "agents/lab", Database: "ail", FaultDatabase: "vap", Agents: []string{"claude", "gem"}},
+		Beads: beads, Items: items, Now: func() time.Time { return now },
+		Held: func(string) bool { return held },
+	}
+	var named []string
+	run := func(state, agent, kind string) []string {
+		t.Helper()
+		rep, err := c.Pass(context.Background())
+		if err != nil || rep.Filed == "" {
+			t.Fatalf("pass: %+v, %v", rep, err)
+		}
+		named = append(named, pinnedAgent(beads.beads["ail"][len(beads.beads["ail"])-1].Labels))
+		id := "bead:agents/lab:" + rep.Filed
+		items[id] = store.WorkItem{ID: id, State: state, AgentID: agent, ErrorKind: kind}
+		now = now.Add(time.Minute)
+		if rep, err = c.Pass(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(24 * time.Hour)
+		return rep.Faults
+	}
+	if f := run(store.WorkStateDone, "claude", ""); len(f) != 0 {
+		t.Fatalf("its own agent: %v", f)
+	}
+	if f := run(store.WorkStateDone, "local", ""); len(f) != 1 {
+		t.Fatalf("another agent's work passed: %v", f)
+	}
+	held = true
+	if f := run(store.WorkStateDone, "codex", ""); len(f) != 0 {
+		t.Fatalf("out of usage is a fault: %v", f)
+	}
+	if f := run(store.WorkStateNeedsOwner, "gem", "model_refused"); len(f) != 1 {
+		t.Fatalf("a retired model is not filed: %v", f)
+	}
+	if got := strings.Join(named, " "); got != "claude gem claude gem" {
+		t.Fatalf("agents named: %s", got)
+	}
+}
