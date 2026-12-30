@@ -1,13 +1,9 @@
 package scheduler
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"errors"
-	"fmt"
-	"io"
-	"os"
-	"os/exec"
 	"path"
 	"regexp"
 	"strings"
@@ -52,25 +48,10 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 	}
 	// --text and --no-textconv: the agent's .gitattributes must not hide lines.
 	added := func(path ...string) (bool, error) {
-		cmd := exec.CommandContext(ctx, "git", append([]string{"diff", "--cached", "--text", "--no-color", "--no-ext-diff",
+		scan := &credentialScan{secrets: secrets}
+		err := gitStream(ctx, repoDir, scan, append([]string{"diff", "--cached", "--text", "--no-color", "--no-ext-diff",
 			"--no-textconv", "--no-renames", "--diff-filter=ACMRT", "-U0", "HEAD", "--"}, path...)...)
-		cmd.Dir = repoDir
-		cmd.Env = append(os.Environ(), hostGitCmdEnv(repoDir)...)
-		out, err := cmd.StdoutPipe()
-		if err != nil {
-			return false, err
-		}
-		var stderr strings.Builder
-		cmd.Stderr = &stderr
-		if err := cmd.Start(); err != nil {
-			return false, err
-		}
-		hit, err := addsCredential(out, secrets)
-		_, _ = io.Copy(io.Discard, out)
-		if waitErr := cmd.Wait(); err == nil && waitErr != nil {
-			err = fmt.Errorf("git diff: %w: %s", waitErr, stderr.String())
-		}
-		return hit, err
+		return scan.hit, err
 	}
 	// Each file is diffed on its own only when the whole change holds a
 	// credential: a diff's headers quote or pad odd names, so they cannot say
@@ -89,7 +70,7 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 			}
 		}
 		located = located || hit
-		if hit || (n != "" && credentialPath(n)) {
+		if hit || (n != "" && (credentialPath(n) || googleToken.MatchString(n) || holdsSecret(n, secrets))) {
 			found = append(found, n)
 		}
 	}
@@ -99,35 +80,49 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 	return found, nil
 }
 
-// addsCredential reports whether a diff read from r adds a token or one of
-// secrets. It holds one piece of a line at a time, so a large file costs no
+// credentialScan is written a diff and notes whether it adds a token or one
+// of secrets. It holds one piece of a line at a time, so a large file costs no
 // memory.
-func addsCredential(r io.Reader, secrets []string) (bool, error) {
-	br := bufio.NewReaderSize(r, 64<<10)
-	tail, adding, start := "", false, true
-	for {
-		piece, err := br.ReadSlice('\n')
-		if len(piece) > 0 {
-			if start {
-				adding, tail = piece[0] == '+', ""
-			}
-			if adding {
-				line := tail + string(piece)
-				if googleToken.MatchString(line) || holdsSecret(line, secrets) {
-					return true, nil
-				}
-				// Enough of it to complete a credential the next piece ends.
-				tail = line[max(0, len(line)-4096):]
-			}
+type credentialScan struct {
+	secrets     []string
+	tail        string
+	adding, mid bool // the line is an added one; the last piece did not end it
+	hit         bool
+}
+
+func (c *credentialScan) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		end := bytes.IndexByte(p, '\n') + 1
+		piece := p
+		if end > 0 {
+			piece = p[:end]
 		}
-		start = err == nil
-		switch {
-		case err == io.EOF:
-			return false, nil
-		case err != nil && err != bufio.ErrBufferFull:
-			return false, err
+		p = p[len(piece):]
+		if !c.mid {
+			c.adding, c.tail = piece[0] == '+', ""
+		}
+		c.mid = end == 0
+		if c.adding {
+			line := c.tail + string(piece)
+			c.hit = c.hit || googleToken.MatchString(line) || holdsSecret(line, c.secrets)
+			// Enough of it to complete a credential the next piece ends.
+			c.tail = line[max(0, len(line)-4096):]
 		}
 	}
+	return n, nil
+}
+
+// redact takes tokens and secrets out of text that goes on a job's record,
+// such as git's words about a file.
+func redact(text string, secrets []string) string {
+	text = googleToken.ReplaceAllString(text, "(credential)")
+	for _, s := range secrets {
+		if len(s) >= 16 {
+			text = strings.ReplaceAll(text, s, "(credential)")
+		}
+	}
+	return text
 }
 
 func holdsSecret(line string, secrets []string) bool {
@@ -148,12 +143,9 @@ func publicationGuard(ctx context.Context, repoDir string, secrets []string) (Ex
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "credential_check", ErrorKind: "env_error",
 			ErrorDetail: "could not check the change for credentials, so it was not published: " + err.Error()}, false
 	case len(leaks) > 0:
-		if len(leaks) > 10 {
-			leaks = append(leaks[:10], "...")
-		}
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "credential_check", ErrorKind: "credential",
 			ErrorDetail: "the change holds a credential (a sign-in file, a Google token or the job's broker grant), so it was not published: " +
-				strings.Join(leaks, ", ")}, false
+				fileList(leaks, secrets)}, false
 	}
 	return tamperOutcome(ctx, repoDir)
 }
