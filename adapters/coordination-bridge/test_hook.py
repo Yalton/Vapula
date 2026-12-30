@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import agy_capture
 import bridge
+import early_exit
 import hook
 
 # Never read the developer's real ~/.config/vapula/client.env.
@@ -655,7 +656,7 @@ class HookTests(unittest.TestCase):
         """Copies of the hook and its imports standing in for the installed code."""
         install = self.root / "install"
         install.mkdir()
-        for name in ("hook.py", "bridge.py", "mail_signing.py", "agy_capture.py"):
+        for name in ("hook.py", "bridge.py", "mail_signing.py", "agy_capture.py", "early_exit.py", "bead_commands.py"):
             (install / name).write_text(Path(hook.__file__).with_name(name).read_text())
         return install / "hook.py", install / "bridge.py"
 
@@ -1306,6 +1307,73 @@ class ChildEntriesTest(unittest.TestCase):
 
     def test_the_installed_capture_module_is_watched_for_reloads(self):
         self.assertIn(Path(hook.agy_capture.__file__).resolve(), hook.code_files())
+
+
+class NothingToDoTests(unittest.TestCase):
+    """The early exit of the tool and mail hooks, run as the harness runs them."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state = Path(self.temp.name)
+        patched = patch.dict(os.environ, {"VAPULA_COORD_STATE_DIR": str(self.state)})
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def flag(self, text, runtime="claude-code", session="s1", pid="42"):
+        path = hook.state_path(runtime, session, pid)
+        path.with_suffix(".mail").write_text(text)
+
+    def test_tool_stops_early_only_without_bd(self):
+        event = lambda command: json.dumps({"session_id": "s1", "tool_input": {"command": command}})
+        self.assertTrue(early_exit.nothing_to_do(["tool", "claude-code"], event("ls -la")))
+        for command in ("bd update x-1 --claim", "cd a && bd close x-1", ["bash", "-c", "bd close x-1"], ["ls"], None):
+            self.assertFalse(early_exit.nothing_to_do(["tool", "claude-code"], event(command)), command)
+
+    def test_mail_stops_early_only_without_unread_mail(self):
+        event = json.dumps({"session_id": "s1"})
+        check = lambda runtime="claude-code": early_exit.nothing_to_do(["mail", runtime], event)
+        self.assertTrue(check())
+        self.flag('{"unread": 0}')
+        self.flag('{"unread": 3}', session="other")
+        self.assertTrue(check())
+        self.flag('{"unread": 1}', pid="43")
+        self.assertFalse(check())
+        self.assertTrue(check("codex"))
+        self.flag('{"unread": 2}', runtime="codex", pid="managed")
+        self.assertFalse(check("codex"))
+
+    def test_anything_unusual_runs_the_full_hook(self):
+        for raw in ("", "[]", "{", "{}", '{"session_id": 5}'):
+            self.assertFalse(early_exit.nothing_to_do(["mail", "claude-code"], raw), raw)
+        self.assertFalse(early_exit.nothing_to_do(["status", "claude-code", "idle"], '{"session_id": "s1"}'))
+        self.flag("not json")
+        self.assertFalse(early_exit.nothing_to_do(["mail", "claude-code"], '{"session_id": "s1"}'))
+
+    def test_both_programs_stop_before_the_heavy_modules(self):
+        for name in ("hook.py", "hook_quick.py"):
+            program = str(Path(hook.__file__).with_name(name))
+            run = lambda command: subprocess.run(
+                [sys.executable, "-S", "-E", "-X", "importtime", program, "tool", "claude-code"], text=True,
+                capture_output=True, input=json.dumps({"session_id": "s1", "tool_input": {"command": command}}))
+            quick, full = run("ls"), run("bd ready")
+            self.assertEqual((quick.returncode, quick.stdout, full.returncode, full.stdout), (0, "", 0, ""), name)
+            self.assertNotIn("mail_signing", quick.stderr)
+            self.assertIn("mail_signing", full.stderr)
+
+    def test_the_quick_program_records_a_claim_like_hook_py(self):
+        runtime, owner = "claude-code", subprocess.Popen(["sleep", "30"])
+        self.addCleanup(owner.wait)
+        self.addCleanup(owner.kill)
+        path = hook.state_path(runtime, "s1", owner.pid)
+        bridge.save_state(path, {"ownerBirth": hook.process_record(owner.pid)[1]})
+        event = json.dumps({"session_id": "s1", "tool_input": {"command": "bd update x-1 --claim"}})
+        import runpy
+        program = str(Path(hook.__file__).with_name("hook_quick.py"))
+        with patch.object(sys, "argv", [program, "tool", runtime]), patch.object(sys, "stdin", io.StringIO(event)), \
+             patch.object(hook, "harness_process", return_value=(owner.pid, hook.process_record(owner.pid)[1])):
+            runpy.run_path(program, run_name="__main__")
+        self.assertEqual(hook.current_bead(path.with_suffix(".bead")), "x-1")
 
 
 if __name__ == "__main__":

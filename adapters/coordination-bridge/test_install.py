@@ -9,7 +9,8 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "bin" / "install-presence-hook"
-NAMES = ["agy_capture.py", "bridge.py", "hook.py", "mail_mcp.py", "mail_signing.py"]
+NAMES = ["agy_capture.py", "bead_commands.py", "bridge.py", "early_exit.py", "hook.py", "hook_quick.py",
+         "mail_mcp.py", "mail_signing.py"]
 
 
 def run(tmp_path, *extra, check=None):
@@ -108,17 +109,20 @@ def test_from_rev_uses_git_show(tmp_path):
     assert run_fake(root, tmp_path, "--from", "nonexistent").returncode == 1
 
 
-def test_from_rev_can_install_a_revision_before_signed_mail(tmp_path):
+@pytest.mark.parametrize("missing", [["mail_signing.py"], ["bead_commands.py", "early_exit.py", "hook_quick.py"],
+                                     ["bead_commands.py", "early_exit.py", "mail_signing.py", "hook_quick.py"]])
+def test_from_rev_can_install_a_revision_before_later_files(tmp_path, missing):
     root = fake_repo(tmp_path)
-    (root / "adapters/coordination-bridge/mail_signing.py").unlink()
+    for name in missing:
+        (root / "adapters/coordination-bridge" / name).unlink()
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     subprocess.run(["git", "add", "."], cwd=root, check=True)
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t",
-                    "commit", "--no-gpg-sign", "-qm", "Before signed mail"], cwd=root, check=True)
+                    "commit", "--no-gpg-sign", "-qm", "Before the later files"], cwd=root, check=True)
 
     r = run_fake(root, tmp_path, "--from", "HEAD")
     assert r.returncode == 0, r.stderr
-    assert sorted(os.listdir(tmp_path / "bridge")) == NAMES[:-1]
+    assert sorted(os.listdir(tmp_path / "bridge")) == [n for n in NAMES if n not in missing]
 
 
 def test_dry_run_changes_nothing(tmp_path):
