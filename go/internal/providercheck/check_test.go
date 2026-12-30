@@ -58,7 +58,8 @@ func TestCompare(t *testing.T) {
 		"passes":                    {run: []Turn{ok}, want: Passed, tries: 1},
 		"passes on the retry":       {run: []Turn{bad, ok}, want: Passed, tries: 2},
 		"out of usage is no fault":  {run: []Turn{limit}, old: []Turn{ok}, want: OutOfUsage, tries: 1},
-		"only the new build fails":  {run: []Turn{bad}, old: []Turn{ok}, want: Broken, tries: 2, blocks: true},
+		"only the new build fails":  {run: []Turn{bad}, old: []Turn{ok}, want: Broken, tries: 3, blocks: true},
+		"the provider came back":    {run: []Turn{bad, bad, ok}, old: []Turn{ok}, want: Passed, tries: 3},
 		"both fail":                 {run: []Turn{bad}, old: []Turn{bad}, want: Environment, tries: 2},
 		"the old one is out of use": {run: []Turn{bad}, old: []Turn{limit}, want: OutOfUsage, tries: 2},
 		"nothing to compare with":   {run: []Turn{bad}, want: Inconclusive, tries: 2},
@@ -133,9 +134,8 @@ func TestTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	var specs []harnesses.RunSpec
-	r := Runner{Driver: writer{write: true, specs: &specs}, Dir: t.TempDir(), AgyAuthDir: auth,
-		Models: map[string]string{"antigravity": "gemini-x"}}
-	got := r.Turn(context.Background(), "antigravity")
+	r := Runner{Driver: writer{write: true, specs: &specs}, Dir: t.TempDir(), AgyAuthDir: auth}
+	got := r.Turn(context.Background(), "antigravity/gemini-x")
 	if !got.OK || got.InputTokens != 12 || got.OutputTokens != 3 {
 		t.Fatalf("turn = %+v", got)
 	}
@@ -144,10 +144,17 @@ func TestTurn(t *testing.T) {
 		t.Fatalf("the turn must run the configured model on a copy of the sign-in: %+v", spec)
 	}
 	r.Driver = writer{specs: &specs}
-	if got = r.Turn(context.Background(), "antigravity"); got.OK {
+	if got = r.Turn(context.Background(), "antigravity/gemini-x"); got.OK {
 		t.Fatal("a turn that wrote nothing passed")
 	}
-	if got = r.Turn(context.Background(), "claude"); got.OK || len(specs) != 2 {
+	if got = r.Turn(context.Background(), "claude/"); got.OK || len(specs) != 2 {
 		t.Fatalf("a provider with no configured model ran: %+v", got)
+	}
+}
+
+func TestEveryConfiguredModelIsATarget(t *testing.T) {
+	got := Targets([]string{"claude", "codex", "local"}, map[string][]string{"codex": {"a", "b"}, "local": {"deep"}})
+	if want := []string{"claude/", "codex/a", "codex/b", "local/deep"}; !slices.Equal(got, want) {
+		t.Fatalf("targets = %v", got)
 	}
 }

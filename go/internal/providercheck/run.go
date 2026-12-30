@@ -16,9 +16,9 @@ import (
 	"vapula.dev/vapula/internal/harnesses"
 )
 
-// idleTimeout ends a turn that says nothing, early enough that a retry and
-// the old build still fit in Deadline.
-const idleTimeout = 3 * time.Minute
+// idleTimeout ends a turn that says nothing, early enough that two retries
+// and the old build still fit in Deadline.
+const idleTimeout = 2 * time.Minute
 
 // Runner runs author turns the way a job does: the pipeline's driver, routing,
 // worker container and broker grant.
@@ -29,8 +29,6 @@ type Runner struct {
 	Image string
 	// Dir holds the throwaway workspaces.
 	Dir string
-	// Models is the configured model per provider. There is no fallback.
-	Models map[string]string
 	// AgyAuthDir is the Antigravity sign-in; each turn gets a copy, so a
 	// broken program cannot damage the live one.
 	AgyAuthDir string
@@ -44,9 +42,10 @@ var agyFiles = []string{
 	"antigravity-cli/settings.json",
 }
 
-// Turn asks provider to write one file and checks that it did.
-func (r Runner) Turn(ctx context.Context, provider string) Turn {
-	model := r.Models[provider]
+// Turn asks the target's model, "provider/model", to write one file and
+// checks that it did. There is no fallback.
+func (r Runner) Turn(ctx context.Context, target string) Turn {
+	provider, model, _ := strings.Cut(target, "/")
 	nonce := make([]byte, 6)
 	_, _ = rand.Read(nonce)
 	id := hex.EncodeToString(nonce)

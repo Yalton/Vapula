@@ -4,31 +4,40 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/scheduler"
 )
 
-// PinnedModels is the model the fleet's pinned agents name per frontier
-// provider, for the check run before a deploy (cmd/vapula-providercheck).
-// Agents that pick their provider are left out, and the first agent on a
-// provider wins. It only reads.
-func PinnedModels(cfg config.Config) map[string]string {
-	models := map[string]string{}
+// AgentModels is, per frontier provider, the models the fleet's agents run
+// jobs on, for the check before a deploy (cmd/vapula-providercheck): each
+// pinned agent's model and each model an agent that picks its provider names,
+// or the provider's default when no agent names one. It only reads.
+func AgentModels(cfg config.Config) map[string][]string {
+	models := map[string][]string{}
+	add := func(p, m string) {
+		p, m = strings.ToLower(strings.TrimSpace(p)), strings.TrimSpace(m)
+		if m != "" && p != "" && p != "local" && p != "frontier" && !slices.Contains(models[p], m) {
+			models[p] = append(models[p], m)
+		}
+	}
 	settings, err := NewSettingsStore(filepath.Join(cfg.StateDir, "settings.json")).Load()
 	if err == nil {
 		for _, a := range settings.Agents {
-			rt, p := a.Engine.Runtime, strings.ToLower(strings.TrimSpace(a.Engine.Provider))
-			if rt == "" || rt == "auto" || p == "frontier" || p == "local" || a.Engine.Model == "" || models[p] != "" {
+			if a.Archived {
 				continue
 			}
-			models[p] = a.Engine.Model
+			add(a.Engine.Provider, a.Engine.Model)
+			for p, m := range a.Engine.Models {
+				add(p, m)
+			}
 		}
 	}
 	for p, m := range cfg.DefaultModels {
-		if models[p] == "" {
-			models[p] = m
+		if len(models[p]) == 0 {
+			add(p, m)
 		}
 	}
 	return models

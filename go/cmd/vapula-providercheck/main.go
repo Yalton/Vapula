@@ -2,7 +2,8 @@
 // build before it goes live (controller/deploy.sh). It is not vapulad, which
 // ignores its arguments and would start as a daemon.
 //
-// It exits 10 when the new build must not go live, and 0 otherwise.
+// It exits 10 when the new build must not go live, 11 when the day's checks
+// are used up, and 0 otherwise.
 package main
 
 import (
@@ -25,7 +26,10 @@ import (
 	"vapula.dev/vapula/internal/server"
 )
 
-const exitBlocked = 10
+const (
+	exitBlocked = 10
+	exitOverCap = 11
+)
 
 func main() {
 	changed := flag.String("changed", "", "comma-separated repository paths the new build changes")
@@ -34,12 +38,12 @@ func main() {
 	oldBin := flag.String("old-bin", "", "the live build's vapula-providercheck, to compare a failure with")
 	oldImage := flag.String("old-image", "fleet-worker:latest", "the live worker image")
 	build := flag.String("build", "", "the new build's identity; a failed one is not checked again")
-	probe := flag.String("probe", "", "run one turn on this provider, print it as JSON and exit")
+	probe := flag.String("probe", "", "run one turn on this provider/model, print it as JSON and exit")
 	flag.Parse()
 
 	cfg, err := config.LoadFromOS()
 	exitOn(err)
-	runner := newRunner(cfg, *image)
+	runner, models := newRunner(cfg, *image)
 	ctx, cancel := context.WithTimeout(context.Background(), providercheck.Deadline)
 	defer cancel()
 	if *probe != "" {
@@ -69,7 +73,7 @@ func main() {
 	if providercheck.HasPaid(providers) {
 		if state.OverCap(now) {
 			fmt.Printf("provider check: SKIPPED, %d checks ran in the last 24 hours\n", providercheck.DailyChecks)
-			return
+			os.Exit(exitOverCap) // deploys, and leaves the change to be checked
 		}
 		state.Checks = append(state.Checks, now)
 		exitOn(state.Save(statePath)) // counted even when this run is killed
@@ -82,7 +86,7 @@ func main() {
 		}
 	}
 	before := windows(runner.Broker)
-	results := providercheck.Compare(ctx, providers, runner.Turn, old)
+	results := providercheck.Compare(ctx, providercheck.Targets(providers, models), runner.Turn, old)
 	report, err := json.MarshalIndent(map[string]any{
 		"seconds": int(time.Since(now).Seconds()), "results": results,
 		"usage_before": before, "usage_after": windows(runner.Broker),
@@ -108,11 +112,11 @@ func exitOn(err error) {
 	}
 }
 
-// newRunner builds the run code as vapulad does, with the models the fleet's
-// pinned agents name.
-func newRunner(cfg config.Config, image string) providercheck.Runner {
-	models := server.PinnedModels(cfg)
-	models[providercheck.Local] = cfg.ModelID
+// newRunner builds the run code as vapulad does, and lists the models the
+// fleet's agents name.
+func newRunner(cfg config.Config, image string) (providercheck.Runner, map[string][]string) {
+	models := server.AgentModels(cfg)
+	models[providercheck.Local] = []string{cfg.ModelID}
 	return providercheck.Runner{
 		Driver: harnesses.CLIDriver{Backend: harnesses.ACPBackend{
 			ModelBaseURL: cfg.ModelBaseURL, ModelID: cfg.ModelID, ModelAPIKey: cfg.ModelAPIKey,
@@ -121,9 +125,8 @@ func newRunner(cfg config.Config, image string) providercheck.Runner {
 			FrontierRetryWindow: time.Minute,
 		}},
 		Broker: harnesses.DefaultBrokerAdminClient(""), Image: image,
-		Dir: filepath.Join(cfg.StateDir, "provider-check"), Models: models,
-		AgyAuthDir: harnesses.AgyAuthDir(),
-	}
+		Dir: filepath.Join(cfg.StateDir, "provider-check"), AgyAuthDir: harnesses.AgyAuthDir(),
+	}, models
 }
 
 // oldBuild runs a turn with the live build and image.

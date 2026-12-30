@@ -53,9 +53,10 @@ type Result struct {
 // RunFunc runs one author turn on a provider.
 type RunFunc func(ctx context.Context, provider string) Turn
 
-// Compare checks providers at once. A failed turn is retried once; a second
-// failure is compared with old, which is nil when there is no build to
-// compare with.
+// Compare checks targets ("provider/model") at once. A failed turn is
+// retried once; a second failure is compared with old, which is nil when
+// there is no build to compare with. When old passes, the new build gets one
+// more turn, so a provider that came back in between blocks nothing.
 func Compare(ctx context.Context, providers []string, run, old RunFunc) []Result {
 	results := make([]Result, len(providers))
 	var wg sync.WaitGroup
@@ -98,7 +99,18 @@ func one(ctx context.Context, provider string, run, old RunFunc) Result {
 	case ctx.Err() != nil || t.Outcome == "":
 		r.Verdict = Inconclusive
 	case t.OK:
-		r.Verdict = Broken
+		again := safely(ctx, provider, run)
+		r.Turns = append(r.Turns, again)
+		switch {
+		case again.OK:
+			r.Verdict = Passed
+		case again.Outcome == harnesses.OutcomeUsageLimit:
+			r.Verdict = OutOfUsage
+		case ctx.Err() != nil:
+			r.Verdict = Inconclusive
+		default:
+			r.Verdict = Broken
+		}
 	case t.Outcome == harnesses.OutcomeUsageLimit:
 		r.Verdict = OutOfUsage
 	default:

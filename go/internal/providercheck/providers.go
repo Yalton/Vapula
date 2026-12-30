@@ -58,6 +58,22 @@ func Providers(changed []string, imageChanged bool) []string {
 	return out
 }
 
+// Targets is one "provider/model" per model the providers are configured
+// with. A provider with none keeps an empty model, so its turn fails and
+// says so.
+func Targets(providers []string, models map[string][]string) []string {
+	var out []string
+	for _, p := range providers {
+		if len(models[p]) == 0 {
+			out = append(out, p+"/")
+		}
+		for _, m := range models[p] {
+			out = append(out, p+"/"+m)
+		}
+	}
+	return out
+}
+
 // HasPaid reports whether checking providers uses any allowance.
 func HasPaid(providers []string) bool {
 	return slices.ContainsFunc(providers, func(p string) bool { return p != Local })
