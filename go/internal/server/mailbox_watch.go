@@ -22,12 +22,8 @@ const (
 	mailboxSilentKey   = "mailbox_silent:" // + mailbox: the last read a fault was filed for, 0 none
 )
 
-// checkMailboxes runs one pass over the watched mailboxes. Only the
-// WatchFaults loop calls it.
+// checkMailboxes runs one pass over the watched mailboxes.
 func (s *Server) checkMailboxes(ctx context.Context, now time.Time) {
-	if s.faultWatch.mailboxSince.IsZero() {
-		s.faultWatch.mailboxSince = now
-	}
 	held := s.standingMailboxes()
 	for box, hours := range s.SignalsConfig().WatchMailboxes {
 		limit := time.Duration(hours * float64(time.Hour))
@@ -65,9 +61,7 @@ func (s *Server) checkMailbox(ctx context.Context, box string, limit time.Durati
 			return err
 		}
 	}
-	// Half the limit after the first check: a holder that could not reach
-	// vapulad while it was down gets to read before it is judged.
-	if filed != 0 || now.Unix()-read <= int64(limit.Seconds()) || now.Sub(s.faultWatch.mailboxSince) < limit/2 {
+	if filed != 0 || now.Unix()-read <= int64(limit.Seconds()) {
 		return nil
 	}
 	if err := s.FileAgentFault(ctx, scheduler.AgentFault{Title: title, Phase: mailboxUnreadPhase,

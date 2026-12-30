@@ -50,8 +50,6 @@ type faultWatch struct {
 	waitAfter time.Duration
 	// noticeWindow replaces the pager's dedup window when set (a test).
 	noticeWindow time.Duration
-	// mailboxSince is when the mailbox check first ran (mailbox_watch.go).
-	mailboxSince time.Time
 }
 
 // WatchFaults pages the owner about fault beads no agent picks up, and files
