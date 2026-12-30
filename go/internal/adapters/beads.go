@@ -34,6 +34,8 @@ type SourceBead struct {
 	// CreatedAt and UpdatedAt are zero when bd does not report them.
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// DeferUntil is nil when the bead has no defer date.
+	DeferUntil *time.Time `json:"defer_until,omitempty"`
 }
 
 // BeadsSource reads and updates enrolled repositories' Beads databases directly
@@ -145,8 +147,18 @@ func (c CLIBeadsClient) RunAs(ctx context.Context, dir, actor string, args ...st
 	return c.run(ctx, dir, args...)
 }
 
+// ListReady lists the first 100 ready beads, bd ready's own limit.
 func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]SourceBead, error) {
-	out, err := c.run(ctx, database, "ready", "--json")
+	return c.ready(ctx, database)
+}
+
+// ListEveryReady lists all the ready beads.
+func (c CLIBeadsClient) ListEveryReady(ctx context.Context, database string) ([]SourceBead, error) {
+	return c.ready(ctx, database, "--limit", "0")
+}
+
+func (c CLIBeadsClient) ready(ctx context.Context, database string, limit ...string) ([]SourceBead, error) {
+	out, err := c.run(ctx, database, append([]string{"ready", "--json"}, limit...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +179,7 @@ func (c CLIBeadsClient) ListReady(ctx context.Context, database string) ([]Sourc
 func (c CLIBeadsClient) ListAll(ctx context.Context, database string) ([]SourceBead, error) {
 	out, err := c.run(ctx, database, "list", "--json", "--limit", "0")
 	if err != nil {
-		return c.ListReady(ctx, database)
+		return c.ListEveryReady(ctx, database)
 	}
 	beads, err := decodeBeadList(out)
 	if err != nil {
