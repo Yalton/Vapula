@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -76,6 +77,7 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		return "The job's unfinished work could not be saved (" + err.Error() + ").", true
 	}
 	if leftOut != "" {
+		leftOut = ownertext.KeptMarker + " " + leftOut
 		g.recordKept(ctx, js.ThreadID, leftOut)
 		defer func() { note = strings.TrimSpace(note + " " + leftOut) }()
 	}
