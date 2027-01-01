@@ -40,7 +40,8 @@ type VapulaConfig struct {
 	// unless set.
 	Signals notify.Config `json:"signals"`
 	// PrivateScan is what a job's branch must not publish (private_scan.go).
-	PrivateScan scheduler.PrivateScan `json:"private_scan"`
+	// Raw, so that a mistake in it cannot fail the whole file (PrivateScanConfig).
+	PrivateScan json.RawMessage `json:"private_scan,omitempty"`
 }
 
 // LargeJobsBudgetCfg sizes the daily large-job budget:
@@ -165,8 +166,13 @@ func (s *Server) SignalsConfig() notify.Config {
 }
 
 // PrivateScanConfig is config.json "private_scan", read when vapulad started.
+// A mistake in it is logged and leaves the scan on with its built-in patterns.
 func (s *Server) PrivateScanConfig() scheduler.PrivateScan {
-	return s.vapulaCfg.PrivateScan
+	p, err := scheduler.ParsePrivateScan(s.vapulaCfg.PrivateScan)
+	if err != nil {
+		log.Printf("vapula: config.json private_scan is not used, the built-in patterns apply: %v", err)
+	}
+	return p
 }
 
 // CanaryConfig is config.json "canary", read when vapulad started, with

@@ -26,6 +26,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		held, gone          bool
 		merged              string // a file added by a merge commit itself
 		payload             string
+		scan                PrivateScan
 	}{
 		{name: "address", file: "dial " + scanIP, want: "private address in notes.txt"},
 		{name: "home folder", file: scanHome, want: "home folder in notes.txt"},
@@ -41,6 +42,8 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		{name: "documentation examples", file: "a@example.com git@host.org " + "/ho" + "me/user/x 192.0.2.1 icon@2x.png", message: "Co-Authored-By: A <noreply@anthropic.com>"},
 		{name: "repair in a private repository", file: scanIP, private: true, payload: `{"red_repair":true}`, want: "private address in notes.txt"},
 		{name: "private repository", file: scanIP, private: true},
+		// A custom pattern that matches empty text must not stop vapulad.
+		{name: "empty match", file: "clean", scan: PrivateScan{Patterns: map[string]string{"x": "^$"}}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -65,7 +68,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 			if err := isolateGitDir(ctx, repo); err != nil {
 				t.Fatal(err)
 			}
-			if err := (PrivateScan{}).mark(repo, "main", c.payload, c.private); err != nil {
+			if err := c.scan.mark(repo, "main", c.payload, c.private); err != nil {
 				t.Fatal(err)
 			}
 			run := func(args ...string) {
@@ -135,5 +138,22 @@ func TestAReleaseOfHeldWorkWithPrivateDataIsRefused(t *testing.T) {
 	}
 	if pushed := releasedBranches(t, f.bare); pushed != "" || len(heldBundles(f.state)) != 1 {
 		t.Fatalf("pushed %q, bundles %v; want nothing pushed and the bundle kept", pushed, heldBundles(f.state))
+	}
+}
+
+func TestAMistakeInPrivateScanLeavesTheBuiltIns(t *testing.T) {
+	for _, raw := range []string{
+		`[]`, `"on"`, `{"patterns":["x"]}`, `{"pattern":{}}`, `{"allow":1}`,
+		`{"patterns":{"x":"("}}`, `{"patterns":{"x":""}}`, `{"patterns":{"x":"^$"}}`, `{"allow":"x*"}`,
+	} {
+		p, err := ParsePrivateScan([]byte(raw))
+		if err == nil || p.Patterns != nil || p.Allow != "" {
+			t.Errorf("%s: %+v, %v; want the built-ins and an error", raw, p, err)
+		}
+	}
+	for _, raw := range []string{``, `null`, `{}`, `{"patterns":{"x":"secret"},"allow":"^ok$"}`} {
+		if _, err := ParsePrivateScan([]byte(raw)); err != nil {
+			t.Errorf("%s: %v", raw, err)
+		}
 	}
 }

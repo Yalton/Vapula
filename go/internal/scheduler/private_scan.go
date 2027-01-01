@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -35,6 +36,37 @@ var privateDefaults = map[string]string{
 
 // Documentation and placeholder values (RFC 2606 names, noreply senders).
 const privateAllow = `@(?:[\w-]+\.)*(?:example(?:\.com|\.org|\.net)?|test|invalid)$|^(?:noreply|git)@|@users\.noreply\.|@\dx\.|(?:/home/|/Users/|\\Users\\)(?:user|username|you|example|runner)$|^example\.lan$`
+
+// ParsePrivateScan reads config.json "private_scan". On a mistake it returns
+// the built-in patterns (the zero value) and what is wrong.
+func ParsePrivateScan(raw []byte) (PrivateScan, error) {
+	var p PrivateScan
+	if len(raw) == 0 {
+		return p, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		return PrivateScan{}, err
+	}
+	exprs := maps.Clone(p.Patterns)
+	if exprs == nil {
+		exprs = map[string]string{}
+	}
+	if p.Allow != "" {
+		exprs["allow"] = p.Allow
+	}
+	for _, name := range slices.Sorted(maps.Keys(exprs)) {
+		re, err := regexp.Compile(exprs[name])
+		if err != nil {
+			return PrivateScan{}, fmt.Errorf("%s: %w", name, err)
+		}
+		if re.MatchString("") {
+			return PrivateScan{}, fmt.Errorf("%s: the pattern matches empty text", name)
+		}
+	}
+	return p, nil
+}
 
 // mark records, in the git directory the worker cannot reach, that pushes
 // from this checkout are scanned.
@@ -98,13 +130,13 @@ func scanPush(ctx context.Context, repoDir, askpass string) error {
 			return err
 		}
 		found := func(text string) bool {
-			return slices.ContainsFunc(re.FindAllString(text, -1), func(m string) bool { return !allow.MatchString(m) })
+			return slices.ContainsFunc(re.FindAllString(text, -1), func(m string) bool { return m != "" && !allow.MatchString(m) })
 		}
 		if found(messages) {
 			return errors.New("not pushed: " + kind + " in a commit message")
 		}
 		// A name is relative: a match that starts with "/" is a folder called home.
-		if slices.ContainsFunc(re.FindAllString(names, -1), func(m string) bool { return m[0] != '/' && !allow.MatchString(m) }) {
+		if slices.ContainsFunc(re.FindAllString(names, -1), func(m string) bool { return m != "" && m[0] != '/' && !allow.MatchString(m) }) {
 			return errors.New("not pushed: " + kind + " in a file name")
 		}
 		file, header := "", false
