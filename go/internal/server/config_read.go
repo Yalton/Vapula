@@ -79,17 +79,6 @@ func dropRetired(node any, path []string, keys []string) {
 	}
 }
 
-// strictDecode refuses a key the target has no field for.
-func strictDecode(doc any, target any) error {
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	return dec.Decode(target)
-}
-
 // configMistake words a decode error without the value that caused it.
 func configMistake(err error) error {
 	var wrong *json.UnmarshalTypeError

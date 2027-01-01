@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"encoding/json"
 	"log"
 	"os"
 	"strings"
@@ -131,6 +133,17 @@ type VapulaComputeRunner struct {
 	Name         string `json:"name"`
 	TokenSHA256  string `json:"token_sha256"`
 	TicketSecret string `json:"ticket_secret"`
+}
+
+// strictDecode refuses a key the target has no field for.
+func strictDecode(doc any, target any) error {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(target)
 }
 
 // SignalsConfig is config.json "signals", read when vapulad started.

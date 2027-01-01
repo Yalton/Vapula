@@ -132,4 +132,7 @@ func TestALaterReadOfABrokenFileKeepsTheSettingsInUse(t *testing.T) {
 	if len(beads.created) != 1 || len(beads.notes) != 0 {
 		t.Fatalf("filed %d, noted %d", len(beads.created), len(beads.notes))
 	}
+	if d := beads.created[0].Description; !strings.Contains(d, `"api_clients"`) {
+		t.Fatalf("the bead does not name the key: %s", d)
+	}
 }
