@@ -27,6 +27,7 @@ type fakeBranchForge struct {
 	state    string
 	statuses []map[string]any
 	repoDown bool
+	down     string // a path part that answers 500: "branches" or "commits"
 	hits     int
 }
 
@@ -66,7 +67,16 @@ func (f *fakeBranchForge) handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"state": f.state, "statuses": f.statuses})
 	})
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		down := f.down != "" && strings.Contains(r.URL.Path, "/"+f.down+"/")
+		f.mu.Unlock()
+		if down {
+			http.Error(w, `{"message":"broken"}`, http.StatusInternalServerError)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // watchBeads is a fault database that records what the watch files and notes.
@@ -343,6 +353,60 @@ func TestTheDefaultBranchWatchWaitsForConfigAndAWorkingForge(t *testing.T) {
 	srv.checkDefaultBranches(ctx)
 	if len(fb.created) != 0 {
 		t.Fatalf("created %d beads for a not-required failure alone", len(fb.created))
+	}
+}
+
+// vap-fwuri: a repository that cannot be read three passes in a row gets one
+// fault of its own, and a good read starts the count again.
+func TestTheDefaultBranchWatchReportsAnUnreadableRepository(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	ff := &fakeBranchForge{}
+	ts := httptest.NewServer(ff.handler())
+	t.Cleanup(ts.Close)
+	srv.forge = adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second)
+	fb := &watchBeads{}
+	srv.faultBeads = fb
+	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
+	saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = []string{"agents/Vapula"} })
+	ff.set("aaa111", "success", status("ci/go-unit", "success", ""))
+	pass := func(down string, times, beads int) {
+		t.Helper()
+		ff.mu.Lock()
+		ff.down = down
+		ff.mu.Unlock()
+		for range times {
+			srv.checkDefaultBranches(context.Background())
+		}
+		if len(fb.created) != beads {
+			t.Fatalf("after %d passes with %q down: %d beads, want %d", times, down, len(fb.created), beads)
+		}
+	}
+
+	pass("branches", 2, 0)
+	pass("", 1, 0) // a good read resets the count
+	pass("commits", 2, 0)
+	pass("branches", 1, 1)
+	pass("commits", 3, 1) // filed once, with no repeat notes
+	if notes := fb.allNotes(); len(notes) != 0 {
+		t.Fatalf("notes = %q, want none", notes)
+	}
+	b := fb.created[0]
+	if b.Title != "In agents/Vapula, Vapula cannot read the default branch" {
+		t.Fatalf("title = %q", b.Title)
+	}
+	if got := faultBeadRepo(b.Description); got != "agents/Vapula" {
+		t.Fatalf("faultBeadRepo = %q from:\n%s", got, b.Description)
+	}
+	line := faultBeadLine(adapters.SourceBead{Labels: b.Labels, Description: b.Description})
+	if line != "In Vapula, Vapula cannot read the default branch, so failing checks go unseen." {
+		t.Fatalf("phone line = %q", line)
+	}
+
+	// A second repository, here one the forge does not have, gets its own.
+	saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = []string{"agents/Vapula", "agents/gone"} })
+	pass("", 3, 2)
+	if got := fb.created[1].Title; got != "In agents/gone, Vapula cannot read the default branch" {
+		t.Fatalf("title = %q", got)
 	}
 }
 
