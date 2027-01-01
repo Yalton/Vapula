@@ -21,9 +21,10 @@ type VapulaConfig struct {
 	Repos         []string            `json:"repos"`
 	Compute       VapulaComputeConfig `json:"compute"`
 	Coordination  CoordPrincipalsCfg  `json:"coordination"`
-	// Orchestrator is the daily brake GET /api/v1/orchestrator/budget
-	// reports to an orchestrator (vap-ygek.12).
-	Orchestrator OrchestratorBudgetCfg `json:"orchestrator"`
+	// Orchestrator holds the zone large_jobs falls back to.
+	Orchestrator OrchestratorCfg `json:"orchestrator"`
+	// UsageGuard is set only in test configurations (usage_source.go).
+	UsageGuard UsageGuardTestCfg `json:"usage_guard,omitzero"`
 	// ProjectStates names where stopped projects are read from, so intake
 	// does not offer them (vap-yk2y.8; project_states.go).
 	ProjectStates ProjectStatesCfg `json:"project_states"`
@@ -52,14 +53,16 @@ type LargeJobsBudgetCfg struct {
 	Timezone    string `json:"timezone,omitempty"`
 }
 
-// OrchestratorBudgetCfg caps unattended orchestrator work per day: at most
-// DailyCap handoff jobs on frontier agents, and per frontier provider at
-// most MaxDailyWeeklyPct points of its 7-day window, the day counted in
-// Timezone. Zero values take the defaults (20, 7.5, the host's zone).
-type OrchestratorBudgetCfg struct {
-	DailyCap          *int    `json:"daily_cap,omitempty"`
-	MaxDailyWeeklyPct float64 `json:"max_daily_weekly_pct,omitempty"`
-	Timezone          string  `json:"timezone,omitempty"`
+// OrchestratorCfg is config.json "orchestrator".
+type OrchestratorCfg struct {
+	Timezone string `json:"timezone,omitempty"`
+}
+
+// UsageGuardTestCfg is config.json "usage_guard" of a test configuration.
+type UsageGuardTestCfg struct {
+	// ReadingsFile makes the usage guard read this file instead of asking the
+	// credential broker: the fake reader.
+	ReadingsFile string `json:"readings_file,omitempty"`
 }
 
 // CoordPrincipalsCfg holds coordination-bridge principal registrations from config.json.

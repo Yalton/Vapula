@@ -104,22 +104,53 @@ Queues a direct job and answers the job with 201.
 
 Any other field is refused with 400 naming it. The `client_ref` lookup, the open-job count and the insert run under one lock, so a retried POST never makes a second job.
 
-### GET /api/v1/orchestrator/budget
+### GET /api/v1/usage-guard
 
-The daily brake on unattended orchestrator work. Ancilla's orchestrator sends nothing unless this answers 200, and sends frontier work only to a provider whose slice is `available`; the operation map shows the providers as headroom. It always answers 200 when Vapula is up, with each provider it cannot measure marked unavailable and why.
+Whether work may start now, and on which provider. Every starter of background work asks it. It changes nothing; a start the owner asked for is written to vapulad's log. Any token may read it.
+
+| Parameter | Meaning |
+|---|---|
+| `kind` | `background` (default), `basic` or `owner-asked`. The starter's own settings say what is basic (renewing sign-ins, alerts, backups, supervisor checks, restores, repairs of an outage); an agent does not choose it. Work an automation, a schedule or another bot started on its own is background. |
+| `reason` | Required with `owner-asked`: what the owner asked for, in a few words. Logged (up to 200 characters). |
+| `provider` | Optional: `claude`, `codex`, `gemini`. Without it the answer names the first provider with room. |
+
+It answers 200 for yes and for no; 400 names a bad `kind`, `provider` or a missing `reason`.
 
 ```json
-{"day": "2026-12-12", "timezone": "America/Chicago", "daily_cap": 20, "used_today": 3,
- "remaining_runs": 17, "max_daily_weekly_pct": 7.5,
- "providers": {"claude": {"provider": "claude", "day": "2026-12-12", "measured": true, "available": true,
-   "baseline_pct": 40, "current_pct": 42.5, "headroom_pct": 57.5, "burned_pct": 2.5,
-   "remaining_pct": 5, "limit_pct": 7.5, "reason": ""}, "codex": {...}, "antigravity": {...}}}
+{"version": 1, "kind": "background", "allowed": false, "provider": "claude",
+ "reason": "Claude has used 91 percent of its week, and background work stops at 90. Its week starts again Mon Jan 4 10:51 AM CST. Codex can take it (14 percent of its week used).",
+ "providers": {
+  "claude": {"limit_percent": 90, "used_percent": 91, "resets_at": "2027-01-04T16:51:00Z", "read_at": "2027-01-01T14:05:00Z", "age_seconds": 40, "has_room": false, "reason": "Claude has used 91 percent of its week, ..."},
+  "codex": {"limit_percent": null, "used_percent": 14, "resets_at": "2027-01-06T12:00:00Z", "read_at": "2027-01-01T14:05:00Z", "age_seconds": 40, "has_room": true},
+  "gemini": {"limit_percent": null, "resets_at": null, "has_room": true}}}
 ```
 
-- `used_today` counts the handoff jobs created since midnight (in `timezone`, else the host's zone) on agents not on the local model; `remaining_runs` is `daily_cap` less that. Local work is not capped.
-- Each provider's `current_pct` is its 7-day usage as the broker reads it. `baseline_pct` is the first reading of the day, so `burned_pct` is what the day used. When usage drops, the window has reset and the baseline goes to 0. A provider is `available` while `burned_pct` is under `limit_pct`. `headroom_pct` is 100 less `current_pct`.
-- A provider the broker cannot read (no login, the broker down; antigravity, which the broker does not meter) has `measured: false`, `available: false` and the reason.
-- The limits are config.json's `orchestrator` block, every key optional: `{"daily_cap": 20, "max_daily_weekly_pct": 7.5, "timezone": "America/Chicago"}`; without `timezone` the day is the host's.
+The rule:
+
+- Only background work on a provider with a limit is held back: at or over the limit, or when the last good reading is older than `max_age_minutes` or missing.
+- Basic work, work the owner asked for, and a provider without a limit never need a reading. A provider without a limit whose week is known to be at 100 percent has `has_room: false`, so nobody is sent there; naming it still answers yes.
+- A provider that cannot be read keeps its last good reading with its old `read_at`, and `reason` says what fails. The readings are kept in `<state dir>/usage-readings.json` across restarts.
+- A provider never read has no `used_percent`. The broker does not read Gemini, so on a normal install it has none.
+
+Settings are `fleet.usage_guard` in the settings (`GET`/`PUT /api/settings`); what is left out takes these defaults, and the next save keeps them:
+
+```json
+{"max_age_minutes": 30, "answer_file": "~/.local/state/usage-guard/answer.json",
+ "providers": [{"name": "claude", "limit_percent": 90}, {"name": "codex"}, {"name": "gemini", "source": "antigravity"}]}
+```
+
+`name` is what the answer calls a provider, `source` its name at the broker, and a provider without `limit_percent` has no limit. The order is the order work is offered in. This limit is separate from `fleet.usage_threshold`, which gates Vapula's own jobs.
+
+**Answer file.** vapulad writes `answer_file` every 5 minutes on its own machine for a hook that may not use the network: `{"version": 1, "providers": {...}}`, the entries as above. `""` writes none. The reply of the address holds the same two fields, so another machine can save it as it is:
+
+```sh
+d=~/.local/state/usage-guard; mkdir -p "$d"
+curl -fsS -m 20 -H @"$HEADER_FILE" "$VAPULA_URL/api/v1/usage-guard" -o "$d/answer.tmp" && mv "$d/answer.tmp" "$d/answer.json"
+```
+
+`HEADER_FILE` holds the line `Authorization: Bearer <token>`, mode 0600, so the token is not on the command line. A failed request leaves the old file, whose `read_at` then ages.
+
+**Test configuration only.** `config.json` `"usage_guard": {"readings_file": "..."}` replaces the broker with a fake reader of that file (`{"claude": {"used_percent": 91, "resets_at": "...", "read_at": "..."}}`, keyed by `source`). `bin/tests/usage_guard_writer STATE FILE` writes an answer file in one state of the shared test with it.
 
 ## Goal jobs
 

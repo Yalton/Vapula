@@ -33,6 +33,23 @@ func exitOn(what string, err error) {
 	}
 }
 
+// newServer builds the server as vapulad runs it.
+func newServer(cfg config.Config, st *store.Store, limits config.LoadedLimits, sessions *harnesses.SessionRegistry,
+	jobStops *scheduler.JobStops, forge adapters.Forge, forgeToken, ghToken string) *server.Server {
+	srvOpts := []server.Option{
+		server.WithSessions(sessions),
+		server.WithJobStopper(jobStops),
+		server.WithForge(forge),
+		server.WithForgeToken(forgeToken),
+		server.WithGitHubToken(ghToken),
+		server.WithLimits(limits),
+	}
+	if cfg.RequireAuth {
+		srvOpts = append(srvOpts, server.WithScryptAuth())
+	}
+	return server.New(cfg, st, srvOpts...)
+}
+
 func main() {
 	cfg, err := config.LoadFromOS()
 	exitOn("config", err)
@@ -47,18 +64,7 @@ func main() {
 
 	sessions := harnesses.NewSessionRegistry()
 	jobStops := scheduler.NewJobStops()
-	srvOpts := []server.Option{
-		server.WithSessions(sessions),
-		server.WithJobStopper(jobStops),
-		server.WithForge(forge),
-		server.WithForgeToken(forgeToken),
-		server.WithGitHubToken(ghToken),
-		server.WithLimits(limits),
-	}
-	if cfg.RequireAuth {
-		srvOpts = append(srvOpts, server.WithScryptAuth())
-	}
-	srv := server.New(cfg, st, srvOpts...)
+	srv := newServer(cfg, st, limits, sessions, jobStops, forge, forgeToken, ghToken)
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           srv.Handler(),
@@ -269,6 +275,7 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // default-branch watches.
 func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
 	go srv.WatchFaults(ctx, signals.OwnerAlert)
+	go srv.WatchUsage(ctx) // the usage guard's answer file (vap-9dhmp)
 	go srv.WatchPower(ctx)
 	go srv.WatchDefaultBranches(ctx) // a red default branch files a bead (vap-5d5n)
 	go runApprovalSweep(ctx, st)

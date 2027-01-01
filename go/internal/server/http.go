@@ -90,7 +90,10 @@ type Server struct {
 	agyModels *agyModels
 	// projectStates drops stopped projects from intake (project_states.go).
 	projectStates *projectStatesCache
-	// now is the clock the orchestrator budget's day is read from.
+	// usageGuard holds the readings GET /api/v1/usage-guard answers from
+	// (usage_guard.go).
+	usageGuard *usageGuard
+	// now is the server's clock; time.Now unless a test sets it.
 	now func() time.Time
 	// summaries are the owner's plain summaries of stopped jobs
 	// (owner_summary.go).
@@ -119,6 +122,7 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 	s.agyCredits = newAgyCreditsGate(cfg.StateDir, cfg.WorkerImage)
 	s.agyCredits.fault = s.fileAgyCreditsFault
 	s.agyModels = newAgyModels(cfg.WorkerImage)
+	s.usageGuard = newUsageGuard(cfg.StateDir, vcfg.UsageGuard.ReadingsFile, s.brokerStatus)
 	for _, opt := range opts {
 		opt(s)
 	}
