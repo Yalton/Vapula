@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // largeFixture is the job API fixture with Nova (a frontier agent on claude
@@ -23,7 +24,7 @@ func largeFixture(t *testing.T, claude, codex float64, cap int) (*Server, string
 	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(settings), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	srv.vapulaCfg.LargeJobs = LargeJobsBudgetCfg{DailyCap: &cap, Timezone: "America/Chicago"}
+	srv.vapulaCfg.LargeJobs = hostconfig.LargeJobsBudgetCfg{DailyCap: &cap, Timezone: "America/Chicago"}
 	srv.now = func() time.Time { return time.Date(2026, 12, 12, 20, 0, 0, 0, time.UTC) }
 	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
 		return map[string]harnesses.BrokerProviderStatus{

@@ -14,6 +14,7 @@ import (
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/store"
 )
@@ -27,7 +28,7 @@ type Server struct {
 	// MCP submits (large_budget.go); the REST submit holds submitMu.
 	largeMu   sync.Mutex
 	cfg       config.Config
-	vapulaCfg VapulaConfig
+	vapulaCfg hostconfig.VapulaConfig
 	// loginGuesses limits wrong passwords at POST /login (login_limit.go).
 	loginGuesses *loginLimiter
 	coordV1      *coordV1State // the coordination principals and sessions, so Settings can revoke one
@@ -94,7 +95,7 @@ type Server struct {
 	authRequired bool
 	// configProblems is what was wrong with config.json at start, and
 	// configFaultSaid what has been filed about it (config_read.go).
-	configProblems  ConfigProblems
+	configProblems  hostconfig.ConfigProblems
 	configFaultMu   sync.Mutex
 	configFaultSaid map[string]bool
 	// usageGuard holds the readings GET /api/v1/usage-guard answers from
@@ -109,7 +110,7 @@ type Server struct {
 
 // New constructs a Server wired to cfg and st.
 func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
-	vcfg, problems := ReadVapulaConfig("")
+	vcfg, problems := hostconfig.ReadVapulaConfig("")
 	if problems.File != nil {
 		vcfg = withoutAccess(vcfg)
 	}
@@ -158,7 +159,7 @@ func WithPassword(password string) Option {
 
 // WithAPIClients adds bearer-token API clients, as config.json's
 // api_clients does (tests).
-func WithAPIClients(clients ...VapulaAPIClient) Option {
+func WithAPIClients(clients ...hostconfig.VapulaAPIClient) Option {
 	return func(s *Server) {
 		for _, c := range clients {
 			s.vapulaCfg.APIClients = append(s.vapulaCfg.APIClients, c)

@@ -143,12 +143,12 @@ func (s *Server) registerProjectRoutes() {
 			writeError(w, r, http.StatusBadRequest, "repo is required", "repo", nil)
 			return
 		}
-		if c := requestClient(r); c.scoped() {
+		if c := requestClient(r); c.Scoped() {
 			agent := body.Agent
 			if agent == "" {
 				agent = "local"
 			}
-			if !c.allowsRepo(body.Repo) || !c.allowsContact(agent) {
+			if !c.AllowsRepo(body.Repo) || !c.AllowsContact(agent) {
 				writeError(w, r, http.StatusForbidden, "this token may not hand off "+body.Repo+" to agent "+agent, "repo", nil)
 				return
 			}

@@ -1,14 +1,12 @@
-package server
+package hostconfig
 
 import (
 	"encoding/json"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // Narrowing an owner client with --repo takes its owner power away, and an
@@ -66,52 +64,5 @@ func TestConfigEditsAreLockedKeepNumbersAndFollowLinks(t *testing.T) {
 	var cfg VapulaConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil || len(cfg.APIClients) != 8 {
 		t.Fatalf("want 8 clients, got %d (%v)", len(cfg.APIClients), err)
-	}
-}
-
-// A login made before the password was last set is refused once vapulad
-// restarts with the new config.
-func TestALoginFromBeforeAPasswordChangeEnds(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	path := filepath.Join(home, ".config", "vapula", "config.json")
-	if err := SetOwnerPassword(path, "first password"); err != nil {
-		t.Fatal(err)
-	}
-	cfg, _ := LoadVapulaConfig(path)
-	if cfg.PasswordSetAt == 0 {
-		t.Fatal("password_set_at not stored")
-	}
-	_, ts, st := newTestServer(t, WithScryptAuth())
-	// A login saved a minute before the password was set.
-	cookie := "old-session"
-	old := time.Unix(cfg.PasswordSetAt, 0).Add(-time.Minute)
-	if err := st.SaveWebSession(t.Context(), tokenSHA256(cookie), old, old.Add(24*time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/threads", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("an old login got %d", resp.StatusCode)
-	}
-	// A login made after it still works.
-	cookie = "new-session"
-	now := time.Now()
-	if err := st.SaveWebSession(t.Context(), tokenSHA256(cookie), now, now.Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/threads", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
-	if resp, err = http.DefaultClient.Do(req); err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("a new login got %d", resp.StatusCode)
 	}
 }

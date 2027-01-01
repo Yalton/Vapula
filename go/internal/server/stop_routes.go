@@ -28,7 +28,7 @@ const stopMailSender = "vapula"
 // A client with no token_sha256 cannot sign in, so cannot read the job,
 // and is no sender either.
 func (s *Server) StopSender(client string) string {
-	if c := s.apiClient(client); c.scoped() && c.TokenSHA256 != "" {
+	if c := s.apiClient(client); c.Scoped() && c.TokenSHA256 != "" {
 		return c.Name
 	}
 	return ""
@@ -51,7 +51,7 @@ func (s *Server) routedNow(r *store.ThreadStopRoute, th store.Thread) bool {
 // standing mailbox reads the job through the API, and is sent nothing.
 func (s *Server) TellSender(ctx context.Context, sender string, e notify.JobEnd) error {
 	c := s.apiClient(sender)
-	if !c.scoped() || len(c.Mailboxes) == 0 || s.store == nil {
+	if !c.Scoped() || len(c.Mailboxes) == 0 || s.store == nil {
 		return nil
 	}
 	// The first mailbox this client holds: a name another client claimed

@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"vapula.dev/vapula/internal/coord"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -30,21 +30,18 @@ import (
 // is in no repository, so that is cross-repository mail and needs
 // message:any-repo, as any other mail across repositories does.
 
-// standingMailboxName is the form of a standing mailbox name.
-var standingMailboxName = regexp.MustCompile(`^[a-z][a-z0-9-]{2,47}$`)
-
 // standingMailboxes maps each standing mailbox name to the scoped client
 // that holds it. A malformed name, one an owner token names, or a second
 // claim on a name is skipped (the policy file's parser refuses them).
 func (s *Server) standingMailboxes() map[string]string {
 	out := map[string]string{}
 	for _, c := range s.vapulaCfg.APIClients {
-		if !c.scoped() {
+		if !c.Scoped() {
 			continue
 		}
 		for _, b := range c.Mailboxes {
 			// "vapula" signs Vapula's own mail (stopMailSender), so no client may hold it.
-			if _, taken := out[b]; !taken && standingMailboxName.MatchString(b) && b != stopMailSender {
+			if _, taken := out[b]; !taken && hostconfig.StandingMailboxName.MatchString(b) && b != stopMailSender {
 				out[b] = c.Name
 			}
 		}
@@ -64,14 +61,14 @@ func (s *Server) standingMailboxNames() []string {
 }
 
 // ownsMailbox reports whether c holds standing mailbox name.
-func (s *Server) ownsMailbox(c *VapulaAPIClient, name string) bool {
+func (s *Server) ownsMailbox(c *hostconfig.VapulaAPIClient, name string) bool {
 	return name != "" && s.standingMailboxes()[name] == c.Name
 }
 
 // mayMailStanding is whether a session principal may mail a standing
 // mailbox: it is mail across repositories, so it needs message:any-repo.
-func mayMailStanding(p CoordPrincipalSpec) bool {
-	return p.allows(scopeMessage) && p.allows(scopeMessageAny)
+func mayMailStanding(p hostconfig.CoordPrincipalSpec) bool {
+	return p.Allows(hostconfig.ScopeMessage) && p.Allows(hostconfig.ScopeMessageAny)
 }
 
 // errNoMailbox is a scoped mail call naming a mailbox the client does not
@@ -82,7 +79,7 @@ var errNoMailbox = errors.New("this token may use only its own mailboxes")
 // list_agents, send, inbox and ack, each held to c's standing mailboxes.
 // The owner's questions (ask_owner, check_answers, mark_acted) are not
 // offered.
-func (s *Server) scopedMailMCP(r *http.Request, c *VapulaAPIClient, req coord.MCPRequest) map[string]any {
+func (s *Server) scopedMailMCP(r *http.Request, c *hostconfig.VapulaAPIClient, req coord.MCPRequest) map[string]any {
 	return coord.MCPServer{
 		Name: "vapula-mail", Title: "Vapula agent mail", Version: "1.0.0",
 		Instructions: "Read and send Vapula agent mail as this token's standing mailbox (" + strings.Join(c.Mailboxes, ", ") +
@@ -95,7 +92,7 @@ func (s *Server) scopedMailMCP(r *http.Request, c *VapulaAPIClient, req coord.MC
 	}.Handle(r.Context(), req)
 }
 
-func (s *Server) callScopedMailTool(ctx context.Context, c *VapulaAPIClient, name string, args map[string]any) (any, error) {
+func (s *Server) callScopedMailTool(ctx context.Context, c *hostconfig.VapulaAPIClient, name string, args map[string]any) (any, error) {
 	str := func(keys ...string) string {
 		for _, k := range keys {
 			if v, ok := args[k].(string); ok && strings.TrimSpace(v) != "" {
@@ -301,15 +298,15 @@ func randomMailID() string {
 // A caller without message:any-repo gets an empty list.
 func (s *Server) handleStandingMailboxes(cv *coordV1State) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var p CoordPrincipalSpec
+		var p hostconfig.CoordPrincipalSpec
 		if sess, ok := cv.authSession(r); ok {
 			p, _ = cv.principalOf(sess)
 		} else if p, ok = cv.authPrincipal(r); !ok {
 			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
-		if !p.allows(scopeDiscover) {
-			writeScopeError(w, r, scopeDiscover)
+		if !p.Allows(hostconfig.ScopeDiscover) {
+			writeScopeError(w, r, hostconfig.ScopeDiscover)
 			return
 		}
 		out := make([]map[string]any, 0)

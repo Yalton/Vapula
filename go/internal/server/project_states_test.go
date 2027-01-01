@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/store"
 )
@@ -110,7 +111,7 @@ func TestIntakeSkipsRepositoriesOfStoppedProjects(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(config.Config{StateDir: state}, st)
-	s.projectStates = newProjectStatesCache(ProjectStatesCfg{StolasURL: stolas.URL, TokenFile: tokenFile})
+	s.projectStates = newProjectStatesCache(hostconfig.ProjectStatesCfg{StolasURL: stolas.URL, TokenFile: tokenFile})
 
 	all := "yalt/Tulpa,Yalton/old,yalt/BlenderRasterPlugin,agents/agent-integration-lab,yalt/shared"
 	want := "yalt/BlenderRasterPlugin,agents/agent-integration-lab,yalt/shared"
@@ -134,11 +135,11 @@ func TestIntakeSkipsRepositoriesOfStoppedProjects(t *testing.T) {
 	}
 
 	// Never read: nothing is dropped. No URL: the filter is off.
-	fresh := newProjectStatesCache(ProjectStatesCfg{StolasURL: stolas.URL, TokenFile: tokenFile})
+	fresh := newProjectStatesCache(hostconfig.ProjectStatesCfg{StolasURL: stolas.URL, TokenFile: tokenFile})
 	if got := len(fresh.filter(make([]intake.EnrolledRepo, 2))); got != 2 {
 		t.Fatalf("a filter that never read states dropped repositories: %d left", got)
 	}
-	if newProjectStatesCache(ProjectStatesCfg{}) != nil {
+	if newProjectStatesCache(hostconfig.ProjectStatesCfg{}) != nil {
 		t.Fatal("with no stolas_url the filter must be off")
 	}
 }

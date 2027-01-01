@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 
 	"vapula.dev/vapula/internal/harnesses"
@@ -587,7 +588,7 @@ func (s *Server) handleOperatorCredentials(w http.ResponseWriter, r *http.Reques
 
 // sameAccess reports whether two configs grant the same password, tokens
 // and scopes, i.e. whether vapulad already runs with a.
-func sameAccess(a, b VapulaConfig) bool {
+func sameAccess(a, b hostconfig.VapulaConfig) bool {
 	ja, _ := json.Marshal([]any{a.PasswordScrypt, a.APIClients, a.Coordination})
 	jb, _ := json.Marshal([]any{b.PasswordScrypt, b.APIClients, b.Coordination})
 	return string(ja) == string(jb)

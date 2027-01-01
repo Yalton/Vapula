@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/crypto/scrypt"
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/store"
 )
@@ -43,12 +44,12 @@ func TestScryptAuthAndComputePoolV2Ticket(t *testing.T) {
 
 	cfg := config.Config{StateDir: t.TempDir()}
 	srv := New(cfg, st, func(s *Server) {
-		s.vapulaCfg = VapulaConfig{
+		s.vapulaCfg = hostconfig.VapulaConfig{
 			PasswordScrypt: stored,
-			APIClients:     []VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(cSum[:]), MayRunCompute: true}},
-			Compute: VapulaComputeConfig{
+			APIClients:     []hostconfig.VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(cSum[:]), MayRunCompute: true}},
+			Compute: hostconfig.VapulaComputeConfig{
 				Enabled: true,
-				Runners: []VapulaComputeRunner{{
+				Runners: []hostconfig.VapulaComputeRunner{{
 					Name:         "pool-1",
 					TokenSHA256:  hex.EncodeToString(rSum[:]),
 					TicketSecret: "0123456789abcdef0123456789abcdef",

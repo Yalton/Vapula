@@ -12,8 +12,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -24,10 +26,10 @@ func credServer(t *testing.T, forgeURL, tokenFile string) (string, *http.Client)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	path := filepath.Join(home, ".config", "vapula", "config.json")
-	if err := SetOwnerPassword(path, "owner password"); err != nil {
+	if err := hostconfig.SetOwnerPassword(path, "owner password"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := EditAPIClient(path, APIClientEdit{Name: "scoped", Repos: []string{"a/b"}}); err != nil {
+	if _, err := hostconfig.EditAPIClient(path, hostconfig.APIClientEdit{Name: "scoped", Repos: []string{"a/b"}}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := store.Open(filepath.Join(home, "v.db"))
@@ -115,7 +117,7 @@ func TestTheOwnerChangesSecretsFromSettings(t *testing.T) {
 	if code, out, _ := postCred(t, c, url, map[string]any{"kind": "password", "current_password": "owner password", "new_password": "a new password"}, ""); code != http.StatusOK {
 		t.Fatalf("password: %d %v", code, out)
 	}
-	cfg, _ := LoadVapulaConfig("")
+	cfg, _ := hostconfig.LoadVapulaConfig("")
 	if !CheckScryptPassword(cfg.PasswordScrypt, "a new password") || len(cfg.APIClients) != 2 {
 		t.Fatalf("config after the changes: %d clients", len(cfg.APIClients))
 	}
@@ -134,16 +136,16 @@ func TestSettingsLeavesAPolicyFileClientsScopes(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := SetOwnerPassword(filepath.Join(dir, "config.json"), "owner password"); err != nil {
+	if err := hostconfig.SetOwnerPassword(filepath.Join(dir, "config.json"), "owner password"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := EditAPIClient(filepath.Join(dir, "config.json"), APIClientEdit{Name: "ci", Repos: []string{"a/b"}}); err != nil {
+	if _, err := hostconfig.EditAPIClient(filepath.Join(dir, "config.json"), hostconfig.APIClientEdit{Name: "ci", Repos: []string{"a/b"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "api-clients.json"), []byte(`{"clients":[{"name":"ci","repos":["a/b"]}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if cfg, _ := LoadVapulaConfig(""); len(cfg.APIClients) != 1 || !cfg.APIClients[0].FromPolicyFile {
+	if cfg, _ := hostconfig.LoadVapulaConfig(""); len(cfg.APIClients) != 1 || !cfg.APIClients[0].FromPolicyFile {
 		t.Fatal("api-clients.json did not mark the client")
 	}
 	st, err := store.Open(filepath.Join(home, "v.db"))
@@ -173,14 +175,14 @@ func TestSettingsChangesThatEndAccessApplyAtOnce(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	path := filepath.Join(home, ".config", "vapula", "config.json")
-	if err := SetOwnerPassword(path, "owner password"); err != nil {
+	if err := hostconfig.SetOwnerPassword(path, "owner password"); err != nil {
 		t.Fatal(err)
 	}
-	clientToken, err := EditAPIClient(path, APIClientEdit{Name: "pre", Owner: true})
+	clientToken, err := hostconfig.EditAPIClient(path, hostconfig.APIClientEdit{Name: "pre", Owner: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	principalToken, err := EditCoordPrincipal(path, CoordPrincipalEdit{ID: "desk", Repos: []string{"a/b"}, Enable: true})
+	principalToken, err := hostconfig.EditCoordPrincipal(path, hostconfig.CoordPrincipalEdit{ID: "desk", Repos: []string{"a/b"}, Enable: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,5 +288,52 @@ func TestSettingsChangesThatEndAccessApplyAtOnce(t *testing.T) {
 	}
 	if code, _, _ := postCred(t, owner, ts.URL, map[string]any{"kind": "password", "current_password": "a new password", "new_password": "another password"}, ""); code != http.StatusTooManyRequests {
 		t.Fatalf("after %d wrong guesses the right password must wait: %d", credentialGuessLimit, code)
+	}
+}
+
+// A login made before the password was last set is refused once vapulad
+// restarts with the new config.
+func TestALoginFromBeforeAPasswordChangeEnds(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, ".config", "vapula", "config.json")
+	if err := hostconfig.SetOwnerPassword(path, "first password"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := hostconfig.LoadVapulaConfig(path)
+	if cfg.PasswordSetAt == 0 {
+		t.Fatal("password_set_at not stored")
+	}
+	_, ts, st := newTestServer(t, WithScryptAuth())
+	// A login saved a minute before the password was set.
+	cookie := "old-session"
+	old := time.Unix(cfg.PasswordSetAt, 0).Add(-time.Minute)
+	if err := st.SaveWebSession(t.Context(), tokenSHA256(cookie), old, old.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/threads", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("an old login got %d", resp.StatusCode)
+	}
+	// A login made after it still works.
+	cookie = "new-session"
+	now := time.Now()
+	if err := st.SaveWebSession(t.Context(), tokenSHA256(cookie), now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/threads", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
+	if resp, err = http.DefaultClient.Do(req); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("a new login got %d", resp.StatusCode)
 	}
 }

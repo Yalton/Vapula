@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // The owner config is served read-only, from what vapulad loaded, without
@@ -13,10 +15,10 @@ import (
 func TestOperatorConfigShowsAccessWithoutSecrets(t *testing.T) {
 	no := false
 	_, ts, _ := newTestServer(t, WithAPIClients(
-		VapulaAPIClient{Name: "paperclip", TokenSHA256: "aaaa1111secrethash", Contacts: []string{"local"},
+		hostconfig.VapulaAPIClient{Name: "paperclip", TokenSHA256: "aaaa1111secrethash", Contacts: []string{"local"},
 			Repos: []string{"homelab/*"}, MaySubmitJobs: &no, MayWriteBeads: true},
 	), func(s *Server) {
-		s.vapulaCfg.Coordination = CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
+		s.vapulaCfg.Coordination = hostconfig.CoordPrincipalsCfg{Enabled: true, Principals: []hostconfig.CoordPrincipalSpec{
 			{ID: "desk-1", TokenSHA256: "bbbb2222secrethash", Scopes: []string{"mail:send"}, BeadsActor: "desk"}}}
 		s.vapulaCfg.PasswordScrypt = "salt:digest-secret"
 	})
