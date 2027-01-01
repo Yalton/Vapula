@@ -1,10 +1,11 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"path"
 	"regexp"
-	"sort"
 	"strings"
 
 	"vapula.dev/vapula/internal/store"
@@ -45,35 +46,83 @@ func stagedCredentialLeaks(ctx context.Context, repoDir string, secrets []string
 	if err != nil {
 		return nil, err
 	}
-	found := map[string]bool{}
-	for _, n := range strings.Split(names, "\x00") {
-		if n != "" && credentialPath(n) {
-			found[n] = true
-		}
-	}
 	// --text and --no-textconv: the agent's .gitattributes must not hide lines.
-	diff, err := gitStdout(ctx, repoDir, "diff", "--cached", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
-		"--no-renames", "--diff-filter=ACMRT", "-U0", "HEAD")
+	added := func(path ...string) (bool, error) {
+		scan := &credentialScan{secrets: secrets}
+		err := gitStream(ctx, repoDir, scan, append([]string{"diff", "--cached", "--text", "--no-color", "--no-ext-diff",
+			"--no-textconv", "--no-renames", "--diff-filter=ACMRT", "-U0", "HEAD", "--"}, path...)...)
+		return scan.hit, err
+	}
+	// Each file is diffed on its own only when the whole change holds a
+	// credential: a diff's headers quote or pad odd names, so they cannot say
+	// which file a line is in.
+	any, err := added()
 	if err != nil {
 		return nil, err
 	}
-	file := ""
-	for _, line := range strings.Split(diff, "\n") {
-		switch {
-		case strings.HasPrefix(line, "+++ "):
-			file = strings.TrimPrefix(line[4:], "b/")
-		case strings.HasPrefix(line, "+") && file != "":
-			if googleToken.MatchString(line) || holdsSecret(line, secrets) {
-				found[file] = true
+	var found []string
+	located := false
+	for _, n := range strings.Split(names, "\x00") {
+		hit := false
+		if any && n != "" {
+			if hit, err = added(":(literal)" + n); err != nil {
+				return nil, err
 			}
 		}
+		located = located || hit
+		if hit || (n != "" && (credentialPath(n) || googleToken.MatchString(n) || holdsSecret(n, secrets))) {
+			found = append(found, n)
+		}
 	}
-	out := make([]string, 0, len(found))
-	for f := range found {
-		out = append(out, f)
+	if any && !located {
+		return nil, errors.New("a credential is in the change but in none of its files")
 	}
-	sort.Strings(out)
-	return out, nil
+	return found, nil
+}
+
+// credentialScan is written a diff and notes whether it adds a token or one
+// of secrets. It holds one piece of a line at a time, so a large file costs no
+// memory.
+type credentialScan struct {
+	secrets     []string
+	tail        string
+	adding, mid bool // the line is an added one; the last piece did not end it
+	hit         bool
+}
+
+func (c *credentialScan) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		end := bytes.IndexByte(p, '\n') + 1
+		piece := p
+		if end > 0 {
+			piece = p[:end]
+		}
+		p = p[len(piece):]
+		if !c.mid {
+			c.adding, c.tail = piece[0] == '+', ""
+		}
+		c.mid = end == 0
+		if c.adding {
+			line := c.tail + string(piece)
+			c.hit = c.hit || googleToken.MatchString(line) || holdsSecret(line, c.secrets)
+			// Enough of it to complete a credential the next piece ends.
+			c.tail = line[max(0, len(line)-4096):]
+		}
+	}
+	return n, nil
+}
+
+// redact takes tokens and secrets out of text that goes on a job's record,
+// such as git's words about a file.
+func redact(text string, secrets []string) string {
+	text = googleToken.ReplaceAllString(text, "(credential)")
+	for _, s := range secrets {
+		if len(s) >= 16 {
+			text = strings.ReplaceAll(text, s, "(credential)")
+		}
+	}
+	return text
 }
 
 func holdsSecret(line string, secrets []string) bool {
@@ -94,12 +143,9 @@ func publicationGuard(ctx context.Context, repoDir string, secrets []string) (Ex
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "credential_check", ErrorKind: "env_error",
 			ErrorDetail: "could not check the change for credentials, so it was not published: " + err.Error()}, false
 	case len(leaks) > 0:
-		if len(leaks) > 10 {
-			leaks = append(leaks[:10], "...")
-		}
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "credential_check", ErrorKind: "credential",
 			ErrorDetail: "the change holds a credential (a sign-in file, a Google token or the job's broker grant), so it was not published: " +
-				strings.Join(leaks, ", ")}, false
+				fileList(leaks, secrets)}, false
 	}
 	return tamperOutcome(ctx, repoDir)
 }

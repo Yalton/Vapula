@@ -1,6 +1,8 @@
 package harnesses
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"testing"
 )
@@ -46,5 +48,20 @@ func TestParseAgyCredits(t *testing.T) {
 		if got, err := ParseAgyCredits([]byte(out)); err == nil {
 			t.Errorf("%s: ParseAgyCredits = %v, nil; want an error", name, got)
 		}
+	}
+}
+
+// vap-saty2: agy asking for a sign-in marks the read ErrAgyNotSignedIn, so the
+// Settings row says signed out; another failure does not.
+func TestACreditReadThatAsksForASignInIsNotSignedIn(t *testing.T) {
+	failed := errors.New("agy /credits failed: exit status 1")
+	if err := agyCreditsError(failed, []byte("Error: Please sign in to use Antigravity")); !errors.Is(err, ErrAgyNotSignedIn) {
+		t.Errorf("sign-in reply: %v; want ErrAgyNotSignedIn", err)
+	}
+	if err := agyCreditsError(failed, []byte("Error: quota exceeded")); errors.Is(err, ErrAgyNotSignedIn) {
+		t.Errorf("other failure: %v; want not ErrAgyNotSignedIn", err)
+	}
+	if _, err := ReadAgyCredits(context.Background(), "", "", ""); !errors.Is(err, ErrAgyNotSignedIn) {
+		t.Errorf("no sign-in dir: %v; want ErrAgyNotSignedIn", err)
 	}
 }

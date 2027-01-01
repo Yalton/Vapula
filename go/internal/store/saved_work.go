@@ -30,6 +30,15 @@ func SavedWork(payloadJSON string) string {
 	return sha
 }
 
+// WithSavedWork is payloadJSON with sha as its saved work.
+func WithSavedWork(payloadJSON, sha string) string {
+	p := map[string]any{}
+	_ = json.Unmarshal([]byte(payloadJSON), &p)
+	p[SavedWorkKey] = sha
+	b, _ := json.Marshal(p)
+	return string(b)
+}
+
 // StartFromKey is the payload key of a branch of the job's repository its
 // next attempt starts from, such as work saved by hand on another branch
 // (vap-oedy). vapulad fetches it with its own forge access, since the worker

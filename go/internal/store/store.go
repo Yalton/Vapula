@@ -57,6 +57,7 @@ func Open(path string) (*Store, error) {
 var addedColumns = []string{
 	"vap_attempts ADD COLUMN outcome TEXT NOT NULL DEFAULT ''",
 	"vap_attempts ADD COLUMN phase TEXT NOT NULL DEFAULT ''",
+	"vap_attempts ADD COLUMN kept TEXT NOT NULL DEFAULT ''",
 }
 
 func addColumns(db *sql.DB) error {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -59,7 +58,7 @@ func AgyAuthDir() string {
 // fails, or its reply has no balance.
 func ReadAgyCredits(ctx context.Context, dockerBin, image, authDir string) (float64, error) {
 	if authDir == "" {
-		return 0, errors.New("no Antigravity sign-in on this host")
+		return 0, ErrAgyNotSignedIn
 	}
 	if image == "" {
 		image = "fleet-worker:latest"
@@ -73,9 +72,19 @@ func ReadAgyCredits(ctx context.Context, dockerBin, image, authDir string) (floa
 		image, "agy", "-p", "/credits", "--output-format", "json", "--settings", AgyNoCreditsSettings}
 	out, err := exec.CommandContext(ctx, dockerOrDefault(dockerBin), args...).CombinedOutput()
 	if err != nil {
-		return 0, fmt.Errorf("agy /credits failed: %v: %s", err, tail(out, 300))
+		return 0, agyCreditsError(fmt.Errorf("agy /credits failed: %v: %s", err, tail(out, 300)), out)
 	}
-	return ParseAgyCredits(out)
+	balance, err := ParseAgyCredits(out)
+	return balance, agyCreditsError(err, out)
+}
+
+// agyCreditsError is err, marked ErrAgyNotSignedIn when agy's output asks
+// for a sign-in, as ParseAgyModels reads "Please sign in".
+func agyCreditsError(err error, out []byte) error {
+	if err != nil && strings.Contains(strings.ToLower(string(out)), "sign in") {
+		return fmt.Errorf("%w: %w", ErrAgyNotSignedIn, err)
+	}
+	return err
 }
 
 // ParseAgyCredits is the balance in agy's `/credits --output-format json`

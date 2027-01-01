@@ -179,8 +179,12 @@ whose `job.json` and container are intact, and continues it where it was:
 - after the agent finished: it goes straight to opening or merging the PR,
   which is safe to repeat.
 
-Items whose container is gone go back to the queue, and orphan cleanup
-removes every other worker container and job directory. `deploy.sh` always
+Items whose container is gone go back to the queue. First, what their agent
+changed is committed and pushed to the job's branch, so the next attempt
+continues from it; when that cannot be done (the job has a pull request, a
+guard stops the change, or the forge is down) it is held as a bundle. The
+item's error detail says which. Then orphan cleanup removes every other worker
+container and job directory. `deploy.sh` always
 restarts vapulad, with or without running jobs.
 
 **Every worker exit says why.** When an agent's output ends early, Vapula
@@ -311,13 +315,32 @@ the worker's broker grant replaced by `[redacted]`. It keeps the newest 300,
 none older than 14 days, and at most 8 MB per job, newest files first. Look
 there when a job failed or a worker was killed.
 
-A job that ends waiting for the owner (`needs_owner`) also keeps its checkout
-in `<state dir>/held-checkouts/<job>/`, and its outcome names that path. This
-covers, for example, a change the tamper guard stopped, which is never pushed.
-Its `.git` is vapulad's own git directory, not the one the worker could
-write, so `git status` and `git diff` there run nothing the agent planted. The
-work-tree files are the agent's, unchanged, so do not run them. It keeps the
-newest 20, none older than 14 days.
+A job that ends unfinished (`failed`, `needs_owner`, `blocked`, stopped) also
+has its unpublished work held, and so does one whose work could not be pushed
+when it went back to the queue. A benchmark or a walk keeps none. A person's
+retry of an ended job starts from the base branch, not from the held work; the
+automatic retry of a failed bead still pushes its work to the job's branch and
+continues from it. Its job page, job API (`kept`) and bead note name the file,
+apart from the job's report:
+`<state dir>/held-work/<job>@<commit>@<tree>.bundle`: a git bundle of one commit
+on `<commit>`, which the forge holds. Each attempt's work has its own bundle.
+Nothing in it is pushed, so a change the tamper guard stopped stays on the host.
+It has no ignored files. To look at it, in a clone of the repository run
+`git fetch <file> refs/vapula/held && git checkout FETCH_HEAD`; do not run the
+files.
+
+The same record (the `kept` column of the attempt) names what was left out: each file over 10 MB, a file git could
+not read, and a file holding a credential. The credential check knows sign-in
+files, Google tokens and the job's own broker grants, in file text and file
+names. It does not find other kinds of key, so treat a bundle as private. A
+bundle is at most 50 MB (over that nothing is kept, and the record lists the
+files). Vapula keeps at most 100 bundles for up to 14 days, removes the oldest
+first, and logs each removal. It prunes at start, once a day and after each new
+bundle.
+
+A vapulad before this one kept whole checkouts in `<state dir>/held-checkouts/`.
+Vapula no longer adds to or prunes that directory; releasing a chat still reads
+it.
 
 Each deploy that rebuilds vapulad puts its binaries in
 `~/agent-fleet/releases/<commit>/` and points `~/agent-fleet/current` at it.

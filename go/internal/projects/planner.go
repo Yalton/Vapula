@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os/exec"
 	"regexp"
 	"strings"
 	"time"
@@ -203,9 +202,7 @@ func ApproveBeads(ctx context.Context, beadsDir string, beadIDs []string) error 
 		if strings.TrimSpace(id) == "" {
 			continue
 		}
-		cmd := exec.CommandContext(ctx, adapters.ResolveBDBinary(), "label", "remove", id, "plan:pending")
-		cmd.Dir = beadsDir
-		_ = cmd.Run()
+		_ = adapters.BDCommand(ctx, "", beadsDir, "label", "remove", id, "plan:pending").Run()
 	}
 	return nil
 }

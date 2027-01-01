@@ -14,8 +14,9 @@ import (
 
 // Releasing a chat (vap-dqju.5): the owner ends a stopped direct job by
 // having its unpublished work pushed to a branch of its own, so they can go
-// on from it by hand. The work is the checkout the job left in
-// held-checkouts (holdCheckout); a job that left none has nothing to release.
+// on from it by hand. The work is the bundle the job left in held-work
+// (holdWork), or a checkout an earlier vapulad kept; a job that left neither
+// has nothing to release.
 
 // ReleaseBranchPrefix starts every branch a release pushes.
 const ReleaseBranchPrefix = "vapula/released/"
@@ -29,19 +30,24 @@ var (
 	ErrReleaseRefused = errors.New("a guard stopped this job's change, so it is not pushed; look at the checkout on the Vapula host instead")
 )
 
-// Release pushes the work item's held checkout to
+// Release pushes the work item's held work to
 // vapula/released/<threadID>-<sha8> and returns the branch. An error other
 // than ErrNothingToRelease or ErrReleaseRefused means nothing was pushed.
 func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, threadID string) (string, error) {
 	if item.ErrorKind == "tamper" {
 		return "", ErrReleaseRefused
 	}
+	bundle, fork := g.heldBundle(filepath.Base(g.namedJobDir(item)))
 	repo := g.HeldCheckoutDir(item)
-	if repo == "" {
-		return "", ErrNothingToRelease
-	}
-	if st, err := os.Stat(filepath.Join(repo, ".git")); err != nil || !st.IsDir() {
-		return "", ErrNothingToRelease
+	if bundle == "" {
+		if st, err := os.Stat(filepath.Join(repo, ".git")); repo == "" || err != nil || !st.IsDir() {
+			if g.Store != nil { // the record says what became of the work
+				if kept := g.Store.ThreadKept(ctx, threadID); kept != "" {
+					return "", fmt.Errorf("%w (%s)", ErrNothingToRelease, kept)
+				}
+			}
+			return "", ErrNothingToRelease
+		}
 	}
 	target, err := adapters.ParseRepoTarget(item.Repo, g.ForgeURL, g.ForgeToken, g.GitHubToken)
 	if err != nil {
@@ -60,29 +66,27 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	// Everything not on the forge goes out as one commit, after the same
 	// cleanup and guards a published change gets (publishWork): a job
 	// stopped mid-run never reached them.
-	fork, err := forkPoint(ctx, repo, askpass)
+	if bundle != "" {
+		repo = filepath.Join(tmp, "repo")
+		if err := restoreHeld(ctx, repo, askpass, target.CloneURL, bundle, fork); err != nil {
+			return "", err
+		}
+	}
+	// The job's broker grant was revoked when it ended, so no secret of its
+	// own is left to look for; sign-in files and tokens still are.
+	_, leftOut, err := stageWork(ctx, repo, askpass, 0, nil)
 	if err != nil {
 		return "", err
 	}
-	if out, err := runGit(ctx, repo, askpass, "reset", "-q", "--soft", fork); err != nil {
-		return "", fmt.Errorf("git reset: %s", out)
-	}
-	removeTryItEvidence(repo)
-	dropCoreDumps(ctx, repo, askpass)
-	dropNestedRepos(ctx, repo, askpass)
-	// The job's scratch roots are never part of the released work (CIT-694,
-	// job_scratch.go), whatever a held checkout from before that says.
-	if out, err := stageJobChanges(ctx, repo, askpass); err != nil {
-		return "", fmt.Errorf("git add: %s", out)
+	if leftOut != "" {
+		return "", fmt.Errorf("%w (%s)", ErrReleaseRefused, leftOut)
 	}
 	if staged, err := runGit(ctx, repo, askpass, "diff", "--cached", "--name-only", "HEAD"); err != nil {
 		return "", fmt.Errorf("git diff: %s", staged)
 	} else if strings.TrimSpace(staged) == "" {
 		return "", ErrNothingToRelease
 	}
-	// The job's broker grant was revoked when it ended, so no secret of its
-	// own is left to look for; sign-in files and tokens still are.
-	if stop, ok := publicationGuard(ctx, repo, nil); !ok {
+	if stop, ok := tamperOutcome(ctx, repo); !ok {
 		return "", fmt.Errorf("%w (%s)", ErrReleaseRefused, stop.ErrorDetail)
 	}
 	if out, err := runGit(ctx, repo, askpass, "commit", "-q", "-m", "Vapula: unpublished work of "+threadID); err != nil {
@@ -96,17 +100,11 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	if out, err := runGit(ctx, repo, askpass, "push", "origin", sha+":refs/heads/"+branch); err != nil {
 		return "", fmt.Errorf("git push: %s", out)
 	}
-	return branch, nil
-}
-
-// HeldCheckoutDir is where holdCheckout keeps item's checkout ("" without a
-// JobsDir).
-func (g GitPipelineExecutor) HeldCheckoutDir(item *store.WorkItem) string {
-	root := g.heldCheckoutsDir()
-	if root == "" {
-		return ""
+	if bundle != "" {
+		_ = os.Remove(bundle) // the forge holds it now
+		g.recordKept(ctx, item.ID, "The unpublished work was pushed to branch "+branch+"; the bundle is removed from the Vapula host.")
 	}
-	return filepath.Join(root, filepath.Base(g.namedJobDir(item)))
+	return branch, nil
 }
 
 // forkPoint is the newest commit of HEAD's history that the forge already

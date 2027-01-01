@@ -185,6 +185,8 @@ export type Thread = {
   id: string; kind: "direct" | "ticket" | "team"; contact: string | null; repo: string; title: string | null;
   issue: number | null;
   instruction: string | null; state: string; reason: string; summary?: string; summary_cue?: string;
+  /** What was kept or lost of the job's unpublished work; empty when nothing to say. */
+  kept?: string;
   /** A usage-wait thread's expected restart (UTC ISO); empty when unknown. */
   resume_at?: string | null; pr_number: number | null; pr_url: string | null;
   /** Thread detail: the PR passed its checks but its review did not finish, so Review again is offered (vap-iu4c). */
