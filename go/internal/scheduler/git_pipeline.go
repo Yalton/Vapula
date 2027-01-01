@@ -139,7 +139,7 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	g.noteFleetPull(ctx, item, js, dir, out)
 	hold := holdsWork(item, out.FinalState)
 	if keepsWork(item, js, out) && !stopped(ctx) {
-		note, keep := g.keepWork(ctx, item, js, dir, target)
+		note, keep := g.keepWork(ctx, item, js, dir, target, "--force")
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
 		hold = hold || keep
 	}
@@ -153,6 +153,9 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		late := holdsWork(item, stored)
 		if stored == store.WorkStateQueued && out.FinalState != store.WorkStateQueued {
 			late = g.keepForNextAttempt(ctx, item, js, dir, target, out)
+			if hold { // the save's note must not replace the bundle's record
+				g.recordKept(ctx, item.ID, out.Kept)
+			}
 		}
 		if late && !hold {
 			fmt.Printf("vapulad kept work item=%s %s\n", item.ID, g.holdWork(ctx, item, dir, js))

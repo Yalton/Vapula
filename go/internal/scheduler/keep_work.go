@@ -3,8 +3,8 @@ package scheduler
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
+	"time"
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/store"
@@ -47,7 +47,7 @@ func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store
 	queued.FinalState = store.WorkStateQueued
 	if out.PRNumber <= 0 && keepsWork(item, js, queued) {
 		var note string
-		note, hold = g.keepWork(ctx, item, js, dir, target)
+		note, hold = g.keepWork(ctx, item, js, dir, target, "--force")
 		fmt.Printf("vapulad kept work item=%s held=%v %s\n", item.ID, hold, note)
 		return hold
 	}
@@ -57,24 +57,25 @@ func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store
 // keepWork saves the job's work in dir as described above. It returns a note
 // for the job's record ("" when there was nothing to save) and whether the
 // checkout must be kept on the host instead.
-func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget) (note string, hold bool) {
+func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget, force string) (note string, hold bool) {
 	defer func() { note = redact(note, jobSecrets(js)) }() // git names files
 	repoDir := filepath.Join(dir, "repo")
 	if hostGitEnv(repoDir) == nil {
 		return "", false
 	}
-	// vapulad's own git may have been killed mid-command (runJob does the same).
-	_ = os.Remove(filepath.Join(hostGitDir(repoDir), "index.lock"))
 	askpass, err := writeAskPass(dir, target.GitUser, target.GitToken)
 	if err != nil {
 		return "", false
 	}
-	_ = os.Remove(filepath.Join(repoDir, reviewResultFile))
-	dropCoreDumps(ctx, repoDir, askpass) // stages every change but the job's scratch
-	dropNestedRepos(ctx, repoDir, askpass)
-	// The job's scratch roots stay out of the saved work (job_scratch.go).
-	if out, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
-		return "The job's unfinished work could not be saved (git add: " + out + ").", true
+	// What the forge does not have goes out as one commit: a credential in an
+	// earlier local commit would otherwise be pushed with it.
+	secrets := jobSecrets(js)
+	_, leftOut, err := stageWork(ctx, repoDir, askpass, 0, secrets)
+	if err != nil {
+		return "The job's unfinished work could not be saved (" + err.Error() + ").", true
+	}
+	if leftOut != "" {
+		g.recordKept(ctx, item.ID, leftOut) // a held bundle's record replaces it
 	}
 	_, diffErr := runGit(ctx, repoDir, askpass, "diff", "--cached", "--quiet", "HEAD")
 	staged := diffErr != nil
@@ -91,7 +92,7 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		}
 	}
 	err = retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
-		return gitOp(runGit(ctx, repoDir, askpass, "push", "--force", "-q", "origin", "HEAD:refs/heads/"+js.Branch))
+		return gitOp(runGit(ctx, repoDir, askpass, "push", force, "-q", "origin", "HEAD:refs/heads/"+js.Branch))
 	})
 	if err != nil {
 		return "The job's unfinished work could not be pushed (" + err.Error() + ").", true
@@ -106,4 +107,38 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		}
 	}
 	return fmt.Sprintf("Its unfinished work is saved on branch %s (%s); the next attempt continues from it.", js.Branch, shortSHA(sha)), false
+}
+
+// restartSaveDeadline is how long startup spends saving one cut-off job's
+// work to its branch before it is held instead.
+var restartSaveDeadline = 30 * time.Second
+
+// SaveInterrupted saves the work of item's job, which a restart cut off and
+// whose folder is about to be removed, and returns what became of a push to its
+// branch ("" for none); what is held or left out goes on the attempt's record.
+func (g GitPipelineExecutor) SaveInterrupted(ctx context.Context, item *store.WorkItem) string {
+	dir := g.namedJobDir(item)
+	js, err := loadJobState(dir)
+	if err != nil || !g.hasCheckout(dir) || itemBench(item) != nil || itemWalk(item) != nil {
+		return ""
+	}
+	g.containers().Remove(js.WorkerName) // nothing may write the tree while it is saved
+	note, hold := "", true
+	target, err := adapters.ParseRepoTarget(item.Repo, g.ForgeURL, g.ForgeToken, g.GitHubToken)
+	// The item gets its PR number only when the job ends: a cut-off job's PR
+	// is in its own state, and one cut off while publishing may have one too.
+	early := js.Stage == "" || js.Stage == stageAgent || js.Stage == stageAgentDone || js.Stage == stageVerify
+	if err == nil && item.PRNumber <= 0 && early && js.Verify.PR == nil {
+		g.ForgeRetryWindow = -1 // startup does not wait for a forge that is down
+		push, cancel := context.WithTimeout(ctx, restartSaveDeadline)
+		defer cancel()
+		// The branch may hold what an earlier attempt published, perhaps with a
+		// pull request: replace only what was saved from here, or nothing.
+		ours := "--force-with-lease=refs/heads/" + js.Branch + ":" + store.SavedWork(item.PayloadJSON)
+		note, hold = g.keepWork(push, item, js, dir, target, ours)
+	}
+	if hold {
+		g.holdWork(ctx, item, dir, js)
+	}
+	return note
 }

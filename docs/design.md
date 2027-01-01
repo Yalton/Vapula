@@ -1012,7 +1012,12 @@ or agent, continues from it even with no pull request and is told so. If the
 branch no longer points at that commit, the attempt starts over from the base.
 When a guard stops the edits or the push fails, nothing is pushed and the
 work is held on the host as a git bundle under `held-work/` instead. The WIP commit
-is squashed into the job's one commit when it publishes (vap-ozfn).
+is squashed into the job's one commit when it publishes (vap-ozfn). The push
+leaves out any file that holds a credential and the job's record names it. A
+job a restart cut off, whose worker is gone, is saved the same way before it
+is queued again, except that this save replaces only a commit saved earlier:
+a branch holding anything else, such as published work, is left as it is and
+the work is held.
 
 **Owner messages.** Headless `agy` takes no input mid-turn, so a message waits
 for the turn to end. The finished turn then continues the same conversation
