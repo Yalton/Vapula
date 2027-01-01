@@ -100,6 +100,9 @@ func (g GitPipelineExecutor) unpublished(ctx context.Context, repo string, priva
 	return err == nil && !mirrored
 }
 
+// mirror is one entry of PublicList.
+type mirror struct{ Repo, Visibility string }
+
 // mirroredPublicly reads PublicList. As the list's own readers do, it counts
 // any mirror that is not marked "private" as public, and an unlisted
 // repository as private.
@@ -114,13 +117,17 @@ func (g GitPipelineExecutor) mirroredPublicly(ctx context.Context, repo string) 
 		return false, err
 	}
 	var list struct {
-		Repos []struct{ Repo, Visibility string } `json:"repos"`
+		Repos []mirror `json:"repos"`
 	}
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return false, err
 	}
 	if len(list.Repos) == 0 {
 		return false, errors.New("it lists no repository")
+	}
+	// A list in another shape must not read as "nothing is mirrored".
+	if slices.ContainsFunc(list.Repos, func(e mirror) bool { return e.Repo == "" }) {
+		return false, errors.New("an entry names no repository")
 	}
 	for _, e := range list.Repos {
 		if strings.EqualFold(e.Repo, repo) && e.Visibility != "private" {

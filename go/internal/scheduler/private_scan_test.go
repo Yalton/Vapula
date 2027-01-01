@@ -196,6 +196,7 @@ func TestWhichRepositoriesAreUnpublished(t *testing.T) {
 		{scan: set, list: "", repo: "org/closed", private: true},
 		{scan: set, list: "<html>", repo: "org/closed", private: true},
 		{scan: set, list: `{"repos":[]}`, repo: "org/closed", private: true},
+		{scan: set, list: `{"repos":[{"repository":"org/closed"}]}`, repo: "org/closed", private: true},
 		{scan: PrivateScan{ScanAll: true}, repo: "org/closed", private: true},
 	} {
 		g := GitPipelineExecutor{PrivateScan: c.scan, Forge: listForge{list: c.list}}
