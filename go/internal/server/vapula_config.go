@@ -1,10 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"vapula.dev/vapula/internal/maintenance"
@@ -142,25 +142,15 @@ type VapulaComputeRunner struct {
 	TicketSecret string `json:"ticket_secret"`
 }
 
-// LoadVapulaConfig loads ~/.config/vapula/config.json (or path) if it exists.
-func LoadVapulaConfig(path string) (VapulaConfig, bool) {
-	if path == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return VapulaConfig{}, false
-		}
-		path = filepath.Join(home, ".config", "vapula", "config.json")
-	}
-	raw, err := os.ReadFile(path)
+// strictDecode refuses a key the target has no field for.
+func strictDecode(doc any, target any) error {
+	raw, err := json.Marshal(doc)
 	if err != nil {
-		return VapulaConfig{}, false
+		return err
 	}
-	var cfg VapulaConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return VapulaConfig{}, false
-	}
-	loadAPIClientPolicy(filepath.Dir(path), &cfg)
-	return cfg, true
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(target)
 }
 
 // SignalsConfig is config.json "signals", read when vapulad started.

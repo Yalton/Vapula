@@ -68,11 +68,16 @@ func TestAPIClientPolicyReplacesWhatAClientMayDoAndKeepsItsToken(t *testing.T) {
 	}
 }
 
-func TestABrokenOrMissingPolicyFileLeavesTheClientsAsTheyAre(t *testing.T) {
-	for name, policy := range map[string]string{"missing": "", "broken": `{"clients":[{"name":"picker","repo":["o/x"]}]}`} {
-		cfg, ok := LoadVapulaConfig(writeVapulaConfigDir(t, twoClients, policy))
-		if !ok || len(cfg.APIClients) != 2 || cfg.APIClients[0].Repos[0] != "o/old" || cfg.APIClients[0].MaxOpenJobs != 1 {
-			t.Errorf("%s: %v %+v", name, ok, cfg.APIClients)
-		}
+// A refused policy file may be narrower than config.json, so no token is
+// accepted; without a policy file config.json stands (vap-b9dfp).
+func TestABrokenPolicyFileTakesNoTokenAndAMissingOneChangesNothing(t *testing.T) {
+	cfg, ok := LoadVapulaConfig(writeVapulaConfigDir(t, twoClients, ""))
+	if !ok || len(cfg.APIClients) != 2 || cfg.APIClients[0].Repos[0] != "o/old" || cfg.APIClients[0].MaxOpenJobs != 1 {
+		t.Errorf("missing: %v %+v", ok, cfg.APIClients)
+	}
+	_, problems := ReadVapulaConfig(writeVapulaConfigDir(t, twoClients, `{"clients":[{"name":"picker","repo":["o/x"]}]}`))
+	cfg, _ = LoadVapulaConfig(writeVapulaConfigDir(t, twoClients, `{"clients":[{"name":"picker","repo":["o/x"]}]}`))
+	if problems.Policy == nil || len(cfg.APIClients) != 0 {
+		t.Errorf("broken: %v %+v", problems.Policy, cfg.APIClients)
 	}
 }

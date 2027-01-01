@@ -480,6 +480,25 @@ verify command (no `verify_command` in `.fleet.json`, no `tests/` folder and no
 Vapula merge, and the job says why. A job cannot add a command to earn the
 merge: the command is read from the base branch, like `git_authority`.
 
+### A mistake in config.json
+
+vapulad never becomes more open because of a mistake in `config.json`
+(`~/.config/vapula/config.json`). The log names the key, never its value, and
+one agent-fault bead is filed where `canary.fault_database` names a database.
+
+| What is wrong | What vapulad does |
+|---|---|
+| A key has the wrong type, an `api_clients` entry has an unknown key, or two clients share a name | Every request that needs a login gets 503 until the file is fixed and vapulad restarted |
+| `VAPULA_REQUIRE_AUTH` is set and there is no `password_scrypt` (also a missing file) | Anonymous requests and logins get 401; set one with `vapula password`. API tokens in the file still work |
+| `api-clients.json` is refused | No API token is accepted; the owner's login works |
+| An unknown key elsewhere | Reported and ignored |
+| Not valid JSON | vapulad does not start |
+
+A file that goes wrong while vapulad runs changes nothing until a restart:
+the settings read at start stay in use. Check a file before a restart with
+`vapula config check [FILE]`; `controller/deploy.sh` does this with the new
+release before it goes live.
+
 ### Keys vapulad does not read
 
 The Python controller also read these `.fleet.json` keys. No repository set

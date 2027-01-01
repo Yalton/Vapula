@@ -150,6 +150,9 @@ func FaultPhone(repo, phase string) string {
 	if phase == "disk_full" {
 		return "Vapula's state disk is almost full."
 	}
+	if phase == "config_mistake" {
+		return "Vapula's settings file has a mistake."
+	}
 	if phase == "mailbox_unread" {
 		return "A scheduled agent check has stopped."
 	}

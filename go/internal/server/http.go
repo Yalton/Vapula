@@ -90,6 +90,13 @@ type Server struct {
 	agyModels *agyModels
 	// projectStates drops stopped projects from intake (project_states.go).
 	projectStates *projectStatesCache
+	// authRequired refuses anonymous requests even with no password loaded.
+	authRequired bool
+	// configProblems is what was wrong with config.json at start, and
+	// configFaultSaid what has been filed about it (config_read.go).
+	configProblems  ConfigProblems
+	configFaultMu   sync.Mutex
+	configFaultSaid map[string]bool
 	// usageGuard holds the readings GET /api/v1/usage-guard answers from
 	// (usage_guard.go).
 	usageGuard *usageGuard
@@ -102,7 +109,10 @@ type Server struct {
 
 // New constructs a Server wired to cfg and st.
 func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
-	vcfg, _ := LoadVapulaConfig("")
+	vcfg, problems := ReadVapulaConfig("")
+	if problems.File != nil {
+		vcfg = withoutAccess(vcfg)
+	}
 	auth := NewAuthManager("")
 	for _, c := range vcfg.APIClients {
 		auth.AddBearerHash(c.TokenSHA256, c.Name)
@@ -117,6 +127,8 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 		broker:       harnesses.DefaultBrokerAdminClient(""),
 		mux:          http.NewServeMux(),
 		loginGuesses: newLoginLimiter(),
+
+		configProblems: problems,
 	}
 	s.projectStates = newProjectStatesCache(vcfg.ProjectStates)
 	s.agyCredits = newAgyCreditsGate(cfg.StateDir, cfg.WorkerImage)
@@ -197,6 +209,8 @@ func WithGitHubToken(tok string) Option {
 // WithScryptAuth enables scrypt password authentication from ~/.config/vapula/config.json.
 func WithScryptAuth() Option {
 	return func(s *Server) {
+		// With no usable password the server stays closed, not open.
+		s.authRequired = true
 		if s.vapulaCfg.PasswordScrypt != "" {
 			s.auth.SetPasswordScrypt(s.vapulaCfg.PasswordScrypt)
 		}

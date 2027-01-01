@@ -100,7 +100,7 @@ func (s *Server) handleCredentialChange(w http.ResponseWriter, r *http.Request) 
 		}
 	case "api-client":
 		if req.Owner || req.Repos != nil || req.Contacts != nil {
-			if onDisk, _ := LoadVapulaConfig(""); fromPolicyFile(onDisk, req.Name) {
+			if fromPolicyFile(s.rereadConfig(r.Context()), req.Name) {
 				writeError(w, r, http.StatusConflict, "the deployed api-clients.json sets what this client may do; only its token can change here", "", nil)
 				return
 			}
@@ -149,7 +149,11 @@ func (s *Server) checkForgeToken(ctx context.Context, token string) (string, err
 func (s *Server) applyCredentialChange(r *http.Request, req credentialRequest, reply map[string]any) {
 	switch req.Kind {
 	case "password":
-		if cfg, ok := LoadVapulaConfig(""); ok {
+		// The password just saved applies even if another part of the file
+		// has gone wrong since start.
+		cfg, problems := ReadVapulaConfig("")
+		s.reportConfigProblems(r.Context(), problems)
+		if cfg.PasswordScrypt != "" {
 			keep := ""
 			if c, err := r.Cookie(sessionCookieName); err == nil {
 				keep = c.Value

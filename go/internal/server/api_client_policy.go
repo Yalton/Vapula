@@ -112,24 +112,24 @@ func applyAPIClientPolicy(clients []VapulaAPIClient, policy []VapulaAPIClient) (
 }
 
 // loadAPIClientPolicy applies the api-clients.json in dir, if there is one,
-// to cfg. A file that cannot be read or parsed is logged and ignored: the
-// clients keep their config.json values rather than losing access.
-func loadAPIClientPolicy(dir string, cfg *VapulaConfig) {
+// to cfg. A file that cannot be read or parsed leaves no API clients: their
+// config.json entries can be wider than what the policy allows (vap-b9dfp).
+func loadAPIClientPolicy(dir string, cfg *VapulaConfig) error {
 	path := filepath.Join(dir, APIClientPolicyFile)
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return
+		return nil
+	}
+	var policy []VapulaAPIClient
+	if err == nil {
+		policy, err = ParseAPIClientPolicy(raw)
 	}
 	if err != nil {
-		log.Printf("vapula: %s not applied, clients keep their config.json settings: %v", path, err)
-		return
-	}
-	policy, err := ParseAPIClientPolicy(raw)
-	if err != nil {
-		log.Printf("vapula: %s not applied, clients keep their config.json settings: %v", path, err)
-		return
+		cfg.APIClients = nil
+		return fmt.Errorf("%s: %w; no API token is accepted until it is fixed", path, err)
 	}
 	for _, name := range applyAPIClientPolicy(cfg.APIClients, policy) {
 		log.Printf("vapula: %s names client %q, which has no token in config.json; it cannot sign in", path, name)
 	}
+	return nil
 }

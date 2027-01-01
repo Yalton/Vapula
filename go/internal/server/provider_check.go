@@ -25,8 +25,9 @@ func AgentModels(cfg config.Config) map[string]string {
 // FileFaultBead files an agent fault from outside vapulad, as vapulad files
 // its own: a bead in the fault database config.json names at path.
 func FileFaultBead(ctx context.Context, path string, beads faultBeads, f scheduler.AgentFault) error {
-	cfg, ok := LoadVapulaConfig(path)
-	if !ok {
+	// A file with a mistake still names the fault database.
+	cfg, problems := ReadVapulaConfig(path)
+	if problems.File != nil && cfg.Canary.FaultDatabase == "" {
 		return errors.New("config.json could not be read")
 	}
 	s := &Server{vapulaCfg: cfg, faultBeads: beads}
