@@ -718,7 +718,7 @@ settings page) has two lines:
 The last good reading counts for `max_age_minutes`, across restarts of vapulad
 and of the broker, so a short outage holds and alerts nothing. A settings file
 from before the two lines, with one `fleet.usage_threshold`, keeps that value
-as its five-hour line.
+as its five-hour line; 0, which switched the old gate off, becomes 100.
 
 Before each claim, vapulad judges the lines. An agent pinned to Claude or
 Codex whose provider is over one starts no new background job. Each of its

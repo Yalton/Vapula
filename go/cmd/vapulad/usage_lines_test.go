@@ -211,6 +211,22 @@ func TestTheLiveSettingsGiveBothLines(t *testing.T) {
 	}
 }
 
+// A usage gate switched off with threshold 0 stays off: only a used-up
+// five-hour window holds.
+func TestAThresholdOfZeroStaysOff(t *testing.T) {
+	h := linesHost(t, `{"usage_threshold":0}`)
+	_, base := h.serve()
+	var got struct {
+		Settings server.FleetSettings `json:"settings"`
+	}
+	call(t, http.MethodGet, base+"/api/settings", "owner", "", &got)
+	for _, p := range got.Settings.Fleet.UsageGuard.Providers {
+		if *p.FiveHourLimitPercent != 100 {
+			t.Errorf("%s five-hour line = %v, want 100", p.Name, *p.FiveHourLimitPercent)
+		}
+	}
+}
+
 // A restart with an unreadable source keeps the last good reading, so nothing
 // is held.
 func TestARestartWithoutAReadingHoldsNothingAtFirst(t *testing.T) {

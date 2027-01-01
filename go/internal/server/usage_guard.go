@@ -109,8 +109,11 @@ func fillUsageGuard(f *FleetLimits) {
 		g.Providers = def.Providers
 	}
 	five := defaultFiveHourLimit
-	if t := f.LegacyUsageThreshold; t != nil && *t > 0 {
-		five = *t
+	if t := f.LegacyUsageThreshold; t != nil {
+		// 0 switched the old gate off: only a used-up window holds.
+		if five = *t; five <= 0 {
+			five = 100
+		}
 	}
 	g.Providers = slices.Clone(g.Providers)
 	for i := range g.Providers {

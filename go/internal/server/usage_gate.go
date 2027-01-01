@@ -61,14 +61,15 @@ func (s *Server) usageHoldFor(a AgentSettings, statuses map[string]harnesses.Bro
 	}
 	if pinnedToAntigravity(a.Engine) {
 		// An agent pinned to Antigravity is held while its credits gate is
-		// shut, whatever the lines (agy_credits_gate.go).
+		// shut, whatever the lines (agy_credits_gate.go), and like any pinned
+		// agent while it is signed out or refused a job.
 		if s.agyCredits != nil {
-			if st := statuses["antigravity"]; st.State == creditsState {
+			prov = "antigravity"
+			if st := statuses[prov]; st.State == creditsState {
 				return store.UsageHold{AtLimit: true, Reason: "Gemini (Google Antigravity) is out: " + st.Detail +
 					". The job waits, or moves to the next agent on the fallback order"}, true
 			}
-		}
-		if prov == "" {
+		} else if prov == "" {
 			return lineHold(lines, "antigravity", a.PastUsageGate)
 		}
 	}

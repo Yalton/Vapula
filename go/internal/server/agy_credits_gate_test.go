@@ -140,6 +140,24 @@ func TestAShutCreditGateHoldsGemAndRoutesAroundIt(t *testing.T) {
 	}
 }
 
+// vap-i6ch: with its credit gate open, Gem still waits while Antigravity is
+// signed out or has refused a job, whatever the usage lines.
+func TestGemWaitsWhileAntigravityCannotWork(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(agyGateSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := fakeAgyGate(t, t.TempDir(), balance(0))
+	g.refresh()
+	srv.agyCredits = g
+	for _, state := range []string{refusedState, signedOutState} {
+		withUsage(srv, map[string]harnesses.BrokerProviderStatus{"antigravity": {State: state}}, nil)
+		if gem, held := srv.UsageHolds()["gem"]; !held || !gem.AtLimit {
+			t.Errorf("%s: gem hold = %+v (held %v); want it waiting", state, gem, held)
+		}
+	}
+}
+
 // vap-saty2: the broker reports no state for Antigravity, so its Settings row
 // said "State not known" while Gemini worked. A balance read that works says
 // it is signed in; no sign-in says signed out; a shut gate keeps its reason.
