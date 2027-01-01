@@ -137,6 +137,10 @@ type repairRig struct {
 	now     time.Time
 	private bool
 	prHeads []string // head branches of the open pull requests into master
+	// prOpened is when they were opened (zero: at the rig's start, after any
+	// red is seen); timeline is what each one's timeline holds.
+	prOpened time.Time
+	timeline []map[string]any
 }
 
 func newRepairRig(t *testing.T) *repairRig {
@@ -159,9 +163,19 @@ func newRepairRigWith(t *testing.T, opts ...Option) *repairRig {
 		case "/api/v1/repos/agents/Vapula/pulls":
 			prs := []map[string]any{}
 			for i, head := range r.prHeads {
-				prs = append(prs, map[string]any{"number": i + 1, "head": map[string]any{"ref": head}, "base": map[string]any{"ref": "master"}})
+				opened := r.prOpened
+				if opened.IsZero() {
+					opened = r.now.Add(time.Hour)
+				}
+				prs = append(prs, map[string]any{"created_at": opened.Format(time.RFC3339), "number": i + 1, "head": map[string]any{"ref": head}, "base": map[string]any{"ref": "master"}})
 			}
 			_ = json.NewEncoder(w).Encode(prs)
+		case "/api/v1/repos/agents/Vapula/issues/1/timeline":
+			if q.URL.Query().Get("page") != "1" {
+				_ = json.NewEncoder(w).Encode([]any{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(r.timeline)
 		case "/api/v1/repos/agents/Vapula/actions/runs":
 			_ = json.NewEncoder(w).Encode(map[string]any{"workflow_runs": []any{map[string]any{"id": 70, "index_in_repo": 7}}})
 		case "/api/v1/repos/agents/Vapula/actions/runs/70/jobs":
@@ -319,10 +333,21 @@ func TestWhenNoRepairStarts(t *testing.T) {
 		jobs int
 		says string
 	}{
-		"no agent named":                      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
-		"a wrong agent name":                  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
-		"a public repository":                 {set: func(r *repairRig) { r.private = false }, jobs: 1},
-		"an open fix":                         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
+		"no agent named":      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
+		"a wrong agent name":  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
+		"a public repository": {set: func(r *repairRig) { r.private = false }, jobs: 1},
+		"an open fix":         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
+		"an old pull request left alone": {set: func(r *repairRig) {
+			r.prHeads, r.prOpened = []string{"feature"}, r.now.Add(-time.Hour)
+			r.timeline = []map[string]any{
+				{"type": "comment", "created_at": r.now.Add(time.Minute).Format(time.RFC3339)},
+				{"type": "pull_push", "created_at": r.now.Add(-time.Minute).Format(time.RFC3339)},
+			}
+		}, jobs: 1},
+		"an old pull request pushed to since": {set: func(r *repairRig) {
+			r.prHeads, r.prOpened = []string{"feature"}, r.now.Add(-time.Hour)
+			r.timeline = []map[string]any{{"type": "pull_push", "created_at": r.now.Add(time.Minute).Format(time.RFC3339)}}
+		}},
 		"only bot updates":                    {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "dependabot/y"} }, jobs: 1},
 		"a shorter set wait":                  {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 5 }, jobs: 1},
 		"a longer set wait":                   {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 60 }},

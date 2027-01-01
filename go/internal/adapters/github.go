@@ -289,3 +289,19 @@ func (g *GitHubClient) OpenPRs(ctx context.Context, owner, repo, base string) ([
 	}
 	return openPRsInto(raw, base), nil
 }
+
+// PushedSince takes the head commit's committer date: GitHub gives no time
+// for the push itself.
+func (g *GitHubClient) PushedSince(ctx context.Context, owner, repo string, pr PullRequest, since time.Time) (bool, error) {
+	var raw struct {
+		Commit struct {
+			Committer struct {
+				Date time.Time `json:"date"`
+			} `json:"committer"`
+		} `json:"commit"`
+	}
+	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s", owner, repo, pr.HeadSHA), nil, &raw); err != nil {
+		return false, err
+	}
+	return !raw.Commit.Committer.Date.Before(since), nil
+}

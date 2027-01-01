@@ -288,12 +288,13 @@ func (f *ForgejoClient) MergePR(ctx context.Context, owner, repo string, req Mer
 }
 
 type forgejoPR struct {
-	Number    int    `json:"number"`
-	Title     string `json:"title"`
-	HTMLURL   string `json:"html_url"`
-	State     string `json:"state"`
-	Merged    bool   `json:"merged"`
-	Mergeable bool   `json:"mergeable"`
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	HTMLURL   string    `json:"html_url"`
+	State     string    `json:"state"`
+	Merged    bool      `json:"merged"`
+	Mergeable bool      `json:"mergeable"`
+	CreatedAt time.Time `json:"created_at"`
 	Head      struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
@@ -306,6 +307,7 @@ type forgejoPR struct {
 func (p forgejoPR) toPullRequest() PullRequest {
 	return PullRequest{
 		Number:    p.Number,
+		CreatedAt: p.CreatedAt,
 		Title:     p.Title,
 		URL:       p.HTMLURL,
 		HeadRef:   p.Head.Ref,
@@ -399,4 +401,30 @@ func (f *ForgejoClient) OpenPRs(ctx context.Context, owner, repo, base string) (
 		return nil, err
 	}
 	return openPRsInto(raw, base), nil
+}
+
+// PushedSince reads the pull request's timeline, where the forge records each
+// push ("pull_push") with its own time; a reopening counts too.
+func (f *ForgejoClient) PushedSince(ctx context.Context, owner, repo string, pr PullRequest, since time.Time) (bool, error) {
+	for page := 1; page <= 10; page++ {
+		var raw []struct {
+			Type      string    `json:"type"`
+			CreatedAt time.Time `json:"created_at"`
+		}
+		// since leaves out what was last touched before it, so this stays short.
+		path := fmt.Sprintf("/repos/%s/%s/issues/%d/timeline?since=%s&limit=50&page=%d",
+			owner, repo, pr.Number, url.QueryEscape(since.UTC().Format(time.RFC3339)), page)
+		if _, err := f.doJSON(ctx, http.MethodGet, path, nil, &raw); err != nil {
+			return false, err
+		}
+		for _, e := range raw {
+			if (e.Type == "pull_push" || e.Type == "reopen") && !e.CreatedAt.Before(since) {
+				return true, nil
+			}
+		}
+		if len(raw) == 0 {
+			break
+		}
+	}
+	return false, nil
 }

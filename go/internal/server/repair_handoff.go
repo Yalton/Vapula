@@ -55,6 +55,10 @@ func (s *Server) RepairListed(repo string) bool {
 // therefore not tried again, at this commit or a later red one.
 func repairKey(ref string) string { return "branch-repair:" + ref }
 
+// redSinceKey holds, in the store, when a watched branch's present red spell
+// was first seen (Unix seconds); a green head clears it.
+func redSinceKey(ref string) string { return "branch-red-since:" + ref }
+
 // unfinished reports whether a job in state still has work ahead of it.
 func unfinished(state string) bool {
 	return state == "queued" || state == "held" || state == "running"
@@ -126,7 +130,8 @@ func (s *Server) repairBusy(ctx context.Context, ref string) string {
 
 // repairRedBranch hands the red head sha of ref to a repair job when one is
 // due: the Fleet settings name a repair agent, the head has stayed red for the
-// wait, the spell has had no repair yet, and no open pull request may be the fix.
+// wait, the spell has had no repair yet, and no open pull request may be the
+// fix: one opened or pushed to since the branch was first seen red.
 func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, meta adapters.RepoMeta, sha string, failures []adapters.CommitStatus) error {
 	cfg := s.SignalsConfig()
 	skip := func(why string) error { // says on the log why a red branch got no job
@@ -168,10 +173,25 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 	if err != nil {
 		return fmt.Errorf("open pull requests were not read: %w", err)
 	}
+	since, err := s.store.Meta(ctx, redSinceKey(ref))
+	if err != nil {
+		return err
+	}
+	redSince := time.Unix(since, 0)
 	for _, pr := range prs {
 		// A dependency bot's standing pull request is not a fix.
-		if !strings.HasPrefix(pr.HeadRef, "renovate/") && !strings.HasPrefix(pr.HeadRef, "dependabot/") {
-			return skip(fmt.Sprintf("pull request #%d is open", pr.Number))
+		if strings.HasPrefix(pr.HeadRef, "renovate/") || strings.HasPrefix(pr.HeadRef, "dependabot/") {
+			continue
+		}
+		// A pull request left alone since before the branch broke is not the fix.
+		holds := !pr.CreatedAt.Before(redSince)
+		if !holds {
+			if holds, err = lister.PushedSince(ctx, owner, repo, pr, redSince); err != nil {
+				return fmt.Errorf("the pushes of pull request #%d were not read: %w", pr.Number, err)
+			}
+		}
+		if holds {
+			return skip(fmt.Sprintf("pull request #%d was opened or pushed to since the branch was first seen red", pr.Number))
 		}
 	}
 	// The scheduler runs an unknown agent on the default model without a word.

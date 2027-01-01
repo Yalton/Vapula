@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ErrMergeUnauthorized is returned when a repository's git_authority forbids agent merges.
@@ -50,6 +51,7 @@ type PullRequest struct {
 	State     string
 	Merged    bool
 	Mergeable bool
+	CreatedAt time.Time // when it was opened; zero when the forge did not say
 }
 
 // CIState summarizes combined commit check/status results.
@@ -154,6 +156,9 @@ type BranchStatusReader interface {
 // the open pull requests into one branch.
 type OpenPRLister interface {
 	OpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error)
+	// PushedSince reports whether commits reached pr's head at or after
+	// since. A comment, a label or an edit is not a push.
+	PushedSince(ctx context.Context, owner, repo string, pr PullRequest, since time.Time) (bool, error)
 }
 
 // PRCommenter is an optional capability on Forge implementations that adds

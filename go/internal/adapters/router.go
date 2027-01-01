@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 const githubHostPrefix = "github.com/"
@@ -280,4 +281,16 @@ func (r *ForgeRouter) OpenPRs(ctx context.Context, owner, repo, base string) ([]
 		return nil, fmt.Errorf("forge for %s cannot list pull requests", owner)
 	}
 	return l.OpenPRs(ctx, realOwner, repo, base)
+}
+
+func (r *ForgeRouter) PushedSince(ctx context.Context, owner, repo string, pr PullRequest, since time.Time) (bool, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return false, err
+	}
+	l, ok := f.(OpenPRLister)
+	if !ok {
+		return false, fmt.Errorf("forge for %s cannot list pull requests", owner)
+	}
+	return l.PushedSince(ctx, realOwner, repo, pr, since)
 }
