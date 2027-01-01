@@ -264,7 +264,19 @@ concepts:
 #     from: ["internal/api/**"]
 #     deny: ["internal/store/**"]
 #     reason: All writes go through internal/actions.
-boundaries: []
+boundaries:
+  # The odd ending of the first glob leaves out *_test.go: a test of a command may start the real server.
+  - id: cli-not-web-server
+    from:
+      - "go/cmd/vapula/**/*{[!t],[!s]t,[!e]st,[!t]est,[!_]test}.go"
+      - "go/internal/cli/**/*{[!t],[!s]t,[!e]st,[!t]est,[!_]test}.go"
+    deny: ["go/internal/server/**", "go/cmd/vapulad/**"]
+    reason: The vapula command must not carry the whole web server; put code that both need, such as editing config.json, in a small package of its own that both import.
+  # deny is every go/internal package except broker and config, new ones included unless the name starts with "con".
+  - id: broker-stands-alone
+    from: ["go/internal/broker/**", "go/cmd/vapula-broker/**"]
+    deny: ["go/internal/[!bc]*/**", "go/internal/b[!r]*/**", "go/internal/c[!o]*/**", "go/internal/co[!n]*/**"]
+    reason: The broker holds the provider logins and is restarted only when its own code or go/internal/config changes, so code from any other package would go live unnoticed; keep what it needs in go/internal/broker.
 
 # Feature flags; each names its owning concept and an expiry date.
 #   - name: USE_NEW_SCHEDULER
