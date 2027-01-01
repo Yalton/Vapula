@@ -71,6 +71,9 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 		if err := restoreHeld(ctx, repo, askpass, target.CloneURL, bundle, fork); err != nil {
 			return "", err
 		}
+		if err := g.markRestored(ctx, item, target, repo, askpass, fork); err != nil {
+			return "", err
+		}
 	}
 	// The job's broker grant was revoked when it ended, so no secret of its
 	// own is left to look for; sign-in files and tokens still are.

@@ -82,6 +82,12 @@ type Forge interface {
 	MergePR(ctx context.Context, owner, repo string, req MergeRequest) error
 }
 
+// FileReader is an optional capability on Forge implementations that reads
+// one file on a repository's default branch.
+type FileReader interface {
+	FileContent(ctx context.Context, owner, repo, path string) ([]byte, error)
+}
+
 // PRReader is an optional capability on Forge implementations that reads one
 // pull request by number, so a PR left for the owner can be followed after
 // the job that opened it has ended.

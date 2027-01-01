@@ -98,6 +98,7 @@ func main() {
 		GitHubToken:       ghToken,
 		WorkerImage:       cfg.WorkerImage,
 		DefaultModel:      cfg.ModelID,
+		PrivateScan:       srv.PrivateScanConfig(),
 		CoordURL:          workerCoordURL(cfg.ListenAddr),
 		BrokerURL:         cfg.BrokerListen,
 		CatalogURL:        startCatalog(ctx, cfg), // vap-y6sk
