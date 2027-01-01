@@ -91,13 +91,13 @@ func (s *Server) ensureRepo(ctx context.Context, repoInput, description string) 
 }
 
 // ensureBeadsWorkspace returns the beads directory for fullRepo, initializing
-// ~/agent-fleet/beads/server-<name> via `bd init` if it does not exist yet and no
-// shared beads server is configured.
+// ~/agent-fleet/beads/server-<name> via `bd init` if it does not exist yet,
+// unless the shared server should hold it (missingServerFolder).
 func (s *Server) ensureBeadsWorkspace(ctx context.Context, fullRepo string) (string, error) {
 	if existing := s.resolveBeadsDir(fullRepo); existing != "" {
 		return existing, nil
 	}
-	if err := noServerFolder(fullRepo); err != nil {
+	if err := s.missingServerFolder(fullRepo); err != nil {
 		return "", err
 	}
 	home, err := os.UserHomeDir()
@@ -126,15 +126,30 @@ func (s *Server) ensureBeadsWorkspace(ctx context.Context, fullRepo string) (str
 	return dir, nil
 }
 
-// noServerFolder is why a repository with no beads folder cannot get a local
-// database: with a shared server configured, its beads belong there. nil
-// without one.
-func noServerFolder(repo string) error {
-	if adapters.BeadsServerHost() == "" {
+// missingServerFolder is why a repository with no beads folder must not get a
+// local database: the configured shared server has a database for it, or that
+// could not be found out. nil without a server, or with no database for it.
+func (s *Server) missingServerFolder(repo string) error {
+	home, err := os.UserHomeDir()
+	if err != nil || adapters.BeadsServerHost() == "" {
 		return nil
 	}
-	return fmt.Errorf("no beads folder for %s: the shared beads server has no database for it, "+
-		"or bd could not read it (see the log); enroll it with bin/beads-enroll", repo)
+	var dbs []string // a server that answers lists its system databases
+	if template := serverStubTemplate(filepath.Join(home, "agent-fleet", "beads")); template != "" {
+		dbs = serverDatabases(template)
+	}
+	declared := s.declaredFleet(repo)
+	if len(dbs) == 0 || declared.unread {
+		return fmt.Errorf("no beads folder for %s, and the shared beads server's databases "+
+			"or the repository's .fleet.json could not be read", repo)
+	}
+	for _, db := range dbs {
+		if db == declared.db || normRepoKey(db) == normRepoKey(repoBaseName(repo)) {
+			return fmt.Errorf("no beads folder for %s: the shared beads server has database %s, "+
+				"but its folder could not be made (see the log)", repo, db)
+		}
+	}
+	return nil
 }
 
 func slugifyRepoName(text string) string {

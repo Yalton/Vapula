@@ -118,6 +118,43 @@ func realBeadsServer(t *testing.T) (root, host string) {
 	return root, host
 }
 
+// A stub is read through a scratch folder and then renamed, so what bd
+// confirmed while it was made does not cover the folder that stays.
+func TestAStubIsStillReadAfterItsRename(t *testing.T) {
+	root, host := realBeadsServer(t)
+	configureBeadsServer(t, host)
+	dir := beadsDirForDatabase(root, "newrepo", "vap")
+	if dir != filepath.Join(root, "server-newrepo") {
+		t.Fatalf("no folder for a new repository: %q", dir)
+	}
+	bare := exec.Command("bd", "config", "get", "issue_prefix")
+	bare.Dir = dir
+	if out, err := bare.CombinedOutput(); err == nil {
+		t.Fatalf("the renamed folder is already confirmed, so this test shows nothing: %s", out)
+	}
+	if _, err := (adapters.CLIBeadsClient{}).IssuePrefix(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+
+	// A repository the server has no database for still gets a local one,
+	// with the port line deploy.sh writes in place.
+	cfg := filepath.Join(os.Getenv("HOME"), ".config", "bd")
+	if err := os.MkdirAll(cfg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg, "config.yaml"), []byte("dolt.port: 3307\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, _, _ := newTestServer(t)
+	local, err := srv.ensureBeadsWorkspace(context.Background(), "org/brandnew")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (adapters.CLIBeadsClient{}).ListReady(context.Background(), local); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBdOpensServerFoldersNobodyConfirmed(t *testing.T) {
 	root, host := realBeadsServer(t)
 	ctx := context.Background()
@@ -177,27 +214,34 @@ func TestBdOpensServerFoldersNobodyConfirmed(t *testing.T) {
 	}
 }
 
-// With a shared server configured, a repository it holds no database for gets
-// an error, never a local database of its own.
-func TestAProjectWithoutAServerFolderIsRefused(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	configureBeadsServer(t, "192.0.2.1")
-	srv, ts, _ := newTestServer(t)
-	for path, body := range map[string]string{"/api/projects": `{"repo":"org/nodb"}`, "/api/projects/plan": `{"repo":"org/nodb","text":"build it","kind":"brief"}`} {
-		res, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := io.ReadAll(res.Body)
-		res.Body.Close()
-		if err != nil || res.StatusCode != http.StatusBadGateway || !strings.Contains(string(got), "bin/beads-enroll") {
-			t.Errorf("%s: %d %s %v", path, res.StatusCode, got, err)
-		}
-	}
-	if _, err := srv.ensureBeadsWorkspace(context.Background(), "org/nodb"); err == nil {
-		t.Error("ensureBeadsWorkspace made a local database")
-	}
-	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), "agent-fleet", "beads", "server-nodb")); !os.IsNotExist(err) {
-		t.Errorf("a folder was left behind: %v", err)
+// With a shared server configured, a repository whose database is there, or
+// may be there, gets an error and never a local database.
+func TestAProjectWithoutItsServerFolderIsRefused(t *testing.T) {
+	for name, setup := range map[string]func(t *testing.T){
+		"the databases cannot be listed": func(t *testing.T) { t.Setenv("HOME", t.TempDir()) },
+		"the folder cannot be made":      func(t *testing.T) { serverBeads(t) }, // bd cannot read "broken"
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup(t)
+			configureBeadsServer(t, "192.0.2.1")
+			srv, ts, _ := newTestServer(t)
+			for path, body := range map[string]string{"/api/projects": `{"repo":"org/broken"}`, "/api/projects/plan": `{"repo":"org/broken","text":"build it","kind":"brief"}`} {
+				res, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(res.Body)
+				res.Body.Close()
+				if err != nil || res.StatusCode != http.StatusBadGateway || !strings.Contains(string(got), "no beads folder for org/broken") {
+					t.Errorf("%s: %d %s %v", path, res.StatusCode, got, err)
+				}
+			}
+			if _, err := srv.ensureBeadsWorkspace(context.Background(), "org/broken"); err == nil {
+				t.Error("ensureBeadsWorkspace made a local database")
+			}
+			if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), "agent-fleet", "beads", "server-broken")); !os.IsNotExist(err) {
+				t.Errorf("a folder was left behind: %v", err)
+			}
+		})
 	}
 }

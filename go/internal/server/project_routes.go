@@ -161,7 +161,7 @@ func (s *Server) registerProjectRoutes() {
 		}
 		db := s.resolveBeadsDir(body.Repo)
 		if db == "" {
-			if err := noServerFolder(body.Repo); err != nil {
+			if err := s.missingServerFolder(body.Repo); err != nil {
 				writeError(w, r, http.StatusBadGateway, err.Error(), "repo", nil)
 				return
 			}
@@ -260,7 +260,7 @@ func (s *Server) handlePlanProject(w http.ResponseWriter, r *http.Request, ps *p
 	if db == "" {
 		if initDir, err := s.ensureBeadsWorkspace(r.Context(), repoName); err == nil {
 			db = initDir
-		} else if noServerFolder(repoName) != nil {
+		} else if s.missingServerFolder(repoName) != nil {
 			writeError(w, r, http.StatusBadGateway, err.Error(), "repo", nil)
 			return
 		} else {
