@@ -23,6 +23,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Setenv("HOME", home)
+	os.Unsetenv("BEADS_SERVER_HOST") // a developer's server is not these tests'
 	// No detached "git maintenance run --auto" after a test's push or fetch,
 	// still writing in a repository t.TempDir removes (vap-u30h).
 	cfg := filepath.Join(home, ".gitconfig")

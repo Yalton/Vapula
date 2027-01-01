@@ -22,9 +22,14 @@ func branchStatusForge(t *testing.T, github bool) *httptest.Server {
 			mux.HandleFunc("/api/v1"+pattern, h)
 		}
 	}
+	// GitHub names the commit "sha"; Forgejo and Gitea name it "id".
+	key := "id"
+	if github {
+		key = "sha"
+	}
 	handle("/repos/agents/Vapula/branches/master", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"name": "master", "commit": map[string]any{"sha": "68bec8af0123"},
+			"name": "master", "commit": map[string]any{key: "68bec8af0123"},
 		})
 	})
 	handle("/repos/agents/Vapula/commits/68bec8af0123/status", func(w http.ResponseWriter, r *http.Request) {

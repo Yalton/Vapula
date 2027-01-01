@@ -211,6 +211,8 @@ concepts:
       - VAPULA_BROKER_LISTEN
       - VAPULA_BROKER_HOME
       - VAPULA_BROKER_UPSTREAM
+      - BEADS_SERVER_HOST  # install.env name of the shared beads server; the one address adapters.BDCommand has bd confirm
+      - BEADS_DOLT_SERVER_HOST  # bd's own name for that address, set per call on server-mode folders only (bd 1.4)
       - FLEET_BROKER_LISTEN  # install.env name vapula-broker falls back to (vap-4tf6.4)
       - FLEET_BROKER_UPSTREAM  # install.env name vapula-broker falls back to (vap-4tf6.4)
       - VAPULA_RUNNER_LISTEN
@@ -256,6 +258,7 @@ concepts:
       - "scripts/*"
     env:
       - VAPULA_KEEP_RELEASES  # how many release directories controller/deploy.sh keeps on the host, newest first; the live one is always kept; unset, 5
+      - FLEET_SKIP_PROVIDER_CHECK  # yes: controller/deploy.sh puts an urgent repair live without the real-provider check
 
 # Import restrictions: files matching from may not depend on files matching deny.
 #   - id: writes-through-actions
@@ -276,7 +279,7 @@ flags:
     expires: 2027-01-12
   - name: default-branch-watch
     concept: go-core
-    purpose: The red default branch watcher and its repair job ship with no repository list (signals.watch_default_branch, signals.repair_contact); set them or take it out.
+    purpose: The red default branch watcher and its repair job ship with no repository list (set on the Fleet limits tab); set it or take it out.
     expires: 2027-01-12
   - name: maintained-repo-enrollment
     concept: ui

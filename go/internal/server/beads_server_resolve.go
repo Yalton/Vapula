@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -141,6 +142,7 @@ func beadsDirForDatabase(root, name, db string) string {
 	}
 	dir, err := writeServerStub(root, template, name, db)
 	if err != nil {
+		log.Printf("beads folder for %s (database %s): %v", name, db, err)
 		return ""
 	}
 	return dir

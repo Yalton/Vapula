@@ -141,7 +141,7 @@ func (s *Scheduler) reportRedOwnerPR(ctx context.Context, item *store.WorkItem, 
 		number = pr.Number
 	}
 	text := fmt.Sprintf("CI on PR #%d (%s) is now failing at %s, after it was handed over. %s",
-		number, item.PRURL, shortSHA(pr.HeadSHA), ciFailureTextFrom(ctx, s.PRs, target.ForgeOwner(), target.Name, pr.HeadSHA))
+		number, item.PRURL, shortSHA(pr.HeadSHA), CIFailureText(ctx, s.PRs, target.ForgeOwner(), target.Name, pr.HeadSHA))
 	if noter, ok := s.Beads.(adapters.BeadNoter); ok {
 		if err := noter.Note(ctx, db, item.ExternalID, text); err != nil {
 			fmt.Printf("vapulad: red owner PR note failed bead=%s err=%v\n", item.ExternalID, err)
