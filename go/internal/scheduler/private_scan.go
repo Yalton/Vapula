@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+
+	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/store"
 )
 
 // PrivateScan is config.json "private_scan": the private data a job's branch
@@ -41,6 +45,17 @@ func (p PrivateScan) mark(repoDir, base, payload string, private bool) error {
 	p.Base = base
 	raw, _ := json.Marshal(p)
 	return os.WriteFile(filepath.Join(hostGitDir(repoDir), "vapula-private-scan"), raw, 0o600)
+}
+
+// markRestored marks the fresh clone a held bundle was restored on, which no
+// job marked. A repository the forge cannot be asked about counts as public.
+func (g GitPipelineExecutor) markRestored(ctx context.Context, item *store.WorkItem, target adapters.RepoTarget, repo, askpass, fork string) error {
+	const base = "vapula-held-fork" // the scan reads origin/<base>..HEAD
+	if out, err := runGit(ctx, repo, askpass, "update-ref", "refs/remotes/origin/"+base, fork); err != nil {
+		return fmt.Errorf("git update-ref: %s", out)
+	}
+	meta, _ := g.Forge.GetRepo(ctx, target.ForgeOwner(), target.Name)
+	return errors.Join(isolateGitDir(ctx, repo), g.PrivateScan.mark(repo, base, item.PayloadJSON, meta.Private))
 }
 
 // scanPush refuses a push whose commits or messages since the base branch

@@ -123,3 +123,17 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// A release pushes held work from a fresh clone, which no job marked.
+func TestAReleaseOfHeldWorkWithPrivateDataIsRefused(t *testing.T) {
+	f, _ := heldFixture(t, map[string]string{"work.txt": "dial " + scanIP + "\n"})
+	f.attempt()
+	items, _ := f.st.ListWorkItemsByEpic(context.Background(), "ep")
+	_, err := f.g.Release(context.Background(), &items[0], "d-5")
+	if err == nil || !strings.Contains(err.Error(), "private address in work.txt") {
+		t.Fatalf("release err = %v; want a private-data refusal", err)
+	}
+	if files := f.branchFiles(); files != "" || len(heldBundles(f.state)) != 1 {
+		t.Fatalf("pushed %q, bundles %v; want nothing pushed and the bundle kept", files, heldBundles(f.state))
+	}
+}
