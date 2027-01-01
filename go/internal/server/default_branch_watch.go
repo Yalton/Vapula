@@ -24,8 +24,8 @@ import (
 // with a required check still pending is neither red nor green: nothing happens
 // for it. Contexts listed in signals.not_required_contexts (for example
 // "deploy/*") never make a branch red. Nothing is watched unless
-// signals.watch_default_branch names the repository. With
-// signals.repair_contact set, a branch that stays red also gets one repair job
+// the Fleet settings list the repository. With a repair
+// agent set there, a branch that stays red also gets one repair job
 // (repair_handoff.go).
 
 // defaultBranchCheckEvery is how often the watched heads are read.
@@ -74,8 +74,13 @@ func (s *Server) WatchDefaultBranches(ctx context.Context) {
 // checkDefaultBranches makes one pass over the watched repositories.
 func (s *Server) checkDefaultBranches(ctx context.Context) {
 	cfg := s.SignalsConfig()
+	set, err := s.settings.Load()
+	if err != nil {
+		s.noteBranchProblem(fmt.Sprintf("the settings were not read: %v", err))
+		return
+	}
 	var repos []string
-	for _, ref := range cfg.WatchDefaultBranch {
+	for _, ref := range set.Fleet.WatchDefaultBranch {
 		if ref = strings.TrimSpace(ref); ref != "" {
 			repos = append(repos, ref)
 		}

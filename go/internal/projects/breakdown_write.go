@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os/exec"
 	"slices"
 	"sort"
 	"strconv"
@@ -133,8 +132,7 @@ func WriteBreakdown(ctx context.Context, dir, projectID string, bd *Breakdown, r
 }
 
 func (w *planWriter) bd(stdin string, args ...string) (string, error) {
-	cmd := exec.CommandContext(w.ctx, adapters.ResolveBDBinary(), append([]string{"--actor", planActor}, args...)...)
-	cmd.Dir = w.dir
+	cmd := adapters.BDCommand(w.ctx, "", w.dir, append([]string{"--actor", planActor}, args...)...)
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}

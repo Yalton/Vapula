@@ -89,6 +89,11 @@ type FleetLimits struct {
 	// for a drill, "*" every one; empty (the default) is no drill
 	// (drill.go, vap-htif).
 	DrillFrontierOut []string `json:"drill_frontier_out,omitempty"`
+	// WatchDefaultBranch names the repositories whose default branch is
+	// watched for failing checks (vap-5d5n), empty (the default) for none;
+	// RepairContact the agent that repairs one that stays red, unset for none.
+	WatchDefaultBranch []string `json:"watch_default_branch,omitempty"`
+	RepairContact      string   `json:"repair_contact,omitempty"`
 }
 
 // FleetSettings mirrors controller/vapula-ui/src/api.ts FleetSettings.
@@ -332,6 +337,9 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		if err := maintenance.ValidateCollaborators(prepared.Fleet.ExtraCollaborators); err != nil {
 			bad = &settingsError{message: err.Error(), field: "fleet.extra_collaborators"}
 		}
+	}
+	if bad == nil {
+		bad = s.validateRepairSettings(r.Context(), &prepared, current)
 	}
 	if bad != nil {
 		writeError(w, r, http.StatusBadRequest, bad.message, bad.field, nil)

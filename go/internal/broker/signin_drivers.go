@@ -13,11 +13,6 @@ import (
 const (
 	ClaudeLoginCLI = "@anthropic-ai/claude-code@2.1.289"
 	CodexLoginCLI  = "@openai/codex@0.160.0"
-	// AgyLoginCLI is the agy build that signs Google Antigravity in. The
-	// worker image's agy, pinned for jobs, has no login command, so the
-	// image carries this newer official build for sign-in only
-	// (controller/worker-image/Dockerfile).
-	AgyLoginCLI = "agy-login"
 )
 
 // AgyHomeMount is where an Antigravity sign-in container sees the fleet's
@@ -36,25 +31,30 @@ const (
 	SignInNoFile    = "VAPULA-SIGNIN-NOFILE"
 )
 
-// agyLoginScript signs in with agy's own login in a scratch home, has the
-// jobs' agy read the new sign-in, and only then moves it into the fleet's
-// Antigravity home. Only agy uses or refreshes the token; this script only
-// copies the file, as each worker's copy is made, and the broker sees
+// agyLoginScript signs in with agy's own login in a scratch home, has agy
+// read the new sign-in, and only then moves it into the fleet's Antigravity
+// home, which every worker mounts. agy writes a sign-in as two files, the
+// token and an empty session marker, and reads the token only when the
+// marker is beside it; the token goes in first, so a job that starts in
+// between still finds the old sign-in. An older sign-in in the legacy file
+// is left in place. Only agy uses or refreshes the token; the broker sees
 // neither the token nor this script's output beyond the link and the
 // markers (docs/design.md, "Antigravity"). Paid AI credits stay off: each
 // run passes useG1Credits false itself.
 const agyLoginScript = `set -u
-tok=.gemini/antigravity-cli/antigravity-oauth-token
-` + AgyLoginCLI + ` login --no-browser || exit 1
+tok=.gemini/antigravity-cli/antigravity-oauth-token-unified
+agy login --no-browser || exit 1
 echo ` + SignInExchanged + `
-[ -s "$HOME/$tok" ] || { echo ` + SignInNoFile + `; exit 4; }
+[ -s "$HOME/$tok" ] && [ -e "$HOME/$tok-session" ] || { echo ` + SignInNoFile + `; exit 4; }
 if ! agy -p /credits --output-format json --settings '{"useG1Credits":false}' </dev/null >/dev/null 2>&1; then
   echo ` + SignInUnusable + `
   exit 3
 fi
 mkdir -p "$FLEET_AGY_HOME/.gemini/antigravity-cli" || exit 1
 install -m 600 "$HOME/$tok" "$FLEET_AGY_HOME/$tok.new" || exit 1
+install -m 600 "$HOME/$tok-session" "$FLEET_AGY_HOME/$tok-session.new" || exit 1
 mv -f "$FLEET_AGY_HOME/$tok.new" "$FLEET_AGY_HOME/$tok" || exit 1
+mv -f "$FLEET_AGY_HOME/$tok-session.new" "$FLEET_AGY_HOME/$tok-session" || exit 1
 echo ` + SignInSaved + `
 `
 

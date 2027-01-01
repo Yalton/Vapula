@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,6 +157,95 @@ func TestPublishAndMergePRReturnsFailedOnCIFailure(t *testing.T) {
 	)
 	if out.FinalState != store.WorkStateFailed || out.Phase != "ci_failed" || len(forge.mergeReqs) != 0 {
 		t.Fatalf("expected failed/ci_failed with 0 merges, got out=%+v merges=%d", out, len(forge.mergeReqs))
+	}
+}
+
+func TestPublishAndMergePRLeavesPrToOwnerWhenNoCheckRan(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		hasCI   bool
+		states  []adapters.CIState
+		wantMsg string
+	}{
+		{
+			name:    "repository has no CI workflow",
+			hasCI:   false,
+			states:  []adapters.CIState{adapters.CINone},
+			wantMsg: "no CI workflow",
+		},
+		{
+			name:    "workflow exists but reports no status on the head",
+			hasCI:   true,
+			states:  []adapters.CIState{adapters.CINone},
+			wantMsg: "reported a status",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repoDir := t.TempDir()
+			_ = os.WriteFile(filepath.Join(repoDir, ".fleet.json"), []byte(`{"git_authority":{"merge":"agent","default_branch":"main"}}`), 0o644)
+
+			forge := &fakePublishForge{hasCI: tc.hasCI, ciStates: tc.states}
+			g := GitPipelineExecutor{
+				Forge:          forge,
+				CIPollInterval: 5 * time.Millisecond,
+				CIWaitTimeout:  30 * time.Second,
+			}
+			out := g.publishAndMergePR(
+				context.Background(),
+				&store.WorkItem{ExternalID: "b-4", Repo: "ancilla/hermes-ancilla"},
+				repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-4", "main", loadGitAuthority(repoDir),
+				adapters.PullRequest{Number: 332, URL: "https://forge.example/pulls/332", HeadSHA: "noci123"},
+				nil,
+				nil,
+				nil,
+				nil,
+				"",
+			)
+			// The PR is not merged and the job ends done with it open for the
+			// owner, told why nothing checked the change (CIT-762).
+			if out.FinalState != store.WorkStateDone || out.Phase != store.PhasePROpened {
+				t.Fatalf("outcome = %+v, want done/pr_opened", out)
+			}
+			if out.PRNumber != 332 || out.PRURL != "https://forge.example/pulls/332" {
+				t.Fatalf("outcome lost the PR: %+v", out)
+			}
+			if len(forge.mergeReqs) != 0 {
+				t.Fatalf("expected no merge call when no check ran, got %+v", forge.mergeReqs)
+			}
+			if !strings.Contains(out.ErrorDetail, tc.wantMsg) {
+				t.Fatalf("ErrorDetail = %q, want it to say %q", out.ErrorDetail, tc.wantMsg)
+			}
+		})
+	}
+}
+
+func TestPublishAndMergePRHeldForReviewWinsOverTheNoCheckNote(t *testing.T) {
+	repoDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(repoDir, ".fleet.json"), []byte(`{"git_authority":{"merge":"agent","default_branch":"main"}}`), 0o644)
+
+	forge := &fakePublishForge{hasCI: false, ciStates: []adapters.CIState{adapters.CINone}}
+	g := GitPipelineExecutor{
+		Forge:          forge,
+		CIPollInterval: 5 * time.Millisecond,
+		CIWaitTimeout:  30 * time.Second,
+	}
+	out := g.publishAndMergePR(
+		context.Background(),
+		&store.WorkItem{ExternalID: "b-5", Repo: "ancilla/hermes-ancilla"},
+		repoDir, "", "ancilla", "hermes-ancilla", "vapula/b-5", "main", loadGitAuthority(repoDir),
+		adapters.PullRequest{Number: 333, URL: "https://forge.example/pulls/333", HeadSHA: "held123"},
+		nil,
+		nil,
+		nil,
+		func() string { return heldReviewNote },
+		"",
+	)
+	if out.FinalState != store.WorkStateDone || out.Phase != store.PhasePROpened ||
+		out.ErrorKind != store.ErrorKindHeldForReview || out.ErrorDetail != heldReviewNote {
+		t.Fatalf("outcome = %+v, want the held-for-review end, not the no-check note", out)
+	}
+	if len(forge.mergeReqs) != 0 {
+		t.Fatalf("expected no merge call for a held PR, got %+v", forge.mergeReqs)
 	}
 }
 

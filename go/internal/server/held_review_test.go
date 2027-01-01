@@ -121,6 +121,9 @@ func TestAFrontierAgentWithEveryProviderOutHoldsUnsafeJobs(t *testing.T) {
 // refusal holds while the broker is unreadable too (vap-vvgh).
 func TestAProviderThatRefusedAJobIsOutForAWhile(t *testing.T) {
 	srv, _, _ := newTestServer(t)
+	// About refusals, not this host's Antigravity sign-in, which would
+	// otherwise put Antigravity out as signed out (vap-saty2).
+	srv.agyCredits = nil
 	settings := `{"version":1,"agents":[
 		{"id":"nova","engine":{"runtime":"auto","models":{"claude":"opus","antigravity":"gem"}}}],
 		"fleet":{"usage_threshold":80}}`

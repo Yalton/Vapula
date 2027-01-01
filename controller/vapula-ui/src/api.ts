@@ -325,6 +325,8 @@ export type AgentSettings = {
 };
 export type FleetLimits = {
   usage_threshold: number; local_endpoint: string;
+  /** Repositories whose red default branch is watched (unset: none) and the agent that repairs it. */
+  watch_default_branch?: string[]; repair_contact?: string;
   /** "owner/repo" names the scan never grants the bot write on; edited in the file, kept by a UI save. */
   bot_grant_skip?: string[];
   /** Accounts given read or write on the owner's new repositories alongside the bot (at most 50; never admin). Edited in the file, kept by a UI save. */
