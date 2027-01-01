@@ -248,7 +248,7 @@ func TestUsageGuardWithoutABroker(t *testing.T) {
 }
 
 // TestUsageAnswerWriter writes the hook's answer file in one state, for
-// MachineSetup's tests/usage_guard_together.py --writer
+// the usage hook's tests/usage_guard_together.py --writer
 // (bin/tests/usage_guard_writer). USAGE_GUARD_VIA=address saves the reply of
 // the address instead of the file vapulad writes.
 func TestUsageAnswerWriter(t *testing.T) {

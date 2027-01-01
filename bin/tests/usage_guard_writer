@@ -1,6 +1,6 @@
 #!/bin/sh
 # usage_guard_writer STATE FILE: Vapula writes the usage hook's answer file in
-# one state of the shared test, with the fake reader. For MachineSetup:
+# one state of the shared test, with the fake reader. In the usage hook's repository:
 #   python3 tests/usage_guard_together.py --writer /path/to/bin/tests/usage_guard_writer
 set -eu
 cd "$(dirname "$0")/../../go"
