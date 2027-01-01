@@ -205,6 +205,17 @@ func (f *ForgejoClient) GetCIStatus(ctx context.Context, owner, repo, sha string
 	}
 }
 
+// FileContent reads the file at path on the default branch.
+func (f *ForgejoClient) FileContent(ctx context.Context, owner, repo, path string) ([]byte, error) {
+	var raw struct {
+		Content []byte `json:"content"` // base64, which []byte decodes
+	}
+	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/contents/%s", owner, repo, (&url.URL{Path: path}).EscapedPath()), nil, &raw); err != nil {
+		return nil, err
+	}
+	return raw.Content, nil
+}
+
 // BranchHead returns the SHA of branch's head commit.
 func (f *ForgejoClient) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
 	var raw struct {

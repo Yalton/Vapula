@@ -178,6 +178,8 @@ func FaultPhone(repo, phase string) string {
 		what = "the tests fake the standard library, or could not be checked"
 	case phase == "worker_oom":
 		what = "a job ran out of memory"
+	case phase == "default_branch_unread":
+		what = "Vapula cannot read the default branch, so failing checks go unseen"
 	case phase == "no_change_needed" || phase == "preflight_access":
 		what = "a job is missing access it needs"
 	default:

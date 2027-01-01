@@ -217,6 +217,19 @@ func (r *ForgeRouter) BranchHead(ctx context.Context, owner, repo, branch string
 	return bs.BranchHead(ctx, realOwner, repo, branch)
 }
 
+// FileContent asks the forge that owns owner for one file.
+func (r *ForgeRouter) FileContent(ctx context.Context, owner, repo, path string) ([]byte, error) {
+	f, realOwner, err := r.route(owner)
+	if err != nil {
+		return nil, err
+	}
+	fr, ok := f.(FileReader)
+	if !ok {
+		return nil, fmt.Errorf("forge for %s cannot read files", owner)
+	}
+	return fr.FileContent(ctx, realOwner, repo, path)
+}
+
 // CommitStatuses asks the forge that owns owner for a commit's checks.
 func (r *ForgeRouter) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
 	f, realOwner, err := r.route(owner)

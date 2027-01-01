@@ -98,6 +98,11 @@ func hostGitCmdEnv(repoDir string) []string {
 }
 
 func runGit(ctx context.Context, dir, askpass string, args ...string) (string, error) {
+	if len(args) > 1 && args[0] == "push" && args[1] != "--dry-run" {
+		if err := scanPush(ctx, dir, askpass); err != nil {
+			return err.Error(), err
+		}
+	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	// In C: some of what git says is read back.

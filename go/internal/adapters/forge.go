@@ -12,11 +12,12 @@ var ErrMergeUnauthorized = errors.New("merge not permitted by repository git_aut
 
 // GitAuthority mirrors .fleet.json git_authority policy.
 type GitAuthority struct {
-	Commit        string `json:"commit"`
-	PushBranch    string `json:"push_branch"`
-	PushMain      string `json:"push_main"`
-	Merge         string `json:"merge"`
-	DefaultBranch string `json:"default_branch"`
+	Commit        string      `json:"commit"`
+	PushBranch    string      `json:"push_branch"`
+	PushMain      string      `json:"push_main"`
+	Merge         string      `json:"merge"`
+	DefaultBranch string      `json:"default_branch"`
+	OnlyIf        func() bool `json:"-"` // a watcher's repair: green checks too
 }
 
 // CanMergePR reports whether automated merge is allowed for targetBranch.
@@ -79,6 +80,12 @@ type Forge interface {
 	OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, title, body string) (PullRequest, error)
 	GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error)
 	MergePR(ctx context.Context, owner, repo string, req MergeRequest) error
+}
+
+// FileReader is an optional capability on Forge implementations that reads
+// one file on a repository's default branch.
+type FileReader interface {
+	FileContent(ctx context.Context, owner, repo, path string) ([]byte, error)
 }
 
 // PRReader is an optional capability on Forge implementations that reads one
