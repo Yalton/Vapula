@@ -136,3 +136,19 @@ func TestALaterReadOfABrokenFileKeepsTheSettingsInUse(t *testing.T) {
 		t.Fatalf("the bead does not name the key: %s", d)
 	}
 }
+
+// A mistake already in the file must not keep a leaked token alive.
+func TestARevokeWorksOnAFileWithAMistake(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"api_clients": [{"name": "leaked", "token_sha256": "aa"}, {"name": "other", "token_sha256": "bb", "may_submit_job": true}]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EditAPIClient(path, APIClientEdit{Name: "leaked", Revoke: true}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(raw), "leaked") {
+		t.Fatalf("not revoked (%v): %s", err, raw)
+	}
+}

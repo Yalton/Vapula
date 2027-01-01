@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 
+	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/server"
 )
 
@@ -23,10 +24,21 @@ func configCommand(args []string, stdout, stderr io.Writer) int {
 	if problems.Unknown != nil {
 		fmt.Fprintf(stderr, "vapula config: warning: %v\n", problems.Unknown)
 	}
-	// The policy file is checked by `vapula api-clients check`, which a
-	// deploy runs on the replacement before it installs it.
-	if problems.File != nil {
-		fmt.Fprintf(stderr, "vapula config: %v\n", problems.File)
+	// A refused policy file does not stop vapulad, so it does not stop a
+	// deploy, which may be the one that replaces it.
+	if problems.Policy != nil {
+		fmt.Fprintf(stderr, "vapula config: warning: %v\n", problems.Policy)
+	}
+	// vapulad exits at start on a mistake in the limits section.
+	if path == "" {
+		path = config.DefaultVapulaConfigPath()
+	}
+	err := problems.File
+	if err == nil {
+		_, err = config.LoadLimits(path)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "vapula config: %v\n", err)
 		return 1
 	}
 	fmt.Fprintln(stdout, "config.json ok")

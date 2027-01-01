@@ -24,8 +24,9 @@ import (
 
 // editConfigJSON applies edit to the config.json at path, keeping every key
 // it does not touch, and writes the result atomically with mode 0600.
-// Nothing is written when edit fails or the result would not load as
-// vapulad reads it.
+// Nothing is written when edit fails or would add a mistake vapulad refuses.
+// A file that already has one can still be edited, so a leaked token can be
+// revoked before the mistake is repaired.
 func editConfigJSON(path string, edit func(data map[string]any) error) error {
 	path, err := realPath(path)
 	if err != nil {
@@ -63,6 +64,9 @@ func editConfigJSON(path string, edit func(data map[string]any) error) error {
 		return err
 	}
 	if _, _, err := parseVapulaConfig(out); err != nil {
+		if _, _, before := parseVapulaConfig(raw); raw != nil && before != nil {
+			return writeSecretFile(path, append(out, '\n'))
+		}
 		return fmt.Errorf("refused, nothing changed: %w", err)
 	}
 	return writeSecretFile(path, append(out, '\n'))
