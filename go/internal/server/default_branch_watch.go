@@ -26,13 +26,23 @@ import (
 // "deploy/*") never make a branch red. Nothing is watched unless
 // the Fleet settings list the repository. With a repair
 // agent set there, a branch that stays red also gets one repair job
-// (repair_handoff.go).
+// (repair_handoff.go). A watched repository whose repository, head or checks
+// cannot be read three passes in a row gets one bead of its own, so it is not
+// silently unwatched (vap-fwuri).
 
 // defaultBranchCheckEvery is how often the watched heads are read.
 const defaultBranchCheckEvery = 10 * time.Minute
 
 // defaultBranchPhase labels the bead a red default branch files.
 const defaultBranchPhase = "default_branch_red"
+
+// defaultBranchUnreadPhase labels the bead for a repository that cannot be
+// read, and unreadPasses is how many passes in a row file it: 30 minutes, so
+// a forge restart stays quiet.
+const (
+	defaultBranchUnreadPhase = "default_branch_unread"
+	unreadPasses             = 3
+)
 
 // defaultBranchWatch remembers what was already reported, so one red head is
 // filed once and repeated passes stay quiet: red holds, per repository, the
@@ -48,6 +58,7 @@ type defaultBranchWatch struct {
 	red     map[string]redHead // the head filed or noted for, and since when
 	green   map[string]string
 	problem string
+	unread  map[string]int // passes in a row that could not read the repository
 }
 
 // redHead is a red head and when the watch first filed it.
@@ -113,19 +124,19 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 	}
 	meta, err := s.forge.GetRepo(ctx, owner, repo)
 	if err != nil {
-		s.noteBranchProblem(fmt.Sprintf("%s: %v", ref, err))
-		return true
+		return s.branchUnread(ctx, ref, fmt.Sprintf("%s: %v", ref, err))
 	}
 	sha, err := reader.BranchHead(ctx, owner, repo, meta.DefaultBranch)
 	if err != nil {
-		s.noteBranchProblem(fmt.Sprintf("%s: the head of %s was not read: %v", ref, meta.DefaultBranch, err))
-		return true
+		return s.branchUnread(ctx, ref, fmt.Sprintf("%s: the head of %s was not read: %v", ref, meta.DefaultBranch, err))
 	}
 	statuses, err := reader.CommitStatuses(ctx, owner, repo, sha)
 	if err != nil {
-		s.noteBranchProblem(fmt.Sprintf("%s: the checks at %s were not read: %v", ref, shortSHA(sha), err))
-		return true
+		return s.branchUnread(ctx, ref, fmt.Sprintf("%s: the checks at %s were not read: %v", ref, shortSHA(sha), err))
 	}
+	s.defaultBranch.mu.Lock()
+	delete(s.defaultBranch.unread, ref)
+	s.defaultBranch.mu.Unlock()
 	var failures, passes, pendings []adapters.CommitStatus
 	for _, st := range statuses {
 		if contextNotRequired(notRequired, st.Context) {
@@ -202,6 +213,31 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 		w.mu.Unlock()
 	}
 	return false
+}
+
+// branchUnread logs a pass that could not read ref and, on the third in a
+// row, files one fault for it. It reports true: the pass had a problem.
+func (s *Server) branchUnread(ctx context.Context, ref, problem string) bool {
+	s.noteBranchProblem(problem)
+	w := &s.defaultBranch
+	w.mu.Lock()
+	if w.unread == nil {
+		w.unread = map[string]int{}
+	}
+	w.unread[ref]++
+	passes := w.unread[ref]
+	w.mu.Unlock()
+	if passes != unreadPasses {
+		return true
+	}
+	err := s.FileAgentFault(ctx, scheduler.AgentFault{Title: "In " + ref + ", Vapula cannot read the default branch",
+		Repo: ref, Phase: defaultBranchUnreadPhase, Detail: problem})
+	if err != nil {
+		w.mu.Lock()
+		w.unread[ref]-- // not filed, so the next pass files it
+		w.mu.Unlock()
+	}
+	return true
 }
 
 // noteDefaultBranchGreen writes "green again at <sha>" on the open bead for
