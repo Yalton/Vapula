@@ -209,13 +209,16 @@ func (f *ForgejoClient) GetCIStatus(ctx context.Context, owner, repo, sha string
 func (f *ForgejoClient) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
 	var raw struct {
 		Commit struct {
-			SHA string `json:"sha"`
+			ID string `json:"id"` // not "sha", which is GitHub's name for it
 		} `json:"commit"`
 	}
 	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/branches/%s", owner, repo, url.PathEscape(branch)), nil, &raw); err != nil {
 		return "", err
 	}
-	return raw.Commit.SHA, nil
+	if raw.Commit.ID == "" {
+		return "", fmt.Errorf("forgejo: branch %s of %s/%s has no head commit", branch, owner, repo)
+	}
+	return raw.Commit.ID, nil
 }
 
 // CommitStatuses returns every check reported on sha by the combined status.
