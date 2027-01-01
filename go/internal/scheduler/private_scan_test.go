@@ -133,7 +133,7 @@ func TestAReleaseOfHeldWorkWithPrivateDataIsRefused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "private address in work.txt") {
 		t.Fatalf("release err = %v; want a private-data refusal", err)
 	}
-	if files := f.branchFiles(); files != "" || len(heldBundles(f.state)) != 1 {
-		t.Fatalf("pushed %q, bundles %v; want nothing pushed and the bundle kept", files, heldBundles(f.state))
+	if pushed := releasedBranches(t, f.bare); pushed != "" || len(heldBundles(f.state)) != 1 {
+		t.Fatalf("pushed %q, bundles %v; want nothing pushed and the bundle kept", pushed, heldBundles(f.state))
 	}
 }
