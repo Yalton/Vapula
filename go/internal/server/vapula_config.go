@@ -1,10 +1,8 @@
 package server
 
 import (
-	"encoding/json"
 	"log"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"vapula.dev/vapula/internal/maintenance"
@@ -133,27 +131,6 @@ type VapulaComputeRunner struct {
 	Name         string `json:"name"`
 	TokenSHA256  string `json:"token_sha256"`
 	TicketSecret string `json:"ticket_secret"`
-}
-
-// LoadVapulaConfig loads ~/.config/vapula/config.json (or path) if it exists.
-func LoadVapulaConfig(path string) (VapulaConfig, bool) {
-	if path == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return VapulaConfig{}, false
-		}
-		path = filepath.Join(home, ".config", "vapula", "config.json")
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return VapulaConfig{}, false
-	}
-	var cfg VapulaConfig
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return VapulaConfig{}, false
-	}
-	loadAPIClientPolicy(filepath.Dir(path), &cfg)
-	return cfg, true
 }
 
 // SignalsConfig is config.json "signals", read when vapulad started.

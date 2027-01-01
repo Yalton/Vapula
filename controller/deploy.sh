@@ -252,11 +252,17 @@ if [ "$force" != yes ] && [ "$first_install" != yes ] && [ "$vapulad_hash" = "$r
   restart_vapulad=no
 fi
 if [ "$restart_vapulad" = yes ]; then
-  if [ -n "$staged_release" ]; then
-    "$ROOT/scripts/deploy-go.sh" --host "$HOST" --switch-only
-  else
-    "$ROOT/scripts/deploy-go.sh" --host "$HOST"
+  if [ -z "$staged_release" ]; then
+    "$ROOT/scripts/deploy-go.sh" --host "$HOST" --stage-only
+    staged_release="$(git -C "$ROOT" rev-parse --short=12 HEAD)"
   fi
+  # A vapulad that cannot read the host's config.json refuses every login
+  # (vap-b9dfp), so the staged release reads it before it goes live.
+  if ! ssh "$HOST" "\$HOME/agent-fleet/releases/${staged_release}/bin/vapula config check"; then
+    echo "refusing to deploy: the new vapulad would not accept config.json on ${HOST}; nothing was switched" >&2
+    exit 1
+  fi
+  "$ROOT/scripts/deploy-go.sh" --host "$HOST" --switch-only
   if [ -n "$API_CLIENTS_FILE" ]; then
     # Checked on the host with the vapula just deployed, the same parser
     # vapulad uses, before it replaces the live file. A refused file stops the

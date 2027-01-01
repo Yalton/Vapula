@@ -62,8 +62,7 @@ func editConfigJSON(path string, edit func(data map[string]any) error) error {
 	if err != nil {
 		return err
 	}
-	var check VapulaConfig
-	if err := json.Unmarshal(out, &check); err != nil {
+	if _, _, err := parseVapulaConfig(out); err != nil {
 		return fmt.Errorf("refused, nothing changed: %w", err)
 	}
 	return writeSecretFile(path, append(out, '\n'))

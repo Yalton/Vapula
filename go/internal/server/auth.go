@@ -96,6 +96,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 		return
 	}
+	if s.refuseUnreadableConfig(w, r) {
+		return
+	}
+	if s.authRequired && s.auth.password == "" && s.auth.currentPassword() == "" {
+		writeError(w, r, http.StatusUnauthorized, "no password is set; run: vapula password", "password", nil)
+		return
+	}
 	addr, guessAt := loginAddr(r), time.Now()
 	if !s.loginGuesses.reserve(addr, guessAt) {
 		writeError(w, r, http.StatusTooManyRequests, "too many wrong passwords; try again later", "password", nil)
@@ -139,7 +146,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.auth.password == "" && s.auth.currentPassword() == "" {
+		if s.refuseUnreadableConfig(w, r) {
+			return
+		}
+		if !s.authRequired && s.auth.password == "" && s.auth.currentPassword() == "" {
 			next.ServeHTTP(w, r)
 			return
 		}

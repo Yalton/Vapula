@@ -148,6 +148,7 @@ func main() {
 		sched.PRs = prs
 	}
 	srv.SetOwnerAlert(sched.Signals.OwnerAlert) // the page for a fault bead that cannot be filed; set before any job ends
+	go srv.ReportConfigFault(ctx)               // vap-b9dfp
 	// Jobs the previous vapulad was running carry on; their containers are
 	// spared from orphan cleanup, everything else is requeued.
 	resumed, err := sched.ReattachInterrupted(ctx)
