@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"vapula.dev/vapula/internal/scheduler"
 )
 
 // APIClientPolicyFile is the file beside config.json that holds what each
@@ -22,9 +24,11 @@ import (
 const APIClientPolicyFile = "api-clients.json"
 
 // apiClientPolicy is the file's shape: {"clients": [...]}, each entry a
-// VapulaAPIClient without token_sha256.
+// VapulaAPIClient without token_sha256, and optionally "private_scan", which
+// replaces config.json's so an install can version it too (vap-m7cgx).
 type apiClientPolicy struct {
-	Clients []VapulaAPIClient `json:"clients"`
+	Clients     []VapulaAPIClient `json:"clients"`
+	PrivateScan json.RawMessage   `json:"private_scan,omitempty"`
 }
 
 // ParseAPIClientPolicy reads an api-clients.json strictly: unknown keys,
@@ -32,55 +36,68 @@ type apiClientPolicy struct {
 // refused, so a typo cannot quietly widen or drop a client's access.
 // deploy.sh runs it (vapula api-clients check) before the file goes live.
 func ParseAPIClientPolicy(raw []byte) ([]VapulaAPIClient, error) {
+	p, err := decodeAPIClientPolicy(raw)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := scheduler.ParsePrivateScan(p.PrivateScan); err != nil {
+		return nil, fmt.Errorf("private_scan: %w", err)
+	}
+	return p.Clients, nil
+}
+
+// decodeAPIClientPolicy is ParseAPIClientPolicy without the private_scan
+// check: vapulad answers a mistake there with a wider scan (PrivateScanConfig),
+// not by refusing every client.
+func decodeAPIClientPolicy(raw []byte) (p apiClientPolicy, err error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	var p apiClientPolicy
 	if err := dec.Decode(&p); err != nil {
-		return nil, fmt.Errorf("parse: %w", err)
+		return p, fmt.Errorf("parse: %w", err)
 	}
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return nil, errors.New("parse: more than one JSON value")
+		return p, errors.New("parse: more than one JSON value")
 	}
 	if p.Clients == nil {
-		return nil, errors.New(`no "clients" list`)
+		return p, errors.New(`no "clients" list`)
 	}
 	seen := map[string]bool{}
 	boxes := map[string]string{}
 	for i, c := range p.Clients {
 		switch {
 		case strings.TrimSpace(c.Name) == "":
-			return nil, fmt.Errorf("client %d has no name", i+1)
+			return p, fmt.Errorf("client %d has no name", i+1)
 		case seen[c.Name]:
-			return nil, fmt.Errorf("client %q is listed twice", c.Name)
+			return p, fmt.Errorf("client %q is listed twice", c.Name)
 		case c.TokenSHA256 != "":
-			return nil, fmt.Errorf("client %q: token_sha256 belongs in config.json on the host, not here", c.Name)
+			return p, fmt.Errorf("client %q: token_sha256 belongs in config.json on the host, not here", c.Name)
 		case c.MaxOpenJobs < 0:
-			return nil, fmt.Errorf("client %q: max_open_jobs must not be negative", c.Name)
+			return p, fmt.Errorf("client %q: max_open_jobs must not be negative", c.Name)
 		}
 		seen[c.Name] = true
 		for _, r := range c.Repos {
 			if owner, name, ok := strings.Cut(r, "/"); !ok || owner == "" || name == "" || strings.Contains(name, "/") {
-				return nil, fmt.Errorf("client %q: repository %q must be owner/name (a glob such as owner/* is allowed)", c.Name, r)
+				return p, fmt.Errorf("client %q: repository %q must be owner/name (a glob such as owner/* is allowed)", c.Name, r)
 			}
 		}
 		for _, a := range c.Contacts {
 			if strings.TrimSpace(a) == "" {
-				return nil, fmt.Errorf("client %q: empty contact", c.Name)
+				return p, fmt.Errorf("client %q: empty contact", c.Name)
 			}
 		}
 		for _, b := range c.Mailboxes {
 			switch {
 			case c.Owner:
-				return nil, fmt.Errorf("client %q: an owner token has no mailboxes; give them to a scoped client", c.Name)
+				return p, fmt.Errorf("client %q: an owner token has no mailboxes; give them to a scoped client", c.Name)
 			case !standingMailboxName.MatchString(b):
-				return nil, fmt.Errorf("client %q: mailbox %q must be 3-48 lowercase letters, digits and dashes, starting with a letter", c.Name, b)
+				return p, fmt.Errorf("client %q: mailbox %q must be 3-48 lowercase letters, digits and dashes, starting with a letter", c.Name, b)
 			case boxes[b] != "":
-				return nil, fmt.Errorf("client %q: mailbox %q is already %q's", c.Name, b, boxes[b])
+				return p, fmt.Errorf("client %q: mailbox %q is already %q's", c.Name, b, boxes[b])
 			}
 			boxes[b] = c.Name
 		}
 	}
-	return p.Clients, nil
+	return p, nil
 }
 
 // applyAPIClientPolicy gives each config.json client the policy entry of
@@ -120,15 +137,18 @@ func loadAPIClientPolicy(dir string, cfg *VapulaConfig) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	var policy []VapulaAPIClient
+	var policy apiClientPolicy
 	if err == nil {
-		policy, err = ParseAPIClientPolicy(raw)
+		policy, err = decodeAPIClientPolicy(raw)
 	}
 	if err != nil {
 		cfg.APIClients = nil
 		return fmt.Errorf("%s: %w; no API token is accepted until it is fixed", path, err)
 	}
-	for _, name := range applyAPIClientPolicy(cfg.APIClients, policy) {
+	if len(policy.PrivateScan) > 0 {
+		cfg.PrivateScan = policy.PrivateScan
+	}
+	for _, name := range applyAPIClientPolicy(cfg.APIClients, policy.Clients) {
 		log.Printf("vapula: %s names client %q, which has no token in config.json; it cannot sign in", path, name)
 	}
 	return nil

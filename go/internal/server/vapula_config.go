@@ -155,13 +155,14 @@ func (s *Server) SignalsConfig() notify.Config {
 	return s.vapulaCfg.Signals
 }
 
-// PrivateScanConfig is config.json "private_scan", read when vapulad started.
+// PrivateScanConfig is "private_scan" of api-clients.json, else of config.json,
+// read when vapulad started.
 // A mistake in it is logged and leaves the scan on, with its built-in patterns,
 // for every repository.
 func (s *Server) PrivateScanConfig() scheduler.PrivateScan {
 	p, err := scheduler.ParsePrivateScan(s.vapulaCfg.PrivateScan)
 	if err != nil {
-		log.Printf("vapula: config.json private_scan is not used, the built-in patterns apply to every repository: %v", err)
+		log.Printf("vapula: private_scan is not used, the built-in patterns apply to every repository: %v", err)
 		p.ScanAll = true
 	}
 	return p

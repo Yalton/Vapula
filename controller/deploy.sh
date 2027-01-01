@@ -77,7 +77,7 @@ if [ -z "${FLEET_ARC_REPO:-}" ] && [ -f "$HOME/.config/agent-fleet/arc-build.env
   FLEET_ARC_REPO="$(read_env_key "$HOME/.config/agent-fleet/arc-build.env" FLEET_ARC_REPO)"
 fi
 ARC_REPO="${FLEET_ARC_REPO:-}"
-ARC_REV="${FLEET_ARC_REV:-530fa630edcb3dbc40406c8ace8db6a924ac228e}" # v0.3.13
+ARC_REV="${FLEET_ARC_REV:-29dde025fc22eeaa41b801b11ac007508e42c533}" # v0.5.0
 # Worker images carry this label, so the prune below removes only the fleet's
 # own dangling images on a host whose Docker also runs other services.
 FLEET_IMAGE_LABEL=io.vapula.fleet=1

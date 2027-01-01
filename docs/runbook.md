@@ -308,6 +308,8 @@ Before a job's branch is pushed to a repository the public can read, the lines i
 - `public_list`: `"owner/name:path"` of a JSON file on the forge, `{"repos":[{"repo":"owner/name","visibility":"public"}]}`, naming the repositories that are mirrored elsewhere. A repository the forge calls private is scanned too when an entry for it is not `"private"`. Unset, only the forge's own visibility counts. If the file cannot be read, private repositories are scanned. The Vapula bot account needs read access to it.
 - `patterns` (kind to regular expression) and `allow` replace the built-ins.
 
+A `private_scan` object at the top level of `api-clients.json` replaces the one in `config.json`, so it can be versioned and shipped like the client policy; `vapula api-clients check` refuses a mistake in it. A release older than this key refuses the whole file, so deploy Vapula first.
+
 A mistake anywhere in `private_scan` is logged and leaves the scan on with the built-in patterns for every repository.
 
 ## Persistence
