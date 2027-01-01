@@ -211,6 +211,8 @@ concepts:
       - VAPULA_BROKER_LISTEN
       - VAPULA_BROKER_HOME
       - VAPULA_BROKER_UPSTREAM
+      - BEADS_SERVER_HOST  # install.env name of the shared beads server; the one address adapters.BDCommand has bd confirm
+      - BEADS_DOLT_SERVER_HOST  # bd's own name for that address, set per call on server-mode folders only (bd 1.4)
       - FLEET_BROKER_LISTEN  # install.env name vapula-broker falls back to (vap-4tf6.4)
       - FLEET_BROKER_UPSTREAM  # install.env name vapula-broker falls back to (vap-4tf6.4)
       - VAPULA_RUNNER_LISTEN

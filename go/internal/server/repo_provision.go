@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -92,10 +91,14 @@ func (s *Server) ensureRepo(ctx context.Context, repoInput, description string) 
 }
 
 // ensureBeadsWorkspace returns the beads directory for fullRepo, initializing
-// ~/agent-fleet/beads/server-<name> via `bd init` if it does not exist yet.
+// ~/agent-fleet/beads/server-<name> via `bd init` if it does not exist yet and no
+// shared beads server is configured.
 func (s *Server) ensureBeadsWorkspace(ctx context.Context, fullRepo string) (string, error) {
 	if existing := s.resolveBeadsDir(fullRepo); existing != "" {
 		return existing, nil
+	}
+	if err := noServerFolder(fullRepo); err != nil {
+		return "", err
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -116,12 +119,22 @@ func (s *Server) ensureBeadsWorkspace(ctx context.Context, fullRepo string) (str
 	if len(prefix) > 16 {
 		prefix = prefix[:16]
 	}
-	cmd := exec.CommandContext(ctx, adapters.ResolveBDBinary(), "init", "--prefix", prefix, "--quiet")
-	cmd.Dir = dir
+	cmd := adapters.BDCommand(ctx, "", dir, "init", "--prefix", prefix, "--quiet")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("bd init in %s: %w: %s", dir, err, strings.TrimSpace(string(out)))
 	}
 	return dir, nil
+}
+
+// noServerFolder is why a repository with no beads folder cannot get a local
+// database: with a shared server configured, its beads belong there. nil
+// without one.
+func noServerFolder(repo string) error {
+	if adapters.BeadsServerHost() == "" {
+		return nil
+	}
+	return fmt.Errorf("no beads folder for %s: the shared beads server has no database for it, "+
+		"or bd could not read it (see the log); enroll it with bin/beads-enroll", repo)
 }
 
 func slugifyRepoName(text string) string {
