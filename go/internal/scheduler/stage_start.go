@@ -88,7 +88,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err != nil {
 		return envBlocked("git clone failed: " + err.Error())
 	}
-	if err := errors.Join(isolateGitDir(ctx, repoDir), g.PrivateScan.mark(repoDir, baseBranch, item.PayloadJSON, repoMeta.Private)); err != nil {
+	if err := errors.Join(isolateGitDir(ctx, repoDir), g.PrivateScan.mark(repoDir, baseBranch, item.PayloadJSON, g.unpublished(ctx, forgeOwner+"/"+repoName, repoMeta.Private))); err != nil {
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
 	branch := BranchName(item.ExternalID)
