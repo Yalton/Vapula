@@ -140,7 +140,15 @@ type repairRig struct {
 }
 
 func newRepairRig(t *testing.T) *repairRig {
-	srv, web, _ := newTestServer(t)
+	r := newRepairRigWith(t)
+	r.srv.now = func() time.Time { return r.now }
+	return r
+}
+
+// newRepairRigWith is the rig before any test-only field but the fault
+// database is set: the server as server.New leaves it, with the system clock.
+func newRepairRigWith(t *testing.T, opts ...Option) *repairRig {
+	srv, web, _ := newTestServer(t, opts...)
 	r := &repairRig{t: t, srv: srv, url: web.URL, forge: &fakeBranchForge{}, beads: &watchBeads{},
 		now: time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC), private: true}
 	base := r.forge.handler()
@@ -165,12 +173,13 @@ func newRepairRig(t *testing.T) *repairRig {
 		}
 	}))
 	t.Cleanup(ts.Close)
-	srv.forge = adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second)
+	// The router is the type vapulad gives the server.
+	srv.forge = adapters.NewForgeRouter(adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second), nil)
 	if _, _, err := srv.settings.Save(FleetSettings{Version: 1, Agents: []AgentSettings{{ID: "local", Name: "Local", Modes: []string{"direct"}}}}, 1); err != nil {
 		t.Fatal(err)
 	}
+	// nil would mean the bd CLI; no test may reach a real beads server.
 	srv.faultBeads = r.beads
-	srv.now = func() time.Time { return r.now }
 	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
 	saveFleet(t, srv, func(f *FleetLimits) {
 		f.WatchDefaultBranch, f.RepairContact = []string{"agents/Vapula"}, "local"
