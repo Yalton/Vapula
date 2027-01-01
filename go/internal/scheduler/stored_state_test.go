@@ -2,8 +2,7 @@ package scheduler
 
 import (
 	"context"
-	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,8 +80,10 @@ func TestAMessageToARunningJobLeavesItQueuedWithItsEdits(t *testing.T) {
 			if item.State != store.WorkStateQueued || item.Phase != "follow_up" {
 				t.Fatalf("item %s/%s, want queued/follow_up", item.State, item.Phase)
 			}
-			if th.State != store.WorkStateQueued || th.Reason != "" {
-				t.Errorf("thread %s %q, want queued with no reason", th.State, th.Reason)
+			// A job that ended unfinished held its work, and still says where.
+			kept := strings.HasPrefix(s.Store.ThreadKept(context.Background(), th.ID), "The job's unpublished work is kept on the Vapula host in ")
+			if th.State != store.WorkStateQueued || !kept || th.Reason != "" {
+				t.Errorf("thread %s %q, want queued and only what was kept", th.State, th.Reason)
 			}
 			t.Logf("fault beads filed for the overridden end: %d", len(*faults))
 			tickOnce(t, s)
@@ -94,7 +95,7 @@ func TestAMessageToARunningJobLeavesItQueuedWithItsEdits(t *testing.T) {
 }
 
 // A change a guard stopped is never pushed, message or no message: its
-// checkout is kept on the host instead.
+// work is held on the host instead.
 func TestAMessageDoesNotPushAGuardStoppedChange(t *testing.T) {
 	d := &stopAfterEditDriver{
 		edits:    []map[string]string{{"test_x.py": "import hashlib\nsetattr(hashlib, 'sha256', None)\n"}},
@@ -109,10 +110,8 @@ func TestAMessageDoesNotPushAGuardStoppedChange(t *testing.T) {
 	if files := f.branchFiles(); files != "" {
 		t.Errorf("a guard-stopped change was pushed: %s", files)
 	}
-	held, _ := filepath.Glob(filepath.Join(f.state, "held-checkouts", "*", "test_x.py"))
-	if len(held) != 1 {
-		entries, _ := os.ReadDir(filepath.Join(f.state, "held-checkouts"))
-		t.Errorf("the checkout was not kept: %v", entries)
+	if held := heldBundles(f.state); len(held) != 1 {
+		t.Errorf("the work was not kept: %v", held)
 	}
 }
 

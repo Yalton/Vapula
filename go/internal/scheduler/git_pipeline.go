@@ -138,26 +138,32 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 	}
 	g.finishAttempt(ctx, js, out)
 	g.noteFleetPull(ctx, item, js, dir, out)
-	hold := g.holdsCheckout(out, dir)
+	hold := holdsWork(item, out.FinalState)
 	if keepsWork(item, js, out) && !stopped(ctx) {
 		note, keep := g.keepWork(ctx, item, js, dir, target)
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
-		hold = hold || (keep && g.heldCheckoutsDir() != "")
+		hold = hold || keep
 	}
 	if hold {
-		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + g.heldCheckoutNote(dir))
+		out.Kept = g.holdWork(context.WithoutCancel(ctx), item, dir, js)
 	}
 	out.Cleanup = func(stored string) {
-		// A message that waited for this end queued the job instead.
+		ctx := context.WithoutCancel(ctx)
+		// A message that waited for this end queued the job instead, or the
+		// scheduler gave up on a job that was to go back to the queue.
+		late := holdsWork(item, stored)
 		if stored == store.WorkStateQueued && out.FinalState != store.WorkStateQueued {
-			hold = g.keepForNextAttempt(context.WithoutCancel(ctx), item, js, dir, target, out)
+			late = g.keepForNextAttempt(ctx, item, js, dir, target, out)
+			if hold { // the save's note must not replace the bundle's record
+				g.recordKept(ctx, item.ID, out.Kept)
+			}
+		}
+		if late && !hold {
+			fmt.Printf("vapulad kept work item=%s %s\n", item.ID, g.holdWork(ctx, item, dir, js))
 		}
 		revokeGrant(js)
 		g.containers().Remove(js.WorkerName)
 		g.keepTranscript(dir, js.BrokerToken)
-		if hold {
-			g.holdCheckout(dir)
-		}
 		_ = os.RemoveAll(dir)
 	}
 	return out

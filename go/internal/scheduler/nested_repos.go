@@ -17,9 +17,7 @@ import (
 // repoDir, keeps them out of later commits, and returns their paths.
 func dropNestedRepos(ctx context.Context, repoDir, askpass string) []string {
 	// Stages every change except the job's scratch roots (job_scratch.go).
-	if _, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
-		return nil
-	}
+	_, _ = stageJobChanges(ctx, repoDir, askpass) // its failure is the caller's to report
 	// Plumbing: the host's diff.ignoreSubmodules=all (git_helpers.go) hides
 	// gitlinks from git diff, and --cached never reads the nested worktree.
 	out, err := runGit(ctx, repoDir, askpass, "diff-index", "--cached", "--no-renames", "-z", "HEAD")

@@ -1011,8 +1011,13 @@ work item (`saved_work` in its payload), so the next attempt, on any provider
 or agent, continues from it even with no pull request and is told so. If the
 branch no longer points at that commit, the attempt starts over from the base.
 When a guard stops the edits or the push fails, nothing is pushed and the
-checkout is kept on the host under `held-checkouts/` instead. The WIP commit
-is squashed into the job's one commit when it publishes (vap-ozfn).
+work is held on the host as a git bundle under `held-work/` instead. The WIP commit
+is squashed into the job's one commit when it publishes (vap-ozfn). The push
+leaves out any file that holds a credential and the job's record names it. A
+job a restart cut off, whose worker is gone, is saved the same way before it
+is queued again. Either save replaces only a commit saved on the branch
+earlier: a branch holding anything else, such as published work, is left as it
+is and the work is held.
 
 **Owner messages.** Headless `agy` takes no input mid-turn, so a message waits
 for the turn to end. The finished turn then continues the same conversation

@@ -95,13 +95,6 @@ func ResolveBDBinary() string {
 	return "bd"
 }
 
-func (c CLIBeadsClient) bin() string {
-	if c.Bin != "" {
-		return c.Bin
-	}
-	return ResolveBDBinary()
-}
-
 func (c CLIBeadsClient) timeout() time.Duration {
 	if c.Timeout > 0 {
 		return c.Timeout
@@ -120,10 +113,7 @@ func (c CLIBeadsClient) run(ctx context.Context, database string, args ...string
 			args = append(args, "--db", database)
 		}
 	}
-	cmd := exec.CommandContext(rctx, c.bin(), args...)
-	if dir != "" {
-		cmd.Dir = dir
-	}
+	cmd := BDCommand(rctx, c.Bin, dir, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,5 +137,67 @@ func TestAShutCreditGateHoldsGemAndRoutesAroundIt(t *testing.T) {
 	}
 	if m := srv.ResolveAgent("frontier").Models; m["antigravity"] == "" {
 		t.Fatalf("balance 0: Nova's models = %v; want Antigravity kept", m)
+	}
+}
+
+// vap-saty2: the broker reports no state for Antigravity, so its Settings row
+// said "State not known" while Gemini worked. A balance read that works says
+// it is signed in; no sign-in says signed out; a shut gate keeps its reason.
+func TestTheGeminiRowSaysWhatTheCreditReadShowsOfTheSignIn(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(agyGateSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ok := map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok"}}
+	row := func() ProviderSignIn {
+		withUsage(srv, ok, nil)
+		for _, r := range srv.providerSignIns() {
+			if r.Provider == "antigravity" {
+				return r
+			}
+		}
+		t.Fatal("no Antigravity row")
+		return ProviderSignIn{}
+	}
+	notSignedIn := func() (float64, error) {
+		return 0, fmt.Errorf("%w: agy /credits failed: exit status 1", harnesses.ErrAgyNotSignedIn)
+	}
+
+	for _, c := range []struct {
+		name     string
+		read     func() (float64, error)
+		present  bool
+		state    string
+		signedIn bool
+	}{
+		{"balance 0", balance(0), true, "ok", true},
+		{"balance 5", balance(5), true, creditsState, true},
+		{"agy asks for a sign-in", notSignedIn, true, signedOutState, false},
+		{"no sign-in on the host", balance(0), false, signedOutState, false},
+	} {
+		g, _ := fakeAgyGate(t, t.TempDir(), c.read)
+		g.refresh()
+		g.present = func() bool { return c.present }
+		srv.agyCredits = g
+		r := row()
+		if r.State != c.state || r.SignedOut == c.signedIn {
+			t.Errorf("%s: row = %+v; want state %q, signed out %v", c.name, r, c.state, !c.signedIn)
+		}
+	}
+
+	// Unreadable without a recent 0 the gate shuts and says why; a refusal's
+	// state is not overwritten.
+	g, _ := fakeAgyGate(t, t.TempDir(), unreadable())
+	g.refresh()
+	srv.agyCredits = g
+	if r := row(); r.State != creditsState {
+		t.Errorf("unreadable: state %q; want %q", r.State, creditsState)
+	}
+	g, _ = fakeAgyGate(t, t.TempDir(), balance(0))
+	g.refresh()
+	srv.agyCredits = g
+	withUsage(srv, map[string]harnesses.BrokerProviderStatus{"antigravity": {State: refusedState}}, nil)
+	if st, _ := srv.providerStatuses(); st["antigravity"].State != refusedState {
+		t.Errorf("refused: state %q; want %q kept", st["antigravity"].State, refusedState)
 	}
 }

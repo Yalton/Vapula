@@ -111,8 +111,9 @@ func main() {
 		JobsDir:           filepath.Join(cfg.StateDir, "jobs"),
 		Models:            srv.Models(), // vap-m8ue
 	}
-	// The release route pushes a stopped job's held checkout (vap-dqju.5).
+	// The release route pushes a stopped job's held work (vap-dqju.5).
 	srv.SetThreadReleaser(pipeline)
+	go pipeline.PruneHeldDaily(ctx)
 
 	sched := &scheduler.Scheduler{
 		OwnerID: "vapulad",

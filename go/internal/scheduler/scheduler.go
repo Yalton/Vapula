@@ -44,6 +44,9 @@ type ExecutionOutcome struct {
 	// Walk is a journey walk's judged result (stage_walk.go), nil for
 	// every other job.
 	Walk *intake.WalkResult `json:",omitempty"`
+	// Kept says what was kept or lost of the job's unpublished work, as its
+	// record stores it (held_work.go); "" when there was nothing to say.
+	Kept string `json:",omitempty"`
 	// Cleanup removes what the job kept for a restart (its directory,
 	// container and grant). The scheduler calls it once the outcome is
 	// recorded, so a vapulad stopped before then finds the job's outcome.
@@ -225,6 +228,9 @@ type Resumer interface {
 	// ResumableWorker reports whether item's job is intact (its state and
 	// its worker container), and the container's name.
 	ResumableWorker(ctx context.Context, item *store.WorkItem) (string, bool)
+	// SaveInterrupted saves the work of a job that cannot be resumed and
+	// returns what its record says about it.
+	SaveInterrupted(ctx context.Context, item *store.WorkItem) string
 	// CleanupJobs removes the job directories of every job not in keep.
 	CleanupJobs(keep []*store.WorkItem)
 }
@@ -256,6 +262,10 @@ func (s *Scheduler) ReattachInterrupted(ctx context.Context) ([]string, error) {
 		}
 		if w, ok := res.ResumableWorker(ctx, it); ok {
 			keep, ids, workers = append(keep, it), append(ids, it.ID), append(workers, w)
+		} else if note := res.SaveInterrupted(ctx, it); note != "" {
+			// Before it is queued again, so the next claim reads what was saved.
+			fmt.Printf("vapulad: saved interrupted work item=%s %s\n", it.ID, note)
+			_, _ = s.Store.TransitionWorkItem(ctx, it.ID, it.State, it.Phase, it.ErrorKind, note, nowFn())
 		}
 	}
 	if _, err := s.Store.ReconcileInterruptedWorkItems(ctx, s.OwnerID, nowFn(), ids...); err != nil {
@@ -483,6 +493,9 @@ func failureNote(outcome ExecutionOutcome, now time.Time) string {
 	note := fmt.Sprintf("%s Vapula: %s", now.UTC().Format("2006-01-02 15:04 UTC"), reason)
 	if detail != "" {
 		note += ": " + detail
+	}
+	if outcome.Kept != "" {
+		note += " " + outcome.Kept
 	}
 	return note
 }

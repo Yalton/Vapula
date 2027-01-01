@@ -57,7 +57,7 @@ func (f *fakeBranchForge) handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"name":   strings.TrimPrefix(r.URL.Path, "/api/v1/repos/agents/Vapula/branches/"),
-			"commit": map[string]any{"sha": f.head},
+			"commit": map[string]any{"id": f.head}, // Forgejo's name, not "sha"
 		})
 	})
 	mux.HandleFunc("/api/v1/repos/agents/Vapula/commits/", func(w http.ResponseWriter, r *http.Request) {

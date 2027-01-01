@@ -55,11 +55,13 @@ func excludeJobScratch(repoDir string) error {
 // whatever an earlier attempt's commit or the .gitignore left under them
 // leaves the index, while the files stay on disk for the agent.
 func stageJobChanges(ctx context.Context, repoDir, askpass string) (string, error) {
-	if out, err := runGit(ctx, repoDir, askpass, "add", "-A"); err != nil {
+	// --ignore-errors: a file git cannot read still fails the add, but the
+	// others are staged.
+	added, addErr := runGit(ctx, repoDir, askpass, "add", "-A", "--ignore-errors")
+	if out, err := runGit(ctx, repoDir, askpass, append([]string{"reset", "-q", "--"}, jobScratchRoots...)...); err != nil {
 		return out, err
 	}
-	out, err := runGit(ctx, repoDir, askpass, append([]string{"reset", "-q", "--"}, jobScratchRoots...)...)
-	return out, err
+	return added, addErr
 }
 
 // statusExcludingJobScratch is git status --porcelain with the scratch roots

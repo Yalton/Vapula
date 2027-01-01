@@ -76,7 +76,9 @@ func (g GitPipelineExecutor) keepTranscript(dir, secret string) {
 		}
 		_ = os.WriteFile(filepath.Join(dest, filepath.Base(f)), b, 0o600)
 	}
-	pruneDirs(root, transcriptKeep, transcriptMaxAge, time.Now())
+	pruneOldest(root, transcriptKeep, transcriptMaxAge, time.Now(), func(e os.DirEntry) bool {
+		return e.IsDir() && !strings.HasPrefix(e.Name(), ".")
+	})
 }
 
 // newestFirst sorts paths by modification time, newest first, so the
@@ -152,8 +154,9 @@ func readTail(path string, limit int64) []byte {
 	return b
 }
 
-// pruneDirs keeps the newest keep directories in root younger than maxAge.
-func pruneDirs(root string, keep int, maxAge time.Duration, now time.Time) {
+// pruneOldest removes the entries of root that want picks and that are older
+// than maxAge or beyond the keep newest, and logs each.
+func pruneOldest(root string, keep int, maxAge time.Duration, now time.Time, want func(os.DirEntry) bool) {
 	entries, _ := os.ReadDir(root)
 	type kept struct {
 		name string
@@ -161,14 +164,16 @@ func pruneDirs(root string, keep int, maxAge time.Duration, now time.Time) {
 	}
 	var all []kept
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+		if info, err := e.Info(); err == nil && want(e) {
 			all = append(all, kept{e.Name(), info.ModTime()})
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].mod.After(all[j].mod) })
 	for i, k := range all {
 		if i >= keep || now.Sub(k.mod) > maxAge {
-			_ = os.RemoveAll(filepath.Join(root, k.name))
+			if p := filepath.Join(root, k.name); os.RemoveAll(p) == nil {
+				fmt.Printf("vapulad: removed %s (kept since %s)\n", p, k.mod.Format(time.RFC3339))
+			}
 		}
 	}
 }

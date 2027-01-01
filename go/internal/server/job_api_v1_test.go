@@ -214,6 +214,16 @@ func TestJobAPIListsJobs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// What was kept of a job's unpublished work is a field of its own.
+	if _, err := st.StartAttempt(ctx, store.Attempt{ThreadID: "d-stuck", WorkItemID: "w-stuck"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetKept(ctx, "w-stuck", "kept in x.", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.StartAttempt(ctx, store.Attempt{ThreadID: "d-stuck", WorkItemID: "w-stuck"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	code, out, _ := apiCall(t, "GET", url+"/api/v1/jobs", "tok-orch", nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET = %d", code)
@@ -234,6 +244,9 @@ func TestJobAPIListsJobs(t *testing.T) {
 		if got[id]["state"] != want[0] || got[id]["done"] != want[1] {
 			t.Errorf("%s = %v, want state %v done %v", id, got[id], want[0], want[1])
 		}
+	}
+	if got["d-stuck"]["kept"] != "kept in x." || got["d-stuck"]["reason"] != "" || got["d-run"]["kept"] != "" {
+		t.Errorf("kept: %v / %v", got["d-stuck"], got["d-run"])
 	}
 	if got["d-merged"]["pr_state"] != "merged" || got["d-open"]["pr_state"] != "open" || got["d-merged"]["client_ref"] != "w-merged" {
 		t.Errorf("pr fields: %v / %v", got["d-merged"], got["d-open"])

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -146,20 +147,55 @@ func (g *agyCreditsGate) refresh() {
 	}
 }
 
-// applyAgyCredits is statuses with Antigravity marked out while its credits gate is shut.
+// signIn is what the gate knows of the Antigravity sign-in: signedOutState
+// when there is none or agy said to sign in, "ok" when the last balance
+// read worked (which takes a working sign-in), and "" when it cannot tell.
+func (g *agyCreditsGate) signIn() string {
+	if g.present != nil && !g.present() {
+		return signedOutState
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	switch {
+	case !g.tried:
+		return ""
+	case g.readErr == nil:
+		return "ok"
+	case errors.Is(g.readErr, harnesses.ErrAgyNotSignedIn):
+		return signedOutState
+	}
+	return ""
+}
+
+// applyAgyCredits is statuses with Antigravity's state: out while its
+// credits gate is shut, signed out without a sign-in, and otherwise what
+// the gate's last balance read says of the sign-in, since the broker
+// reports no state for Antigravity (vap-saty2). A state the broker or a
+// refusal already gave it is kept.
 func (s *Server) applyAgyCredits(statuses map[string]harnesses.BrokerProviderStatus, err error) (map[string]harnesses.BrokerProviderStatus, error) {
 	if s.agyCredits == nil {
 		return statuses, err
 	}
 	shut, why := s.agyCredits.out(time.Now())
-	if !shut {
+	state := s.agyCredits.signIn()
+	if state == signedOutState {
+		shut, why = false, ""
+	}
+	if !shut && (err != nil || state == "" || statuses["antigravity"].State != "") {
 		return statuses, err
 	}
 	out := map[string]harnesses.BrokerProviderStatus{}
 	if err == nil && statuses != nil {
 		out = maps.Clone(statuses)
 	}
-	out["antigravity"] = harnesses.BrokerProviderStatus{State: creditsState, Detail: why}
+	switch {
+	case shut:
+		out["antigravity"] = harnesses.BrokerProviderStatus{State: creditsState, Detail: why}
+	case state == signedOutState:
+		out["antigravity"] = harnesses.BrokerProviderStatus{State: state, Detail: harnesses.ErrAgyNotSignedIn.Error()}
+	default:
+		out["antigravity"] = harnesses.BrokerProviderStatus{State: state}
+	}
 	return out, nil
 }
 
