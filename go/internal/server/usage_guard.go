@@ -270,7 +270,7 @@ func (a *usageAnswer) decide(asked string, order []UsageGuardProvider, maxAge ti
 	case p.LimitPercent == nil && asked != "":
 		a.Allowed, a.Provider, a.Reason = true, asked, name+" has no limit."
 		if !p.HasRoom {
-			a.Reason = name + " has no limit, but its week is used up."
+			a.Reason = name + " has no limit, but it has no room. " + p.Reason + "."
 		}
 	case p.HasRoom:
 		a.Allowed, a.Provider = true, first
@@ -313,6 +313,10 @@ func (s *Server) basicClient(name string) bool {
 // usageProviders judges every provider of the settings at now.
 func (s *Server) usageProviders() (usageAnswerFile, UsageGuardSettings, error) {
 	file, g, _, err := s.judgeUsageProviders()
+	if err == nil {
+		// The lines of Vapula's own jobs judge these states themselves.
+		s.closeUnusable(file, g)
+	}
 	return file, g, err
 }
 
@@ -339,6 +343,32 @@ func (s *Server) judgeUsageProviders() (usageAnswerFile, UsageGuardSettings, map
 		out.Providers[p.Name] = judgeUsage(p, r, failure, now, g.maxAge())
 	}
 	return out, g, readings, nil
+}
+
+// closeUnusable takes the room of a provider that cannot take work now,
+// whatever its week says: signed out, refused for its usage limit, or out of
+// credits. A reading that merely failed does not: the last good one counts.
+func (s *Server) closeUnusable(file usageAnswerFile, g UsageGuardSettings) {
+	statuses, err := s.providerStatuses()
+	if err != nil {
+		return // nothing is known beyond the readings
+	}
+	for _, p := range g.Providers {
+		why := ""
+		switch st := statuses[p.source()]; st.State {
+		case signedOutState:
+			why = " needs a new sign-in"
+		case refusedState:
+			why = " refused a job for its usage limit"
+		case creditsState:
+			why = " is out: " + st.Detail
+		}
+		if why != "" {
+			a := file.Providers[p.Name]
+			a.HasRoom, a.Reason = false, strings.TrimSuffix(displayProvider(p.Name)+why, ".")
+			file.Providers[p.Name] = a
+		}
+	}
 }
 
 func (s *Server) registerUsageGuardRoute() {

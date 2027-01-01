@@ -130,6 +130,7 @@ The rule:
 
 - Only background work on a provider with a limit is held back: at or over the limit, or when the last good reading is older than `max_age_minutes` or missing.
 - Basic work, work the owner asked for, and a provider without a limit never need a reading. A provider without a limit whose week is known to be at 100 percent has `has_room: false`, so nobody is sent there; naming it still answers yes.
+- A provider that is signed out, refused a job for its usage limit, or is out of credits has `has_room: false`, limit or not, so nobody is sent there; naming one without a limit still answers yes, with the reason.
 - A provider that cannot be read keeps its last good reading with its old `read_at`, and `reason` says what fails. The readings are kept in `<state dir>/usage-readings.json` across restarts.
 - A provider never read has no `used_percent`. The broker does not read Gemini, so on a normal install it has none.
 
