@@ -552,13 +552,10 @@ func (s *Server) handleAvatar(w http.ResponseWriter, r *http.Request) {
 
 // handleOperatorCredentials says which secrets are set, never their values.
 // POST changes them (credential_routes.go).
-func (s *Server) handleOperatorCredentials(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleOperatorCredentials(w http.ResponseWriter, r *http.Request) {
 	// config.json as it is now, so a change made in Settings or with the
 	// vapula command shows before vapulad restarts.
-	cfg := s.vapulaCfg
-	if onDisk, ok := LoadVapulaConfig(""); ok {
-		cfg = onDisk
-	}
+	cfg := s.rereadConfig(r.Context())
 	clients := make([]map[string]any, 0, len(cfg.APIClients))
 	for _, c := range cfg.APIClients {
 		clients = append(clients, map[string]any{"name": c.Name, "owner": c.Owner, "from_policy_file": c.FromPolicyFile})
