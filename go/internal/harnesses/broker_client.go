@@ -133,6 +133,8 @@ type BrokerProviderStatus struct {
 	State  string         `json:"state"`
 	Window map[string]any `json:"window"`
 	Detail string         `json:"detail"`
+	// ReadAt is when Window was read from the vendor.
+	ReadAt time.Time `json:"read_at"`
 }
 
 // Status asks the broker for each provider's login state and usage window.

@@ -206,18 +206,8 @@ CREATE TABLE IF NOT EXISTS vap_large_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_vap_large_jobs_created ON vap_large_jobs (created_at);
 
--- Each frontier provider's 7-day usage at the start of the orchestrator's
--- day, so GET /api/v1/orchestrator/budget reports the day's burn
--- (vap-ygek.12). reset_at is the window's reset time (epoch seconds).
-CREATE TABLE IF NOT EXISTS vap_orchestrator_baselines (
-	day TEXT NOT NULL,
-	provider TEXT NOT NULL,
-	baseline_pct REAL NOT NULL,
-	reset_at REAL,
-	last_pct REAL NOT NULL,
-	updated_at INTEGER NOT NULL,
-	PRIMARY KEY (day, provider)
-);
+-- vap_orchestrator_baselines held the removed daily orchestrator budget.
+DROP TABLE IF EXISTS vap_orchestrator_baselines;
 
 CREATE TABLE IF NOT EXISTS vap_events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,

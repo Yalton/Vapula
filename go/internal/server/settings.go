@@ -46,9 +46,11 @@ type AgentSettings struct {
 
 // FleetLimits mirrors controller/vapula-ui/src/api.ts FleetLimits.
 type FleetLimits struct {
-	UsageThreshold float64           `json:"usage_threshold"`
-	LocalEndpoint  string            `json:"local_endpoint"`
-	OrgOwners      map[string]string `json:"org_owners,omitempty"`
+	UsageThreshold float64 `json:"usage_threshold"`
+	// UsageGuard is the usage guard's limits and providers (usage_guard.go).
+	UsageGuard    *UsageGuardSettings `json:"usage_guard,omitempty"`
+	LocalEndpoint string              `json:"local_endpoint"`
+	OrgOwners     map[string]string   `json:"org_owners,omitempty"`
 	// BotGrantSkip are repositories the bot is never added to; unset (nil)
 	// means maintenance.DefaultBotGrantSkip, and a set empty list skips
 	// none. A pointer, so an empty list survives a save: a bare slice with
@@ -147,7 +149,7 @@ func (ss *SettingsStore) loadLocked() (FleetSettings, error) {
 			return FleetSettings{
 				Version: 1,
 				Agents:  []AgentSettings{},
-				Fleet:   FleetLimits{UsageThreshold: 80},
+				Fleet:   FleetLimits{UsageThreshold: 80, UsageGuard: defaultUsageGuard()},
 			}, nil
 		}
 		return FleetSettings{}, err
@@ -162,6 +164,7 @@ func (ss *SettingsStore) loadLocked() (FleetSettings, error) {
 	if cfg.Version <= 0 {
 		cfg.Version = 1
 	}
+	fillUsageGuard(&cfg.Fleet)
 	return cfg, nil
 }
 
@@ -326,12 +329,19 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusConflict, "settings changed concurrently; reload and retry", "version", &current.Version)
 		return
 	}
+	// A save from a client that does not know the guard keeps its settings.
+	if body.Settings.Fleet.UsageGuard == nil {
+		body.Settings.Fleet.UsageGuard = current.Fleet.UsageGuard
+	}
 	prepared, bad := prepareAgents(body.Settings, current)
 	if bad == nil {
 		bad = validateAgents(prepared)
 	}
 	if bad == nil {
 		bad = validateReviewModels(prepared.Fleet)
+	}
+	if bad == nil {
+		bad = validateUsageGuard(prepared.Fleet.UsageGuard)
 	}
 	if bad == nil {
 		if err := maintenance.ValidateCollaborators(prepared.Fleet.ExtraCollaborators); err != nil {
