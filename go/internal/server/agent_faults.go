@@ -33,6 +33,10 @@ const faultJobLine = "A job in " // "A job in <repo> stopped (<phase>). …"
 // the head of <repo>'s default branch (<phase>). …"
 const faultBranchLine = "The checks fail on the head of "
 
+// faultUnreadLine starts an unreadable default branch's bead: "Vapula cannot
+// read <repo>'s default branch (<phase>). …"
+const faultUnreadLine = "Vapula cannot read "
+
 // faultBeads is what FileAgentFault needs of a beads client.
 type faultBeads interface {
 	WithLabel(ctx context.Context, database, label string, all bool) ([]adapters.SourceBead, error)
@@ -200,6 +204,8 @@ func agentFaultBody(f scheduler.AgentFault) string {
 		fmt.Fprintf(&body, "Vapula found this outside any job (%s). An agent can deal with it, so the owner was not paged; this bead is for an agent.\n\n", f.Phase)
 	case f.Phase == "default_branch_red":
 		fmt.Fprintf(&body, "%s%s's default branch (%s). An agent can look into this, so the owner was not paged; this bead is for an agent.\n\n", faultBranchLine, f.Repo, f.Phase)
+	case f.Phase == defaultBranchUnreadPhase:
+		fmt.Fprintf(&body, "%s%s's default branch (%s). An agent can look into this, so the owner was not paged; this bead is for an agent.\n\n", faultUnreadLine, f.Repo, f.Phase)
 	default:
 		fmt.Fprintf(&body, "%s%s stopped (%s). An agent can look into this, so the owner was not paged; this bead is for an agent.\n\n", faultJobLine, f.Repo, f.Phase)
 	}
@@ -244,6 +250,9 @@ func agentFaultBody(f scheduler.AgentFault) string {
 	case "default_branch_red":
 		body.WriteString("Find out why these checks fail on the default branch's head commit and fix the cause there. Vapula adds a note when the branch is red at a new " +
 			"commit, and notes here when it is green again; whoever fixes it closes this bead. ")
+	case defaultBranchUnreadPhase:
+		body.WriteString("Failing checks there go unseen until this is fixed. Find out why the repository, its head commit or its checks cannot be read " +
+			"(the token's access, a renamed or removed repository, the forge) and fix that; close this bead once it reads again. ")
 	default:
 		body.WriteString("Find out why it stopped and fix the cause, in Vapula or in the job's repository. Then rerun the job, or press Review again on a review. ")
 	}
@@ -264,9 +273,11 @@ func faultBeadRepo(desc string) string {
 				return strings.TrimSpace(repo)
 			}
 		}
-		if rest, ok := strings.CutPrefix(line, faultBranchLine); ok {
-			if repo, _, ok := strings.Cut(rest, "'s default branch"); ok {
-				return strings.TrimSpace(repo)
+		for _, prefix := range []string{faultBranchLine, faultUnreadLine} {
+			if rest, ok := strings.CutPrefix(line, prefix); ok {
+				if repo, _, ok := strings.Cut(rest, "'s default branch"); ok {
+					return strings.TrimSpace(repo)
+				}
 			}
 		}
 	}
