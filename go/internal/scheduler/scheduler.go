@@ -44,6 +44,9 @@ type ExecutionOutcome struct {
 	// Walk is a journey walk's judged result (stage_walk.go), nil for
 	// every other job.
 	Walk *intake.WalkResult `json:",omitempty"`
+	// Kept says what was kept or lost of the job's unpublished work, as its
+	// record stores it (held_work.go); "" when there was nothing to say.
+	Kept string `json:",omitempty"`
 	// Cleanup removes what the job kept for a restart (its directory,
 	// container and grant). The scheduler calls it once the outcome is
 	// recorded, so a vapulad stopped before then finds the job's outcome.
@@ -483,6 +486,9 @@ func failureNote(outcome ExecutionOutcome, now time.Time) string {
 	note := fmt.Sprintf("%s Vapula: %s", now.UTC().Format("2006-01-02 15:04 UTC"), reason)
 	if detail != "" {
 		note += ": " + detail
+	}
+	if outcome.Kept != "" {
+		note += " " + outcome.Kept
 	}
 	return note
 }

@@ -69,9 +69,7 @@ func isCoreDump(path string) bool {
 // named core keeps its change, since it was source before the agent ran.
 func dropCoreDumps(ctx context.Context, repoDir, askpass string) []string {
 	// Stages every change except the job's scratch roots (job_scratch.go).
-	if _, err := stageJobChanges(ctx, repoDir, askpass); err != nil {
-		return nil
-	}
+	_, _ = stageJobChanges(ctx, repoDir, askpass) // its failure is the caller's to report
 	out, err := runGit(ctx, repoDir, askpass, "diff", "--cached", "--name-status", "--no-renames", "--diff-filter=AMT", "-z", "HEAD")
 	if err != nil {
 		return nil

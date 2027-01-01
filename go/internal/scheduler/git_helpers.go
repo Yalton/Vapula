@@ -98,7 +98,8 @@ func hostGitCmdEnv(repoDir string) []string {
 func runGit(ctx context.Context, dir, askpass string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+askpass)
+	// In C: some of what git says is read back.
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS="+askpass)
 	cmd.Env = append(cmd.Env, hostGitCmdEnv(dir)...)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err

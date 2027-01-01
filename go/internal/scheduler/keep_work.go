@@ -21,8 +21,8 @@ import (
 // and pushed to the job's branch. The commit is recorded on the work item
 // (store.SavedWorkKey), so the next attempt continues from it
 // (checkoutJobBranch) and is told so (continuedBranchNote). When a guard
-// stops the change or the push fails, the checkout is kept on the host
-// (holdCheckout) and nothing is pushed.
+// stops the change or the push fails, the work is held on the host
+// (holdWork) and nothing is pushed.
 
 // savedWorkMessage heads the commit that saves a job's unfinished work.
 const savedWorkMessage = "WIP: unfinished work of %s, saved when the job went back to the queue (not verified)"
@@ -58,6 +58,7 @@ func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store
 // for the job's record ("" when there was nothing to save) and whether the
 // checkout must be kept on the host instead.
 func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem, js *jobState, dir string, target adapters.RepoTarget) (note string, hold bool) {
+	defer func() { note = redact(note, jobSecrets(js)) }() // git names files
 	repoDir := filepath.Join(dir, "repo")
 	if hostGitEnv(repoDir) == nil {
 		return "", false
@@ -82,7 +83,7 @@ func (g GitPipelineExecutor) keepWork(ctx context.Context, item *store.WorkItem,
 		return "", false
 	}
 	if staged {
-		if stop, ok := publicationGuard(ctx, repoDir, []string{js.BrokerToken}); !ok {
+		if stop, ok := publicationGuard(ctx, repoDir, jobSecrets(js)); !ok {
 			return "The job's unfinished work was not pushed: " + stop.ErrorDetail, true
 		}
 		if out, err := runGit(ctx, repoDir, askpass, "commit", "-q", "-m", fmt.Sprintf(savedWorkMessage, item.ExternalID)); err != nil {
