@@ -278,6 +278,7 @@ type apiJobRequest struct {
 	// Drill marks a test run: its end reaches only the submitter (store.DrillKey).
 	Drill         bool   `json:"drill"`
 	PastUsageGate string `json:"past_usage_gate"`
+	OwnerAsked    string `json:"owner_asked"`
 	// Large marks a large job, counted against the day's large-job budget
 	// (large_budget.go); it must name a frontier agent.
 	Large bool `json:"large"`
@@ -431,7 +432,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 		}
 		th, err := directSvc.SubmitDirectJob(r.Context(), jobs.DirectJob{
 			Contact: contact, Repo: repo, Instruction: body.Instruction, PastGate: body.PastUsageGate,
-			Client: clientName(r), ClientRef: ref, BaseBranch: body.BaseBranch, Handoff: body.Handoff, StartFrom: body.StartFrom, Drill: body.Drill,
+			Client: clientName(r), OwnerAsked: usageReason(body.OwnerAsked), Basic: s.basicClient(clientName(r)), ClientRef: ref, BaseBranch: body.BaseBranch, Handoff: body.Handoff, StartFrom: body.StartFrom, Drill: body.Drill,
 			ReplacesThread: replaces,
 		})
 		if err != nil {

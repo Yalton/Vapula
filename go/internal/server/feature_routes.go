@@ -595,6 +595,8 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			StartFrom string `json:"start_from"`
 			// Drill marks a test run (store.DrillKey).
 			Drill bool `json:"drill"`
+			// OwnerAsked is why the owner asked for the job (store.UsageMark).
+			OwnerAsked string `json:"owner_asked"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
@@ -650,7 +652,8 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			repo, created = createdRepo, made
 		}
 		th, err := directSvc.SubmitDirectJob(r.Context(), jobs.DirectJob{Contact: contact, Repo: repo, Instruction: body.Instruction,
-			PastGate: body.PastGate, Client: clientName(r), StartFrom: body.StartFrom, Drill: body.Drill})
+			PastGate: body.PastGate, Client: clientName(r), StartFrom: body.StartFrom, Drill: body.Drill,
+			OwnerAsked: usageReason(body.OwnerAsked), Basic: s.basicClient(clientName(r))})
 		if err != nil {
 			writeError(w, r, http.StatusBadRequest, err.Error(), "", nil)
 			return

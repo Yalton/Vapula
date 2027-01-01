@@ -110,7 +110,7 @@ func TestAShutCreditGateHoldsGemAndRoutesAroundIt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(agyGateSettings), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ok := map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok"}}
+	ok := map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok", Window: map[string]any{"five_hour": 1.0, "seven_day": 1.0}}}
 
 	g, _ := fakeAgyGate(t, t.TempDir(), balance(5))
 	g.refresh()

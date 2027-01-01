@@ -700,28 +700,57 @@ Optional remote MCP servers for writing workers are configured in
 
 ## Usage gating
 
-**A job on an agent over its usage gate moves to the next agent.** Before
-each claim, vapulad reads the broker's measured usage (cached for 30 s). An
-agent pinned to Claude or Codex whose provider is at or over
-`fleet.usage_threshold` (settings.json, editable on the settings page) on its
-five-hour or seven-day window starts no new job. Each of its queued jobs moves
-to the next agent in the fallback order, skipping agents that are over their
-own gate. The order is `fleet.fallback_order` in settings.json. Its default is
-Claude, then Antigravity (Gemini), then Codex, then the local model (the
-owner, 2026-12-13, vap-vvgh). The local model is a step only for a job that
-is safe for it. A size:l bead, a large job, or a bead that has already moved
-up its ladder is not safe. The PR of a job that falls to local is held for
-review (see "Local-model PRs wait for a frontier or owner review"). The job keeps
-its place in the queue, its thread names the new agent, and a `usage_gate`
-note in the thread gives the reason (the owner, 2026-12-12: move rather than
-wait). A job with no such agent stays queued, is passed over so the jobs
-behind it start, and starts once the window has reset. `GET
-/api/threads/{id}` shows such a job's `queue.blocker` as `usage`, and
-`queue.reason` gives the provider, the percentage, the gate and when the
-window resets. The last of the subscription stays free for the owner.
+**A job on an agent over a usage line moves to the next agent.** Each
+provider of `fleet.usage_guard.providers` (settings.json, editable on the
+settings page) has two lines:
+
+- `limit_percent`, the weekly line: Claude 90 percent, no line for Codex and
+  Gemini. It is judged exactly as `GET /api/v1/usage-guard` judges it
+  (`controller/docs/job-api.md`), so while the reading of a provider with a
+  weekly line is missing or older than `max_age_minutes` (30), its background
+  jobs wait too, and one alert goes out. A provider without a weekly line does
+  not wait for a reading.
+- `five_hour_limit_percent`, the five-hour line: 70 percent for every
+  provider. Set 100 to stop only at a used-up window.
+
+The last good reading counts for `max_age_minutes`, across restarts of vapulad
+and of the broker, so a short outage holds and alerts nothing. A settings file
+from before the two lines, with one `fleet.usage_threshold`, keeps that value
+as its five-hour line.
+
+Before each claim, vapulad judges the lines. An agent pinned to Claude or
+Codex whose provider is over one starts no new background job. Each of its
+queued jobs moves to the next agent in the fallback order, skipping agents
+that are over their own lines. The order is `fleet.fallback_order` in
+settings.json. Its default is Claude, then Antigravity (Gemini), then Codex,
+then the local model (the owner, 2026-12-13, vap-vvgh). The local model is a
+step only for a job that is safe for it. A size:l bead, a large job, or a bead
+that has already moved up its ladder is not safe. The PR of a job that falls
+to local is held for review (see "Local-model PRs wait for a frontier or owner
+review"). The job keeps its place in the queue, its thread names the new
+agent, and a `usage_gate` note in the thread gives the reason (the owner,
+2026-12-12: move rather than wait). A job with no such agent stays queued, is
+passed over so the jobs behind it start, and starts once the reason is gone.
+`GET /api/threads/{id}` shows such a job's `queue.blocker` as `usage`, and
+`queue.reason` says which line holds it.
+
+**Two marks let a job past a line.** Both are set when the job is submitted.
+
+- **Asked by the owner:** `owner_asked` on `submit_job` or the job API, with a
+  few words of what was asked. The job passes the weekly line (and the wait
+  for its reading), not the five-hour line, and each start is logged:
+  `usage guard: owner-asked start: reason="..."`. Work an automation, a
+  schedule or another bot started on its own does not carry the mark.
+- **Basic work:** the jobs of the API clients named in
+  `fleet.usage_guard.basic_clients` (edit the file). Neither line holds them.
+  Use a token of its own for the starter of sign-in renewals, backups,
+  restores and outage repairs; the submitter cannot choose the mark.
+
+Neither mark passes a window that is used up.
 
 - A job whose `past_usage_gate` is `on`, or `inherit` from an agent with
-  `past_usage_gate: true`, waits only when the window is at 100%. `off`
+  `past_usage_gate: true`, passes both lines, and the wait for a missing
+  reading, and waits only when a window is at 100%. `off`
   keeps the gate even when the agent waives it. API clients cannot set `on`;
   it is the owner's.
 - Local agents never wait. The frontier agent (Nova) does not wait either: it
@@ -729,26 +758,27 @@ window resets. The last of the subscription stays free for the owner.
   When every one of its providers is out, only the jobs that are safe for
   local run on its local fallback. The others wait, with the reason in
   `queue.reason`, until a provider has usage again.
-- Nothing waits when the broker cannot be read, or reports a provider without
-  measured usage (needs login, for one). Such a job starts, and a refusal
-  sends it to the next agent as before.
-- A job already running is not stopped. When its provider refuses it at the
-  limit, it moves to the next agent (`usage_limit`).
+- A provider that needs a sign-in, or refused a job for its usage, holds
+  whatever the lines say; the job starts by itself afterwards.
+- A running job is not stopped by the weekly line or a missing reading. Over
+  the five-hour line it is stopped at its next tool-call boundary, its work is
+  saved and it goes to the next provider, if one would take it. When its
+  provider refuses it at the limit, it moves to the next agent
+  (`usage_limit`).
 - A project's `weekly_budget_pct` and `daily_pace_pct` are stored but not
   enforced (vap-dqju.16).
 
 **The frontier agent (Nova) picks its provider by usage.** Each time a
 frontier agent (runtime `auto` or provider `frontier`) is resolved for a job
-or a PR review, vapulad reads the broker's usage, cached for 30 s. It drops
-every provider in the agent's `models` that is at or over
-`fleet.usage_threshold` on its five-hour or seven-day window, and runs on the
-first one left, Claude before Codex. When every provider is over, it runs on
-its `fallback_model` on the local model server (the owner, 2026-12-12). A
-provider the broker reports as not usable (needs login, error) is left out
-too. When the broker cannot be read at all, every provider is kept. An agent
-with a fixed provider is never moved. A job picks its provider once, when it
-starts, and a PR review once per review, so a restart or repair round never
-moves it to another provider mid-run.
+or a PR review, vapulad drops every provider in the agent's `models` that is
+over a line, and runs on the first one left, Claude before Codex. A marked or
+basic job sets aside the lines that do not hold it when no provider is left.
+When every provider is out, it runs on its `fallback_model` on the local model
+server (the owner, 2026-12-12). A provider the broker reports as not usable
+(needs login, error) is left out too. An agent with a fixed provider is never
+moved. A job picks its provider once, when it starts, and a PR review once per
+review, so a restart or repair round never moves it to another provider
+mid-run.
 
 **Pausing an agent.** Set `"paused": true` on an agent in `settings.json`
 (through `PUT /api/settings`) to stop new jobs starting for it, for example
@@ -1032,8 +1062,7 @@ there before you create the owner token. The settings page does not edit it;
 edit the file, and a later save from the page keeps it:
 
 ```json
-"fleet": {"usage_threshold": 70,
-          "local_endpoint": "http://model-host.example.net:8080/v1",
+"fleet": {"local_endpoint": "http://model-host.example.net:8080/v1",
           "bot_grant_skip": ["example-owner/private-notes", "example-owner/website"]}
 ```
 
@@ -1410,8 +1439,8 @@ the repository's `git_authority.merge` says.
   minutes) vapulad asks which agent can run on a frontier provider now:
   `fleet.held_review_agent` when set, otherwise the first active, unpaused
   agent on a frontier provider of `fleet.fallback_order` (default
-  `claude, antigravity, codex, local`) whose usage is under
-  `fleet.usage_threshold`. The broker meters Claude and Codex. Antigravity,
+  `claude, antigravity, codex, local`) that is over no usage
+  line ("Usage gating"). The broker meters Claude and Codex. Antigravity,
   which it does not meter, counts as having usage until it refuses a job
   (below). When the broker cannot be read, no agent counts. The held job is then queued again on that agent
   (phase `frontier_review`), on the same branch. The agent is told that the

@@ -224,7 +224,7 @@ func providerFailureOutcome(hRes harnesses.RunResult, provider, model string) Ex
 	case harnesses.OutcomeOOM:
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "worker_oom", ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail}
 	case harnesses.OutcomeUsageHandover:
-		// Vapula stopped the agent at the usage threshold: the job's work is
+		// Vapula stopped the agent at the five-hour line: the job's work is
 		// saved and it moves to the next provider (usage_handover.go).
 		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseUsageHandover, ErrorKind: string(hRes.Outcome), ErrorDetail: hRes.ErrorDetail, Provider: provider, Model: model}
 	case harnesses.OutcomeUsageLimit:

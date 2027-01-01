@@ -323,8 +323,21 @@ export type AgentSettings = {
   /** Minutes a worker may show no output or tool activity before it is stopped as hung; 0 never. Omitted: 30. Workers have no wall-clock limit. */
   idle_minutes?: number;
 };
+export type UsageGuardProvider = {
+  name: string; source?: string;
+  /** Percent of the week at which background work stops; omitted: no weekly line. */
+  limit_percent?: number;
+  /** Percent of the five-hour window at which Vapula's jobs stop; omitted: 70. */
+  five_hour_limit_percent?: number;
+};
 export type FleetLimits = {
-  usage_threshold: number; local_endpoint: string;
+  local_endpoint: string;
+  /** The usage lines of each provider; the server keeps them when a save leaves this out. */
+  usage_guard?: {
+    max_age_minutes?: number; answer_file?: string;
+    /** API clients whose jobs are basic work, which no line holds; edited in the file. */
+    basic_clients?: string[]; providers?: UsageGuardProvider[];
+  };
   /** Repositories whose red default branch is watched (unset: none) and the agent that repairs it. */
   watch_default_branch?: string[]; repair_contact?: string;
   /** "owner/repo" names the scan never grants the bot write on; edited in the file, kept by a UI save. */

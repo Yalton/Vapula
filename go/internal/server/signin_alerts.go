@@ -97,6 +97,7 @@ func (s *Server) otherJobsRun(provider string, statuses map[string]harnesses.Bro
 	if err != nil {
 		return false
 	}
+	lines := s.usageLines()
 	for _, a := range cfg.Agents {
 		if a.Archived {
 			continue
@@ -106,7 +107,7 @@ func (s *Server) otherJobsRun(provider string, statuses map[string]harnesses.Bro
 			return true // a local agent
 		}
 		for _, p := range provs {
-			if p != provider && !overUsage(statuses, p, cfg.Fleet.UsageThreshold) {
+			if p != provider && !providerOut(statuses, lines, p) {
 				return true
 			}
 		}

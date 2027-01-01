@@ -846,9 +846,9 @@ measures them. Before claiming, the scanner reads each provider's windows from
 the broker (`provider_usage()` in `agent-fleet-scan.py`):
 
 - a provider is usable while its seven-day window is under
-  the usage threshold (default 70%), which comes from `settings.json`
-  (`fleet.usage_threshold`, editable on the settings page; the
-  `FLEET_USAGE_THRESHOLD` env var is only a test fallback);
+  the provider's line. vapulad's lines are a weekly and a five-hour line per
+  provider in `settings.json` (`fleet.usage_guard.providers`, editable on the
+  settings page; runbook, "Usage gating");
 - Claude also needs its five-hour window under the threshold;
 - a broker that is down, or a provider that needs login, gives that provider no
   capacity, so frontier work stays queued rather than running blind.
@@ -1071,7 +1071,7 @@ a person. In Go (`go/internal/scheduler/ladder.go`) the label is
 `fleet:failed`, which intake skips. What counts is the agent failing at the
 work: the worker failing or going idle, or no usable change. Running out of
 memory, an environment, forge, broker or git problem, and a PR whose CI
-repair rounds ran out do not count. The usage threshold already stops escalation once a subscription
+repair rounds ran out do not count. The usage lines already stop escalation once a subscription
 window is spent. Failure is a better signal than a prediction, and it is free
 to collect.
 
@@ -1553,7 +1553,7 @@ broker grant and report no spend, so they are charged 0: a local model costs the
 nothing, and the iteration and wall-clock caps still bound a local loop.
 
 **Usage gate.** A goal job's `past_gate` is fixed at `off`, so no iteration runs a subscription
-past the usage threshold. A gate pause waits in `usage-wait` and resumes the same iteration,
+past a usage line. A gate pause waits in `usage-wait` and resumes the same iteration,
 which is not counted twice.
 
 **Restart.** Iteration rows are upserted and the number lives in `bead_seq`, so a restart never
