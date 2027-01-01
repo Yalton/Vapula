@@ -55,7 +55,7 @@ var retiredConfigKeys = map[string][]string{
 	"coordination.principals.[]": {"contacts"},
 	"compute":                    {"exclusive_hold_seconds", "high_pressure", "reference_archive_budget_bytes"},
 	"compute.runners.[]":         {"high_pressure"},
-	"orchestrator":               {"digest_interval_seconds"},
+	"orchestrator":               {"digest_interval_seconds", "daily_cap", "max_daily_weekly_pct"},
 }
 
 func dropRetired(node any, path []string, keys []string) {
