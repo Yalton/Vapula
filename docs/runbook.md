@@ -744,7 +744,9 @@ passed over so the jobs behind it start, and starts once the reason is gone.
 - **Basic work:** the jobs of the API clients named in
   `fleet.usage_guard.basic_clients` (edit the file). Neither line holds them.
   Use a token of its own for the starter of sign-in renewals, backups,
-  restores and outage repairs; the submitter cannot choose the mark.
+  restores and outage repairs; the submitter cannot choose the mark. The
+  repair job vapulad starts itself for a red default branch is basic without
+  being listed; no other job of its own is.
 
 Neither mark passes a window that is used up.
 

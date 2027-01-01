@@ -143,7 +143,7 @@ Settings are `fleet.usage_guard` in the settings (`GET`/`PUT /api/settings`); wh
    {"name": "gemini", "source": "antigravity", "five_hour_limit_percent": 70}]}
 ```
 
-`name` is what the answer calls a provider, `source` its name at the broker, and a provider without `limit_percent` has no limit. The order is the order work is offered in. Vapula's own queued jobs follow the same weekly line, and also `five_hour_limit_percent` of each provider (default 70), which this address does not judge. `basic_clients` names the API clients whose jobs are basic work (runbook, "Usage gating").
+`name` is what the answer calls a provider, `source` its name at the broker, and a provider without `limit_percent` has no limit. The order is the order work is offered in. Vapula's own queued jobs follow the same weekly line, and also `five_hour_limit_percent` of each provider (default 70), which this address does not judge. `basic_clients` names the API clients whose jobs are basic work; the repair of a red default branch that vapulad starts itself is basic too (runbook, "Usage gating").
 
 **Answer file.** vapulad writes `answer_file` every 5 minutes on its own machine for a hook that may not use the network: `{"version": 1, "providers": {...}}`, the entries as above. `""` writes none. The reply of the address holds the same two fields, so another machine can save it as it is:
 

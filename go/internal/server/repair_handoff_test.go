@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/intake"
 	"vapula.dev/vapula/internal/jobs"
 	"vapula.dev/vapula/internal/store"
@@ -468,5 +469,59 @@ func TestOnlyTheWatchersJobIsMarkedAsARepair(t *testing.T) {
 	saveFleet(t, r.srv, func(f *FleetLimits) { f.WatchDefaultBranch = nil })
 	if r.srv.RepairListed("agents/Vapula") {
 		t.Fatal("a repository taken out of the setting is still repaired")
+	}
+}
+
+// A repair vapulad starts itself is basic work (vap-5klme): with Claude over
+// both usage lines it still starts, while another job of that agent waits.
+func TestTheRepairOfARedBranchIsBasicWork(t *testing.T) {
+	r := newRepairRig(t)
+	set, err := r.srv.settings.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	set.Agents = append(set.Agents, AgentSettings{ID: "claude", Name: "Claude", Modes: []string{"direct"},
+		Engine: EngineSettings{Runtime: "claude-code", Provider: "claude", Model: "opus"}})
+	set.Fleet.RepairContact = "claude"
+	if _, _, err := r.srv.settings.Save(set, set.Version); err != nil {
+		t.Fatal(err)
+	}
+	withUsage(r.srv, map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok",
+		Window: map[string]any{"five_hour": 95.0, "seven_day": 95.0}}}, nil)
+
+	r.red("aaa111")
+	r.pass(0)
+	r.pass(21 * time.Minute)
+	r.wantJobs(1, "red past the wait")
+	repair := r.jobs()[0]
+	res, err := http.Post(r.url+"/api/v1/jobs", "application/json",
+		strings.NewReader(`{"contact":"claude","repo":"agents/Vapula","instruction":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 300 {
+		t.Fatalf("submit: %d", res.StatusCode)
+	}
+	blocker := map[bool]string{}
+	for _, j := range r.jobs() {
+		got, err := http.Get(r.url + "/api/threads/" + j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var th struct {
+			Queue struct {
+				Blocker string `json:"blocker"`
+			} `json:"queue"`
+		}
+		err = json.NewDecoder(got.Body).Decode(&th)
+		_ = got.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocker[j.ID == repair.ID] = th.Queue.Blocker
+	}
+	if blocker[true] == "usage" || blocker[false] != "usage" {
+		t.Fatalf("blockers: repair %q, other job %q; want only the other held by usage", blocker[true], blocker[false])
 	}
 }
