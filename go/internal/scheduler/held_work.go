@@ -42,6 +42,13 @@ func (g GitPipelineExecutor) hasCheckout(dir string) bool {
 	return g.JobsDir != "" && hostGitEnv(filepath.Join(dir, "repo")) != nil
 }
 
+// holdsWork reports whether a job that ends in state has its work held: it
+// did not finish and will not run again by itself. What a benchmark or a walk
+// changes is not work anyone goes on from.
+func holdsWork(item *store.WorkItem, state string) bool {
+	return state != store.WorkStateDone && state != store.WorkStateQueued && itemBench(item) == nil && itemWalk(item) == nil
+}
+
 // stageWork makes repoDir's index hold what may leave the job: everything the
 // forge does not have, as one change on fork, without try-it evidence, core
 // dumps, generated files, nested repositories or files holding a credential.

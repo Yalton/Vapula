@@ -311,10 +311,13 @@ the worker's broker grant replaced by `[redacted]`. It keeps the newest 300,
 none older than 14 days, and at most 8 MB per job, newest files first. Look
 there when a job failed or a worker was killed.
 
-A job that ends waiting for the owner (`needs_owner`) also has its unpublished
-work held, and so does one whose work could not be pushed when it went back to
-the queue. Its job page, job API (`kept`) and bead note name the file, apart from
-the job's report:
+A job that ends unfinished (`failed`, `needs_owner`, `blocked`, stopped) also
+has its unpublished work held, and so does one whose work could not be pushed
+when it went back to the queue. A benchmark or a walk keeps none. A person's
+retry of an ended job starts from the base branch, not from the held work; the
+automatic retry of a failed bead still pushes its work to the job's branch and
+continues from it. Its job page, job API (`kept`) and bead note name the file,
+apart from the job's report:
 `<state dir>/held-work/<job>@<commit>@<tree>.bundle`: a git bundle of one commit
 on `<commit>`, which the forge holds. Each attempt's work has its own bundle.
 Nothing in it is pushed, so a change the tamper guard stopped stays on the host.

@@ -169,6 +169,39 @@ func TestPruneHeldRemovesOldWork(t *testing.T) {
 	}
 }
 
+// A direct job that ends unfinished keeps its work, and running it again does
+// not start on it. A benchmark's or a walk's changes are not kept.
+func TestAFailedJobKeepsItsWorkAndARetryStartsFromBase(t *testing.T) {
+	d := &stopAfterEditDriver{
+		edits: []map[string]string{{"work.txt": "half done\n"}, {}},
+		outcomes: []harnesses.RunResult{{Outcome: harnesses.OutcomeFailed, ErrorDetail: "the agent failed"},
+			{Outcome: harnesses.OutcomeFailed, ErrorDetail: "the agent failed"}},
+	}
+	f := newKeepWorkFixture(t, d)
+	out := f.attempt()
+	held := heldBundles(f.state)
+	if out.FinalState != store.WorkStateFailed || len(held) != 1 || !strings.Contains(out.Kept, held[0]) {
+		t.Fatalf("outcome %+v, bundles %v; want failed with the work held", out, held)
+	}
+	if files := gitIn(t, restoreBundle(t, f.bare, held[0]), "ls-files"); files != ".fleet.json\nwork.txt" {
+		t.Fatalf("held files:\n%s", files)
+	}
+	f.attempt()
+	if d.found[1]["work.txt"] || f.branchFiles() != "" {
+		t.Fatal("the retry started on the failed attempt's work")
+	}
+
+	for kind, payload := range map[string]string{"bead": `{}`, SourceKindBench: `{"bench":{}}`, SourceKindWalk: `{"walk":{}}`} {
+		item := &store.WorkItem{SourceKind: kind, PayloadJSON: payload}
+		if got := holdsWork(item, store.WorkStateFailed); got != (kind == "bead") {
+			t.Errorf("holdsWork(%s) = %v", kind, got)
+		}
+		if holdsWork(item, store.WorkStateDone) || holdsWork(item, store.WorkStateQueued) {
+			t.Errorf("%s: a done or queued job holds nothing", kind)
+		}
+	}
+}
+
 // A later save that has nothing, or cannot be kept, leaves the job's earlier
 // bundle as it was.
 func TestAnEmptyOrFailedSaveKeepsTheEarlierBundle(t *testing.T) {
