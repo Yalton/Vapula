@@ -61,7 +61,8 @@ type GitPipelineExecutor struct {
 	MaxReviewRepairs int
 	// ReviewAgent names the agent that reviews a PR the author agent opened
 	// (Server.ReviewAgent); nil turns the review off (tests only).
-	ReviewAgent func(author string) string
+	ReviewAgent  func(author string) string
+	RepairListed func(repo string) bool // still in the repair setting; nil: none
 	// ProviderSignedOut is told the provider of a review that refused its
 	// sign-in, so the fleet counts it out and the page offers a sign-in
 	// (Server.ProviderSignedOut, vap-tbsm); nil records nothing.

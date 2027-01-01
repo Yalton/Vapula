@@ -40,9 +40,14 @@ func (s *Server) handOffRepair(ctx context.Context, contact, repo, clientRef, fa
 		return existing.ID, false, nil
 	}
 	th, err := jobs.DirectService{Store: s.store, Now: s.now}.SubmitDirectJob(ctx, jobs.DirectJob{
-		Contact: contact, Repo: repo, Instruction: instruction, Client: repairClient, ClientRef: clientRef,
+		Contact: contact, Repo: repo, Instruction: instruction, Client: repairClient, ClientRef: clientRef, Repair: true,
 	})
 	return th.ID, err == nil, err
+}
+
+func (s *Server) RepairListed(repo string) bool {
+	set, err := s.settings.Load()
+	return err == nil && slices.ContainsFunc(set.Fleet.WatchDefaultBranch, func(r string) bool { return strings.EqualFold(r, repo) })
 }
 
 // repairKey marks, in the store, a watched branch whose present red spell
@@ -104,7 +109,7 @@ func (s *Server) repairBusy(ctx context.Context, ref string) string {
 	if err != nil {
 		return "the jobs were not read: " + err.Error()
 	}
-	today, since := 0, s.now().Add(-24*time.Hour).UTC().Format(time.RFC3339)
+	today, since := 0, s.clock().Add(-24*time.Hour).UTC().Format(time.RFC3339)
 	for _, j := range all {
 		if unfinished(j.State) && (j.Client == repairClient || strings.EqualFold(j.Repo, ref)) { // one repair at a time
 			return "job " + j.ID + " in " + j.Repo + " is unfinished"
