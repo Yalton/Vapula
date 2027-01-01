@@ -76,8 +76,12 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 					t.Fatal(out)
 				}
 			}
-			write("notes.txt", c.file)
-			run("add", "notes.txt") // the job's own git directory
+			notes := "notes.txt"
+			if c.scan.Patterns != nil {
+				notes = "old.txt" // only a change to a published file: no name is added
+			}
+			write(notes, c.file)
+			run("add", notes) // the job's own git directory
 			if c.other != "" {
 				if err := errors.Join(os.MkdirAll(filepath.Join(repo, filepath.Dir(c.other)), 0o700), os.WriteFile(filepath.Join(repo, c.other), nil, 0o600)); err != nil {
 					t.Fatal(err)
@@ -101,8 +105,8 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 				run("commit", "-q", "-m", "merge")
 			}
 			// Removing it again does not unpublish it.
-			write("notes.txt", "gone")
-			run("add", "notes.txt")
+			write(notes, "gone")
+			run("add", notes)
 			run("commit", "-q", "-m", "tidy")
 			if c.held { // as holdCheckout leaves it for the owner's release
 				for _, step := range []error{os.RemoveAll(filepath.Join(repo, ".git")),
