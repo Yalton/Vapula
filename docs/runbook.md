@@ -301,6 +301,15 @@ All files are written with mode 0600. The `vapula` binary is in the install's
 `bin` directory (`~/agent-fleet/current/bin/vapula` on a default install); it
 is not on `PATH` unless you add it.
 
+### The private-data scan
+
+Before a job's branch is pushed to a repository the public can read, the lines its commits add, their file names and messages are checked for private addresses, `.lan` names, home folders and email addresses; a finding stops the push. Watcher repairs are checked everywhere. Optional keys of `private_scan` in `config.json`, read at start:
+
+- `public_list`: `"owner/name:path"` of a JSON file on the forge, `{"repos":[{"repo":"owner/name","visibility":"public"}]}`, naming the repositories that are mirrored elsewhere. A repository the forge calls private is scanned too when an entry for it is not `"private"`. Unset, only the forge's own visibility counts. If the file cannot be read, private repositories are scanned. The Vapula bot account needs read access to it.
+- `patterns` (kind to regular expression) and `allow` replace the built-ins.
+
+A mistake anywhere in `private_scan` is logged and leaves the scan on with the built-in patterns for every repository.
+
 ## Persistence
 
 `loginctl enable-linger <fleet account>` must be set, so the user units start
