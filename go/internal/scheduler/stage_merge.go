@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -17,6 +18,24 @@ import (
 func canAutoMerge(auth adapters.GitAuthority) bool {
 	mode := strings.ToLower(strings.TrimSpace(auth.Merge))
 	return (mode == "agent" || mode == "auto") && auth.CanMergePR(auth.DefaultBranch, true)
+}
+
+// repairAuthority decides alone about a watcher's repair: merge into a listed
+// default branch unless the .fleet.json there says "owner"; else owner merges.
+func (g GitPipelineExecutor) repairAuthority(item *store.WorkItem, vs *verifySession, baseBranch string) (adapters.GitAuthority, bool) {
+	var job map[string]any
+	_ = json.Unmarshal([]byte(item.PayloadJSON), &job)
+	fleet := baseBranchFleetJSON(vs.repoDir, baseBranch)
+	there, err := runGit(context.Background(), vs.repoDir, "", "ls-tree", "--name-only", "refs/remotes/origin/"+baseBranch, "--", ".fleet.json")
+	unread := err != nil || (there != "" && fleet == "") // only a missing file is no file
+	policy := ReadRepoPolicy([]byte(fleet), func(string) bool { return false })
+	listed := func() bool { return g.RepairListed != nil && g.RepairListed(item.Repo) }
+	auth := adapters.GitAuthority{Merge: "agent", DefaultBranch: baseBranch, OnlyIf: listed}
+	if vs.integrationBranch != "" || g.ReviewAgent == nil || g.Driver == nil || !listed() ||
+		unread || (fleet != "" && policy.Invalid) || strings.EqualFold(strings.TrimSpace(policy.GitAuthority.Merge), "owner") {
+		auth.Merge = "owner"
+	}
+	return auth, job["red_repair"] == true
 }
 
 func loadGitAuthority(repoDir string) adapters.GitAuthority {
@@ -105,7 +124,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		return out, stop
 	}
 	for rebaseAttempt := 0; rebaseAttempt <= maxRebases; rebaseAttempt++ {
-		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI, pollInterval, waitTimeout)
+		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI || auth.OnlyIf != nil, pollInterval, waitTimeout)
 		if ciErr != nil && ownerMerges && ctx.Err() == nil {
 			// CI that has not finished is the owner's to watch; the PR is
 			// still reviewed first.
@@ -130,7 +149,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		if out, stop := gate(); stop {
 			return out
 		}
-		if ownerMerges {
+		if ownerMerges || auth.OnlyIf != nil && (ciState != adapters.CISuccess || !auth.OnlyIf()) {
 			return g.ownerHandOver(ctx, hold, owner, repoName, handOver)
 		}
 		if held, ok := g.heldForReview(ctx, hold, owner, repoName, handOver); ok {

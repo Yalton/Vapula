@@ -438,3 +438,35 @@ func (r *repairRig) addJob(repo, client, state string) {
 		r.t.Fatal(err)
 	}
 }
+
+// Only the watcher's job carries the repair mark, and the setting is read when
+// it is asked.
+func TestOnlyTheWatchersJobIsMarkedAsARepair(t *testing.T) {
+	r := newRepairRig(t)
+	ctx := context.Background()
+	r.red("aaa111")
+	r.pass(0)
+	r.pass(21 * time.Minute)
+	item, _, err := r.srv.store.WorkItemByID(ctx, "direct:"+r.jobs()[0].ID)
+	if err != nil || !strings.Contains(item.PayloadJSON, `"red_repair":true`) {
+		t.Fatalf("payload = %q %v", item.PayloadJSON, err)
+	}
+	for _, field := range []string{"repair", "red_repair"} {
+		res, err := http.Post(r.url+"/api/v1/jobs", "application/json",
+			strings.NewReader(`{"contact":"local","repo":"agents/Vapula","instruction":"x","`+field+`":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: a caller set the mark: %d", field, res.StatusCode)
+		}
+	}
+	if !r.srv.RepairListed("agents/vapula") || r.srv.RepairListed("agents/other") {
+		t.Fatal("the setting is not what decides")
+	}
+	saveFleet(t, r.srv, func(f *FleetLimits) { f.WatchDefaultBranch = nil })
+	if r.srv.RepairListed("agents/Vapula") {
+		t.Fatal("a repository taken out of the setting is still repaired")
+	}
+}

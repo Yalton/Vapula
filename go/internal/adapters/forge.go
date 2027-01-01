@@ -12,11 +12,12 @@ var ErrMergeUnauthorized = errors.New("merge not permitted by repository git_aut
 
 // GitAuthority mirrors .fleet.json git_authority policy.
 type GitAuthority struct {
-	Commit        string `json:"commit"`
-	PushBranch    string `json:"push_branch"`
-	PushMain      string `json:"push_main"`
-	Merge         string `json:"merge"`
-	DefaultBranch string `json:"default_branch"`
+	Commit        string      `json:"commit"`
+	PushBranch    string      `json:"push_branch"`
+	PushMain      string      `json:"push_main"`
+	Merge         string      `json:"merge"`
+	DefaultBranch string      `json:"default_branch"`
+	OnlyIf        func() bool `json:"-"` // a watcher's repair: green checks too
 }
 
 // CanMergePR reports whether automated merge is allowed for targetBranch.
