@@ -35,6 +35,7 @@ func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 	for _, tc := range []struct{ name, id, phase string }{
 		{"in the executor", "bad", PhaseJobPanicked},
 		{"while reporting its end", "good", "verify_failed"}, // the job's own end is kept
+		{"after the scheduler changed the end", "away", "forge_unavailable_exhausted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -46,6 +47,9 @@ func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 			if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: tc.id, SourceKind: "bead", ExternalID: tc.id, Repo: "o/r", AgentID: "local"}, time.Now()); err != nil {
 				t.Fatal(err)
 			}
+			if err := st.CreateThread(ctx, store.Thread{ID: store.BeadThreadID(tc.id), Kind: "bead", Repo: "o/r", State: "running"}); err != nil {
+				t.Fatal(err)
+			}
 			var exec WorkExecutor = panicExecutor{}
 			var faults []AgentFault
 			sched := &Scheduler{OwnerID: "vapulad", Store: st, Executor: exec, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute}
@@ -53,8 +57,11 @@ func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 				faults = append(faults, f)
 				return nil
 			}
-			if tc.id == "good" { // a job that ends needs_owner, whose report panics
+			if tc.id != "bad" { // a job that ends needs_owner, whose report panics
 				sched.Executor = needsOwnerExecutor{}
+				if tc.id == "away" {
+					sched.Executor, sched.MaxInfraRequeues = forgeGoneExecutor{}, 1
+				}
 				sched.FileAgentFault = func(_ context.Context, f AgentFault) error {
 					if f.Phase != PhaseJobPanicked {
 						panic("pager")
@@ -78,7 +85,10 @@ func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 			if tc.id == "bad" && (len(faults) != 1 || faults[0].Phase != PhaseJobPanicked || !strings.Contains(faults[0].Detail, "panicExecutor") || !strings.Contains(faults[0].Detail, "work was saved")) {
 				t.Errorf("faults = %+v, want one naming where it panicked", faults)
 			}
-			if tc.id == "good" && (len(faults) != 1 || !strings.Contains(faults[0].Detail, "pager")) {
+			if th, err := st.GetThread(ctx, store.BeadThreadID(tc.id)); tc.id == "away" && (err != nil || th.State != store.WorkStateNeedsOwner) {
+				t.Errorf("thread = %+v, %v; want it to say needs_owner", th, err)
+			}
+			if tc.id != "bad" && (len(faults) != 1 || !strings.Contains(faults[0].Detail, "pager")) {
 				t.Errorf("faults = %+v, want one for the crash", faults)
 			}
 			if sched.ActiveCount() != 0 {
@@ -92,4 +102,11 @@ type needsOwnerExecutor struct{}
 
 func (needsOwnerExecutor) ExecuteWorkItem(context.Context, *store.WorkItem) ExecutionOutcome {
 	return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed"}
+}
+
+// forgeGoneExecutor ends its job queued for a forge that is away.
+type forgeGoneExecutor struct{}
+
+func (forgeGoneExecutor) ExecuteWorkItem(context.Context, *store.WorkItem) ExecutionOutcome {
+	return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable}
 }

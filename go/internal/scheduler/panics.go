@@ -79,7 +79,7 @@ func (s *Scheduler) panickedOutcome(ctx context.Context, item *store.WorkItem, p
 // execute runs item's attempt, or holds it before it starts. executorState is
 // the state the executor wrote on the thread, "" when it wrote none.
 func (s *Scheduler) execute(ctx context.Context, item *store.WorkItem) (outcome ExecutionOutcome, executorState string) {
-	jobCtx, untrack := s.Stops.track(ctx, itemThreadID(item))
+	jobCtx, untrack := s.Stops.track(withForgeAwayReport(ctx, s.FileAgentFault), itemThreadID(item))
 	defer untrack()
 	var held bool
 	if problem := Recovered("job "+item.ID, func() {
@@ -101,11 +101,11 @@ func (s *Scheduler) execute(ctx context.Context, item *store.WorkItem) (outcome 
 // so the same panic does not repeat.
 func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time) {
 	var end ExecutionOutcome
-	problem := Recovered("job "+item.ID, func() { s.runAsync(ctx, item, leaseTTL, nowFn, &end) })
+	var written string // the state the executor wrote on the thread, if any
+	problem := Recovered("job "+item.ID, func() { s.runAsync(ctx, item, leaseTTL, nowFn, &end, &written) })
 	if problem == "" {
 		return
 	}
-	written := end.FinalState // the state the thread already says, if any
 	switch end.FinalState {
 	case "": // the attempt never returned
 		end = s.panickedOutcome(ctx, item, problem)
@@ -117,7 +117,6 @@ func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leas
 	}
 	stored := end // what will be stored: a waiting follow-up queues the job
 	Recovered("job "+item.ID+" follow-up", func() { stored = s.asStored(ctx, item, end) })
-	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, end, written, nowFn()) })
 	Recovered("job "+item.ID+" bead", func() {
 		s.recordBeadOutcome(ctx, item, stored, nowFn)
 		if stored.FinalState == store.WorkStateDone && stored.Phase == "merged" {
@@ -126,6 +125,8 @@ func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leas
 			s.releaseNamedBead(ctx, item, stored)
 		}
 	})
+	// Last, as in runAsync: a queued job may be claimed again at once.
+	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, end, written, nowFn()) })
 	// Filed here, not through signalEnd, which may be what panicked.
 	Recovered("job "+item.ID+" fault report", func() {
 		if s.FileAgentFault == nil {

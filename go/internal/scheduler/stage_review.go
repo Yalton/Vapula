@@ -567,7 +567,8 @@ func (g GitPipelineExecutor) restoreReviewed(ctx context.Context, run *jobRun, s
 func (g GitPipelineExecutor) postReview(ctx context.Context, run *jobRun, rs *reviewState) {
 	body := reviewComment(rs)
 	if c, ok := g.Forge.(adapters.PRCommenter); ok && run.vs.pr != nil {
-		_ = retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
+		// Not past the window: a comment whose answer was lost posts again.
+		_ = retryWhileForgeDown(withForgeWaitEnding(ctx), g.publishRetryWindow(), func() error {
 			return c.CommentPR(ctx, run.js.ForgeOwner, run.js.RepoName, run.vs.pr.Number, body)
 		})
 	}
