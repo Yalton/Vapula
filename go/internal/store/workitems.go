@@ -65,6 +65,10 @@ func (s *Store) EnqueueWorkItem(ctx context.Context, item WorkItem, now time.Tim
 // EnqueueNewWorkItem is EnqueueWorkItem, and reports whether the item was new:
 // one already present is left as it is and reports false.
 func (s *Store) EnqueueNewWorkItem(ctx context.Context, item WorkItem, now time.Time) (bool, error) {
+	return insertWorkItem(ctx, s.db, item, now)
+}
+
+func insertWorkItem(ctx context.Context, db execer, item WorkItem, now time.Time) (bool, error) {
 	if item.State == "" {
 		item.State = WorkStateQueued
 	}
@@ -85,7 +89,7 @@ func (s *Store) EnqueueNewWorkItem(ctx context.Context, item WorkItem, now time.
 	}
 	item.UpdatedAt = ts
 
-	res, err := s.db.ExecContext(ctx, `
+	res, err := db.ExecContext(ctx, `
 		INSERT INTO work_items (
 			id, source_kind, repo, external_id, epic_id, agent_id, tier, priority,
 			state, phase, depends_on_json, lock_keys_json, payload_json, created_at, updated_at

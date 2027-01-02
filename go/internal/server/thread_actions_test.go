@@ -61,6 +61,18 @@ func TestStopOnAJobThatEndedChangesNothing(t *testing.T) {
 	}
 }
 
+// A queued item that never had the pull request, as the new item of a Retry.
+func TestStopKeepsTheThreadsPullRequest(t *testing.T) {
+	_, ts, st := newTestServer(t)
+	actionFixture(t, st, "done", "")
+	postAction(t, ts.URL, "retry", "")
+	postAction(t, ts.URL, "stop", "")
+	th, err := st.GetThread(context.Background(), "d-a1")
+	if err != nil || th == nil || th.State != "stopped" || th.PRNumber != 7 {
+		t.Fatalf("thread = %+v, %v; want stopped with PR 7", th, err)
+	}
+}
+
 // The thread after each action is the one the store writes from the item.
 func TestThreadActionsWriteTheThreadFromTheItem(t *testing.T) {
 	cases := []struct {

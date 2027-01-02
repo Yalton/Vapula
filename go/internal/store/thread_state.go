@@ -51,16 +51,15 @@ func writeThreadTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if w.State == WorkStateDone && (w.Phase == PhasePRMerged || w.Phase == PhasePRClosed || w.ErrorKind == ErrKindOwnerPRRed) {
 		return nil
 	}
-	// An item that has not ended may not know the thread's pull request yet,
-	// as the new item of a Retry does not: the link stays.
-	switch w.State {
-	case WorkStateQueued, WorkStateClaimed, WorkStateRunning, WorkStateVerifying:
-		if w.PRNumber == 0 {
-			err = tx.QueryRowContext(ctx, `SELECT pr_number, pr_url FROM vap_threads WHERE id = ?`,
-				workItemThreadID(&w)).Scan(&w.PRNumber, &w.PRURL)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
+	// An item that is queued, runs or was stopped may not know the thread's
+	// pull request, as the new item of a Retry does not: the link stays.
+	switch {
+	case w.PRNumber > 0:
+	case w.Phase == "stopped", w.State == WorkStateQueued, w.State == WorkStateClaimed, w.State == WorkStateRunning, w.State == WorkStateVerifying:
+		err = tx.QueryRowContext(ctx, `SELECT pr_number, pr_url FROM vap_threads WHERE id = ?`,
+			workItemThreadID(&w)).Scan(&w.PRNumber, &w.PRURL)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
 	}
 	return updateThreadResult(ctx, tx, workItemThreadID(&w),
@@ -100,13 +99,19 @@ func (s *Store) updateItems(ctx context.Context, update string, args ...any) (bo
 }
 
 // EnqueueForThread is EnqueueWorkItem for an item that takes over a thread: a
-// new item writes the thread.
+// new item writes the thread in the same transaction.
 func (s *Store) EnqueueForThread(ctx context.Context, item WorkItem, now time.Time) error {
-	added, err := s.EnqueueNewWorkItem(ctx, item, now)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	added, err := insertWorkItem(ctx, tx, item, now)
 	if err != nil || !added {
 		return err
 	}
-	// The update changes nothing: it is here for the thread write.
-	_, err = s.updateItems(ctx, `UPDATE work_items SET id = id WHERE id = ?`, item.ID)
-	return err
+	if err := writeThreadTx(ctx, tx, item.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
