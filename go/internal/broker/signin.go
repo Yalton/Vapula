@@ -341,6 +341,8 @@ func (m *SignIns) watch(ctx context.Context, a *signInAttempt, d SignInDriver, s
 			// A CLI that showed its sign-in page and then stopped with
 			// no login was refused: a wrong or expired code.
 			switch {
+			case errors.Is(ctx.Err(), context.DeadlineExceeded):
+				m.endLocked(a, SignInExpired, msgExpired)
 			case a.view.State == SignInStarting:
 				m.endLocked(a, SignInFailed, msgNoStart)
 			case a.noFile:
