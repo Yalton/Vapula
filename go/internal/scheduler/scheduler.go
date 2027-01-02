@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -84,7 +85,7 @@ type Scheduler struct {
 	// (start_cap.go).
 	MaxStarts int
 	// MaxInfraRequeues bounds how many times an item is requeued because the
-	// model server or the forge stayed down; past it, the owner is told.
+	// model server stayed down; past it, the owner is told.
 	// It, LeaseTTL and MaxLaunchFailures use config.DefaultLimits() when zero.
 	MaxInfraRequeues int
 
@@ -143,6 +144,10 @@ type Scheduler struct {
 	// Signals pages the owner and posts job outcomes to the feed
 	// (vap-yk2y.3); nil sends nothing.
 	Signals *notify.Signals
+
+	// forgeOut is how long jobs have been queued again for a forge that fails.
+	forgeMu  sync.Mutex
+	forgeOut forgeWait
 
 	wg     sync.WaitGroup
 	active atomic.Int64
@@ -351,14 +356,14 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if maxInfra <= 0 {
 		maxInfra = config.DefaultLimits().MaxInfraRequeues
 	}
+	s.forgeMu.Lock()
 	if outcome.Phase == PhaseForgeUnavailable {
-		n, err := s.Store.BumpInfraAttempts(ctx, item.ID)
-		if err == nil && n >= maxInfra {
-			outcome.FinalState = store.WorkStateNeedsOwner
-			outcome.Phase = "forge_unavailable_exhausted"
-			outcome.ErrorDetail = fmt.Sprintf("forge kept failing across %d attempts: %s", n, outcome.ErrorDetail)
-		}
+		_ = s.Store.UncountStart(ctx, item.ID)
+		s.forgeOut.note(withForgeAwayReport(ctx, s.FileAgentFault), errors.New(outcome.ErrorDetail))
+	} else {
+		s.forgeOut = forgeWait{} // the job got past the forge
 	}
+	s.forgeMu.Unlock()
 
 	if outcome.Phase == "model_unavailable" {
 		// Counted apart from item.Attempts, which also counts restart requeues.

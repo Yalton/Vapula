@@ -120,7 +120,7 @@ const errKindOwnerPRRed = "owner_pr_ci_red"
 
 // ciStatusReader is the CI part of a forge.
 type ciStatusReader interface {
-	GetCIStatus(ctx context.Context, owner, repo, sha string) (adapters.CIState, error)
+	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]adapters.CommitStatus, error)
 }
 
 // reportRedOwnerPR tells the owner when a PR handed over green turns red
@@ -132,8 +132,8 @@ func (s *Scheduler) reportRedOwnerPR(ctx context.Context, item *store.WorkItem, 
 	if !ok || pr.HeadSHA == "" || (item.ErrorKind == errKindOwnerPRRed && item.ErrorDetail == pr.HeadSHA) {
 		return
 	}
-	state, err := ci.GetCIStatus(ctx, target.ForgeOwner(), target.Name, pr.HeadSHA)
-	if err != nil || state != adapters.CIFailure {
+	checks, err := ci.CommitStatuses(ctx, target.ForgeOwner(), target.Name, pr.HeadSHA)
+	if err != nil || adapters.ReadAnswer(checks, nil, nil) != adapters.CIFailure {
 		return
 	}
 	number := item.PRNumber

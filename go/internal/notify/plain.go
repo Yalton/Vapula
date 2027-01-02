@@ -94,8 +94,6 @@ func FaultTitle(e JobEnd) string {
 // systemicFault is the shared bead title of a cause outside the job.
 func systemicFault(phase string) string {
 	switch phase {
-	case "forge_unavailable_exhausted":
-		return "Vapula could not reach the code forge, and jobs stopped"
 	case "model_unavailable_exhausted":
 		return "The local model server kept failing, and jobs stopped"
 	case "broker_refused_exhausted":

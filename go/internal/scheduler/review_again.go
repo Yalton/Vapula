@@ -49,6 +49,9 @@ func (g GitPipelineExecutor) reviewOnlyStart(ctx context.Context, item *store.Wo
 	vs.baseCommand = ReadRepoPolicy([]byte(vs.baseFleet), func(string) bool { return false }).VerifyCommand
 	vs.state = verifyPassed
 	vs.pr = &adapters.PullRequest{Number: item.PRNumber, URL: item.PRURL}
+	if head, err := runGit(ctx, vs.repoDir, "", "rev-parse", "HEAD"); err == nil {
+		vs.pr.HeadSHA = head
+	}
 	if g.Store != nil && js.ThreadID != "" {
 		if last, err := g.Store.LatestAttempt(ctx, js.ThreadID); err == nil && last != nil && last.Provider != "" {
 			js.WriterProvider, js.WriterModel = last.Provider, last.Model

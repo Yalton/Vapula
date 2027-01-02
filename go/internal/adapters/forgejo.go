@@ -183,29 +183,6 @@ func (f *ForgejoClient) OpenOrUpdatePR(ctx context.Context, owner, repo, head, b
 	return created.toPullRequest(), err
 }
 
-func (f *ForgejoClient) GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error) {
-	var combined struct {
-		State    string `json:"state"`
-		Statuses []any  `json:"statuses"`
-	}
-	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/status", owner, repo, sha), nil, &combined); err != nil {
-		return CINone, err
-	}
-	if len(combined.Statuses) == 0 && combined.State == "" {
-		return CINone, nil
-	}
-	switch strings.ToLower(combined.State) {
-	case "success":
-		return CISuccess, nil
-	case "failure", "error":
-		return CIFailure, nil
-	case "pending":
-		return CIPending, nil
-	default:
-		return CINone, nil
-	}
-}
-
 // FileContent reads the file at path on the default branch.
 func (f *ForgejoClient) FileContent(ctx context.Context, owner, repo, path string) ([]byte, error) {
 	var raw struct {
@@ -242,6 +219,8 @@ func (f *ForgejoClient) CommitStatuses(ctx context.Context, owner, repo, sha str
 			State     string    `json:"state"`
 			TargetURL string    `json:"target_url"`
 			UpdatedAt time.Time `json:"updated_at"`
+			// Description is the only sign whether a pending check runs.
+			Description string `json:"description"`
 		} `json:"statuses"`
 	}
 	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/status", owner, repo, sha), nil, &combined); err != nil {
@@ -252,6 +231,9 @@ func (f *ForgejoClient) CommitStatuses(ctx context.Context, owner, repo, sha str
 		state := strings.ToLower(st.Status)
 		if state == "" {
 			state = strings.ToLower(st.State)
+		}
+		if state == "pending" && (st.Description == "Waiting to run" || st.Description == "Blocked by required conditions") {
+			state = CheckQueued
 		}
 		out = append(out, CommitStatus{Context: st.Context, State: state, TargetURL: st.TargetURL, At: st.UpdatedAt})
 	}
@@ -277,11 +259,10 @@ func (f *ForgejoClient) MergePR(ctx context.Context, owner, repo string, req Mer
 		var se *StatusError
 		if errors.As(err, &se) {
 			// Forgejo answers a fast-forward of a diverged branch with a 500,
-			// and any merge with a 405 while it still checks the PR. The
-			// latter is waited out for fast-forward only; a merge commit is
-			// handled as before.
+			// and any merge with a 405 both while it still checks the PR and
+			// when the PR conflicts.
 			se.Refused = strings.Contains(se.Body, "DivergingFastForwardOnly")
-			se.Busy = method == FastForwardOnly && strings.Contains(se.Body, "Please try again later")
+			se.Busy = strings.Contains(se.Body, "Please try again later")
 		}
 		return err
 	}

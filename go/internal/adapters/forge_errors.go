@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
-	"net/http"
 	"strings"
 )
 
@@ -17,7 +17,8 @@ type StatusError struct {
 	// Refused marks a 5xx that is the forge's answer to the request, not an
 	// outage: asking again gets the same answer.
 	Refused bool
-	// Busy marks a 4xx that means "not yet": the same request may pass later.
+	// Busy marks a 4xx that may mean "not yet": the same request may pass
+	// later, unless the pull request conflicts, which the reply does not say.
 	Busy bool
 }
 
@@ -33,26 +34,24 @@ func newStatusError(forge, method, path string, code int, body []byte) *StatusEr
 	return &StatusError{Forge: forge, Method: method, Path: path, Code: code, Body: msg}
 }
 
-// IsTransient reports whether err is the forge or the network failing for a
-// while (a 5xx or 429 reply, a timeout, a refused or reset connection), as
-// opposed to a request the forge rejected.
-func IsTransient(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) {
-		return false
+// readNoReply is ReadAnswer for a request that got no reply: a timeout, or a
+// connection that could not be made or broke, is the forge being away. A
+// certificate or an address the client cannot use is not: waiting does not
+// repair it.
+func readNoReply(err error) CIState {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return CIAway
 	}
-	var se *StatusError
-	if errors.As(err, &se) {
-		if se.Busy {
-			return true
-		}
-		if se.Refused {
-			return false
-		}
-		return se.Code >= 500 || se.Code == http.StatusTooManyRequests
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
+	var op *net.OpError
+	if errors.As(err, &op) && (op.Op == "dial" || op.Op == "read" || op.Op == "write") {
+		return CIAway
 	}
 	var ne net.Error
-	return errors.As(err, &ne)
+	switch {
+	case !errors.As(err, &ne):
+		return CIFailure
+	case ne.Timeout():
+		return CIAway
+	}
+	return CIPending
 }

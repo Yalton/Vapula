@@ -35,6 +35,7 @@ func TestGitHubActionsCheckRunsAreTheCI(t *testing.T) {
 	passed := map[string]any{"name": "lint", "status": "completed", "conclusion": "success", "html_url": "https://github.example.test/run/8"}
 	skipped := map[string]any{"name": "deploy", "status": "completed", "conclusion": "skipped"}
 	running := map[string]any{"name": "test", "status": "in_progress"}
+	queued := map[string]any{"name": "test", "status": "queued"}
 	for _, c := range []struct {
 		name string
 		runs []map[string]any
@@ -42,12 +43,15 @@ func TestGitHubActionsCheckRunsAreTheCI(t *testing.T) {
 	}{
 		{"failed", []map[string]any{passed, failed}, CIFailure},
 		{"running", []map[string]any{passed, running}, CIPending},
+		{"queued", []map[string]any{passed, queued}, CINotStarted},
+		{"running and queued", []map[string]any{running, queued}, CIPending},
 		{"passed", []map[string]any{passed, skipped}, CISuccess},
 		{"none", nil, CINone},
 	} {
 		g := checkRunsGitHub(t, c.runs, 0)
-		if got, err := g.GetCIStatus(ctx, "acme", "app", "abc123"); err != nil || got != c.want {
-			t.Errorf("%s: GetCIStatus = %q, %v; want %q", c.name, got, err, c.want)
+		checks, err := g.CommitStatuses(ctx, "acme", "app", "abc123")
+		if got := ReadAnswer(checks, err, nil); got != c.want {
+			t.Errorf("%s: %q, %v; want %q", c.name, got, err, c.want)
 		}
 	}
 	g := checkRunsGitHub(t, []map[string]any{failed}, 0)
@@ -61,7 +65,8 @@ func TestGitHubActionsCheckRunsAreTheCI(t *testing.T) {
 // is not read as "no CI".
 func TestGitHubCheckRunsUnreadableIsAnError(t *testing.T) {
 	g := checkRunsGitHub(t, nil, http.StatusForbidden)
-	if st, err := g.GetCIStatus(context.Background(), "acme", "app", "abc123"); err == nil || IsTransient(err) {
-		t.Fatalf("GetCIStatus = %q, %v; want a lasting error", st, err)
+	checks, err := g.CommitStatuses(context.Background(), "acme", "app", "abc123")
+	if got := ReadAnswer(checks, err, nil); err == nil || got != CIFailure {
+		t.Fatalf("%q, %v; want a lasting error", got, err)
 	}
 }

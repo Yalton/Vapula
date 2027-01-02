@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -41,9 +42,7 @@ func (g GitPipelineExecutor) mergeStyle(ctx context.Context, owner, repoName str
 // behindBase fetches baseBranch and reports whether headSHA lacks its newest
 // commit. When git cannot say, the forge is asked to merge and enforces it.
 func (g GitPipelineExecutor) behindBase(ctx context.Context, repoDir, askpass, baseBranch, headSHA string) bool {
-	if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
-		return gitOp(runGit(ctx, repoDir, askpass, "fetch", "origin", baseBranch))
-	}); err != nil {
+	if g.fetchBase(ctx, repoDir, askpass, baseBranch) != nil {
 		return false
 	}
 	base, err := runGit(ctx, repoDir, askpass, "rev-parse", "--verify", "-q", "origin/"+baseBranch)
@@ -52,6 +51,22 @@ func (g GitPipelineExecutor) behindBase(ctx context.Context, repoDir, askpass, b
 	}
 	common, err := runGit(ctx, repoDir, askpass, "merge-base", base, headSHA)
 	return err == nil && common != base
+}
+
+func (g GitPipelineExecutor) fetchBase(ctx context.Context, repoDir, askpass, baseBranch string) error {
+	return retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
+		return gitOp(runGit(ctx, repoDir, askpass, "fetch", "origin", baseBranch))
+	})
+}
+
+// mergesCleanly reports whether git merges headSHA into the newest baseBranch
+// without a conflict; false also when git cannot say.
+func (g GitPipelineExecutor) mergesCleanly(ctx context.Context, repoDir, askpass, baseBranch, headSHA string) bool {
+	if g.fetchBase(ctx, repoDir, askpass, baseBranch) != nil {
+		return false
+	}
+	_, err := runGit(ctx, repoDir, askpass, "merge-tree", "--write-tree", "origin/"+baseBranch, headSHA)
+	return err == nil
 }
 
 // clearForRebase drops what a vapulad killed during an earlier rebase left in
@@ -96,7 +111,8 @@ func (g GitPipelineExecutor) landPR(ctx context.Context, l landing, headSHA stri
 		mergeErr = fmt.Errorf("the branch is still behind %s after the allowed rebases", l.baseBranch)
 		rebase = !lastTry
 	} else {
-		mergeErr = g.mergePR(ctx, l.owner, l.repoName, l.branch, l.baseBranch, l.pr.Number, headSHA, method, l.auth)
+		mergeErr = g.mergePR(ctx, l.owner, l.repoName, l.branch, l.baseBranch, l.pr.Number, headSHA, method, l.auth,
+			func() bool { return g.mergesCleanly(ctx, l.repoDir, l.askpass, l.baseBranch, headSHA) })
 		if mergeErr == nil {
 			return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged", PRNumber: l.pr.Number, PRURL: l.pr.URL}, false
 		}
@@ -105,7 +121,7 @@ func (g GitPipelineExecutor) landPR(ctx context.Context, l landing, headSHA stri
 		if fastForward {
 			rebase = !lastTry && behind()
 		} else {
-			rebase = !lastTry && isMergeConflictErr(mergeErr)
+			rebase = !lastTry && errors.Is(mergeErr, errNotMergeable)
 		}
 	}
 	if rebase {

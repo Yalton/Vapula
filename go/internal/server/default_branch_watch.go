@@ -108,8 +108,9 @@ func (s *Server) checkDefaultBranches(ctx context.Context) {
 		return
 	}
 	failed := false
+	found := map[string]adapters.CIState{} // what each one read was
+
 	total := map[string]int{}          // repositories per forge
-	found := map[string]branchState{}  // what each one read was
 	unread := map[string][][2]string{} // and those not read: {ref, why}
 	for _, ref := range repos {
 		problem, why := s.checkOneDefaultBranch(ctx, reader, ref, cfg.NotRequiredContexts, found)
@@ -134,7 +135,7 @@ func (s *Server) checkDefaultBranches(ctx context.Context) {
 // and files or notes as its checks ask. It reports whether the pass ended in
 // a problem worth logging, and why the repository could not be read, which
 // the caller reports once the whole pass is known.
-func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.BranchStatusReader, ref string, notRequired []string, found map[string]branchState) (bool, string) {
+func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.BranchStatusReader, ref string, notRequired []string, found map[string]adapters.CIState) (bool, string) {
 	owner, repo, ok := splitWatchedRepo(ref)
 	if !ok {
 		s.noteBranchProblem(fmt.Sprintf("%s: not an owner/name repository", ref))
@@ -148,31 +149,27 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 	if err != nil {
 		return true, fmt.Sprintf("%s: the head of %s was not read: %v", ref, meta.DefaultBranch, err)
 	}
-	statuses, err := reader.CommitStatuses(ctx, owner, repo, sha)
+	statuses, err := s.forge.CommitStatuses(ctx, owner, repo, sha)
 	if err != nil {
 		return true, fmt.Sprintf("%s: the checks at %s were not read: %v", ref, shortSHA(sha), err)
 	}
 	s.defaultBranch.mu.Lock()
 	delete(s.defaultBranch.unread, ref)
 	s.defaultBranch.mu.Unlock()
-	var failures, passes, pendings []adapters.CommitStatus
+	var required, failures []adapters.CommitStatus
 	for _, st := range statuses {
 		if contextNotRequired(notRequired, st.Context) {
 			continue // listed as not required: its state never makes the branch red
 		}
-		switch st.State {
-		case "failure", "error":
+		required = append(required, st)
+		if adapters.ReadAnswer(required[len(required)-1:], nil, nil) == adapters.CIFailure {
 			failures = append(failures, st)
-		case "success":
-			passes = append(passes, st)
-		default: // "pending", or any state not decided yet: neither red nor green
-			pendings = append(pendings, st)
 		}
 	}
-	found[ref] = branchStateOf(len(failures), len(passes), len(pendings))
+	found[ref] = adapters.ReadAnswer(required, nil, nil)
 	w := &s.defaultBranch
-	switch {
-	case len(failures) > 0:
+	switch found[ref] {
+	case adapters.CIFailure:
 		if since, err := s.store.Meta(ctx, redSinceKey(ref)); err != nil || since == 0 {
 			if err == nil {
 				now := s.refusalClock()
@@ -209,7 +206,7 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 			s.noteBranchProblem(fmt.Sprintf("%s: %v", ref, err))
 			return true, ""
 		}
-	case len(pendings) == 0 && len(passes) > 0:
+	case adapters.CISuccess:
 		// Green: every required check has run and none failed. A head with a
 		// required check still pending is not green (the case above did not
 		// match): nothing happens for it, and what was reported stays reported.
@@ -247,49 +244,23 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 	return false, ""
 }
 
-// branchState is what a pass found a watched default branch to be.
-type branchState int
-
-const (
-	branchUnreadable branchState = iota // the zero value: not in found
-	branchGreen
-	branchRed
-	branchPending
-	branchUnchecked // no required check has reported
-)
-
-func branchStateOf(failures, passes, pendings int) branchState {
-	switch {
-	case failures > 0:
-		return branchRed
-	case pendings > 0:
-		return branchPending
-	case passes > 0:
-		return branchGreen
-	}
-	return branchUnchecked
-}
-
 // logBranchPass says what a pass looked at, on the first pass after a start
 // and then when a count or a named repository changes (vap-3to2k): the proof
 // that every listed repository is watched.
-func (s *Server) logBranchPass(repos []string, found map[string]branchState) {
-	var n [branchUnchecked + 1]int
-	var names [branchUnchecked + 1][]string
+func (s *Server) logBranchPass(repos []string, found map[string]adapters.CIState) {
+	names := map[adapters.CIState][]string{}
 	for _, ref := range repos {
-		state := found[ref]
-		n[state]++
-		names[state] = append(names[state], ref)
+		names[found[ref]] = append(names[found[ref]], ref) // "": not read
 	}
-	named := func(state branchState) string {
-		if n[state] == 0 {
+	named := func(state adapters.CIState) string {
+		if len(names[state]) == 0 {
 			return ""
 		}
 		return " (" + strings.Join(names[state], ", ") + ")"
 	}
 	line := fmt.Sprintf("%d listed: %d green, %d red%s, %d pending, %d without checks, %d unread%s",
-		len(repos), n[branchGreen], n[branchRed], named(branchRed), n[branchPending],
-		n[branchUnchecked], n[branchUnreadable], named(branchUnreadable))
+		len(repos), len(names[adapters.CISuccess]), len(names[adapters.CIFailure]), named(adapters.CIFailure),
+		len(names[adapters.CIPending])+len(names[adapters.CINotStarted]), len(names[adapters.CINone]), len(names[""]), named(""))
 	if line != s.defaultBranch.pass {
 		s.defaultBranch.pass = line
 		fmt.Fprintf(os.Stderr, "default branch watch: %s\n", line)

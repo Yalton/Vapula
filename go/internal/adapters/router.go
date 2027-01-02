@@ -137,14 +137,6 @@ func (r *ForgeRouter) OpenOrUpdatePR(ctx context.Context, owner, repo, head, bas
 	return f.OpenOrUpdatePR(ctx, realOwner, repo, head, base, title, body)
 }
 
-func (r *ForgeRouter) GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error) {
-	f, realOwner, err := r.route(owner)
-	if err != nil {
-		return "", err
-	}
-	return f.GetCIStatus(ctx, realOwner, repo, sha)
-}
-
 func (r *ForgeRouter) MergePR(ctx context.Context, owner, repo string, req MergeRequest) error {
 	f, realOwner, err := r.route(owner)
 	if err != nil {
@@ -236,11 +228,7 @@ func (r *ForgeRouter) CommitStatuses(ctx context.Context, owner, repo, sha strin
 	if err != nil {
 		return nil, err
 	}
-	bs, ok := f.(BranchStatusReader)
-	if !ok {
-		return nil, fmt.Errorf("forge for %s cannot read commit statuses", owner)
-	}
-	return bs.CommitStatuses(ctx, realOwner, repo, sha)
+	return f.CommitStatuses(ctx, realOwner, repo, sha)
 }
 
 // CommentPR comments on a pull request on the forge that owns owner.

@@ -4,9 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -16,8 +13,8 @@ import (
 	"vapula.dev/vapula/internal/store"
 )
 
-// PhaseForgeUnavailable requeues a job the forge was down for; the scheduler
-// caps these requeues like model_unavailable ones.
+// PhaseForgeUnavailable requeues a job the forge was down for. It starts again
+// until the forge answers: the wait is not one of its starts.
 const PhaseForgeUnavailable = "forge_unavailable"
 
 // forgeRetryPause is the first pause between retries; it doubles up to 30s.
@@ -88,7 +85,8 @@ func forgeDown(err error) bool {
 	if errors.As(err, &ge) {
 		return isTransientGitNetError(ge.out) || forgeAway(err)
 	}
-	return adapters.IsTransient(err)
+	answer := adapters.ReadAnswer(nil, err, nil)
+	return answer == adapters.CIPending || answer == adapters.CIAway
 }
 
 // forgeAway reports whether err says nothing answered for the forge: no
@@ -100,26 +98,7 @@ func forgeAway(err error) bool {
 		lower := strings.ToLower(ge.out)
 		return slices.ContainsFunc(awayGitErrors, func(needle string) bool { return strings.Contains(lower, needle) })
 	}
-	var se *adapters.StatusError
-	if errors.As(err, &se) {
-		return se.Code >= http.StatusBadGateway && se.Code <= http.StatusGatewayTimeout || se.Code >= 520 && se.Code <= 524
-	}
-	return unanswered(err)
-}
-
-// unanswered reports whether a request got no answer at all: a timeout, or a
-// connection that could not be made or broke. A certificate or an address the
-// client cannot use is not one: waiting does not repair it.
-func unanswered(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	var op *net.OpError
-	if errors.As(err, &op) && (op.Op == "dial" || op.Op == "read" || op.Op == "write") {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout()
+	return adapters.ReadAnswer(nil, err, nil) == adapters.CIAway
 }
 
 var awayGitErrors = []string{

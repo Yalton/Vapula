@@ -132,12 +132,12 @@ func TestHourlyLimitHoldsBackAndCounts(t *testing.T) {
 	}
 }
 
-// A cause outside the jobs, such as the forge being down, pages no one: the
+// A cause outside the jobs, such as the model server being down, pages no one: the
 // jobs it stops share one agent bead, whatever their repository.
 func TestASystemicCauseSharesOneAgentBead(t *testing.T) {
 	r := newRig(t)
 	ctx := context.Background()
-	a, b := needsOwner("s-1", "forge_unavailable_exhausted"), needsOwner("s-2", "forge_unavailable_exhausted")
+	a, b := needsOwner("s-1", "model_unavailable_exhausted"), needsOwner("s-2", "model_unavailable_exhausted")
 	b.Repo, b.Title = "org/other", "Another job"
 	r.sig.JobEnded(ctx, a)
 	r.sig.JobEnded(ctx, b)
@@ -165,7 +165,7 @@ func TestThePhoneLineNamesNoId(t *testing.T) {
 		{"org/r", "worker_oom", "In r, a job ran out of memory."},
 		{"org/r", "some_unknown_phase", "In r, a job stopped and needs a look."},
 		{"", "disk_full", "Vapula's state disk is almost full."},
-		{"org/app", "forge_unavailable_exhausted", "Vapula could not reach the code forge, and jobs stopped."},
+		{"org/app", "model_unavailable_exhausted", "The local model server kept failing, and jobs stopped."},
 		{"", "env_blocked", "Jobs could not start: Vapula is missing something it needs."},
 		{"", "", "A job stopped and needs a look."},
 	} {
@@ -184,7 +184,7 @@ func TestTheReviewImpactIsPlainAndOnlyForReviews(t *testing.T) {
 		t.Fatalf("FaultImpact(review_failed) = %q", got)
 	}
 	for _, phase := range []string{"", "verify_failed", "review_changes_requested", "merge_failed", "ci_repair_push",
-		"disk_full", "forge_unavailable_exhausted", "env_blocked"} {
+		"disk_full", "model_unavailable_exhausted", "env_blocked"} {
 		if got := FaultImpact(phase); got != "" {
 			t.Fatalf("FaultImpact(%q) = %q, want nothing beyond the fault's own line", phase, got)
 		}
@@ -268,7 +268,7 @@ func TestNewIsOffWithoutURLs(t *testing.T) {
 // vap-i6ch: everything an agent can look into goes to an agent, not the
 // owner's phone.
 func TestOnlyWhatOnlyTheOwnerCanDoPages(t *testing.T) {
-	agentWork := []string{"forge_unavailable_exhausted", "model_unavailable_exhausted",
+	agentWork := []string{"model_unavailable_exhausted",
 		"broker_refused_exhausted", "usage_limit_exhausted", "no_frontier_exhausted", "provider_failed_exhausted",
 		"launch_failed_exhausted", "credential_check", "env_blocked", "integration_branch", "worker_oom", "tamper_check",
 		"smoke_failed", "verify_failed_pr_open", "ci_failed", "ci_wait_failed", "ci_repair_failed", "merge_failed",

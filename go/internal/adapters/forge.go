@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -54,14 +55,18 @@ type PullRequest struct {
 	CreatedAt time.Time // when it was opened; zero when the forge did not say
 }
 
-// CIState summarizes combined commit check/status results.
+// CIState is what an answer from the forge about a commit's checks or a merge
+// means. ReadAnswer alone decides it.
 type CIState string
 
 const (
-	CIPending CIState = "pending"
-	CISuccess CIState = "success"
-	CIFailure CIState = "failure"
-	CINone    CIState = "none"
+	CISuccess    CIState = "success"     // every check passed
+	CIFailure    CIState = "failure"     // a check failed, or the forge refused the request
+	CINotStarted CIState = "not_started" // checks only wait for a free runner
+	CINone       CIState = "none"        // no check reported on the commit
+	CIPending    CIState = "pending"     // still checking, or a passing trouble of the forge: ask again
+	CIConflict   CIState = "conflict"    // the pull request cannot merge as it is
+	CIAway       CIState = "away"        // nothing answered for the forge
 )
 
 // MergeRequest configures an API pull request merge.
@@ -80,7 +85,8 @@ type Forge interface {
 	GetRepo(ctx context.Context, owner, repo string) (RepoMeta, error)
 	HasCIWorkflows(ctx context.Context, owner, repo, ref string) (bool, error)
 	OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, title, body string) (PullRequest, error)
-	GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error)
+	// CommitStatuses returns every check reported on a commit.
+	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error)
 	MergePR(ctx context.Context, owner, repo string, req MergeRequest) error
 }
 
@@ -114,7 +120,8 @@ type PushChecker interface {
 
 // CommitStatus is one check on a commit's combined status, as the forge
 // reports it: its context (name), lower-case state ("success", "failure",
-// "error" or "pending") and the run's link when the check reports one.
+// "error", "pending" or CheckQueued) and the run's link when the check reports
+// one.
 type CommitStatus struct {
 	Context   string
 	State     string
@@ -122,19 +129,53 @@ type CommitStatus struct {
 	At        time.Time // when it reached this state; zero when the forge did not say
 }
 
-// CombinedState is the state of a commit's checks taken together: failure
-// if any failed, else pending if any is unfinished, else success; none
-// with no checks.
-func CombinedState(checks []CommitStatus) CIState {
-	if len(checks) == 0 {
-		return CINone
+// CheckQueued is the state of a check that waits for a free runner. Each
+// adapter maps its forge's own words to it; a check in words it does not know
+// counts as running.
+const CheckQueued = "queued"
+
+// ReadAnswer is the one place that says what an answer from the forge means:
+// the checks of a commit, or err when the request failed. clean is given for a
+// merge only: it reports whether git itself merges the two without a conflict,
+// which Forgejo's "try again later" does not say. A lasting error of any other
+// request reads as CIFailure, and err says what was refused.
+func ReadAnswer(checks []CommitStatus, err error, clean func() bool) CIState {
+	var se *StatusError
+	switch {
+	case err == nil:
+		return readChecks(checks)
+	case errors.Is(err, context.Canceled):
+		return CIFailure
+	case !errors.As(err, &se):
+		return readNoReply(err)
+	case se.Busy && (clean == nil || clean()):
+		return CIPending
+	case clean != nil && (se.Code == http.StatusMethodNotAllowed || se.Code == http.StatusConflict):
+		return CIConflict
+	case se.Refused:
+		return CIFailure
+	case se.Code >= http.StatusBadGateway && se.Code <= http.StatusGatewayTimeout || se.Code >= 520 && se.Code <= 524:
+		return CIAway // a proxy answered that the forge behind it is not there
+	case se.Code >= 500 || se.Code == http.StatusTooManyRequests:
+		return CIPending
 	}
-	state := CISuccess
+	return CIFailure
+}
+
+func readChecks(checks []CommitStatus) CIState {
+	state := CINone
 	for _, c := range checks {
 		switch c.State {
 		case "failure", "error":
 			return CIFailure
 		case "success":
+			if state == CINone {
+				state = CISuccess
+			}
+		case CheckQueued:
+			if state != CIPending {
+				state = CINotStarted
+			}
 		default:
 			state = CIPending
 		}
@@ -143,14 +184,11 @@ func CombinedState(checks []CommitStatus) CIState {
 }
 
 // BranchStatusReader is an optional capability on Forge implementations that
-// reads a branch's head commit and one commit's combined status check by
-// check, with links, so a repository's default branch can be watched for
-// failing checks (vap-5d5n).
+// reads a branch's head commit, so a repository's default branch can be
+// watched for failing checks (vap-5d5n).
 type BranchStatusReader interface {
 	// BranchHead returns the SHA of the head commit of owner/repo's branch.
 	BranchHead(ctx context.Context, owner, repo, branch string) (string, error)
-	// CommitStatuses returns every check reported on a commit.
-	CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error)
 }
 
 // OpenPRLister is an optional capability on Forge implementations that lists

@@ -49,7 +49,7 @@ func TestAWatchersRepairMergesItsOwnPullRequest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			forge := &fakePublishForge{hasCI: !tc.noCI, ciStates: []adapters.CIState{tc.ci}}
 			asked := 0
-			g := GitPipelineExecutor{Forge: forge, Driver: &ciDriver{}, CIPollInterval: time.Millisecond, CIWaitTimeout: time.Second,
+			g := GitPipelineExecutor{Forge: forge, Driver: &ciDriver{}, CIPollInterval: time.Millisecond, CIWaitTimeout: time.Second, CIQueueTimeout: 50 * time.Millisecond,
 				ReviewAgent: func(a string) string { return a },
 				RepairListed: func(string) bool {
 					asked++

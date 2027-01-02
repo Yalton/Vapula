@@ -106,6 +106,10 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	if err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()}
 	}
+	// The forge may still name an older head than the one just pushed.
+	if head, err := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD"); err == nil {
+		pr.HeadSHA = head
+	}
 	vs.pr = &pr
 	vs.setStage(stagePublish) // saves the PR
 	return g.afterPROpened(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID, pr)

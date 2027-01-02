@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,7 +21,7 @@ type fakePublishForge struct {
 	mergeReqs   []adapters.MergeRequest
 	prTitles    []string
 	prBodies    []string
-	ciErrors    []error // returned by the matching GetCIStatus call when not nil
+	ciErrors    []error // returned by the matching CommitStatuses call when not nil
 	repoErrors  []error // returned by the matching GetRepo call when not nil
 	repoCalls   int
 	prs         map[int]adapters.PullRequest // what GetPR returns
@@ -68,19 +67,30 @@ func (f *fakePublishForge) OpenOrUpdatePR(_ context.Context, _, _, _, _, title, 
 	f.prBodies = append(f.prBodies, body)
 	return adapters.PullRequest{Number: 7, URL: "https://forge.example/pulls/7"}, nil
 }
-func (f *fakePublishForge) GetCIStatus(context.Context, string, string, string) (adapters.CIState, error) {
+
+// checksIn is the checks of a commit that read as state.
+func checksIn(state adapters.CIState) []adapters.CommitStatus {
+	raw, ok := map[adapters.CIState]string{adapters.CISuccess: "success", adapters.CIFailure: "failure",
+		adapters.CIPending: "pending", adapters.CINotStarted: adapters.CheckQueued}[state]
+	if !ok {
+		return nil
+	}
+	return []adapters.CommitStatus{{Context: "ci", State: raw}}
+}
+
+func (f *fakePublishForge) CommitStatuses(context.Context, string, string, string) ([]adapters.CommitStatus, error) {
 	idx := f.ciCalls
 	f.ciCalls++
 	if idx < len(f.ciErrors) && f.ciErrors[idx] != nil {
-		return adapters.CINone, f.ciErrors[idx]
+		return nil, f.ciErrors[idx]
 	}
 	if idx < len(f.ciStates) {
-		return f.ciStates[idx], nil
+		return checksIn(f.ciStates[idx]), nil
 	}
 	if len(f.ciStates) > 0 {
-		return f.ciStates[len(f.ciStates)-1], nil
+		return checksIn(f.ciStates[len(f.ciStates)-1]), nil
 	}
-	return adapters.CISuccess, nil
+	return checksIn(adapters.CISuccess), nil
 }
 func (f *fakePublishForge) MergePR(_ context.Context, _, _ string, req adapters.MergeRequest) error {
 	idx := len(f.mergeReqs)
@@ -195,7 +205,7 @@ func TestPublishAndMergePRLeavesPrToOwnerWhenNoCheckRan(t *testing.T) {
 			g := GitPipelineExecutor{
 				Forge:          forge,
 				CIPollInterval: 5 * time.Millisecond,
-				CIWaitTimeout:  30 * time.Second,
+				CIWaitTimeout:  50 * time.Millisecond,
 			}
 			out := g.publishAndMergePR(
 				context.Background(),
@@ -253,14 +263,5 @@ func TestPublishAndMergePRHeldForReviewWinsOverTheNoCheckNote(t *testing.T) {
 	}
 	if len(forge.mergeReqs) != 0 {
 		t.Fatalf("expected no merge call for a held PR, got %+v", forge.mergeReqs)
-	}
-}
-
-func TestIsMergeConflictErr(t *testing.T) {
-	if !isMergeConflictErr(errors.New("forgejo POST /merge: status 405: Pull request is not mergeable")) {
-		t.Fatalf("expected 405 not mergeable to classify as conflict")
-	}
-	if isMergeConflictErr(errors.New("500 internal server error")) {
-		t.Fatalf("did not expect 500 to classify as conflict")
 	}
 }

@@ -258,11 +258,11 @@ func TestUnfiledFaultsPageOncePerCause(t *testing.T) {
 		t.Fatalf("pages = %+v, want the other provider's refusal to page too", pager.pages)
 	}
 	for _, repo := range []string{"org/app", "org/other"} {
-		unfiled(scheduler.AgentFault{Title: "Vapula could not reach the code forge, and jobs stopped",
-			Repo: repo, Phase: "forge_unavailable_exhausted", Detail: "the forge is down"})
+		unfiled(scheduler.AgentFault{Title: "The local model server kept failing, and jobs stopped",
+			Repo: repo, Phase: "model_unavailable_exhausted", Detail: "the model server is down"})
 	}
 	if len(pager.pages) != 4 {
-		t.Fatalf("pages = %+v, want one shared page for the forge being down", pager.pages)
+		t.Fatalf("pages = %+v, want one shared page for the model server being down", pager.pages)
 	}
 	for _, p := range pager.pages {
 		if strings.Contains(p.Message, "#") || strings.Contains(p.Message, "refused") {

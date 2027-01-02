@@ -278,7 +278,7 @@ func (s *Signals) logf(format string, args ...any) {
 // broken reports a phase where Vapula's own tooling kept a job from running.
 func broken(phase string) bool {
 	switch phase {
-	case "launch_failed_exhausted", "forge_unavailable_exhausted", "model_unavailable_exhausted",
+	case "launch_failed_exhausted", "model_unavailable_exhausted",
 		"broker_refused_exhausted", "env_blocked", "credential_check":
 		return true
 	}
