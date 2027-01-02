@@ -97,6 +97,9 @@ type GitPipelineExecutor struct {
 	JobsDir string
 
 	PrivateScan PrivateScan // checked before a push to a public repository
+	// CommitName and CommitEmail are the author and committer of the commits
+	// vapulad makes; empty takes config's default.
+	CommitName, CommitEmail string
 }
 
 // ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.
@@ -237,6 +240,11 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		return g.reviewGate(ctx, run, headSHA)
 	}
 	vs.holdForReview = func() string { return localHoldReason(js) }
+	vs.keepApproval = func(from, to string) {
+		if js.Review != nil && js.Review.Approved == from {
+			js.Review.Approved = to
+		}
+	}
 	return resumeHandler(js)(g, ctx, run)
 }
 

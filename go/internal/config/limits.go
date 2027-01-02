@@ -40,7 +40,8 @@ type Limits struct {
 	// CIPollInterval and CIWaitTimeout bound waiting for a PR's CI.
 	CIPollInterval time.Duration
 	CIWaitTimeout  time.Duration
-	// MaxRebases is how many times a PR is rebased after a merge conflict.
+	// MaxRebases is how many times a PR is rebased after a merge conflict, or
+	// because a fast-forward-only base moved on.
 	MaxRebases int
 	// MaxCIRepairs is how many agent rounds a PR whose CI failed gets.
 	MaxCIRepairs int
@@ -141,7 +142,7 @@ func LimitFields() []LimitField {
 		durationField("idle_timeout", "stop a worker idle this long, unless its agent sets idle_minutes (0s: never)", true, func(l *Limits) *time.Duration { return &l.IdleTimeout }),
 		durationField("ci_poll_interval", "how often a PR's CI is checked", false, func(l *Limits) *time.Duration { return &l.CIPollInterval }),
 		durationField("ci_wait_timeout", "how long to wait for a PR's CI", false, func(l *Limits) *time.Duration { return &l.CIWaitTimeout }),
-		countField("max_rebases", "rebases of a PR after a merge conflict", func(l *Limits) *int { return &l.MaxRebases }),
+		countField("max_rebases", "rebases of a PR after a merge conflict or a fast-forward-only base that moved on", func(l *Limits) *int { return &l.MaxRebases }),
 		countField("max_ci_repairs", "agent rounds that fix a PR whose CI failed", func(l *Limits) *int { return &l.MaxCIRepairs }),
 		countField("max_review_repairs", "agent rounds that fix what the PR reviewer asked to change", func(l *Limits) *int { return &l.MaxReviewRepairs }),
 		durationField("forge_retry_window", "how long a job retries a forge that answers with errors before it is requeued; a forge that is away is waited for", false, func(l *Limits) *time.Duration { return &l.ForgeRetryWindow }),
