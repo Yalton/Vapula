@@ -39,3 +39,24 @@ func TestOnlyAnOwnerTokenMarksAJobOwnerAsked(t *testing.T) {
 		t.Errorf("refused submits created %v, err %v", threads, err)
 	}
 }
+
+// past_usage_gate "on" is the owner's on every route a scoped client can set
+// it through (vap-ryau9).
+func TestOnlyAnOwnerTokenSetsPastUsageGateOn(t *testing.T) {
+	_, ts, _ := newTestServer(t, WithPassword("s3cr3t"), WithAPIClients(
+		VapulaAPIClient{Name: "me", TokenSHA256: tokenHash("tok-owner"), Owner: true},
+		VapulaAPIClient{Name: "bot", TokenSHA256: tokenHash("tok-bot"), Contacts: []string{"local"},
+			Repos: []string{"ancilla/*"}, MayHandOffProjects: true},
+	))
+	for _, path := range []string{"/api/contacts/local/threads", "/api/projects"} {
+		body := map[string]any{"repo": "ancilla/x", "instruction": "x", "past_usage_gate": "on"}
+		code, out, _ := apiCall(t, http.MethodPost, ts.URL+path, "tok-bot", body)
+		if code != http.StatusForbidden || !strings.Contains(fmt.Sprint(out), "past_usage_gate on is the owner's") {
+			t.Errorf("%s scoped = %d %v, want 403", path, code, out)
+		}
+		code, out, _ = apiCall(t, http.MethodPost, ts.URL+path, "tok-owner", body)
+		if code != http.StatusOK || !strings.Contains(fmt.Sprint(out), "past_gate:on") && !strings.Contains(fmt.Sprint(out), "past_usage_gate:on") {
+			t.Errorf("%s owner = %d %v", path, code, out)
+		}
+	}
+}

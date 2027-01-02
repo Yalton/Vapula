@@ -602,8 +602,7 @@ func (s *Server) submitContactThread(directSvc jobs.DirectService) http.Handler 
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 			return
 		}
-		if body.OwnerAsked != "" && requestClient(r).scoped() {
-			writeError(w, r, http.StatusForbidden, ownerAskedRefusal, "owner_asked", nil)
+		if !ownerOnlyFields(w, r, requestClient(r), &body.PastGate, body.OwnerAsked) {
 			return
 		}
 		repo := strings.TrimSpace(body.Repo)
