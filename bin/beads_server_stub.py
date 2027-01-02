@@ -2,7 +2,8 @@
 
 Used by bin/beads-enroll (workstation clones, through the command line
 below), beads-doctor and beads-migrate, so they attach to the server the same
-way. It lived in controller/fleet/ until the Go cutover deleted that package
+way. bd_env, the environment of one bd call, is also what fleet-handoff and
+stale-beads use. It lived in controller/fleet/ until the Go cutover deleted that package
 (vap-yj74). Standard library only, and no
 package imports: beads-enroll runs this file directly. Only beads-enroll
 calls ensure(), the one path that creates or repairs a database; the fleet
@@ -55,6 +56,55 @@ _NO_SCHEMA = "table not found: issues"
 INIT_TIMEOUT = 300
 # The prefix goes into one SQL literal; nothing that could close it.
 _PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def beads_dir(directory):
+    """The .beads folder `bd -C directory` opens, or None when there is none.
+
+    As bd looks for it: the directory and its parents, then, in a linked git
+    worktree, the main checkout. A .beads/redirect file names another folder.
+    """
+    start = Path(directory).resolve()
+    found = next((d / ".beads" for d in (start, *start.parents) if (d / ".beads").is_dir()), None)
+    if found is None:
+        try:
+            common = subprocess.run(["git", "-C", str(start), "rev-parse", "--git-common-dir"],
+                                    capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if common.returncode:
+            return None
+        found = (start / common.stdout.strip()).resolve().parent / ".beads"
+    try:
+        target = (found / "redirect").read_text().strip()
+    except OSError:
+        target = ""
+    if target:
+        found = (found.parent / target).resolve()
+    return found if found.is_dir() else None
+
+
+def bd_env(directory, host):
+    """The environment for a bd call on the workspace at *directory*.
+
+    bd 1.4 sends no password to a server address that only a folder's
+    metadata.json names, so a server-mode folder gets *host* (the configured
+    BEADS_SERVER_HOST, never the folder's own) in BEADS_DOLT_SERVER_HOST. No other folder may get it: bd would take a local
+    database for a server one. With no host configured the environment is left
+    as it is. The same rule as adapters.BDCommand in the Go core.
+    """
+    env = dict(os.environ)
+    if not host:
+        return env
+    env.pop("BEADS_DOLT_SERVER_HOST", None)
+    folder = beads_dir(directory)
+    try:
+        meta = json.loads((folder / "metadata.json").read_text()) if folder else {}
+    except (OSError, ValueError):
+        meta = {}
+    if isinstance(meta, dict) and meta.get("dolt_mode") == "server":
+        env["BEADS_DOLT_SERVER_HOST"] = host
+    return env
 
 
 def run(args, *, cwd, timeout, env=None):
@@ -277,7 +327,7 @@ def move_port_to_port_file(beads_dir):
     os.replace(staged, meta_path)
 
 
-def has_database(bd, root, database, *, timeout):
+def has_database(bd, root, database, *, timeout, host):
     """Whether *database* exists on the server with a beads schema, asked
     through the hand-written workspace at root. A read: nothing is written.
 
@@ -286,7 +336,8 @@ def has_database(bd, root, database, *, timeout):
     raises CalledProcessError: neither attaching nor init would work.
     """
     try:
-        run([bd, "-C", str(root), "count", "--json"], cwd=root, timeout=timeout)
+        run([bd, "-C", str(root), "count", "--json"], cwd=root, timeout=timeout,
+            env=bd_env(root, host))
     except subprocess.CalledProcessError as error:
         said = f"{error.stdout or ''}\n{error.stderr or ''}"
         if _MISSING.format(database=database) in said or _NO_SCHEMA in said:
@@ -295,37 +346,39 @@ def has_database(bd, root, database, *, timeout):
     return True
 
 
-def issue_prefix(bd, root, *, timeout):
+def issue_prefix(bd, root, *, timeout, host):
     """The database's issue_prefix config row, or "" when it is missing.
 
     bd counts and lists a database without one but refuses every write and
     import ("issue_prefix config is missing").
     """
     shown = run([bd, "-C", str(root), "config", "get", "issue_prefix", "--json"], cwd=root,
-                timeout=timeout).stdout
+                timeout=timeout, env=bd_env(root, host)).stdout
     return json.loads(shown).get("value") or ""
 
 
-def rows(bd, root, query, *, timeout):
+def rows(bd, root, query, *, timeout, host):
     """The rows a read-only query returns, as `bd sql --json` gives them: a
     list of objects, such as [{"n": 32}]."""
-    out = run([bd, "-C", str(root), "sql", "--json", query], cwd=root, timeout=timeout).stdout.strip()
+    out = run([bd, "-C", str(root), "sql", "--json", query], cwd=root, timeout=timeout,
+              env=bd_env(root, host)).stdout.strip()
     found = json.loads(out) if out else []
     if not isinstance(found, list) or not all(isinstance(row, dict) for row in found):
         raise ValueError(f"bd sql --json gave {out[:200]!r}, not a list of rows")
     return found
 
 
-def project_id(bd, root, *, timeout):
+def project_id(bd, root, *, timeout, host):
     """The database's metadata _project_id, or None when it has none."""
-    found = rows(bd, root, "SELECT value FROM metadata WHERE `key` = '_project_id'", timeout=timeout)
+    found = rows(bd, root, "SELECT value FROM metadata WHERE `key` = '_project_id'", timeout=timeout,
+                 host=host)
     value = found[0].get("value") if len(found) == 1 else None
     return value if isinstance(value, str) and value else None
 
 
-def issue_count(bd, root, *, timeout):
+def issue_count(bd, root, *, timeout, host):
     """How many rows the database's issues table holds."""
-    found = rows(bd, root, "SELECT COUNT(*) AS n FROM issues", timeout=timeout)
+    found = rows(bd, root, "SELECT COUNT(*) AS n FROM issues", timeout=timeout, host=host)
     count = found[0].get("n") if len(found) == 1 else None
     if isinstance(count, str) and count.isdigit():
         count = int(count)
@@ -334,7 +387,7 @@ def issue_count(bd, root, *, timeout):
     return count
 
 
-def finish_init(bd, root, prefix, *, timeout):
+def finish_init(bd, root, prefix, *, timeout, host):
     """Store the issue_prefix and _project_id rows a cut-off `bd init` never
     wrote, or refuse, changing nothing, if the database already holds issues:
     those were written under some other prefix, and only a person can say
@@ -349,7 +402,7 @@ def finish_init(bd, root, prefix, *, timeout):
     """
     if not _PREFIX.fullmatch(prefix):
         raise ValueError(f"issue prefix {prefix!r} cannot be stored")
-    count = issue_count(bd, root, timeout=timeout)
+    count = issue_count(bd, root, timeout=timeout, host=host)
     if count:
         raise RuntimeError(
             f"the database has no issue_prefix but already holds {count} issues, written under some "
@@ -360,8 +413,8 @@ def finish_init(bd, root, prefix, *, timeout):
          "INSERT INTO config (`key`, value) "
          f"SELECT 'issue_prefix', '{prefix}' FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM issues) "
          "AND NOT EXISTS (SELECT 1 FROM config WHERE `key` = 'issue_prefix')"],
-        cwd=root, timeout=timeout)
-    stored = issue_prefix(bd, root, timeout=timeout)
+        cwd=root, timeout=timeout, env=bd_env(root, host))
+    stored = issue_prefix(bd, root, timeout=timeout, host=host)
     if stored != prefix:
         # Issues arrived since the count, or another enroll stored its own prefix.
         raise RuntimeError(f"the database's issue_prefix reads {stored!r} after storing {prefix!r}; "
@@ -370,7 +423,7 @@ def finish_init(bd, root, prefix, *, timeout):
          "INSERT INTO metadata (`key`, value) "
          f"SELECT '_project_id', '{uuid.uuid4()}' FROM DUAL "
          "WHERE NOT EXISTS (SELECT 1 FROM metadata WHERE `key` = '_project_id')"],
-        cwd=root, timeout=timeout)
+        cwd=root, timeout=timeout, env=bd_env(root, host))
 
 
 def set_project_id(beads_dir, value):
@@ -416,21 +469,24 @@ def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps
     write(root, host=host, port=port, user=user, database=database, prefix=prefix)
     try:
         step("asking the server whether the database exists (bd count)")
-        if has_database(bd, root, database, timeout=timeout):
+        if has_database(bd, root, database, timeout=timeout, host=host):
             step("checking the database's issue_prefix (bd config get)")
-            if issue_prefix(bd, root, timeout=timeout):
+            if issue_prefix(bd, root, timeout=timeout, host=host):
                 outcome = "attached"
             else:
                 step("finishing an interrupted init: storing issue_prefix and _project_id (bd sql)")
-                finish_init(bd, root, prefix or database, timeout=timeout)
+                finish_init(bd, root, prefix or database, timeout=timeout, host=host)
                 outcome = "repaired"
             step("copying the database's _project_id into .beads/metadata.json (bd sql)")
-            found = project_id(bd, root, timeout=timeout)
+            found = project_id(bd, root, timeout=timeout, host=host)
             if found is not None:
                 set_project_id(beads_dir, found)
             return outcome
         shutil.rmtree(beads_dir)
-        env = None if secret is None else {**os.environ, "BEADS_DOLT_PASSWORD": secret}
+        # A server init: the address is this caller's, so bd may send to it.
+        env = {**os.environ, "BEADS_DOLT_SERVER_HOST": host}
+        if secret is not None:
+            env["BEADS_DOLT_PASSWORD"] = secret
         step("creating the database (bd init)")
         run([bd, "init", "--server", "--external", "--server-host", host, "--server-port", str(port),
              "--server-user", user, "--prefix", prefix or database, "--database", database,
@@ -440,7 +496,7 @@ def ensure(root, *, bd, host, port, user, database, timeout, init_args=(), steps
         move_port_to_port_file(beads_dir)
         step("turning off dolt auto-start (bd config set)")
         run([bd, "-C", str(root), "config", "set", "dolt.auto-start", "false"], cwd=root,
-            timeout=timeout)
+            timeout=timeout, env=bd_env(root, host))
     except BaseException:
         # A half-made .beads is one later calls would trust.
         shutil.rmtree(beads_dir, ignore_errors=True)

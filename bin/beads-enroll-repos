@@ -73,11 +73,16 @@ class Skip(Exception):
     """The clone was left as it was, for the reason given."""
 
 
-def run(cmd, cwd, timeout=600):
+def bd_env(workspace):
+    return migrate_tool._server_stub_module().bd_env(workspace, migrate_tool.HOST)
+
+
+def run(cmd, cwd, timeout=600, env=None):
     """The command's output. A timeout kills its whole process tree (the
     server stub's run), so no bd it started goes on writing to the clone
     after the clone is restored (vap-fnvb)."""
-    return migrate_tool._server_stub_module().run([str(c) for c in cmd], cwd=cwd, timeout=timeout).stdout
+    return migrate_tool._server_stub_module().run([str(c) for c in cmd], cwd=cwd, timeout=timeout,
+                                           env=env).stdout
 
 
 def read(call, *args, **kwargs):
@@ -182,7 +187,7 @@ def server_has(database, prefix):
     with tempfile.TemporaryDirectory() as tmp:
         stub = migrate_tool._server_stub_module()
         root = migrate_tool.server_stub(database, Path(tmp) / "probe", prefix=prefix)
-        if not read(stub.has_database, BD, root, database, timeout=60):
+        if not read(stub.has_database, BD, root, database, timeout=60, host=migrate_tool.HOST):
             return False
         issues, memories = contents(root)
         return "empty" if not issues and not memories else True
@@ -266,7 +271,7 @@ def enroll(clone, given, dry_run):
     if busy:
         raise Skip(f"an agent session works here ({', '.join(busy[:4])}); ask it first")
     prefix = json.loads(read(run, [BD, "-C", clone, "config", "get", "issue_prefix", "--json"], clone,
-                             timeout=60)).get("value") or ""
+                             timeout=60, env=bd_env(clone))).get("value") or ""
     if not prefix:
         raise Skip("no issue_prefix in its config")
     database = choose_database(meta.get("dolt_database") or prefix.replace("-", "_"), repo, given)

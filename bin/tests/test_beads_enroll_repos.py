@@ -89,7 +89,7 @@ def fake_tools(er, monkeypatch, repo, before, after):
     ran = []
     state = {"enrolled": False}
 
-    def run(cmd, cwd, timeout=600):
+    def run(cmd, cwd, timeout=600, env=None):
         cmd = [str(c) for c in cmd]
         if cmd[0] == er.BD and "issue_prefix" in cmd:
             return '{"value": "lg"}'

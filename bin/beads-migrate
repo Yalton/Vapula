@@ -31,6 +31,18 @@ import sys
 import tempfile
 from pathlib import Path
 
+
+def _server_stub_module():
+    """bin/beads_server_stub.py, the stub writer shared with beads-enroll."""
+    path = Path(os.environ.get("BEADS_SERVER_STUB")
+                or Path(__file__).resolve().parent / "beads_server_stub.py")
+    loader = importlib.machinery.SourceFileLoader("beads_server_stub", str(path))
+    spec = importlib.util.spec_from_loader("beads_server_stub", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
 def client_setting(name, default=""):
     """$NAME if set and non-empty, else the client config's NAME, else *default*.
 
@@ -68,7 +80,7 @@ USER = os.environ.get("BEADS_SERVER_USER", "beads")
 
 def bd(directory, *args):
     return subprocess.run([BD, "-C", str(directory), *args], check=True, capture_output=True,
-                          text=True, timeout=120).stdout
+                          text=True, timeout=120, env=_server_stub_module().bd_env(directory, HOST)).stdout
 
 
 def export(directory):
@@ -88,17 +100,6 @@ def export(directory):
 
 def missing(local, server):
     return (sorted(set(local[0]) - set(server[0])), sorted(set(local[1]) - set(server[1])))
-
-
-def _server_stub_module():
-    """bin/beads_server_stub.py, the stub writer shared with beads-enroll."""
-    path = Path(os.environ.get("BEADS_SERVER_STUB")
-                or Path(__file__).resolve().parent / "beads_server_stub.py")
-    loader = importlib.machinery.SourceFileLoader("beads_server_stub", str(path))
-    spec = importlib.util.spec_from_loader("beads_server_stub", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
 
 
 def default_database(prefix):
