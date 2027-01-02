@@ -115,6 +115,8 @@ func (f *loopingACPServer) serve(r io.Reader, w io.Writer, turns []fakeTurn) {
 						}
 					}
 				}
+				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": "ses_1", "update": map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "m-end", "content": map[string]any{"type": "text", "text": "done"}}}})
 				send(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"stopReason": "end_turn"}})
 			}()
 		}
