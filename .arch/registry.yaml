@@ -229,6 +229,8 @@ concepts:
       - VAPULA_MODEL_TIERS  # a file that replaces the shipped model tier table (go/internal/config/model_tiers.yaml) that picks the medium-tier substitute for a refused or retired model (vap-m8ue)
       - VAPULA_WORKER_IMAGE
       - VAPULA_REQUIRE_AUTH
+      - VAPULA_COMMIT_NAME  # author and committer name of vapulad's commits; unset, Vapula Bot (vap-7p0v3)
+      - VAPULA_COMMIT_EMAIL  # their address, for repositories that refuse other than a given one; unset, vapula@localhost (vap-7p0v3)
       - FLEET_ANTIGRAVITY_HOME  # the fleet's Antigravity home that workers copy their sign-in from and the page's Gemini sign-in saves into; unset, ~/agent-fleet/antigravity (vap-mcxm)
       - VAPULA_CATALOG_LISTEN  # address of vapulad's read-only forge catalog for workers, on the docker bridge, never a wildcard; unset, the catalog is off (vap-y6sk, ported from the retired Python catalog)
       - VAPULA_CATALOG_OWNERS  # forge owners the catalog serves; none means no catalog, never every owner (vap-y6sk)

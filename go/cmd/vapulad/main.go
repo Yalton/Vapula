@@ -92,33 +92,9 @@ func main() {
 
 	_ = st.ReconcileInterruptedThreads(ctx)
 
-	pipeline := scheduler.GitPipelineExecutor{
-		ForgeURL:          cfg.ForgeURL,
-		ForgeToken:        forgeToken,
-		GitHubToken:       ghToken,
-		WorkerImage:       cfg.WorkerImage,
-		DefaultModel:      cfg.ModelID,
-		PrivateScan:       srv.PrivateScanConfig(),
-		CoordURL:          workerCoordURL(cfg.ListenAddr),
-		BrokerURL:         cfg.BrokerListen,
-		CatalogURL:        startCatalog(ctx, cfg), // vap-y6sk
-		ResolveAgent:      srv.ResolveAgent,
-		ResolveMarked:     srv.ResolveMarkedAgent, // vap-3m4zc
-		ReviewAgent:       srv.ReviewAgent,
-		RepairListed:      srv.RepairListed,
-		ReviewModels:      srv.ReviewModels,      // vap-52rg
-		ProviderSignedOut: srv.ProviderSignedOut, // vap-tbsm
-		UsageHandover:     srv.UsageHandover,     // vap-lgmp
-		HeldReviewLabel:   srv.HeldReviewLabel,
-		FileFollowUp:      srv.FileFollowUp,
-		Driver:            driver,
-		SmokeExecutor:     smokeExec,
-		Forge:             forge,
-		Store:             st,
-		OnPublish:         srv.PublishEvent,
-		JobsDir:           filepath.Join(cfg.StateDir, "jobs"),
-		Models:            srv.Models(), // vap-m8ue
-	}
+	pipeline := newPipeline(cfg, srv, st, forge, forgeToken, ghToken)
+	pipeline.Driver, pipeline.SmokeExecutor = driver, smokeExec
+	pipeline.CatalogURL = startCatalog(ctx, cfg) // vap-y6sk
 	// The release route pushes a stopped job's held work (vap-dqju.5).
 	srv.SetThreadReleaser(pipeline)
 	go pipeline.PruneHeldDaily(ctx)
@@ -188,6 +164,38 @@ func main() {
 	// the next vapulad reattaches them.
 	if n := sched.ActiveCount(); n > 0 {
 		fmt.Printf("vapulad: stopping; %d job(s) keep running and are reattached on start\n", n)
+	}
+}
+
+// newPipeline is the job pipeline as vapulad runs it, without the parts that
+// reach outside the process: the agent driver, the smoke check and the
+// workers' catalog, which main sets.
+func newPipeline(cfg config.Config, srv *server.Server, st *store.Store, forge adapters.Forge, forgeToken, ghToken string) scheduler.GitPipelineExecutor {
+	return scheduler.GitPipelineExecutor{
+		ForgeURL:          cfg.ForgeURL,
+		ForgeToken:        forgeToken,
+		GitHubToken:       ghToken,
+		WorkerImage:       cfg.WorkerImage,
+		DefaultModel:      cfg.ModelID,
+		PrivateScan:       srv.PrivateScanConfig(),
+		CommitName:        cfg.CommitName,
+		CommitEmail:       cfg.CommitEmail,
+		CoordURL:          workerCoordURL(cfg.ListenAddr),
+		BrokerURL:         cfg.BrokerListen,
+		ResolveAgent:      srv.ResolveAgent,
+		ResolveMarked:     srv.ResolveMarkedAgent, // vap-3m4zc
+		ReviewAgent:       srv.ReviewAgent,
+		RepairListed:      srv.RepairListed,
+		ReviewModels:      srv.ReviewModels,      // vap-52rg
+		ProviderSignedOut: srv.ProviderSignedOut, // vap-tbsm
+		UsageHandover:     srv.UsageHandover,     // vap-lgmp
+		HeldReviewLabel:   srv.HeldReviewLabel,
+		FileFollowUp:      srv.FileFollowUp,
+		Forge:             forge,
+		Store:             st,
+		OnPublish:         srv.PublishEvent,
+		JobsDir:           filepath.Join(cfg.StateDir, "jobs"),
+		Models:            srv.Models(), // vap-m8ue
 	}
 }
 

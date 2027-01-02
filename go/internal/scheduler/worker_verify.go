@@ -116,8 +116,11 @@ type verifySession struct {
 	// git authority allows it ("" when it may be): a PR the local model
 	// wrote waits for a frontier review (local_hold.go). nil: never held.
 	holdForReview func() string
-	state         verifyState
-	lastOutput    string
+	// keepApproval carries a review approval of head from over to head to
+	// (merge_style.go); nil: there is no review to keep.
+	keepApproval func(from, to string)
+	state        verifyState
+	lastOutput   string
 	// flaky names the tests that failed and then passed when rerun alone.
 	flaky []string
 	// triedIt is the worker's try-it record (tryit.go), for the PR body.

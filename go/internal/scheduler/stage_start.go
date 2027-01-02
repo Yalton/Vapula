@@ -108,8 +108,9 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err := excludeJobScratch(repoDir); err != nil {
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
-	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
-	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
+	name, email := g.commitIdentity()
+	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", name)
+	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", email)
 
 	// The pre-flight access check (CIT-227 leg 1): a job whose worker would
 	// discover a missing credential hours from now is refused here, before any
