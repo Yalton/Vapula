@@ -226,9 +226,11 @@ watch that hangs without panicking is not detected,
 and a panic in a goroutine that a watch starts of its own still ends the
 process.
 
-A panic in a job ends that job only: it needs the owner with phase
-`job_panicked`, is filed as an agent fault, and is not queued again. The job's
-stack is in vapulad's log.
+A panic while a job runs ends that job only: its work is saved as after a
+restart that could not resume it, it needs the owner with phase `job_panicked`,
+and it is filed as an agent fault. Vapula does not retry it by itself. The stack
+is in vapulad's log. A goroutine the worker harness starts for a job is not
+covered and can still end the process.
 
 ## Security
 

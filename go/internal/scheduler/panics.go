@@ -61,8 +61,19 @@ func logPanic(name string) {
 	}
 }
 
-func panickedOutcome(problem string) ExecutionOutcome {
-	return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: PhaseJobPanicked, ErrorDetail: problem}
+// panickedOutcome is how a job that panicked ends. Its work is saved first, as
+// for one a restart cannot resume: none of the attempt's cleanup ran, and the
+// next start would remove its container and directory.
+func (s *Scheduler) panickedOutcome(ctx context.Context, item *store.WorkItem, problem string) ExecutionOutcome {
+	outcome := ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: PhaseJobPanicked, ErrorDetail: problem}
+	if res, ok := s.Executor.(Resumer); ok {
+		Recovered("job "+item.ID+" save", func() {
+			if note := res.SaveInterrupted(ctx, item); note != "" {
+				outcome.ErrorDetail += " " + note
+			}
+		})
+	}
+	return outcome
 }
 
 // execute runs item's attempt, or holds it before it starts. executorState is
@@ -76,7 +87,7 @@ func (s *Scheduler) execute(ctx context.Context, item *store.WorkItem) (outcome 
 			outcome = s.Executor.ExecuteWorkItem(jobCtx, item)
 		}
 	}); problem != "" {
-		return panickedOutcome(problem), ""
+		return s.panickedOutcome(ctx, item, problem), ""
 	}
 	if held {
 		return outcome, ""
@@ -91,8 +102,12 @@ func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leas
 	if problem == "" {
 		return
 	}
-	outcome := panickedOutcome(problem)
+	outcome := s.panickedOutcome(ctx, item, problem)
 	// Stored first: telling about it may be what panicked.
 	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, outcome, "", nowFn()) })
+	Recovered("job "+item.ID+" bead", func() {
+		s.recordBeadOutcome(ctx, item, outcome, nowFn)
+		s.releaseNamedBead(ctx, item, outcome)
+	})
 	Recovered("job "+item.ID+" fault report", func() { s.signalEnd(ctx, item, outcome) })
 }
