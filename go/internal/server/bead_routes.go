@@ -68,7 +68,7 @@ func (s *Server) beadsDatabaseOf(w http.ResponseWriter, r *http.Request, repo st
 		writeError(w, r, http.StatusBadRequest, "repo must be owner/name", "repo", nil)
 		return "", false
 	}
-	if c := requestClient(r); c.scoped() && !c.allowsRepo(repo) {
+	if c := requestClient(r); c.Scoped() && !c.AllowsRepo(repo) {
 		writeError(w, r, http.StatusForbidden, "this token may not use the beads of "+repo, "repo", nil)
 		return "", false
 	}
@@ -319,7 +319,7 @@ func (s *Server) handleCreateBead(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, refusal, field, nil)
 		return
 	}
-	maySubmit := requestClient(r).maySubmitJobs()
+	maySubmit := requestClient(r).CanSubmitJobs()
 	if !maySubmit {
 		if mark := firstFleetMark(req.Labels...); mark != "" {
 			writeError(w, r, http.StatusForbidden, fleetMarkRefusal(mark), "labels", nil)
@@ -398,7 +398,7 @@ func (s *Server) handleAddBeadLabel(w http.ResponseWriter, r *http.Request) {
 	}
 	// The same rule as create_bead (vap-fhkk): a token that may not submit
 	// jobs may not hand work to the fleet by labelling a bead for it.
-	if c := requestClient(r); !c.maySubmitJobs() {
+	if c := requestClient(r); !c.CanSubmitJobs() {
 		if mark := firstFleetMark(req.Label); mark != "" {
 			writeError(w, r, http.StatusForbidden, fleetMarkRefusal(mark), "label", nil)
 			return

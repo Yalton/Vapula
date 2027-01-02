@@ -16,6 +16,7 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -89,29 +90,32 @@ func newCoordBeadsFixture(t *testing.T) *coordBeadsFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	spec := func(id, actor string, scopes ...string) CoordPrincipalSpec {
+	spec := func(id, actor string, scopes ...string) hostconfig.CoordPrincipalSpec {
 		sum := sha256.Sum256([]byte(id + "-tok"))
-		return CoordPrincipalSpec{ID: id, TokenSHA256: hex.EncodeToString(sum[:]), Scopes: scopes, Repos: []string{"agents/*"}, BeadsActor: actor}
+		return hostconfig.CoordPrincipalSpec{ID: id, TokenSHA256: hex.EncodeToString(sum[:]), Scopes: scopes, Repos: []string{"agents/*"}, BeadsActor: actor}
 	}
-	narrow := func(p CoordPrincipalSpec, repos ...string) CoordPrincipalSpec { p.Repos = repos; return p }
+	narrow := func(p hostconfig.CoordPrincipalSpec, repos ...string) hostconfig.CoordPrincipalSpec {
+		p.Repos = repos
+		return p
+	}
 	srv := New(config.Config{StateDir: t.TempDir(), ForgeURL: forge.URL}, st, func(s *Server) {
 		s.forgeToken = "tok"
 		s.forge = adapters.NewForgejoClient(forge.URL, "tok", 5*time.Second)
 		s.coordBeads = adapters.CLIBeadsClient{Bin: bin}
 		s.coordBeadsRoot = root
-		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
-			spec("alice", "alice-bd", scopeRegister, scopeBeadsClaim),
-			spec("bob", "bob-bd", scopeRegister, scopeBeadsClaim),
-			spec("nobeads", "nb-bd", scopeRegister),
-			spec("twin1", "same-bd", scopeRegister, scopeBeadsClaim),
-			spec("twin2", "same-bd", scopeRegister, scopeBeadsClaim),
-			spec("dan", "dan-bd", scopeRegister, scopeDelegOffer),
-			spec("rita", "rita-bd", scopeRegister, scopeDelegTake),
-			spec("rex", "rex-bd", scopeRegister),
-			spec("sam", "sam-bd", scopeRegister, scopeDelegOffer, scopeDelegTake),
-			spec("dup1", "dup-bd", scopeRegister, scopeDelegOffer),
-			spec("dup2", "dup-bd", scopeRegister, scopeDelegOffer),
-			narrow(spec("nora", "nora-bd", scopeRegister, scopeDelegTake), "agents/elsewhere", "agents/plain"),
+		s.vapulaCfg = hostconfig.VapulaConfig{Coordination: hostconfig.CoordPrincipalsCfg{Enabled: true, Principals: []hostconfig.CoordPrincipalSpec{
+			spec("alice", "alice-bd", hostconfig.ScopeRegister, hostconfig.ScopeBeadsClaim),
+			spec("bob", "bob-bd", hostconfig.ScopeRegister, hostconfig.ScopeBeadsClaim),
+			spec("nobeads", "nb-bd", hostconfig.ScopeRegister),
+			spec("twin1", "same-bd", hostconfig.ScopeRegister, hostconfig.ScopeBeadsClaim),
+			spec("twin2", "same-bd", hostconfig.ScopeRegister, hostconfig.ScopeBeadsClaim),
+			spec("dan", "dan-bd", hostconfig.ScopeRegister, hostconfig.ScopeDelegOffer),
+			spec("rita", "rita-bd", hostconfig.ScopeRegister, hostconfig.ScopeDelegTake),
+			spec("rex", "rex-bd", hostconfig.ScopeRegister),
+			spec("sam", "sam-bd", hostconfig.ScopeRegister, hostconfig.ScopeDelegOffer, hostconfig.ScopeDelegTake),
+			spec("dup1", "dup-bd", hostconfig.ScopeRegister, hostconfig.ScopeDelegOffer),
+			spec("dup2", "dup-bd", hostconfig.ScopeRegister, hostconfig.ScopeDelegOffer),
+			narrow(spec("nora", "nora-bd", hostconfig.ScopeRegister, hostconfig.ScopeDelegTake), "agents/elsewhere", "agents/plain"),
 		}}}
 	})
 	f := &coordBeadsFixture{t: t, srv: srv, state: state, dbPath: dbPath}

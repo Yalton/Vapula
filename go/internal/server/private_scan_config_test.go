@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // A mistake in private_scan touches no other setting, the login above all.
@@ -12,7 +14,7 @@ func TestAMistypedPrivateScanKeepsTheRestOfTheConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"password_scrypt":"h","repos":["o/r"],"private_scan":{"patterns":["x"]}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, ok := LoadVapulaConfig(path)
+	cfg, ok := hostconfig.LoadVapulaConfig(path)
 	if !ok || cfg.PasswordScrypt != "h" || len(cfg.Repos) != 1 {
 		t.Fatalf("ok %v, config %+v; want the password and repos kept", ok, cfg)
 	}
@@ -38,10 +40,10 @@ func TestThePolicyFileCanSetPrivateScan(t *testing.T) {
 		`,"private_scan":{"public_lst":"o/new:l.json"}`:  {scanAll: true},
 	} {
 		policy := []byte(`{"clients":[{"name":"a","repos":["o/r"]}]` + scan + `}`)
-		if err := os.WriteFile(filepath.Join(dir, APIClientPolicyFile), policy, 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, hostconfig.APIClientPolicyFile), policy, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		cfg, ok := LoadVapulaConfig(path)
+		cfg, ok := hostconfig.LoadVapulaConfig(path)
 		if !ok || len(cfg.APIClients) != 1 {
 			t.Fatalf("%s: the client was lost: %+v", scan, cfg.APIClients)
 		}
@@ -49,7 +51,7 @@ func TestThePolicyFileCanSetPrivateScan(t *testing.T) {
 		if got.PublicList != want.list || got.ScanAll != want.scanAll {
 			t.Fatalf("%s: scan = %+v", scan, got)
 		}
-		if _, err := ParseAPIClientPolicy(policy); (err != nil) != want.scanAll {
+		if _, err := hostconfig.ParseAPIClientPolicy(policy); (err != nil) != want.scanAll {
 			t.Fatalf("%s: check says %v", scan, err)
 		}
 	}

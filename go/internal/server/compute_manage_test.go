@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -26,12 +27,12 @@ func TestThePoolControlsDisableEnableAndPruneHosts(t *testing.T) {
 	sum := func(tok string) string { s := sha256.Sum256([]byte(tok)); return hex.EncodeToString(s[:]) }
 	start := func() *Server {
 		return New(config.Config{StateDir: t.TempDir()}, st, WithPassword("s3cr3t"), func(s *Server) {
-			s.vapulaCfg = VapulaConfig{
-				APIClients: []VapulaAPIClient{
+			s.vapulaCfg = hostconfig.VapulaConfig{
+				APIClients: []hostconfig.VapulaAPIClient{
 					{Name: "runs", TokenSHA256: sum("runs-tok"), MayRunCompute: true},
 					{Name: "ops", TokenSHA256: sum("ops-tok"), MayRunCompute: true, MayManageCompute: true},
 				},
-				Compute: VapulaComputeConfig{Enabled: true, Runners: []VapulaComputeRunner{{Name: "h",
+				Compute: hostconfig.VapulaComputeConfig{Enabled: true, Runners: []hostconfig.VapulaComputeRunner{{Name: "h",
 					TokenSHA256: sum("h-tok"), TicketSecret: "0123456789abcdef0123456789abcdef"}}},
 			}
 			s.auth.AddBearerHash(sum("runs-tok"), "runs")

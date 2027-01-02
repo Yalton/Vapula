@@ -5,7 +5,7 @@ import (
 	"io"
 
 	"vapula.dev/vapula/internal/config"
-	"vapula.dev/vapula/internal/server"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // configCommand is `vapula config check [FILE]`: it reads config.json the
@@ -20,7 +20,7 @@ func configCommand(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 2 {
 		path = args[1]
 	}
-	_, problems := server.ReadVapulaConfig(path)
+	_, problems := hostconfig.ReadVapulaConfig(path)
 	if problems.Unknown != nil {
 		fmt.Fprintf(stderr, "vapula config: warning: %v\n", problems.Unknown)
 	}

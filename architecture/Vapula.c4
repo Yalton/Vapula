@@ -19,8 +19,8 @@ model {
       description 'The `vapula` command (job submission, `vapula run` offload) plus beads and fleet helper scripts.'
     }
     go_core = component 'Go core packages' {
-      summary 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, ownertext, broker, runner, coord, jobs, …'
-      description 'Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, ownertext, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench, catalog).'
+      summary 'Unified Go software-factory internal packages (config, hostconfig, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, ownertext, broker, runner, …'
+      description 'Unified Go software-factory internal packages (config, hostconfig, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, ownertext, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench, catalog).'
     }
     go_cmd = component 'Go binary entrypoints' {
       description 'Static binary entrypoints (vapulad, vapula-broker, vapula-runner, vapula, vapula-coord) wiring config and services from go-core.'
