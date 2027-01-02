@@ -445,7 +445,7 @@ func (g GitPipelineExecutor) reviewerSpec(run *jobRun, rs *reviewState) (harness
 		eng = js.Engine
 	}
 	if g.ResolveAgent != nil {
-		if resolved := g.ResolveAgent(rs.Reviewer); resolved.Runtime != "" || resolved.Provider != "" {
+		if resolved := g.resolveFor(run.item, rs.Reviewer); resolved.Runtime != "" || resolved.Provider != "" {
 			eng = resolved
 		}
 	}

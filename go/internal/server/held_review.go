@@ -64,6 +64,7 @@ func (s *Server) HeldReviewAgent() string {
 	if err != nil {
 		return ""
 	}
+	lines := s.usageLines()
 	// has reports whether provider can take work. The broker meters Claude
 	// and Codex; a provider it does not report (Antigravity) counts as
 	// having usage, and a job that hits its limit moves on (fallBack).
@@ -75,7 +76,7 @@ func (s *Server) HeldReviewAgent() string {
 		if _, metered := statuses[provider]; !metered && provider != "antigravity" {
 			return false
 		}
-		return !overUsage(statuses, provider, cfg.Fleet.UsageThreshold)
+		return !providerOut(statuses, lines, provider)
 	}
 	// runsOn reports whether agent a would run on provider p now.
 	runsOn := func(a AgentSettings, p string) bool {

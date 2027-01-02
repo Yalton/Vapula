@@ -17,8 +17,8 @@ func TestADrillTreatsFrontierProvidersAsOut(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
 		return map[string]harnesses.BrokerProviderStatus{
-			"claude": {State: "ok", Window: map[string]any{"five_hour": 5.0}},
-			"codex":  {State: "ok", Window: map[string]any{"five_hour": 5.0}},
+			"claude": {State: "ok", Window: map[string]any{"five_hour": 5.0, "seven_day": 0.0}},
+			"codex":  {State: "ok", Window: map[string]any{"five_hour": 5.0, "seven_day": 0.0}},
 		}, nil
 	}
 	write := func(drill string) {

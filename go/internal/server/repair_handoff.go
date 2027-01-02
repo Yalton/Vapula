@@ -41,6 +41,8 @@ func (s *Server) handOffRepair(ctx context.Context, contact, repo, clientRef, fa
 	}
 	th, err := jobs.DirectService{Store: s.store, Now: s.now}.SubmitDirectJob(ctx, jobs.DirectJob{
 		Contact: contact, Repo: repo, Instruction: instruction, Client: repairClient, ClientRef: clientRef, Repair: true,
+		// The owner names repairs of an outage as basic work (vap-5klme).
+		Basic: true,
 	})
 	return th.ID, err == nil, err
 }

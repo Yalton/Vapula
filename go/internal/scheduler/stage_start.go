@@ -282,7 +282,7 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 	eng := harnesses.AgentEngine{AgentID: item.AgentID, Name: item.AgentID, Runtime: "opencode", Provider: "local", Model: g.DefaultModel}
 	picks := false
 	if g.ResolveAgent != nil && item.AgentID != "" {
-		if resolved := g.ResolveAgent(item.AgentID); resolved.Runtime != "" || resolved.Provider != "" {
+		if resolved := g.resolveFor(item, item.AgentID); resolved.Runtime != "" || resolved.Provider != "" {
 			eng = resolved
 			rt := strings.TrimSpace(eng.Runtime)
 			picks = rt == "" || rt == "auto" || strings.TrimSpace(eng.Provider) == "frontier"
@@ -294,6 +294,7 @@ func (g GitPipelineExecutor) prepareAgentRuntime(ctx context.Context, item *stor
 	eng = g.Models.Apply(eng, "", "")
 	eng = eng.WithoutFailed(providerFailures(item.PayloadJSON), time.Now())
 	rtName, provName, modelName := harnesses.ResolveRuntime(eng, g.DefaultModel, brokerClient.Available())
+	logOwnerAsked(item, provName)
 	// The usage holds keep an unsafe job off an agent whose frontier
 	// providers are all out; this catches the rest (the broker unreadable,
 	// a provider that went out since the claim).

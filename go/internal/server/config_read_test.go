@@ -91,6 +91,7 @@ func TestAConfigMistakeNeverOpensTheServer(t *testing.T) {
 func TestRetiredKeysAreNotMistakes(t *testing.T) {
 	_, unknown, err := parseVapulaConfig([]byte(`{"password_scrypt":"a:b","contacts":[{"id":"x"}],
 		"team":{"budget":1},"max_direct_workers":2,"limits":{"max_batch":1},
+		"orchestrator":{"timezone":"UTC","daily_cap":3,"max_daily_weekly_pct":5,"digest_interval_seconds":60},
 		"api_clients":[{"name":"a","token_sha256":"h","callback_secret":"s","may_merge_review":true,
 			"may_report_outcomes":true,"max_compute_runs":2}],
 		"coordination":{"enabled":true,"principals":[{"id":"p","token_sha256":"h","scopes":[],"repos":[]}]}}`))

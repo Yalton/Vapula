@@ -133,7 +133,7 @@ prerequisites, and no host Node/Python/Beads setup required.
   registry, and automatic frontier routing with optional local fallback.
 - **Credential broker & usage gating:** Frontier subscription logins stay on the
   host inside the credential broker — never inside worker containers. The broker
-  meters usage, enforces weekly/daily usage gates and orchestrator daily caps,
+  meters usage, enforces usage gates, answers whether background work may start,
   and injects a one-time 85% token-budget wrap-up warning before hard limits.
 - **Verification & quality controls:** Disposable container isolation,
   fresh-context **publication review** (with risk ratings on PRs), optional

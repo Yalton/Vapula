@@ -29,7 +29,7 @@ model {
     team_orchestrator = component 'Team Orchestrator' {
       description 'Multi-agent team engine, lead planning, piece coordination, projects, goals, budgets, and reports'
       metadata {
-        source 'controller/vapula/team_engine.py, controller/vapula/team.py, controller/vapula/team_messages.py, controller/vapula/team_prompts.py, controller/vapula/lead.py, controller/vapula/plan.py, controller/vapula/pieces.py, controller/vapula/goals.py, controller/vapula/projects.py, controller/vapula/workflow_lifecycle.py, controller/vapula/orchestrator_budget.py, controller/vapula/orchestrator_handoff.py, controller/vapula/orchestrator_reports.py'
+        source 'controller/vapula/team_engine.py, controller/vapula/team.py, controller/vapula/team_messages.py, controller/vapula/team_prompts.py, controller/vapula/lead.py, controller/vapula/plan.py, controller/vapula/pieces.py, controller/vapula/goals.py, controller/vapula/projects.py, controller/vapula/workflow_lifecycle.py, controller/vapula/orchestrator_handoff.py, controller/vapula/orchestrator_reports.py'
         entry 'controller/vapula/team_engine.py'
       }
     }

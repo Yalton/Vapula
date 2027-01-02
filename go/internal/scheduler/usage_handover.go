@@ -11,7 +11,7 @@ import (
 )
 
 // PhaseUsageHandover marks a job Vapula stopped because its provider passed
-// the usage threshold while it ran. Its work is saved (keepWork) and it
+// the five-hour line while it ran. Its work is saved (keepWork) and it
 // moves to the next provider, as after a usage limit, but the provider is
 // not counted out: it refused nothing (vap-lgmp).
 const PhaseUsageHandover = "usage_handover"

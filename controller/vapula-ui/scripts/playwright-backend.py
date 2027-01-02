@@ -45,7 +45,7 @@ for agent_id, name, handle, engine, modes in AGENTS:
                    "modes": modes, "archived": False})
 (state / "settings.json").write_text(json.dumps({
     "version": 1, "agents": agents,
-    "fleet": {"usage_threshold": 80, "local_endpoint": "http://model-host.test:8080/v1"}, "team": {}}))
+    "fleet": {"local_endpoint": "http://model-host.test:8080/v1"}, "team": {}}))
 
 # Stand-ins: no container exists and bd knows no beads; every other command succeeds quietly.
 (bin_dir / "docker").write_text("""#!/bin/sh

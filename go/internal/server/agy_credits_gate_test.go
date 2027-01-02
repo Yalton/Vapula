@@ -110,7 +110,7 @@ func TestAShutCreditGateHoldsGemAndRoutesAroundIt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(agyGateSettings), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ok := map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok"}}
+	ok := map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok", Window: map[string]any{"five_hour": 1.0, "seven_day": 1.0}}}
 
 	g, _ := fakeAgyGate(t, t.TempDir(), balance(5))
 	g.refresh()
@@ -137,6 +137,24 @@ func TestAShutCreditGateHoldsGemAndRoutesAroundIt(t *testing.T) {
 	}
 	if m := srv.ResolveAgent("frontier").Models; m["antigravity"] == "" {
 		t.Fatalf("balance 0: Nova's models = %v; want Antigravity kept", m)
+	}
+}
+
+// vap-i6ch: with its credit gate open, Gem still waits while Antigravity is
+// signed out or has refused a job, whatever the usage lines.
+func TestGemWaitsWhileAntigravityCannotWork(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	if err := os.WriteFile(filepath.Join(srv.cfg.StateDir, "settings.json"), []byte(agyGateSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := fakeAgyGate(t, t.TempDir(), balance(0))
+	g.refresh()
+	srv.agyCredits = g
+	for _, state := range []string{refusedState, signedOutState} {
+		withUsage(srv, map[string]harnesses.BrokerProviderStatus{"antigravity": {State: state}}, nil)
+		if gem, held := srv.UsageHolds()["gem"]; !held || !gem.AtLimit {
+			t.Errorf("%s: gem hold = %+v (held %v); want it waiting", state, gem, held)
+		}
 	}
 }
 

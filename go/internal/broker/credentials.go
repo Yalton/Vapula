@@ -18,6 +18,8 @@ type ProviderStatus struct {
 	State  string `json:"state"`
 	Window Window `json:"window"`
 	Detail string `json:"detail"`
+	// ReadAt is when Window was read from the vendor; zero without one.
+	ReadAt time.Time `json:"read_at,omitzero"`
 }
 
 // CredentialStore holds the broker's single copy of each provider's login
@@ -326,7 +328,7 @@ func (s *CredentialStore) pollStatus(prov string) ProviderStatus {
 		return prev.st
 	}
 	w, err := s.usage(prov)
-	st := ProviderStatus{State: "ok", Window: w}
+	st := ProviderStatus{State: "ok", Window: w, ReadAt: now}
 	if err != nil {
 		if errors.Is(err, ErrNeedsLogin) {
 			st.State = "needs-login"
@@ -334,7 +336,7 @@ func (s *CredentialStore) pollStatus(prov string) ProviderStatus {
 			st.State = "error"
 		}
 		s.mark(prov, st.State)
-		st.Window, st.Detail = nil, Redact(err.Error())
+		st.Window, st.Detail, st.ReadAt = nil, Redact(err.Error()), time.Time{}
 	} else {
 		s.mark(prov, "ok")
 	}

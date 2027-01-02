@@ -39,7 +39,7 @@ const (
 	// again cannot help, so the job goes to the owner with the reason.
 	OutcomeBrokerPolicy RunOutcome = "broker_policy"
 	// OutcomeUsageHandover means Vapula stopped the agent because its
-	// provider passed the usage threshold while the job ran; the job's work
+	// provider passed a usage line while the job ran; the job's work
 	// is saved and it moves to the next provider (vap-lgmp). The provider
 	// did not refuse anything, so it is not a provider failure.
 	OutcomeUsageHandover RunOutcome = "usage_handover"
