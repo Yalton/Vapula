@@ -1,184 +1,158 @@
 # Vapula
 
-Vapula is a self-hosted system for assigning software work to coding agents,
-coordinating live sessions, maintaining repositories, and offloading heavy
-builds and tests. It combines a messaging-style web app, a scheduled repository
-fleet, a multi-agent team orchestrator, a compute-pool runner, an agent
-coordination hub, and an HTTP/MCP job API.
+Self-hosted coding-agent controller, credential broker, and compute-pool router that runs isolated software tasks against GitHub or Gitea/Forgejo repositories and opens reviewed pull requests.
 
-The controller and web app run on one Linux host (via Docker Compose or
-bare-metal systemd) alongside **GitHub** or your own **Gitea / Forgejo**
-instance. Local agents use an OpenAI-compatible model server you provide;
-frontier agents use Claude, OpenAI Codex, Antigravity, or custom CLI-spawnable
-providers through a credential broker or provider registry.
+```text
+Web UI / REST API / MCP (/mcp, /mail-mcp)       Enrolled Beads (bd) repos
+                    |                                       |
+                    +-------------------+-------------------+
+                                        v
+                        vapulad (Go controller + SQLite)
+                       /                |                 \
+                      v                 v                  v
+            Docker workers        vapula-broker      runner/ (pool hosts)
+           (OpenCode, Claude      (host frontier     (bin/vapula run build
+            Code, Antigravity)     logins & grants)   & test offload)
+                      \
+                       v
+             GitHub / Gitea / Forgejo ---> CI + PR review ---> PR / merge
+```
 
-## Screenshots
+## Who it is for
 
-| Agent workspace & conversations | Team job task map |
-| --- | --- |
-| ![Agent conversations](docs/screenshots/agent-chat.png) | ![Team job task map](docs/screenshots/team-job.png) |
+Vapula is for running coding agents on your own Linux hardware against GitHub or Gitea/Forgejo repositories without giving worker containers direct access to provider credentials or your host environment. Each job runs in a disposable Docker container using OpenCode (with an OpenAI-compatible local model server or Codex), Claude Code, or Antigravity, executes the repository's `.fleet.json` verification command, pushes a branch, waits for CI, runs a fresh-context pull request review, and either opens the PR for human review or merges it when the repository's `git_authority` allows.
 
-| Inbox (waiting & stalled items) | Fleet & agent settings |
-| --- | --- |
-| ![Inbox](docs/screenshots/inbox.png) | ![Fleet settings](docs/screenshots/settings.png) |
+Vapula also polls enrolled [Beads](docs/beads.md) (`bd`) repositories every 30 seconds for ready work items, provides a read-only forge catalog to credential-less workers, coordinates live external agent sessions via an HTTP/MCP mailbox, and routes heavy builds or test suites from workstations or workers to idle Docker pool hosts via `bin/vapula run`.
 
-## Quick start (Docker Compose — 3 steps, no `sudo`)
+**When not to use it:** If you only want an interactive coding assistant in your editor or terminal on one repository, run OpenCode, Claude Code, Codex, or Antigravity directly. Vapula adds a persistent daemon, Docker container management, and forge integration that single-session local development does not need.
 
-All you need is Docker with Compose v2. No passwordless `sudo`, no Debian-only
-prerequisites, and no host Node/Python/Beads setup required.
+## Quick start
 
-1. **Clone and create `.env`**:
-   ```bash
-   git clone <this-repo-url> Vapula && cd Vapula
-   cp .env.example .env
-   ```
-2. **Edit `.env`** with your UI password (`VAPULA_PASSWORD`), model server URL
-   (`FLEET_OPENCODE_BASE_URL`), and **either** a GitHub token or Gitea credentials:
-   - **GitHub:** set `GITHUB_TOKEN=<your-personal-or-fine-grained-token>` (no Gitea needed).
-   - **Existing Gitea:** set `GITEA_URL` and `GITEA_TOKEN`.
-   - **Optional bundled Gitea:** start the optional Gitea service and run the setup script:
-     ```bash
-     docker compose --profile gitea up -d gitea
-     ./scripts/setup-gitea.sh
-     ```
-3. **Start Vapula**:
-   ```bash
-   docker compose up -d
-   ```
-   Open **http://localhost:8800** and sign in with `VAPULA_PASSWORD`.
+Prerequisites on a Linux host: Go 1.26+, Node.js 22+ with npm (for the web UI), and Docker (to run coding-agent worker containers).
 
-> **Advanced (bare-metal Debian 12 + systemd):** For dedicated multi-host or
-> systemd-managed deployments with `deploy.sh`, see the
-> [controller installation guide](controller/README.md#install-from-a-public-clone).
+1. Clone the repository and build the Go binaries and web UI:
 
-## Features
+```bash
+git clone https://github.com/Yalton/Vapula.git && cd Vapula
+mkdir -p ~/.local/bin
+(cd go && go build -o ~/.local/bin/ ./cmd/vapulad ./cmd/vapula ./cmd/vapula-broker)
+(cd controller/vapula-ui && npm ci && npm run build)
+```
 
-### Direct tasks & goal jobs
-- **Direct tasks:** Pick an agent, a writable GitHub or Gitea repository, and an
-  instruction. Each task becomes a thread where you can follow live progress,
-  send follow-ups, or stop it. Workers run in disposable Docker containers; when
-  a change passes verification, the controller records the branch and pull
-  request in the thread.
-- **Goal jobs:** Run an iterative loop on one branch until a `stop_command`
-  passes or a `metric_command` hits a target (`min`/`max`). Supports `keep: all`
-  or `keep: best`, iteration/time/token caps, and automatic stuck detection.
+2. Start `vapulad` with a GitHub token and an OpenAI-compatible model endpoint (for Gitea/Forgejo, set `VAPULA_FORGE_URL` and `VAPULA_FORGE_TOKEN_FILE` instead of `GITHUB_TOKEN`):
 
-### Projects & multi-agent teams
-- **Team jobs:** For larger work, a lead breaks the instruction into pieces,
-  builders implement them, piece reviewers check each piece, and a final
-  reviewer checks the combined integration branch. Team members message each
-  other via `/team-mcp` (`send_to_agent`, `read_inbox`, `list_team`), and the
-  owner can steer individual members. Teams support multiple repositories,
-  ordered epics, and named standing teams that retain a bounded summary of
-  earlier successful runs. The final pull request to the default branch is left
-  for a human to review and merge.
-- **Unified Projects view:** Track both team jobs and shared-Beads project runs
-  in one place — including live epic dependency graphs, PR/CI status, owner-wait
-  indicators, and per-project weekly usage budgets with daily pacing.
+```bash
+GITHUB_TOKEN="<your-github-token>" \
+VAPULA_MODEL_BASE_URL="http://127.0.0.1:11434/v1" \
+VAPULA_MODEL_ID="your-model-id" \
+~/.local/bin/vapulad
+```
 
-### Maintained repositories (opt-in security & upkeep)
-- **Dedicated UI & PR-gated enrollment:** The **Maintained repos** view lets you
-  enroll, inspect, or remove repositories. Maintenance policy lives in a
-  protected default-branch `.fleet.json`; the UI proposes enrollment or removal
-  as a pull request so the owner reviews and merges the change before anything
-  activates.
-- **Security advisory scanning:** For enrolled **Go** and **Python**
-  repositories (with a protected default branch and Actions workflows), the
-  scanner periodically checks OSV, GitHub advisories, and `govulncheck`
-  reachability on a configurable `daily` or `weekly` schedule.
-- **Periodic upkeep scanning:** On a configurable `weekly` or `monthly`
-  schedule, deterministic producers check for end-of-support / EOL dependencies,
-  abandoned packages, missing lockfiles, and host-breakage / live-check
-  scenarios.
-- **Bounded, reviewable intake:** New issues are deduplicated and capped by
-  `max_new_issues`. Upkeep workers open PRs with explanations and regression
-  checks; findings that require human judgment are filed with the
-  `maintenance-decision` label and never auto-dispatched.
+3. Verify the server is up (`curl -sf http://127.0.0.1:8800/healthz`), open `http://127.0.0.1:8800`, and add at least one agent under **Settings → Agents** before starting a direct task.
 
-### Inbox & owner approvals
-- **One triage queue:** The **Inbox** surfaces threads waiting on your reply,
-  stalled runs (dismissible, with automatic 7-day expiry), and batched
-  questions/approvals queued by running or connected agent sessions via
-  `ask_owner`.
-- **Blocked jobs go to who can act first:** a job blocked for a missing token,
-  host or repository goes to an agent as a bead, and one another program sent
-  through the job API goes back to that program; only approvals and stops no
-  one else can take reach the Inbox ([docs/signals.md](docs/signals.md)).
+> [!IMPORTANT]
+> Running coding-agent jobs requires Docker and a worker image (`fleet-worker:latest` by default, defined in `controller/worker-image/Dockerfile`, or set `VAPULA_WORKER_IMAGE`). Without Docker, `vapulad` still starts and serves the web UI, API, and compute-pool router.
 
-### Connected agents & coordination
-- **Live session roster:** The **Connected agents** view displays active
-  workstation and remote coding sessions (OpenCode, Claude Code, Antigravity,
-  etc.) reporting heartbeats through the
-  [Coordination API](controller/docs/coordination-api.md), along with each
-  repository's ready and in-progress Beads.
-- **Agent mailbox & handoffs:** The `adapters/coordination-bridge` MCP server
-  and `adapters/opencode-vapula` plugin provide Ed25519-signed agent-to-agent
-  mail, owner approval prompts, presence hooks, and gated Bead delegation
-  handoffs between sessions.
+### Connect a client
 
-### Compute offload & pool runner
-- **Offload heavy commands:** Run full test suites, builds, or multi-core jobs
-  on idle Docker-capable pool hosts from your workstation or fleet workers with
-  `bin/vapula run --wait 1800 -- <command>`.
-- **Per-repo configuration & warm pools:** Repositories declare images,
-  requirements, memory limits, environment variables, and timeouts in
-  `.vapula/run.toml`. The [compute-pool runner](runner/README.md) manages warm
-  container slots, shared caches, core allocation, and cleanup.
+Set an owner password and mint a scoped bearer token (stored in `~/.config/vapula/config.json`), then start `vapulad` with authentication required:
 
-### Agents, credential broker & safety
-- **Flexible agent roster:** Configure named agents in Settings with their own
-  engine, model, and allowed modes (`direct`, `tickets`, or both). Supports
-  OpenCode (local OpenAI-compatible servers or Codex), Claude Code, Antigravity
-  (auto-detected via `agy models`), a pluggable CLI-spawnable frontier provider
-  registry, and automatic frontier routing with optional local fallback.
-- **Credential broker & usage gating:** Frontier subscription logins stay on the
-  host inside the credential broker — never inside worker containers. The broker
-  meters usage, enforces usage gates, answers whether background work may start,
-  and injects a one-time 85% token-budget wrap-up warning before hard limits.
-- **Verification & quality controls:** Disposable container isolation,
-  fresh-context **publication review** (with risk ratings on PRs), optional
-  Sysbox **live-check** sandboxing, a read-only **module catalog** so
-  credential-less workers can search reusable repos, remote MCP forwarding, and
-  automated review-theme mining and track-record tracking.
+```bash
+~/.local/bin/vapula password
+~/.local/bin/vapula client-token my-client --repo "example/*" --contact local
+VAPULA_REQUIRE_AUTH=1 ~/.local/bin/vapulad
+```
 
-## How work enters Vapula
+Send the printed token as `Authorization: Bearer <token>` to the REST API (`/api/v1/jobs`, `/api/v1/agents`) or connect an MCP client to Streamable HTTP `POST http://127.0.0.1:8800/mcp` (`submit_job`, `job_status`, `wait_for_job`, `send_message`, `stop_job`, `list_jobs`, `list_agents`, `large_job_budget`, `handoff_project`, and Beads read/write tools). Agent-to-agent mailbox tools live at `POST /mail-mcp` and in `adapters/`.
 
-| Entry point | What it does |
-| --- | --- |
-| Web app | Start direct, goal, or team jobs; monitor Projects, Maintained repos, Inbox, and Connected agents; steer runs and manage fleet settings. |
-| [Job API & MCP](controller/docs/job-api.md) | Submit, follow, message, and stop jobs with a bearer token. The Streamable HTTP MCP endpoint is `POST /mcp` (`submit_job`, `job_status`, `send_message`, `stop_job`, `list_jobs`, `handoff_project`); the vapula-mail tools are at `POST /mail-mcp`. |
-| Repository scanner | Polls trusted issues marked `agent` and enrolled maintenance repos, projects work into the Beads queue, claims ready work, and launches isolated workers. |
-| [Shared Beads](docs/beads.md) (optional) | For explicitly enrolled repositories, the scanner claims ready Beads directly; labels can route work to a named agent or standing team. Without the shared server, the scanner keeps its own local queue. |
-| [Coordination API](controller/docs/coordination-api.md) | Registers external/workstation agent sessions, relays agent-to-agent mail and owner questions, and coordinates gated Bead delegation. |
-| [Compute offload](docs/compute-offload.md) | `bin/vapula run` ships a repository snapshot to an idle pool runner and streams container output back. |
+> [!TIP]
+> For dedicated Linux host installs with systemd units (`vapula.service`, `vapula-broker.service`), worker-image builds, and firewall rules, copy `controller/install.env.example` and deploy with `controller/deploy.sh`. For compute-pool offload hosts, see [runner/README.md](runner/README.md).
 
-There is also a separate, worker-only `POST /team-mcp` endpoint that gives
-running team members `send_to_agent`, `read_inbox`, and `list_team` tools inside
-their job. It is distinct from the client-facing `/mcp` job API.
+## An example
 
-## Repository guide
+With a `local` agent configured in **Settings** and a bearer token exported in `VAPULA_TOKEN`, submit a direct coding job through the REST API:
 
-| Path | Purpose |
-| --- | --- |
-| [controller/](controller/) | Fleet scanner, Vapula server and web UI, team engine, repository maintenance, worker harnesses, credential broker, module catalog, evals, systemd units, and tests. |
-| [runner/](runner/) | Compute-pool runner daemon (`vapula_runner`), warm container pools, runner images, and host installer ([runner/README.md](runner/README.md)). |
-| [adapters/](adapters/) | Workstation and harness integrations: `coordination-bridge` (mailbox MCP & hooks) and `opencode-vapula` (OpenCode plugin). |
-| [bin/](bin/) | Workstation CLIs: `vapula` (compute offload), `beads-enroll` / `beads-init` / `beads-doctor` / `beads-migrate` / `beads-enroll-repos`, `fleet-handoff`, `install-presence-hook`, and `sync-fleet-skills`. |
-| [architecture/](architecture/) | LikeC4 architecture maps for the controller, fleet scanner, runner, adapters, and web UI. |
-| [controller/docs/job-api.md](controller/docs/job-api.md) | The jobs MCP (`POST /mcp`), its bearer tokens, and the compute pool routes. |
-| [controller/docs/coordination-api.md](controller/docs/coordination-api.md) | Live session registration, heartbeats, mailbox, owner approvals, and delegation handoffs. |
-| [controller/docs/remote-mcps.md](controller/docs/remote-mcps.md) | Configuring remote MCP servers for fleet workers. |
-| [docs/runbook.md](docs/runbook.md) | Operating an install: running services, routine commands, tokens, holds, team jobs, compute pool, and Sysbox live checks. |
-| [docs/design.md](docs/design.md) | Fleet scheduling, publication review, track record, goal jobs, and trust boundaries. |
-| [docs/beads.md](docs/beads.md) | Beads queue and repository memory, shared server, enrollment, and agent/team handoff. |
-| [docs/compute-offload.md](docs/compute-offload.md) | Compute-pool architecture, `vapula run`, `.vapula/run.toml`, and trust model. |
+```bash
+curl -sS -X POST http://127.0.0.1:8800/api/v1/jobs \
+  -H "Authorization: Bearer $VAPULA_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "repo": "example/demo",
+    "contact": "local",
+    "instruction": "Add a unit test for the health endpoint"
+  }'
+```
 
-## License and community
+`vapulad` returns `201 Created` with the queued job record (check progress with `GET /api/v1/jobs` or `~/.local/bin/vapula status <id>`):
 
-Vapula is available under the [MIT License](LICENSE). See
-[CONTRIBUTING.md](CONTRIBUTING.md) for changes and
-[SECURITY.md](SECURITY.md) for private vulnerability reports. Copied and
-adapted code and assets keep their separate
-[third-party notices](controller/vapula-ui/THIRD_PARTY_NOTICES.md).
-The four bundled agent portraits in `controller/vapula-ui/public/avatars/`
-are included under the project license with the owner's confirmed permission.
+```json
+{
+  "id": "d-3f2a9c4b1e08",
+  "kind": "direct",
+  "contact": "local",
+  "repo": "example/demo",
+  "state": "queued",
+  "done": false,
+  "reason": "",
+  "kept": "",
+  "pr_number": null,
+  "pr_url": null,
+  "pr_state": null,
+  "branch": null,
+  "summary": null,
+  "client_ref": null,
+  "past_usage_gate": "inherit",
+  "created_at": "2027-01-02T08:00:00Z",
+  "updated_at": "2027-01-02T08:00:00Z",
+  "url": null
+}
+```
+
+## Configuration
+
+`vapulad` reads startup settings from environment variables and two host files:
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `VAPULA_LISTEN_ADDR` | `127.0.0.1:8800` | HTTP/SSE/MCP/UI bind address |
+| `VAPULA_STATE_DIR` | `~/.local/state/vapula` | Holds `vapula.db`, `settings.json`, and `jobs/` |
+| `VAPULA_UI_DIR` | `controller/vapula-ui/dist` | Built React web UI directory |
+| `VAPULA_REQUIRE_AUTH` | `false` | Require login/bearer auth on API and UI routes |
+| `GITHUB_TOKEN` or `VAPULA_FORGE_URL` + `VAPULA_FORGE_TOKEN_FILE` | unset | Forge credentials (GitHub and/or Gitea/Forgejo) |
+| `VAPULA_MODEL_BASE_URL` / `VAPULA_MODEL_ID` | unset / `deep` | OpenAI-compatible local model endpoint and default model |
+| `VAPULA_WORKER_IMAGE` | `fleet-worker:latest` | Docker image for coding-agent workers |
+| `VAPULA_BROKER_LISTEN` / `VAPULA_BROKER_HOME` | `127.0.0.1:8790` / `$STATE_DIR/broker` | Credential broker address and host login store |
+| `VAPULA_CATALOG_LISTEN` / `VAPULA_CATALOG_OWNERS` | off | Optional read-only forge catalog on loopback or `docker0` |
+
+Host files: `~/.config/vapula/config.json` stores password hashes, API client tokens/scopes, compute-pool runners, coordination principals, and optional notification/canary/private-scan policy (edit with `vapula password`, `vapula client-token`, and `vapula coord-principal`; inspect effective settings with `bin/vapula config show`). `$VAPULA_STATE_DIR/settings.json` stores the agent roster, concurrency and idle limits, review routing, and usage guard. Per-repository policy lives in `.fleet.json` (`verify_command`, `git_authority`, `beads.intake`) and `.vapula/run.toml` (compute-offload profiles).
+
+**Data, backups, and upgrades:** Persistent state lives in `$VAPULA_STATE_DIR/vapula.db` (SQLite), `$VAPULA_STATE_DIR/settings.json`, `~/.config/vapula/config.json`, and `$VAPULA_BROKER_HOME`. Back up those paths before upgrading; `vapulad` applies SQLite migrations on startup and reattaches running worker containers across restarts (`scripts/deploy-go.sh` swaps binary release symlinks atomically).
+
+Full reference documentation: [docs/runbook.md](docs/runbook.md), [controller/docs/job-api.md](controller/docs/job-api.md), [controller/docs/coordination-api.md](controller/docs/coordination-api.md), [docs/beads.md](docs/beads.md), [docs/compute-offload.md](docs/compute-offload.md), [docs/signals.md](docs/signals.md), and [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Status and known limits
+
+Active development with no versioned release series yet; the `master` branch is the current Go rewrite (`vapulad` and `vapula-broker`).
+
+- **Docker Compose quick start is out of date:** Root `Dockerfile` and `docker-compose.yml` still target the retired Python controller and do not build until updated for `vapulad`.
+- **Linux-only host target:** Worker containers, `vapula-broker` Unix sockets, `controller/deploy.sh`, and `runner/` target Linux with Docker.
+- **Features not ported or incomplete:** Iterative goal jobs, `/team-mcp` multi-agent team reviews, standing teams, and automated dependency/security maintenance scans (hidden in the UI) are not implemented in the Go controller. Coordination delegation `accept` and `publish` endpoints currently return `501 UNSUPPORTED`.
+- **Authentication defaults off on loopback:** Always set a password (`vapula password`), enable `VAPULA_REQUIRE_AUTH=1`, and terminate TLS in a reverse proxy before exposing `vapulad` beyond `127.0.0.1`.
+- **Two `vapula` CLIs:** `go/cmd/vapula` manages host credentials, config checks, and job status (`vapula password`, `vapula client-token`, `vapula status`), while `bin/vapula` (Python) handles compute offload (`bin/vapula run`, `bin/vapula pool`, `bin/vapula config show`, `bin/vapula agents`).
+
+## Development
+
+```bash
+(cd go && go test -race ./...)
+(cd runner && python3 -m pytest tests -q)
+python3 -m pytest bin/tests -q
+(cd controller/vapula-ui && npm ci && npm run build)
+(cd adapters/coordination-bridge && python3 -m pytest -q)
+(cd adapters/opencode-vapula && node --test)
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request guidelines and [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copied and adapted UI code and assets keep their separate notices in [controller/vapula-ui/THIRD_PARTY_NOTICES.md](controller/vapula-ui/THIRD_PARTY_NOTICES.md).
