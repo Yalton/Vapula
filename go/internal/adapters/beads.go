@@ -109,7 +109,7 @@ func (c CLIBeadsClient) run(ctx context.Context, database string, args ...string
 	// one: bd 1.4 finds nothing by it, so it is refused here with the reason.
 	if database != "" {
 		if st, err := os.Stat(database); err != nil || !st.IsDir() {
-			return nil, fmt.Errorf("bd %s: no beads folder for %q", strings.Join(args, " "), database)
+			return nil, fmt.Errorf("bd %s: %q is not a beads folder", strings.Join(args, " "), database)
 		}
 	}
 	cmd := BDCommand(rctx, c.Bin, database, args...)

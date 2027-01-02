@@ -35,7 +35,7 @@ func TestABareDatabaseNameNeverReachesBd(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := CLIBeadsClient{Bin: bd}.ListReady(context.Background(), "vap")
-	if err == nil || !strings.Contains(err.Error(), `no beads folder for "vap"`) {
+	if err == nil || !strings.Contains(err.Error(), `"vap" is not a beads folder`) {
 		t.Fatalf("error = %v", err)
 	}
 	if _, err := os.Stat(ran); err == nil {
