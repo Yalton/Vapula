@@ -138,6 +138,10 @@ type repairRig struct {
 	now     time.Time
 	private bool
 	prHeads []string // head branches of the open pull requests into master
+	// prOpened is when they were opened; zero is "as the forge is asked", so
+	// after any red was seen.
+	prOpened time.Time
+	forgeURL string
 }
 
 func newRepairRig(t *testing.T) *repairRig {
@@ -160,7 +164,11 @@ func newRepairRigWith(t *testing.T, opts ...Option) *repairRig {
 		case "/api/v1/repos/agents/Vapula/pulls":
 			prs := []map[string]any{}
 			for i, head := range r.prHeads {
-				prs = append(prs, map[string]any{"number": i + 1, "head": map[string]any{"ref": head}, "base": map[string]any{"ref": "master"}})
+				opened := r.prOpened
+				if opened.IsZero() {
+					opened = r.now
+				}
+				prs = append(prs, map[string]any{"created_at": opened.Format(time.RFC3339), "number": i + 1, "head": map[string]any{"ref": head}, "base": map[string]any{"ref": "master"}})
 			}
 			_ = json.NewEncoder(w).Encode(prs)
 		case "/api/v1/repos/agents/Vapula/actions/runs":
@@ -174,6 +182,7 @@ func newRepairRigWith(t *testing.T, opts ...Option) *repairRig {
 		}
 	}))
 	t.Cleanup(ts.Close)
+	r.forgeURL = ts.URL
 	// The router is the type vapulad gives the server.
 	srv.forge = adapters.NewForgeRouter(adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second), nil)
 	if _, _, err := srv.settings.Save(FleetSettings{Version: 1, Agents: []AgentSettings{{ID: "local", Name: "Local", Modes: []string{"direct"}}}}, 1); err != nil {
@@ -206,6 +215,13 @@ func (r *repairRig) pass(after time.Duration) {
 
 func (r *repairRig) red(sha string) {
 	r.forge.set(sha, "failure", status("ci/unit", "failure", ""))
+}
+
+// redAt is red with a check that the forge says failed at at.
+func (r *repairRig) redAt(sha string, at time.Time) {
+	st := status("ci/unit", "failure", "")
+	st["updated_at"] = at.Format(time.RFC3339)
+	r.forge.set(sha, "failure", st)
 }
 
 func (r *repairRig) green(sha string) {
@@ -320,10 +336,18 @@ func TestWhenNoRepairStarts(t *testing.T) {
 		jobs int
 		says string
 	}{
-		"no agent named":                      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
-		"a wrong agent name":                  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
-		"a public repository":                 {set: func(r *repairRig) { r.private = false }, jobs: 1},
-		"an open fix":                         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
+		"no agent named":      {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "" }) }},
+		"a wrong agent name":  {set: func(r *repairRig) { saveFleet(r.t, r.srv, func(f *FleetLimits) { f.RepairContact = "locl" }) }, says: "names no agent"},
+		"a public repository": {set: func(r *repairRig) { r.private = false }, jobs: 1},
+		"an open fix":         {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "fix-ci"} }},
+		"a pull request open since before": {set: func(r *repairRig) {
+			r.prHeads, r.prOpened = []string{"feature"}, r.now.Add(-time.Hour)
+		}, jobs: 1},
+		"a fix opened after, two hours ago": {set: func(r *repairRig) {
+			r.prHeads, r.prOpened = []string{"feature"}, r.now.Add(time.Second)
+			r.srv.vapulaCfg.Signals.RepairAfterMinutes = 180
+			r.now = r.now.Add(3 * time.Hour)
+		}},
 		"only bot updates":                    {set: func(r *repairRig) { r.prHeads = []string{"renovate/x", "dependabot/y"} }, jobs: 1},
 		"a shorter set wait":                  {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 5 }, jobs: 1},
 		"a longer set wait":                   {set: func(r *repairRig) { r.srv.vapulaCfg.Signals.RepairAfterMinutes = 60 }},
@@ -470,6 +494,63 @@ func TestOnlyTheWatchersJobIsMarkedAsARepair(t *testing.T) {
 	if r.srv.RepairListed("agents/Vapula") {
 		t.Fatal("a repository taken out of the setting is still repaired")
 	}
+}
+
+// The wait runs from the failed check's time on the forge, and a fix's hold
+// from its opening: after 2 hours the repair starts although it is still open.
+func TestAFixHoldsTheRepairForTwoHours(t *testing.T) {
+	r := newRepairRig(t)
+	r.redAt("aaa111", r.now.Add(-15*time.Minute))
+	r.pass(0)
+	r.wantJobs(0, "a check that failed 15 minutes ago")
+	r.prHeads, r.prOpened = []string{"fix-ci"}, r.now
+	r.pass(6 * time.Minute) // 21 minutes after the failure, 6 after the first look
+	r.wantJobs(0, "a fix just opened")
+	r.pass(113 * time.Minute)
+	r.wantJobs(0, "a fix 119 minutes old")
+	r.pass(time.Minute)
+	r.wantJobs(1, "a fix 2 hours old")
+}
+
+// Branches already red for days when they join the list are due at once, and
+// still get one repair at a time and 4 in 24 hours.
+func TestBranchesRedForDaysStillGetOneRepairAtATime(t *testing.T) {
+	r := newRepairRig(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if rest, ok := strings.CutPrefix(q.URL.Path, "/api/v1/repos/agents/"); ok {
+			_, tail, _ := strings.Cut(rest, "/")
+			q.URL.Path = strings.TrimSuffix("/api/v1/repos/agents/Vapula/"+tail, "/")
+		}
+		q.URL.RawPath = ""
+		res, err := http.Get(r.forgeURL + q.URL.RequestURI())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer res.Body.Close()
+		w.WriteHeader(res.StatusCode)
+		_, _ = io.Copy(w, res.Body)
+	}))
+	t.Cleanup(ts.Close)
+	r.srv.forge = adapters.NewForgeRouter(adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second), nil)
+	saveFleet(t, r.srv, func(f *FleetLimits) {
+		f.WatchDefaultBranch = []string{"agents/a", "agents/b", "agents/c", "agents/d", "agents/e", "agents/f"}
+	})
+	r.redAt("aaa111", r.now.Add(-72*time.Hour))
+	r.pass(0)
+	r.wantJobs(1, "the first pass over six branches red for days")
+	r.pass(time.Minute)
+	r.wantJobs(1, "while that repair is unfinished")
+	for n := 2; n <= 4; n++ {
+		r.finishJobs()
+		r.pass(time.Minute)
+		r.wantJobs(n, "after the one before ended")
+	}
+	r.finishJobs()
+	r.pass(time.Minute)
+	r.wantJobs(4, "the fifth within 24 hours")
+	r.pass(24 * time.Hour)
+	r.wantJobs(5, "a day later")
 }
 
 // A repair vapulad starts itself is basic work (vap-5klme): with Claude over
