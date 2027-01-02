@@ -4,10 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -534,5 +538,73 @@ func saveFleet(t *testing.T, srv *Server, change func(*FleetLimits)) {
 	change(&set.Fleet)
 	if _, _, err := srv.settings.Save(set, set.Version); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// vap-3to2k: a pass logs one line with what it looked at, and again only when
+// a count or a named repository changes.
+func TestTheDefaultBranchWatchSaysWhatItLookedAt(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	var red atomic.Value
+	red.Store("failure")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// /api/v1/repos/a/<name>[/branches/master | /commits/<name>/status]
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/repos/a/"), "/")
+		name := parts[0]
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case name == "gone":
+			http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+		case len(parts) == 1:
+			_ = json.NewEncoder(w).Encode(map[string]any{"full_name": "a/" + name, "default_branch": "master"})
+		case parts[1] == "branches":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "master", "commit": map[string]any{"id": name}})
+		default:
+			states := map[string]string{"green": "success", "red": red.Load().(string), "pending": "pending"}
+			var out []map[string]any
+			if state := states[name]; state != "" {
+				out = []map[string]any{status("ci", state, "")}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"statuses": out})
+		}
+	}))
+	t.Cleanup(ts.Close)
+	srv.forge = adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second)
+	srv.faultBeads = &watchBeads{}
+	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
+	saveFleet(t, srv, func(f *FleetLimits) {
+		f.WatchDefaultBranch = []string{"a/green", "a/red", "a/pending", "a/bare", "a/gone"}
+	})
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := os.Stderr
+	os.Stderr = write
+	t.Cleanup(func() { os.Stderr = stderr })
+
+	ctx := context.Background()
+	srv.checkDefaultBranches(ctx)
+	srv.checkDefaultBranches(ctx) // unchanged: says nothing
+	red.Store("success")
+	srv.checkDefaultBranches(ctx)
+	os.Stderr = stderr
+	_ = write.Close()
+	logged, err := io.ReadAll(read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(logged), "\n") {
+		if strings.Contains(l, " listed: ") {
+			lines = append(lines, l)
+		}
+	}
+	want := []string{
+		"default branch watch: 5 listed: 1 green, 1 red (a/red), 1 pending, 1 without checks, 1 unread (a/gone)",
+		"default branch watch: 5 listed: 2 green, 0 red, 1 pending, 1 without checks, 1 unread (a/gone)",
+	}
+	if !slices.Equal(lines, want) {
+		t.Errorf("pass lines:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
 }

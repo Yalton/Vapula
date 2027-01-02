@@ -222,6 +222,8 @@ func (g GitPipelineExecutor) startCheckins(ctx context.Context, threadID, runTag
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		// A panic ends the check-ins, not vapulad (vap-l88us).
+		defer logPanic("job check-ins")
 		t := time.NewTicker(every)
 		defer t.Stop()
 		for {

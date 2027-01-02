@@ -68,7 +68,7 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	// stopped mid-run never reached them.
 	if bundle != "" {
 		repo = filepath.Join(tmp, "repo")
-		if err := restoreHeld(ctx, repo, askpass, target.CloneURL, bundle, fork); err != nil {
+		if err := g.restoreHeld(ctx, repo, askpass, target.CloneURL, bundle, fork); err != nil {
 			return "", err
 		}
 		if err := g.markRestored(ctx, item, target, repo, askpass, fork); err != nil {

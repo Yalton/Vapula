@@ -215,6 +215,49 @@ Headroom proxy routes requests. Three things matter:
   reads as down; a `systemd-socket-proxyd` unit on `127.0.0.1:8787` gives it a
   loopback entrance as well.
 
+## Merge styles and the commit identity
+
+Vapula reads which merge styles a repository allows from the forge; there is no
+setting. A repository that allows merge commits gets one. Otherwise Vapula uses
+the repository's default style, or the first style it allows. GitHub
+repositories get a merge commit.
+
+With fast-forward only, a pull request whose branch is behind its base is
+rebased, pushed, checked by CI again and then merged, up to `max_rebases`
+times. A conflict ends the job as a rebase conflict. An earlier review approval
+stands after such a rebase.
+
+Vapula's commits carry the author and committer `Vapula Bot <vapula@localhost>`
+and are not signed. A project whose commits must carry another address names it
+in the `.fleet.json` on its default branch:
+
+```json
+"commit_author": {"name": "Vapula Bot", "email": "bot@example.com"}
+```
+
+`email` is required, `name` may be left out. Only the default branch counts, read
+when the job starts, so a job cannot change its own sender. A value that is not
+an address stops the job before the agent starts. A fast-forward merge adds no
+commit. A merge commit, and a squashed or rebased one, is written by the forge
+under the account Vapula merges with.
+
+## A background watch that crashes
+
+A panic in one of vapulad's background watches (intake, scheduler, fault watch,
+canary and the others started in `go/cmd/vapulad/main.go`) does not end
+vapulad. It is logged with its stack, filed once as an agent fault, and the
+watch starts again after a minute, then after twice as long each time, up to an
+hour. While a watch waits to start again `/healthz` answers 503 and names it. A
+watch that hangs without panicking is not detected,
+and a panic in a goroutine that a watch starts of its own still ends the
+process.
+
+A panic while a job runs ends that job only: its work is saved as after a
+restart that could not resume it, it needs the owner with phase `job_panicked`,
+and it is filed as an agent fault. Vapula does not retry it by itself. The stack
+is in vapulad's log. A goroutine the worker harness starts for a job is not
+covered and can still end the process.
+
 ## Security
 
 Workers never hold a subscription credential: the broker issues each frontier
@@ -387,11 +430,23 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `checkin_interval` | `30m` | how often a running job's record gets a line saying what its agent did since the last one (the job API's `checkin`); `0s` never. Only `idle_timeout` stops a job; there is no total-time cap |
 | `ci_poll_interval` | `15s` | how often a PR's CI is checked |
 | `ci_wait_timeout` | `15m` | how long to wait for a PR's CI |
-| `max_rebases` | `2` | rebases of a PR after a merge conflict |
+| `max_rebases` | `2` | rebases of a PR after a merge conflict, or because a fast-forward-only base moved on |
 | `max_ci_repairs` | `3` | agent rounds that fix a PR whose CI failed: each gets the failing CI log lines, and its fix is pushed to the PR |
 | `max_review_repairs` | `2` | agent rounds that fix what the PR reviewer asked to change, before the PR goes to the owner |
-| `forge_retry_window` | `2m` | how long a starting job retries a forge that is down before it is requeued |
+| `forge_retry_window` | `2m` | how long a starting job retries a forge that answers with errors before it is requeued |
 | `publish_retry_window` | `15m` | the same, once the work is committed and only publishing remains |
+
+**A forge that is away** (no connection, or a proxy answering 502, 503, 504 or
+520 to 524 for it) is waited for without limit, by both windows and by the CI
+wait: the job stays where it is, keeps its work and its agent slot, and runs no
+model meanwhile, then goes on when the forge answers. After 30 minutes the
+waiting jobs file one fault for an agent. Stopping the job ends the wait.
+Two steps still end with their window: saving the work of a job whose end is
+already decided (the work is then held), and the review's comment on the pull
+request. Certificate errors and an address the client cannot use are not a
+forge that is away.
+A forge that answers and refuses (401, 403, 404, a rejected push) ends the
+step at once, and one that answers 500 or 429 is retried for the window.
 
 Per-agent slots (`max_concurrent`) and `idle_minutes` stay in the agent
 settings; a repository's `.fleet.json` cannot change these limits.

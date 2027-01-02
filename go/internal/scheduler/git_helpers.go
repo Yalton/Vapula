@@ -74,6 +74,7 @@ func isolateGitDir(ctx context.Context, repoDir string) error {
 // (vap-u30h).
 var hostGitSafety = []string{
 	"maintenance.auto", "false",
+	"commit.gpgsign", "false", // a repository may refuse signed commits (vap-7p0v3)
 	"gc.auto", "0",
 	"core.hooksPath", "/dev/null",
 	"core.fsmonitor", "false",
