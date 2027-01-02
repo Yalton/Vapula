@@ -45,6 +45,8 @@ beads for every enrolled repository. Each repository gets its own database.
 Do not start it with `--remotesapi-port`: Dolt signs a caller without a
 password in as `root`, whose `root@localhost` account has none by default, so
 any account on the host could copy and overwrite every database (vap-nn3f).
+Step 2 drops that account, which also matters when the server listens on
+127.0.0.1: otherwise every account on the host is `root` on the SQL port.
 The server, its firewall and the backup timer run on devbox as user units
 (`controller/systemd/beads-dolt.service`, `beads-backup.timer`). The current
 `controller/deploy.sh` deploys only vapulad and its worker image: it no longer
@@ -98,7 +100,7 @@ destination, `fleet-host.example.net` its LAN name or address).
 
 - Install a pinned Dolt release binary at `/usr/local/bin/dolt` (the official release tarball). Check: `ssh $HOST /usr/local/bin/dolt version`.
 - Install `bd` 1.3 or newer on the host. Check: `ssh $HOST 'bd --version'`; then watch `journalctl --user -u vapula -n 50` for a bead intake pass without `bd` errors (embedded databases migrate on first use after a `bd` upgrade).
-- `mkdir -p ~/beads-server && cd ~/beads-server && dolt config --global --add user.name fleet && dolt config --global --add user.email fleet@fleet-host.example.net`; start once by hand on 127.0.0.1 and create the user: `dolt sql -q "CREATE USER 'beads'@'%' IDENTIFIED BY '<secret>'; GRANT ALL ON *.* TO 'beads'@'%';"`.
+- `mkdir -p ~/beads-server && cd ~/beads-server && dolt config --global --add user.name fleet && dolt config --global --add user.email fleet@fleet-host.example.net`; start once by hand on 127.0.0.1 and, from `~/beads-server`, create the user and drop the password-free `root` that Dolt makes on the first start: `dolt sql -q "CREATE USER 'beads'@'%' IDENTIFIED BY '<secret>'; GRANT ALL ON *.* TO 'beads'@'%'; DROP USER IF EXISTS 'root'@'localhost';"`. Check, from another directory: `dolt --host 127.0.0.1 --port <port> --user root --no-tls sql -q "select 1"` with an empty password answers "Access denied". `beads-enroll`, `beads-migrate` and the backup sign in as `beads`; `dolt sql` in `~/beads-server` still works for administration (checked with Dolt 2.9.1).
 - Write `~/.config/beads/credentials` (mode 0600) on the host and on each workstation with a `[fleet-host.example.net:3307]` section holding `password = <secret>` (the section name is the `BEADS_SERVER_HOST` value and port). `BEADS_CREDENTIALS_FILE` overrides the path. bd 1.3 reads this file for every command except `bd init --server`, which only takes `BEADS_DOLT_PASSWORD`. So `beads-enroll` reads the password from this file and gives it to `bd init` alone, through its environment, never its arguments. A `BEADS_DOLT_PASSWORD` already set wins. With neither, init runs without a password (fine for a passwordless test server; against a server with a password it fails with "Access denied for user 'beads'"). A hand-run `bd init --server` needs `BEADS_DOLT_PASSWORD=<secret>` in front of it.
 - Check two things the units rely on but cannot verify themselves. `beads-dolt.service`'s `ExecStartPre` runs `sudo -n /usr/local/sbin/beads-firewall`, so the fleet account needs passwordless sudo for that path (see [Sudo on the host](../controller/README.md#sudo-on-the-host)). The server is a user unit, so `loginctl enable-linger <fleet account>` must be on or it will not start at boot.
 

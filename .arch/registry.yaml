@@ -304,10 +304,6 @@ flags:
     concept: go-core
     purpose: Names the list of publicly mirrored repositories the private-data scan also covers (vap-3gko6). Merged unset; set on the vapulad host.
     expires: 2027-01-12
-  - name: signals.watch_mailboxes
-    concept: go-core
-    purpose: Turns on the unread standing mailbox fault (vap-m9dal). Merged unset; the owner sets it on the vapulad host.
-    expires: 2027-01-12
 
 # Code scheduled for deletion.
 #   - id: old-queue

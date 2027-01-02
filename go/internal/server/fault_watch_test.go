@@ -452,6 +452,9 @@ func TestARealFaultBeadNobodyClaimsPages(t *testing.T) {
 	srv.cfg.ForgeURL = "https://forge.example" // the page's link is trusted only on Vapula's own forge
 	srv.faultWatch.waitAfter = time.Second
 	ctx := context.Background()
+	// The clock of the checks is the test's: how long bd takes must not decide
+	// whether the wait has passed (vap-7un2g).
+	beforeFiling := time.Now()
 	if err := srv.FileAgentFault(ctx, scheduler.AgentFault{Title: "In tally, the tests for “Fix the login” do not pass",
 		Repo: "org/tally", Phase: "verify_failed", Detail: "1 test failed",
 		PRURL: "https://forge.example/org/tally/pulls/5"}); err != nil {
@@ -461,19 +464,19 @@ func TestARealFaultBeadNobodyClaimsPages(t *testing.T) {
 	alert := func(_ context.Context, key, title, text, link string) {
 		sent = append(sent, sentAlert{key, title, text, link})
 	}
-	srv.checkFaults(ctx, alert, time.Now())
+	srv.checkFaults(ctx, alert, beforeFiling)
 	if len(sent) != 0 {
 		t.Fatalf("paged before the wait: %+v", sent)
 	}
-	time.Sleep(1100 * time.Millisecond)
-	srv.checkFaults(ctx, alert, time.Now())
+	afterWait := time.Now().Add(2 * time.Second)
+	srv.checkFaults(ctx, alert, afterWait)
 	if len(sent) != 1 || !strings.HasPrefix(sent[0].text, "In tally, the tests do not pass.\nNo agent has picked it up for 0 minutes.") {
 		t.Fatalf("pages = %+v, want one for the waiting bead", sent)
 	}
 	if sent[0].link != "https://forge.example/org/tally/pulls/5" {
 		t.Fatalf("page link = %q, want the pull request the bead names", sent[0].link)
 	}
-	waiting, err := srv.WaitingFaults(ctx, time.Now())
+	waiting, err := srv.WaitingFaults(ctx, afterWait)
 	if err != nil || len(waiting) != 1 {
 		t.Fatalf("waiting = %+v, %v", waiting, err)
 	}

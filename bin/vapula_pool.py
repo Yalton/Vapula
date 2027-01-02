@@ -75,8 +75,10 @@ def held(pool, cpus):
 def runner_state(host):
     """Whether a host runs the runner and run images deployed last (vap-mqap)."""
     runner, images = host.get("runner") or "unknown", host.get("images") or "unknown"
-    if runner == "current" and images == "stale":
-        return "images stale"
+    # Unknown images are said too: a host that has not recorded their hash yet
+    # may run old ones (vap-48kx).
+    if runner == "current" and images != "current":
+        return f"images {images}"
     return runner
 
 

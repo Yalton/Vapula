@@ -515,8 +515,8 @@ packs the runner of the commit it deploys into `runner.tar.gz` on the
 controller host, with the same two hashes in `runner.sha256` and
 `images.sha256`, in `compute.runner_bundle_dir` (default
 `~/agent-fleet/runner-bundle`). The pool listing compares them: the `RUNNER`
-column of `vapula pool list` says `current`, `stale`, `images stale`, or
-`unknown` for a runner from before the hashes.
+column of `vapula pool list` says `current`, `stale`, `images stale`,
+`images unknown`, or `unknown` for a runner from before the hashes.
 
 A runner with `self_update` on updates itself (`runner/vapula_runner/update.py`,
 vap-mqap.2). The controller puts the deployed hashes in every heartbeat
@@ -647,8 +647,8 @@ budget (`warm_budget_bytes` across warm slots and cache volumes together), and b
 and `cache_bytes` in each heartbeat. Cache volume usage is recorded per runner in `warm/caches.json`
 (so with two runners on one host each knows only its own use; Docker still protects live mounts),
 cache volumes keep no instance label so existing volumes are not orphaned, and dirty unheld caches
-are measured during prune passes using the last run's image if still allowed. Not built: pruning
-of unused run images. `vapula pool prune` is built (`vap-no9n`): vapulad
+are measured during prune passes using the last run's image if still allowed. Unused run images are
+pruned (`prune_image_unused_seconds`, `runner/README.md`). `vapula pool prune` is built (`vap-no9n`): vapulad
 queues the prune for each registered host (or one, with `--host`), hands it
 to the host's runner in its next heartbeat answer, and offers it until the
 runner reports the result in a later heartbeat. A queued prune is kept only

@@ -38,5 +38,4 @@ the section.
 | `maintained-repo-enrollment` | ui | Adding maintained repositories is hidden (ENROLLMENT_OPEN=false) until dependency scans really run (vap-ygek.2). | 2027-01-12 |  |
 | `strict-handoff-pilot` | opencode-adapter | The strict sender handoff is a pilot and vapulad answers 501 to accept and publish; finish the port or remove it. | 2027-01-12 |  |
 | `private_scan.public_list` | go-core | Names the list of publicly mirrored repositories the private-data scan also covers (vap-3gko6). Merged unset; set on the vapulad host. | 2027-01-12 |  |
-| `signals.watch_mailboxes` | go-core | Turns on the unread standing mailbox fault (vap-m9dal). Merged unset; the owner sets it on the vapulad host. | 2027-01-12 |  |
 <!-- arc:end -->

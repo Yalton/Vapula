@@ -582,7 +582,8 @@ beads for repositories you enroll one by one. To set it up:
 
 1. Install a pinned [Dolt](https://github.com/dolthub/dolt) release binary at
    `/usr/local/bin/dolt`, and create its data directory:
-   `mkdir -p ~/beads-server`. Create a SQL user for clients, and write the
+   `mkdir -p ~/beads-server`. Create a SQL user for clients, drop Dolt's
+   password-free `root`, and write the
    password to `~/.config/beads/credentials` (mode 0600) on the host and each
    workstation; [docs/beads.md](../docs/beads.md#step-2-owner-controller-prerequisites)
    has the commands, written for the reference host.
