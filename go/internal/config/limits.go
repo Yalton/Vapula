@@ -47,9 +47,10 @@ type Limits struct {
 	// MaxReviewRepairs is how many agent rounds fix what the PR reviewer
 	// asked to change before the PR goes to the owner (vap-fx5p).
 	MaxReviewRepairs int
-	// ForgeRetryWindow is how long a job retries a forge that is down before
-	// it is requeued; PublishRetryWindow is the same once the work is
-	// committed and only publishing remains.
+	// ForgeRetryWindow is how long a job retries a forge that answers and
+	// fails before it is requeued; PublishRetryWindow is the same once the
+	// work is committed and only publishing remains. Neither runs while the
+	// forge is away (nothing answers for it): the job waits where it is.
 	ForgeRetryWindow   time.Duration
 	PublishRetryWindow time.Duration
 	// CheckinInterval is how often a running job's record gets a line saying
@@ -143,7 +144,7 @@ func LimitFields() []LimitField {
 		countField("max_rebases", "rebases of a PR after a merge conflict", func(l *Limits) *int { return &l.MaxRebases }),
 		countField("max_ci_repairs", "agent rounds that fix a PR whose CI failed", func(l *Limits) *int { return &l.MaxCIRepairs }),
 		countField("max_review_repairs", "agent rounds that fix what the PR reviewer asked to change", func(l *Limits) *int { return &l.MaxReviewRepairs }),
-		durationField("forge_retry_window", "how long a job retries a forge that is down before it is requeued", false, func(l *Limits) *time.Duration { return &l.ForgeRetryWindow }),
+		durationField("forge_retry_window", "how long a job retries a forge that answers with errors before it is requeued; a forge that is away is waited for", false, func(l *Limits) *time.Duration { return &l.ForgeRetryWindow }),
 		durationField("checkin_interval", "how often a running job's record says what its agent did since the last check-in (0s: never)", true, func(l *Limits) *time.Duration { return &l.CheckinInterval }),
 		durationField("publish_retry_window", "the same, once the work is committed and only publishing remains", false, func(l *Limits) *time.Duration { return &l.PublishRetryWindow }),
 	}
