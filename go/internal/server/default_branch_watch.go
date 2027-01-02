@@ -168,10 +168,11 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 	case len(failures) > 0:
 		if since, err := s.store.Meta(ctx, redSinceKey(ref)); err != nil || since == 0 {
 			if err == nil {
-				err = s.store.SetMeta(ctx, redSinceKey(ref), s.refusalClock().Unix())
+				now := s.refusalClock()
+				err = s.store.SetMeta(ctx, redSinceKey(ref), failedAt(failures, now, now).Unix())
 			}
 			if err != nil {
-				s.noteBranchProblem(fmt.Sprintf("%s: the time it went red was not kept: %v", ref, err))
+				s.noteBranchProblem(fmt.Sprintf("%s: when it turned red was not kept: %v", ref, err))
 				return true, ""
 			}
 		}

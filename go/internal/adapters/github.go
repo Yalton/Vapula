@@ -164,9 +164,10 @@ func (g *GitHubClient) BranchHead(ctx context.Context, owner, repo, branch strin
 func (g *GitHubClient) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
 	var combined struct {
 		Statuses []struct {
-			Context   string `json:"context"`
-			State     string `json:"state"`
-			TargetURL string `json:"target_url"`
+			Context   string    `json:"context"`
+			State     string    `json:"state"`
+			TargetURL string    `json:"target_url"`
+			UpdatedAt time.Time `json:"updated_at"`
 		} `json:"statuses"`
 	}
 	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/status", owner, repo, sha), nil, &combined); err != nil {
@@ -174,7 +175,7 @@ func (g *GitHubClient) CommitStatuses(ctx context.Context, owner, repo, sha stri
 	}
 	out := make([]CommitStatus, 0, len(combined.Statuses))
 	for _, st := range combined.Statuses {
-		out = append(out, CommitStatus{Context: st.Context, State: strings.ToLower(st.State), TargetURL: st.TargetURL})
+		out = append(out, CommitStatus{Context: st.Context, State: strings.ToLower(st.State), TargetURL: st.TargetURL, At: st.UpdatedAt})
 	}
 	runs, err := g.checkRuns(ctx, owner, repo, sha)
 	return append(out, runs...), err
@@ -186,10 +187,11 @@ func (g *GitHubClient) CommitStatuses(ctx context.Context, owner, repo, sha stri
 func (g *GitHubClient) checkRuns(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
 	var raw struct {
 		CheckRuns []struct {
-			Name       string `json:"name"`
-			Status     string `json:"status"`
-			Conclusion string `json:"conclusion"`
-			HTMLURL    string `json:"html_url"`
+			Name        string    `json:"name"`
+			Status      string    `json:"status"`
+			Conclusion  string    `json:"conclusion"`
+			HTMLURL     string    `json:"html_url"`
+			CompletedAt time.Time `json:"completed_at"`
 		} `json:"check_runs"`
 	}
 	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100", owner, repo, sha), nil, &raw); err != nil {
@@ -205,7 +207,7 @@ func (g *GitHubClient) checkRuns(ctx context.Context, owner, repo, sha string) (
 		default:
 			state = "failure"
 		}
-		out = append(out, CommitStatus{Context: r.Name, State: state, TargetURL: r.HTMLURL})
+		out = append(out, CommitStatus{Context: r.Name, State: state, TargetURL: r.HTMLURL, At: r.CompletedAt})
 	}
 	return out, nil
 }
@@ -288,20 +290,4 @@ func (g *GitHubClient) OpenPRs(ctx context.Context, owner, repo, base string) ([
 		return nil, err
 	}
 	return openPRsInto(raw, base), nil
-}
-
-// PushedSince takes the head commit's committer date: GitHub gives no time
-// for the push itself.
-func (g *GitHubClient) PushedSince(ctx context.Context, owner, repo string, pr PullRequest, since time.Time) (bool, error) {
-	var raw struct {
-		Commit struct {
-			Committer struct {
-				Date time.Time `json:"date"`
-			} `json:"committer"`
-		} `json:"commit"`
-	}
-	if _, err := g.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s", owner, repo, pr.HeadSHA), nil, &raw); err != nil {
-		return false, err
-	}
-	return !raw.Commit.Committer.Date.Before(since), nil
 }

@@ -119,6 +119,7 @@ type CommitStatus struct {
 	Context   string
 	State     string
 	TargetURL string
+	At        time.Time // when it reached this state; zero when the forge did not say
 }
 
 // CombinedState is the state of a commit's checks taken together: failure
@@ -156,9 +157,6 @@ type BranchStatusReader interface {
 // the open pull requests into one branch.
 type OpenPRLister interface {
 	OpenPRs(ctx context.Context, owner, repo, base string) ([]PullRequest, error)
-	// PushedSince reports whether commits reached pr's head at or after
-	// since. A comment, a label or an edit is not a push.
-	PushedSince(ctx context.Context, owner, repo string, pr PullRequest, since time.Time) (bool, error)
 }
 
 // PRCommenter is an optional capability on Forge implementations that adds

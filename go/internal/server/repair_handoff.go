@@ -55,8 +55,28 @@ func (s *Server) RepairListed(repo string) bool {
 // therefore not tried again, at this commit or a later red one.
 func repairKey(ref string) string { return "branch-repair:" + ref }
 
+// fixHolds is how long a pull request opened after the branch turned red holds
+// the repair, from its opening.
+const fixHolds = 2 * time.Hour
+
+// failedAt is when the first of the failed checks failed, as the forge tells
+// it, and firstLook when it gives no usable time. The watch's own first look
+// starts again after a restart, so it is only the fallback.
+func failedAt(failures []adapters.CommitStatus, firstLook, now time.Time) time.Time {
+	var at time.Time
+	for _, st := range failures {
+		if !st.At.IsZero() && !st.At.After(now) && (at.IsZero() || st.At.Before(at)) {
+			at = st.At
+		}
+	}
+	if at.IsZero() {
+		return firstLook
+	}
+	return at
+}
+
 // redSinceKey holds, in the store, when a watched branch's present red spell
-// was first seen (Unix seconds); a green head clears it.
+// began (Unix seconds); a green head clears it.
 func redSinceKey(ref string) string { return "branch-red-since:" + ref }
 
 // unfinished reports whether a job in state still has work ahead of it.
@@ -131,7 +151,7 @@ func (s *Server) repairBusy(ctx context.Context, ref string) string {
 // repairRedBranch hands the red head sha of ref to a repair job when one is
 // due: the Fleet settings name a repair agent, the head has stayed red for the
 // wait, the spell has had no repair yet, and no open pull request may be the
-// fix: one opened or pushed to since the branch was first seen red.
+// fix: one opened after the branch turned red, for fixHolds from its opening.
 func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, meta adapters.RepoMeta, sha string, failures []adapters.CommitStatus) error {
 	cfg := s.SignalsConfig()
 	skip := func(why string) error { // says on the log why a red branch got no job
@@ -162,7 +182,8 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 	w.mu.Lock()
 	seen := w.red[ref]
 	w.mu.Unlock()
-	if s.refusalClock().Sub(seen.at) < after {
+	now := s.refusalClock()
+	if now.Sub(failedAt(failures, seen.at, now)) < after {
 		return skip("red for less than " + after.String())
 	}
 	lister, ok := s.forge.(adapters.OpenPRLister)
@@ -183,15 +204,10 @@ func (s *Server) repairRedBranch(ctx context.Context, ref, owner, repo string, m
 		if strings.HasPrefix(pr.HeadRef, "renovate/") || strings.HasPrefix(pr.HeadRef, "dependabot/") {
 			continue
 		}
-		// A pull request left alone since before the branch broke is not the fix.
-		holds := !pr.CreatedAt.Before(redSince)
-		if !holds {
-			if holds, err = lister.PushedSince(ctx, owner, repo, pr, redSince); err != nil {
-				return fmt.Errorf("the pushes of pull request #%d were not read: %w", pr.Number, err)
-			}
-		}
-		if holds {
-			return skip(fmt.Sprintf("pull request #%d was opened or pushed to since the branch was first seen red", pr.Number))
+		// One that was open before the branch broke is not the fix, and a fix
+		// that has not landed in fixHolds does not keep the branch red.
+		if !pr.CreatedAt.Before(redSince) && now.Sub(pr.CreatedAt) < fixHolds {
+			return skip(fmt.Sprintf("pull request #%d was opened after the branch turned red, and holds the repair for %s from its opening", pr.Number, fixHolds))
 		}
 	}
 	// The scheduler runs an unknown agent on the default model without a word.
