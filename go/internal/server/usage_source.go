@@ -78,6 +78,70 @@ func (b brokerUsageSource) Read(now time.Time) (map[string]usageReading, map[str
 	return readings, failures
 }
 
+// usageSources reads several sources as one.
+type usageSources []usageSource
+
+func (u usageSources) Read(now time.Time) (map[string]usageReading, map[string]string) {
+	readings, failures := map[string]usageReading{}, map[string]string{}
+	for _, source := range u {
+		got, why := source.Read(now)
+		maps.Copy(readings, got)
+		maps.Copy(failures, why)
+	}
+	return readings, failures
+}
+
+// agyUsageRefresh is how often agy is asked, well within max_age_minutes.
+const agyUsageRefresh = 10 * time.Minute
+
+// agyUsageSource reads Antigravity's week, which the broker does not meter.
+// A read starts a container, so it runs in the background and Read gives what
+// the last one found. It always names antigravity among the failures, empty
+// when fine, so a broker that is down is not blamed for it.
+type agyUsageSource struct {
+	read func() (usageReading, error)
+
+	mu      sync.Mutex
+	askedAt time.Time
+	reading bool
+	last    map[string]usageReading
+	why     string
+}
+
+func newAgyUsageSource(image string) *agyUsageSource {
+	return &agyUsageSource{read: func() (usageReading, error) {
+		used, reset, err := harnesses.ReadAgyWeek(context.Background(), "", image, harnesses.AgyAuthDir())
+		r := usageReading{Used: used, ReadAt: time.Now()}
+		if !reset.IsZero() {
+			r.ResetsAt = &reset
+		}
+		return r, err
+	}}
+}
+
+func (a *agyUsageSource) Read(now time.Time) (map[string]usageReading, map[string]string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.reading && now.Sub(a.askedAt) >= agyUsageRefresh {
+		a.reading, a.askedAt = true, now
+		go a.refresh()
+	}
+	return a.last, map[string]string{"antigravity": a.why}
+}
+
+func (a *agyUsageSource) refresh() {
+	r, err := a.read()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.reading, a.last, a.why = false, nil, ""
+	if err != nil {
+		a.why = err.Error()
+		log.Printf("usage guard: Antigravity's week: %v", err)
+		return
+	}
+	a.last = map[string]usageReading{"antigravity": r}
+}
+
 // fileUsageSource is the fake reader of test configurations (config.json
 // usage_guard.readings_file): the readings are what the file holds.
 type fileUsageSource struct{ path string }

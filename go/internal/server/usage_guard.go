@@ -339,8 +339,8 @@ func (s *Server) judgeUsageProviders() (usageAnswerFile, UsageGuardSettings, map
 		if got, ok := readings[p.source()]; ok {
 			r = &got
 		}
-		failure := why[p.source()]
-		if failure == "" && (r != nil || p.LimitPercent != nil) {
+		failure, named := why[p.source()]
+		if !named && (r != nil || p.LimitPercent != nil) {
 			failure = why[anyProvider]
 		}
 		out.Providers[p.Name] = judgeUsage(p, r, failure, now, g.maxAge())

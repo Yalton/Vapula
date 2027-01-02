@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -57,8 +58,20 @@ func AgyAuthDir() string {
 // authDir, as a worker is. It is an error when there is no sign-in, agy
 // fails, or its reply has no balance.
 func ReadAgyCredits(ctx context.Context, dockerBin, image, authDir string) (float64, error) {
+	out, err := agySlashCommand(ctx, dockerBin, image, authDir, "/credits")
+	if err != nil {
+		return 0, err
+	}
+	balance, err := ParseAgyCredits(out)
+	return balance, agyCreditsError(err, out)
+}
+
+// agySlashCommand runs `agy -p command` in a throwaway container of image,
+// signed in with authDir, and returns its JSON output. A slash command starts
+// no model run.
+func agySlashCommand(ctx context.Context, dockerBin, image, authDir, command string) ([]byte, error) {
 	if authDir == "" {
-		return 0, ErrAgyNotSignedIn
+		return nil, ErrAgyNotSignedIn
 	}
 	if image == "" {
 		image = "fleet-worker:latest"
@@ -69,13 +82,55 @@ func ReadAgyCredits(ctx context.Context, dockerBin, image, authDir string) (floa
 		"--cap-drop=ALL", "--security-opt=no-new-privileges",
 		"--env", "HOME=/tmp", "--env", "AGY_CLI_DISABLE_AUTO_UPDATE=1",
 		"--mount", fmt.Sprintf("type=bind,src=%s,dst=/tmp/.gemini", authDir),
-		image, "agy", "-p", "/credits", "--output-format", "json", "--settings", AgyNoCreditsSettings}
+		image, "agy", "-p", command, "--output-format", "json", "--settings", AgyNoCreditsSettings}
 	out, err := exec.CommandContext(ctx, dockerOrDefault(dockerBin), args...).CombinedOutput()
 	if err != nil {
-		return 0, agyCreditsError(fmt.Errorf("agy /credits failed: %v: %s", err, tail(out, 300)), out)
+		return nil, agyCreditsError(fmt.Errorf("agy %s failed: %v: %s", command, err, tail(out, 300)), out)
 	}
-	balance, err := ParseAgyCredits(out)
-	return balance, agyCreditsError(err, out)
+	return out, nil
+}
+
+// ReadAgyWeek reads with `agy -p /usage` how much of its week, in percent,
+// the Google account has used for the Gemini models, and when it resets.
+func ReadAgyWeek(ctx context.Context, dockerBin, image, authDir string) (float64, time.Time, error) {
+	out, err := agySlashCommand(ctx, dockerBin, image, authDir, "/usage")
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	used, reset, err := ParseAgyWeek(out)
+	return used, reset, agyCreditsError(err, out)
+}
+
+// ParseAgyWeek is the weekly bucket of the Gemini group in agy's
+// `/usage --output-format json` reply, one line among any warnings.
+func ParseAgyWeek(out []byte) (float64, time.Time, error) {
+	for _, line := range bytes.Split(out, []byte("\n")) {
+		var reply struct {
+			Command struct {
+				Data struct {
+					Groups []struct {
+						Name    string `json:"name"`
+						Buckets []struct {
+							Window    string    `json:"window"`
+							Remaining *float64  `json:"remaining_fraction"`
+							Reset     time.Time `json:"reset_time"`
+						} `json:"buckets"`
+					} `json:"groups"`
+				} `json:"data"`
+			} `json:"command"`
+		}
+		if json.Unmarshal(line, &reply) != nil {
+			continue
+		}
+		for _, g := range reply.Command.Data.Groups {
+			for _, b := range g.Buckets {
+				if strings.Contains(g.Name, "Gemini") && b.Window == "weekly" && b.Remaining != nil {
+					return 100 * (1 - min(max(*b.Remaining, 0), 1)), b.Reset, nil
+				}
+			}
+		}
+	}
+	return 0, time.Time{}, errors.New("agy /usage gave no weekly limit for the Gemini models")
 }
 
 // agyCreditsError is err, marked ErrAgyNotSignedIn when agy's output asks

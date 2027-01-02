@@ -1,7 +1,9 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 
@@ -59,5 +61,42 @@ func TestUsageGuardSettingsDefaults(t *testing.T) {
 	over := 101.0
 	if validateUsageGuard(&UsageGuardSettings{Providers: []UsageGuardProvider{{Name: "claude", LimitPercent: &over}}}) == nil {
 		t.Fatal("a limit of 101 percent was accepted")
+	}
+}
+
+// Antigravity's week stands beside the broker's readings: used up it has no
+// room, a broker that is down is not blamed on it, and a failed read says why.
+func TestUsageGuardReadsAntigravity(t *testing.T) {
+	var readErr error
+	reset := time.Now().Add(time.Hour)
+	agy := &agyUsageSource{askedAt: time.Now(), read: func() (usageReading, error) {
+		return usageReading{Used: 100, ReadAt: time.Now(), ResetsAt: &reset}, readErr
+	}}
+	srv, web, _ := newTestServer(t)
+	srv.agyCredits = nil
+	srv.usageGuard.source = usageSources{brokerUsageSource{status: func() (map[string]harnesses.BrokerProviderStatus, error) {
+		return nil, errors.New("socket gone")
+	}}, agy}
+	gemini := func() usageProviderAnswer {
+		res, err := http.Get(web.URL + "/api/v1/usage-guard")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var got usageAnswer
+		if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Providers["gemini"]
+	}
+
+	agy.refresh()
+	if p := gemini(); p.HasRoom || p.UsedPercent == nil || *p.UsedPercent != 100 || p.ReadAt == nil || p.ResetsAt == nil || p.Reason != "Gemini's week is used up" {
+		t.Fatalf("used up = %+v", p)
+	}
+	readErr = errors.New("agy is gone")
+	agy.refresh()
+	if p := gemini(); p.Reason != "Gemini's week is used up (reading it fails: agy is gone)" {
+		t.Fatalf("failed read = %+v", p)
 	}
 }
