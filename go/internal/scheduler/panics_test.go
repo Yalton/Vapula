@@ -35,7 +35,7 @@ func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 	for _, tc := range []struct{ name, id, phase string }{
 		{"in the executor", "bad", PhaseJobPanicked},
 		{"while reporting its end", "good", "verify_failed"}, // the job's own end is kept
-		{"after the scheduler changed the end", "away", "forge_unavailable_exhausted"},
+		{"after the scheduler changed the end", "away", "model_unavailable_exhausted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -60,7 +60,7 @@ func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 			if tc.id != "bad" { // a job that ends needs_owner, whose report panics
 				sched.Executor = needsOwnerExecutor{}
 				if tc.id == "away" {
-					sched.Executor, sched.MaxInfraRequeues = forgeGoneExecutor{}, 1
+					sched.Executor, sched.MaxInfraRequeues = modelGoneExecutor{}, 1
 				}
 				sched.FileAgentFault = func(_ context.Context, f AgentFault) error {
 					if f.Phase != PhaseJobPanicked {
@@ -104,9 +104,9 @@ func (needsOwnerExecutor) ExecuteWorkItem(context.Context, *store.WorkItem) Exec
 	return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed"}
 }
 
-// forgeGoneExecutor ends its job queued for a forge that is away.
-type forgeGoneExecutor struct{}
+// modelGoneExecutor ends its job queued for a model server that is away.
+type modelGoneExecutor struct{}
 
-func (forgeGoneExecutor) ExecuteWorkItem(context.Context, *store.WorkItem) ExecutionOutcome {
-	return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable}
+func (modelGoneExecutor) ExecuteWorkItem(context.Context, *store.WorkItem) ExecutionOutcome {
+	return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable"}
 }
