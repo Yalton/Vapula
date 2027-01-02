@@ -60,6 +60,7 @@ type defaultBranchWatch struct {
 	green   map[string]string
 	problem string
 	unread  map[string]int // passes in a row that could not read a repository, or a whole forge
+	pass    string         // the last pass line logged; only the watch's own goroutine touches it
 }
 
 // redHead is a red head and when the watch first filed it.
@@ -98,6 +99,7 @@ func (s *Server) checkDefaultBranches(ctx context.Context) {
 		}
 	}
 	if len(repos) == 0 || s.forge == nil {
+		s.defaultBranch.pass = "" // a list put back later is said again
 		return
 	}
 	reader, ok := s.forge.(adapters.BranchStatusReader)
@@ -107,9 +109,10 @@ func (s *Server) checkDefaultBranches(ctx context.Context) {
 	}
 	failed := false
 	total := map[string]int{}          // repositories per forge
+	found := map[string]branchState{}  // what each one read was
 	unread := map[string][][2]string{} // and those not read: {ref, why}
 	for _, ref := range repos {
-		problem, why := s.checkOneDefaultBranch(ctx, reader, ref, cfg.NotRequiredContexts)
+		problem, why := s.checkOneDefaultBranch(ctx, reader, ref, cfg.NotRequiredContexts, found)
 		total[watchedForge(ref)]++
 		if why != "" {
 			unread[watchedForge(ref)] = append(unread[watchedForge(ref)], [2]string{ref, why})
@@ -122,13 +125,16 @@ func (s *Server) checkDefaultBranches(ctx context.Context) {
 	if !failed {
 		s.noteBranchProblem("")
 	}
+	if ctx.Err() == nil { // a pass cut short by a stop would call the rest unread
+		s.logBranchPass(repos, found)
+	}
 }
 
 // checkOneDefaultBranch reads one watched repository's default-branch head
 // and files or notes as its checks ask. It reports whether the pass ended in
 // a problem worth logging, and why the repository could not be read, which
 // the caller reports once the whole pass is known.
-func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.BranchStatusReader, ref string, notRequired []string) (bool, string) {
+func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.BranchStatusReader, ref string, notRequired []string, found map[string]branchState) (bool, string) {
 	owner, repo, ok := splitWatchedRepo(ref)
 	if !ok {
 		s.noteBranchProblem(fmt.Sprintf("%s: not an owner/name repository", ref))
@@ -163,6 +169,7 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 			pendings = append(pendings, st)
 		}
 	}
+	found[ref] = branchStateOf(len(failures), len(passes), len(pendings))
 	w := &s.defaultBranch
 	switch {
 	case len(failures) > 0:
@@ -238,6 +245,55 @@ func (s *Server) checkOneDefaultBranch(ctx context.Context, reader adapters.Bran
 		w.mu.Unlock()
 	}
 	return false, ""
+}
+
+// branchState is what a pass found a watched default branch to be.
+type branchState int
+
+const (
+	branchUnreadable branchState = iota // the zero value: not in found
+	branchGreen
+	branchRed
+	branchPending
+	branchUnchecked // no required check has reported
+)
+
+func branchStateOf(failures, passes, pendings int) branchState {
+	switch {
+	case failures > 0:
+		return branchRed
+	case pendings > 0:
+		return branchPending
+	case passes > 0:
+		return branchGreen
+	}
+	return branchUnchecked
+}
+
+// logBranchPass says what a pass looked at, on the first pass after a start
+// and then when a count or a named repository changes (vap-3to2k): the proof
+// that every listed repository is watched.
+func (s *Server) logBranchPass(repos []string, found map[string]branchState) {
+	var n [branchUnchecked + 1]int
+	var names [branchUnchecked + 1][]string
+	for _, ref := range repos {
+		state := found[ref]
+		n[state]++
+		names[state] = append(names[state], ref)
+	}
+	named := func(state branchState) string {
+		if n[state] == 0 {
+			return ""
+		}
+		return " (" + strings.Join(names[state], ", ") + ")"
+	}
+	line := fmt.Sprintf("%d listed: %d green, %d red%s, %d pending, %d without checks, %d unread%s",
+		len(repos), n[branchGreen], n[branchRed], named(branchRed), n[branchPending],
+		n[branchUnchecked], n[branchUnreadable], named(branchUnreadable))
+	if line != s.defaultBranch.pass {
+		s.defaultBranch.pass = line
+		fmt.Fprintf(os.Stderr, "default branch watch: %s\n", line)
+	}
 }
 
 // watchedForge names the forge that holds a watched repository.
