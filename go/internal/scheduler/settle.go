@@ -42,13 +42,14 @@ func (s *Scheduler) settle(ctx context.Context, item *store.WorkItem, outcome Ex
 	defer s.settling.Delete(item.ID)
 	cleanup := outcome.Cleanup
 	if outcome.FinalState == store.WorkStateQueued && cleanup != nil {
-		cleanup(store.WorkStateQueued)
+		// A panicking cleanup must not undo or stop the stored end (vap-l88us).
+		Recovered("job "+item.ID+" cleanup", func() { cleanup(store.WorkStateQueued) })
 		cleanup = nil
 	}
 	stored, err := s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind,
 		outcome.ErrorDetail, now, threadEnd(item, outcome, executorState))
 	if err == nil && cleanup != nil {
-		cleanup(stored)
+		Recovered("job "+item.ID+" cleanup", func() { cleanup(stored) })
 	}
 }
 

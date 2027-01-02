@@ -228,11 +228,35 @@ times. A conflict ends the job as a rebase conflict. An earlier review approval
 stands after such a rebase.
 
 Vapula's commits carry the author and committer `Vapula Bot <vapula@localhost>`
-and are not signed. For a repository that refuses that address, set
-`VAPULA_COMMIT_EMAIL` (and, if wanted, `VAPULA_COMMIT_NAME`) in
-`~/.config/agent-fleet/vapulad-go.env` on the vapulad host and restart
-vapulad. The setting is general: it applies to every repository, and to jobs
-started after the restart.
+and are not signed. A project whose commits must carry another address names it
+in the `.fleet.json` on its default branch:
+
+```json
+"commit_author": {"name": "Vapula Bot", "email": "bot@example.com"}
+```
+
+`email` is required, `name` may be left out. Only the default branch counts, read
+when the job starts, so a job cannot change its own sender. A value that is not
+an address stops the job before the agent starts. A fast-forward merge adds no
+commit. A merge commit, and a squashed or rebased one, is written by the forge
+under the account Vapula merges with.
+
+## A background watch that crashes
+
+A panic in one of vapulad's background watches (intake, scheduler, fault watch,
+canary and the others started in `go/cmd/vapulad/main.go`) does not end
+vapulad. It is logged with its stack, filed once as an agent fault, and the
+watch starts again after a minute, then after twice as long each time, up to an
+hour. While a watch waits to start again `/healthz` answers 503 and names it. A
+watch that hangs without panicking is not detected,
+and a panic in a goroutine that a watch starts of its own still ends the
+process.
+
+A panic while a job runs ends that job only: its work is saved as after a
+restart that could not resume it, it needs the owner with phase `job_panicked`,
+and it is filed as an agent fault. Vapula does not retry it by itself. The stack
+is in vapulad's log. A goroutine the worker harness starts for a job is not
+covered and can still end the process.
 
 ## Security
 
