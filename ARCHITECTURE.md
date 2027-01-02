@@ -35,8 +35,8 @@ the section.
 |---|---|---|---|---|
 | `rack-power-check` | go-core | Holding the compute pool to its shared power supply ships off (no config.json compute.power); turn it on or take it out. | 2027-01-12 |  |
 | `default-branch-watch` | go-core | The red default branch watcher and its repair job ship with no repository list (set on the Fleet limits tab); set it or take it out. | 2027-01-12 |  |
-| `maintained-repo-enrollment` | ui | Adding maintained repositories is hidden (ENROLLMENT_OPEN=false) until dependency scans really run (vap-ygek.2). | 2027-01-12 |  |
-| `strict-handoff-pilot` | opencode-adapter | The strict sender handoff is a pilot and vapulad answers 501 to accept and publish; finish the port or remove it. | 2027-01-12 |  |
+| `maintained-repo-enrollment` | ui | Adding maintained repositories is hidden (ENROLLMENT_OPEN=false) until dependency scans really run (vap-ygek.2). | 2027-04-12 |  |
+| `strict-handoff-pilot` | opencode-adapter | The strict sender handoff is a pilot and vapulad answers 501 to accept and publish (vap-ygek.8.3, vap-ygek.8.4); finish the port or remove it. | 2027-04-12 |  |
 | `private_scan.public_list` | go-core | Names the list of publicly mirrored repositories the private-data scan also covers (vap-3gko6). Merged unset; set on the vapulad host. | 2027-01-12 |  |
 | `signals.watch_mailboxes` | go-core | Turns on the unread standing mailbox fault (vap-m9dal). Merged unset; the owner sets it on the vapulad host. | 2027-01-12 |  |
 <!-- arc:end -->
