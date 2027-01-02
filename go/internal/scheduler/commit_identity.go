@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"vapula.dev/vapula/internal/store"
 )
@@ -37,7 +38,7 @@ func commitAuthor(fleetJSON string) (name, email string, err error) {
 		return defaultCommitName, defaultCommitEmail, nil
 	}
 	email = strings.TrimSpace(fj.CommitAuthor.Email)
-	if !strings.Contains(email, "@") || strings.ContainsAny(email, " <>\n") {
+	if !strings.Contains(email, "@") || strings.ContainsAny(email, "<>") || strings.ContainsFunc(email, unicode.IsSpace) {
 		return "", "", fmt.Errorf(".fleet.json %s.email is not an address: %q", commitAuthorKey, email)
 	}
 	return cmp.Or(strings.TrimSpace(fj.CommitAuthor.Name), defaultCommitName), email, nil
@@ -77,8 +78,9 @@ func setCommitIdentity(ctx context.Context, repoDir, askpass, defaultRef string)
 func (g GitPipelineExecutor) setJobCommitIdentity(ctx context.Context, repoDir, askpass, defaultBranch string, published bool) ExecutionOutcome {
 	ref := ""
 	if published {
+		// No --depth: a new shallow tip would cut the job's history from its base.
 		err := retryWhileForgeDown(ctx, g.startRetryWindow(), func() error {
-			return gitOp(runGit(ctx, repoDir, askpass, "fetch", "-q", "--depth", "1", "origin", "refs/heads/"+defaultBranch))
+			return gitOp(runGit(ctx, repoDir, askpass, "fetch", "-q", "origin", "refs/heads/"+defaultBranch))
 		})
 		if forgeDown(err) {
 			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: "fetch the default branch: " + err.Error()}

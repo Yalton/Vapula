@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -48,7 +49,7 @@ func TestCommitSenderComesFromTheDefaultBranch(t *testing.T) {
 
 			out := GitPipelineExecutor{}.setJobCommitIdentity(ctx, dir, "", "main", true)
 			if tc.want == "" {
-				if out.Phase != "commit_author" {
+				if out.Phase != "commit_author" || !strings.Contains(out.ErrorDetail, ".fleet.json") {
 					t.Fatalf("outcome = %s %s; want the job stopped", out.Phase, out.ErrorDetail)
 				}
 				return
@@ -63,4 +64,23 @@ func TestCommitSenderComesFromTheDefaultBranch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The default branch may move between the clone and the read of its file; the
+// job's checkout must still find where it left its base.
+func TestReadingTheSenderKeepsTheJobsHistory(t *testing.T) {
+	ctx, seed, dir := context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "job")
+	commit := func(msg string) {
+		t.Helper()
+		gitIn(t, seed, "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", msg)
+	}
+	gitIn(t, seed, "init", "-q", "-b", "main")
+	commit("one")
+	gitIn(t, seed, "clone", "-q", "--depth", "1", "--branch", "main", "file://"+seed, dir)
+	commit("two")
+
+	if out := (GitPipelineExecutor{}).setJobCommitIdentity(ctx, dir, "", "main", true); out.FinalState != "" {
+		t.Fatalf("outcome = %s %s", out.Phase, out.ErrorDetail)
+	}
+	gitIn(t, dir, "merge-base", "HEAD", "FETCH_HEAD")
 }

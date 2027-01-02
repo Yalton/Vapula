@@ -235,10 +235,11 @@ in the `.fleet.json` on its default branch:
 "commit_author": {"name": "Vapula Bot", "email": "bot@example.com"}
 ```
 
-`email` is required, `name` may be left out. Only the default branch counts, so a
-job cannot change its own sender. A value that is not an address stops the job
-before the agent starts. A merge commit is written by the forge under the
-account Vapula merges with; a fast-forward merge adds no commit.
+`email` is required, `name` may be left out. Only the default branch counts, read
+when the job starts, so a job cannot change its own sender. A value that is not
+an address stops the job before the agent starts. A fast-forward merge adds no
+commit. A merge commit, and a squashed or rebased one, is written by the forge
+under the account Vapula merges with.
 
 ## Security
 

@@ -248,7 +248,7 @@ func (g GitPipelineExecutor) restoreHeld(ctx context.Context, repo, askpass, clo
 	// fails below when it does not.
 	_, _ = runGit(ctx, repo, askpass, "fetch", "-q", "origin", fork)
 	// A full clone: origin/HEAD is the default branch.
-	if err := setCommitIdentity(ctx, repo, askpass, "origin/HEAD"); err != nil {
+	if err := setCommitIdentity(ctx, repo, askpass, "refs/remotes/origin/HEAD"); err != nil {
 		return err
 	}
 	for _, args := range [][]string{
