@@ -129,16 +129,14 @@ type CommitStatus struct {
 	At        time.Time // when it reached this state; zero when the forge did not say
 }
 
-// CheckQueued is the state of a check that waits for a free runner. Each
-// adapter maps its forge's own words to it; a check in words it does not know
-// counts as running.
+// CheckQueued is the state of a check that waits for a free runner, in place
+// of the forge's own words. A check in words nobody knows counts as running.
 const CheckQueued = "queued"
 
 // ReadAnswer is the one place that says what an answer from the forge means:
 // the checks of a commit, or err when the request failed. clean is given for a
-// merge only: it reports whether git itself merges the two without a conflict,
-// which Forgejo's "try again later" does not say. A lasting error of any other
-// request reads as CIFailure, and err says what was refused.
+// merge only: whether git itself merges the two without a conflict, which
+// Forgejo's "try again later" does not say. CIFailure with err is a refusal.
 func ReadAnswer(checks []CommitStatus, err error, clean func() bool) CIState {
 	var se *StatusError
 	switch {

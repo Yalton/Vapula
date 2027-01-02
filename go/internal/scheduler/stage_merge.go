@@ -265,11 +265,9 @@ func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branc
 }
 
 // waitForCI polls the checks of headSHA until they pass or fail. Only a check
-// that runs uses up its time; checks that wait for a runner have a longer limit
-// of their own, and a forge that is away counts against neither. CINone is a
-// head no check reported on: at once without CI, and after the limit of a
-// running check with it. A watcher's repair waits for its first check as long
-// as for a runner (vap-3eods).
+// that runs uses up its time; waiting for a runner has its own, longer limit,
+// and a forge that is away counts against neither. CINone: no check reported
+// in time, which a repair gives as long as a runner (vap-3eods).
 func (g GitPipelineExecutor) waitForCI(ctx context.Context, owner, repoName, headSHA string, hasCI, repair bool) (adapters.CIState, error) {
 	if headSHA == "" {
 		return adapters.CINone, nil
