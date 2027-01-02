@@ -20,14 +20,9 @@ func (s *Store) ReleasableWorkItemForThread(ctx context.Context, threadID, repo,
 		SELECT id, repo, external_id, state, phase, error_kind, error_detail
 		FROM work_items
 		WHERE state IN (?, ?)
-		  AND (
-		    external_id = ?
-		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		    OR payload_json LIKE ?
-		  )
+		  AND `+threadItems+`
 		ORDER BY updated_at DESC LIMIT 1
-	`, WorkStateNeedsOwner, WorkStateFailed,
-		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`).Scan(
+	`, threadItemArgs(threadID, repo, externalID, WorkStateNeedsOwner, WorkStateFailed)...).Scan(
 		&w.ID, &w.Repo, &w.ExternalID, &w.State, &w.Phase, &w.ErrorKind, &w.ErrorDetail)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

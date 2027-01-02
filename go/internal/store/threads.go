@@ -191,6 +191,13 @@ func updateThreadResult(ctx context.Context, db execer, id, state, reason string
 	return err
 }
 
+// SetThreadContact moves a thread to another agent, keeping its state.
+func (s *Store) SetThreadContact(ctx context.Context, id, contact string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE vap_threads SET contact = ?, updated_at = ?, version = version + 1 WHERE id = ?`,
+		contact, time.Now().UTC().Format(time.RFC3339), id)
+	return err
+}
+
 // ReassignThread updates a thread's contact (agent), resets its state/reason,
 // and increments version so SSE/UI refreshes move it to the target agent.
 func (s *Store) ReassignThread(ctx context.Context, id, contact, state, reason string) error {

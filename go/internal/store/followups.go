@@ -44,11 +44,9 @@ func (s *Store) AddFollowUpForThread(ctx context.Context, threadID, repo, extern
 	var id, state, phase, payload string
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, state, phase, payload_json FROM work_items
-		WHERE external_id = ?
-		   OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		   OR payload_json LIKE ?
+		WHERE `+threadItems+`
 		ORDER BY updated_at DESC, created_at DESC LIMIT 1
-	`, threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`).Scan(&id, &state, &phase, &payload)
+	`, threadItemArgs(threadID, repo, externalID)...).Scan(&id, &state, &phase, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}

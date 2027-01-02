@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"time"
 )
 
 // Phases and error kinds of a work item that decide what its thread says.
@@ -49,6 +51,62 @@ func writeThreadTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if w.State == WorkStateDone && (w.Phase == PhasePRMerged || w.Phase == PhasePRClosed || w.ErrorKind == ErrKindOwnerPRRed) {
 		return nil
 	}
+	// An item that has not ended may not know the thread's pull request yet,
+	// as the new item of a Retry does not: the link stays.
+	switch w.State {
+	case WorkStateQueued, WorkStateClaimed, WorkStateRunning, WorkStateVerifying:
+		if w.PRNumber == 0 {
+			err = tx.QueryRowContext(ctx, `SELECT pr_number, pr_url FROM vap_threads WHERE id = ?`,
+				workItemThreadID(&w)).Scan(&w.PRNumber, &w.PRURL)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+	}
 	return updateThreadResult(ctx, tx, workItemThreadID(&w),
 		ThreadStateFor(w.State, w.Phase, w.PRNumber), w.ErrorDetail, w.PRNumber, w.PRURL)
+}
+
+// updateItems runs an UPDATE of work_items and writes the thread of each item
+// it changed, in one transaction. It reports whether any item changed.
+func (s *Store) updateItems(ctx context.Context, update string, args ...any) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, update+" RETURNING id", args...)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return false, err
+		}
+		ids = append(ids, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return false, err
+	}
+	for _, id := range ids {
+		if err := writeThreadTx(ctx, tx, id); err != nil {
+			return false, err
+		}
+	}
+	return len(ids) > 0, tx.Commit()
+}
+
+// EnqueueForThread is EnqueueWorkItem for an item that takes over a thread: a
+// new item writes the thread.
+func (s *Store) EnqueueForThread(ctx context.Context, item WorkItem, now time.Time) error {
+	added, err := s.EnqueueNewWorkItem(ctx, item, now)
+	if err != nil || !added {
+		return err
+	}
+	// The update changes nothing: it is here for the thread write.
+	_, err = s.updateItems(ctx, `UPDATE work_items SET id = id WHERE id = ?`, item.ID)
+	return err
 }

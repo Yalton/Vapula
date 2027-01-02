@@ -40,24 +40,14 @@ const PhaseReviewRepairFailed = "review_repair_failed"
 // PR left open with failing checks must not skip them. It returns false
 // when none is.
 func (s *Store) RequeueWorkItemForReview(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `
+	return s.updateItems(ctx, `
 		UPDATE work_items
-		SET state = ?, phase = ?, error_kind = '', error_detail = '',
+		SET state = ?, phase = ?, error_kind = '', error_detail = 'Reviewing the pull request again',
 		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?,
 		    payload_json = json_set(CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, '$.`+ReviewOnlyKey+`', json('true'))
-		WHERE pr_number > 0 AND state = ? AND phase IN (?, ?)
-		  AND (
-		    external_id = ?
-		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		    OR payload_json LIKE ?
-		  )
-	`, WorkStateQueued, PhaseReviewAgain, now.Unix(), WorkStateNeedsOwner, PhaseReviewFailed, PhaseReviewRepairFailed,
-		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+		WHERE pr_number > 0 AND state = ? AND phase IN (?, ?) AND `+threadItems,
+		threadItemArgs(threadID, repo, externalID, WorkStateQueued, PhaseReviewAgain, now.Unix(),
+			WorkStateNeedsOwner, PhaseReviewFailed, PhaseReviewRepairFailed)...)
 }
 
 // ClearReviewOnly takes the Review again flag off work item id once its run
@@ -76,13 +66,8 @@ func (s *Store) ReviewAgainAvailable(ctx context.Context, threadID, repo, extern
 	err := s.db.QueryRowContext(ctx, `
 		SELECT 1 FROM work_items
 		WHERE pr_number > 0 AND state = ? AND phase IN (?, ?)
-		  AND (
-		    external_id = ?
-		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		    OR payload_json LIKE ?
-		  )
-		LIMIT 1`, WorkStateNeedsOwner, PhaseReviewFailed, PhaseReviewRepairFailed,
-		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`).Scan(&one)
+		  AND `+threadItems+`
+		LIMIT 1`, threadItemArgs(threadID, repo, externalID, WorkStateNeedsOwner, PhaseReviewFailed, PhaseReviewRepairFailed)...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
