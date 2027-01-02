@@ -165,7 +165,7 @@ class RunSpec:
     image: str
     command: Sequence[str]          # argv; never interpreted by a shell on the host
     workdir: str = ""               # relative to the workspace
-    cpus: float = 4
+    cpus: float = 2
     memory: str = "8g"
     timeout: float = 3600           # seconds of wall clock once the container starts
     network: str = "bridge"         # a Docker network name, or "none"

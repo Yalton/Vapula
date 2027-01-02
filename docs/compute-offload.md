@@ -115,7 +115,7 @@ vapula run [options] -- COMMAND [ARGS...]
 
   --profile NAME             read .vapula/run.NAME.toml instead of .vapula/run.toml
   --requires LABEL[,LABEL]   host labels needed (overrides the repository file)
-  --cpus N                   cores to request (default: from the repository file, else 4)
+  --cpus N                   cores to request (default: from the repository file, else 2)
   --timeout SECONDS          wall-clock cap (default 3600)
   --wait SECONDS             how long to queue for a host (default 120, at most 14400)
   --host NAME                pin to one host (for debugging)

@@ -117,7 +117,7 @@ class Config:
     max_runs: int = 2                       # runs at once, from upload to clean-up
     max_connections: int = 32
     max_connections_per_address: int = 8    # so one machine cannot hold every connection
-    default_cpus: float = 4                 # spec
+    default_cpus: float = 2
     max_cpus: float = 0                     # the most one run may ask for; 0: every core of this host
     pool_cpus: int = 0                      # cores given to the pool in all; 0: max_cpus, or every core
     default_memory: str = "8g"              # the fleet's worker limit

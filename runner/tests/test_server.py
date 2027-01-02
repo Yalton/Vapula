@@ -402,7 +402,7 @@ def write_config(tmp_path, mode=0o600, **changes) -> Path:
 def test_the_configuration_file_is_read(tmp_path):
     found = srv.load_config(write_config(tmp_path, max_runs=3, default_image="run-python:local"))
     assert (found.host, found.max_runs, found.default_image) == ("127.0.0.1", 3, "run-python:local")
-    assert (found.max_snapshot_bytes, found.default_cpus, found.default_timeout) == (1 << 30, 4, 3600)
+    assert (found.max_snapshot_bytes, found.default_cpus, found.default_timeout) == (1 << 30, 2, 3600)
     assert SECRET not in repr(found)
 
 
