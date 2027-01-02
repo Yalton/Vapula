@@ -121,7 +121,6 @@ func main() {
 	}
 	// The release route pushes a stopped job's held work (vap-dqju.5).
 	srv.SetThreadReleaser(pipeline)
-	srv.Watch(ctx, "held work pruning", pipeline.PruneHeldDaily)
 
 	sched := &scheduler.Scheduler{
 		OwnerID: "vapulad",
@@ -150,13 +149,15 @@ func main() {
 		TellSender:        srv.TellSender,     // vap-wulp
 		Signals:           startSignals(ctx, srv.SignalsConfig(), st, srv.JobSummary),
 	}
-	srv.Watch(ctx, "model check", srv.CheckModels)
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	sched.MaxStarts = lim.MaxStarts
 	if prs, ok := forge.(adapters.PRReader); ok {
 		sched.PRs = prs
 	}
-	srv.SetOwnerAlert(sched.Signals.OwnerAlert)                   // the page for a fault bead that cannot be filed; set before any job ends
+	srv.SetOwnerAlert(sched.Signals.OwnerAlert) // the page for a fault bead that cannot be filed; set before any job ends
+	// Watches start after the pager: a crash's fault report reads it.
+	srv.Watch(ctx, "held work pruning", pipeline.PruneHeldDaily)
+	srv.Watch(ctx, "model check", srv.CheckModels)
 	srv.Watch(ctx, "settings file report", srv.ReportConfigFault) // vap-b9dfp
 	// Jobs the previous vapulad was running carry on; their containers are
 	// spared from orphan cleanup, everything else is requeued.

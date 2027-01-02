@@ -222,8 +222,8 @@ canary and the others started in `go/cmd/vapulad/main.go`) does not end
 vapulad. It is logged with its stack, filed once as an agent fault, and the
 watch starts again after a minute, then after twice as long each time, up to an
 hour. While a watch waits to start again `/healthz` answers 503 and names it. A
-watch that hangs without panicking is not detected, and a panic inside a job
-still ends the process.
+watch that hangs without panicking is not detected, and a panic inside a job, or
+in a goroutine that a watch starts of its own, still ends the process.
 
 ## Security
 

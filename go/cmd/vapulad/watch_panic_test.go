@@ -102,7 +102,7 @@ func TestAPanickingWatchLeavesVapuladRunning(t *testing.T) {
 			t.Errorf("filed fault lacks %q:\n%s", want, filed)
 		}
 	}
-	if n := strings.Count(filed, "--title="); n != 1 {
+	if n := strings.Count(filed, "watch crashed"); n != 1 {
 		t.Errorf("faults filed = %d, want 1:\n%s", n, filed)
 	}
 	if code, body := health(); code != http.StatusServiceUnavailable || !strings.Contains(body, "background watch stopped: intake") {
