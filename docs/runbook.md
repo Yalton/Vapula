@@ -241,6 +241,16 @@ an address stops the job before the agent starts. A fast-forward merge adds no
 commit. A merge commit, and a squashed or rebased one, is written by the forge
 under the account Vapula merges with.
 
+## A background watch that crashes
+
+A panic in one of vapulad's background watches (intake, scheduler, fault watch,
+canary and the others started in `go/cmd/vapulad/main.go`) does not end
+vapulad. It is logged with its stack, filed once as an agent fault, and the
+watch starts again after a minute, then after twice as long each time, up to an
+hour. While a watch waits to start again `/healthz` answers 503 and names it. A
+watch that hangs without panicking is not detected, and a panic inside a job, or
+in a goroutine that a watch starts of its own, still ends the process.
+
 ## Security
 
 Workers never hold a subscription credential: the broker issues each frontier
