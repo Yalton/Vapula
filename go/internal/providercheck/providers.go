@@ -39,6 +39,8 @@ func Providers(changed []string, imageChanged bool) []string {
 			strings.HasPrefix(path, "go/cmd/vapula-broker/"),
 			strings.HasPrefix(path, "go/internal/providercheck/"),
 			strings.HasPrefix(path, "go/cmd/vapula-providercheck/"),
+			strings.HasPrefix(path, "controller/worker-image/"),
+			path == "bin/vapula",
 			path == "go/go.mod",
 			path == "go/internal/config/model_tiers.yaml": // the default review models
 			all = true

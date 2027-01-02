@@ -3,6 +3,7 @@ package providercheck
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -131,12 +132,13 @@ func safely(ctx context.Context, provider string, run RunFunc) (t Turn) {
 
 // Blocks reports whether the results keep the old build live.
 func Blocks(results []Result) bool {
-	for _, r := range results {
-		if r.Verdict == Broken {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(results, func(r Result) bool { return r.Verdict == Broken })
+}
+
+// Incomplete reports whether any provider was not really checked (out of usage,
+// failed on both builds, or inconclusive), so the next deploy tries again.
+func Incomplete(results []Result) bool {
+	return slices.ContainsFunc(results, func(r Result) bool { return r.Verdict != Passed && r.Verdict != Broken })
 }
 
 // Faults names what an agent has to look at, or "" when nothing.
