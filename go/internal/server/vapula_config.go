@@ -5,9 +5,9 @@ import (
 	"os"
 	"strings"
 
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/maintenance"
 	"vapula.dev/vapula/internal/notify"
-	"vapula.dev/vapula/internal/scheduler"
 )
 
 // SignalsConfig is config.json "signals", read when vapulad started.
@@ -19,8 +19,8 @@ func (s *Server) SignalsConfig() notify.Config {
 // read when vapulad started.
 // A mistake in it is logged and leaves the scan on, with its built-in patterns,
 // for every repository.
-func (s *Server) PrivateScanConfig() scheduler.PrivateScan {
-	p, err := scheduler.ParsePrivateScan(s.vapulaCfg.PrivateScan)
+func (s *Server) PrivateScanConfig() hostconfig.PrivateScan {
+	p, err := hostconfig.ParsePrivateScan(s.vapulaCfg.PrivateScan)
 	if err != nil {
 		log.Printf("vapula: private_scan is not used, the built-in patterns apply to every repository: %v", err)
 		p.ScanAll = true

@@ -10,6 +10,7 @@ import (
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // Private values are joined at run time: this file is published too.
@@ -29,7 +30,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		held, gone          bool
 		merged              string // a file added by a merge commit itself
 		payload             string
-		scan                PrivateScan
+		scan                hostconfig.PrivateScan
 	}{
 		{name: "address", file: "dial " + scanIP, want: "private address in notes.txt"},
 		{name: "home folder", file: scanHome, want: "home folder in notes.txt"},
@@ -47,7 +48,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		{name: "private repository", file: scanIP, private: true},
 		{name: "the worker's own home and a home before a period", file: "/ho" + "me/worker/.cache " + "/ho" + "me/user."},
 		// A custom pattern that matches empty text must not stop vapulad.
-		{name: "empty match", file: "clean", scan: PrivateScan{Patterns: map[string]string{"x": "^$"}}},
+		{name: "empty match", file: "clean", scan: hostconfig.PrivateScan{Patterns: map[string]string{"x": "^$"}}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -72,7 +73,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 			if err := isolateGitDir(ctx, repo); err != nil {
 				t.Fatal(err)
 			}
-			if err := c.scan.mark(repo, "main", c.payload, c.private); err != nil {
+			if err := markPrivateScan(c.scan, repo, "main", c.payload, c.private); err != nil {
 				t.Fatal(err)
 			}
 			run := func(args ...string) {
@@ -154,13 +155,13 @@ func TestAMistakeInPrivateScanLeavesTheBuiltIns(t *testing.T) {
 		`[]`, `"on"`, `{"patterns":["x"]}`, `{"pattern":{}}`, `{"allow":1}`,
 		`{"patterns":{"x":"("}}`, `{"patterns":{"x":""}}`, `{"patterns":{"x":"^$"}}`, `{"allow":"x*"}`, `{"public_list":"o/r"}`,
 	} {
-		p, err := ParsePrivateScan([]byte(raw))
+		p, err := hostconfig.ParsePrivateScan([]byte(raw))
 		if err == nil || p.Patterns != nil || p.Allow != "" {
 			t.Errorf("%s: %+v, %v; want the built-ins and an error", raw, p, err)
 		}
 	}
 	for _, raw := range []string{``, `null`, `{}`, `{"patterns":{"x":"secret"},"allow":"^ok$","public_list":"o/r:a/b.json"}`} {
-		if _, err := ParsePrivateScan([]byte(raw)); err != nil {
+		if _, err := hostconfig.ParsePrivateScan([]byte(raw)); err != nil {
 			t.Errorf("%s: %v", raw, err)
 		}
 	}
@@ -184,13 +185,13 @@ func (f listForge) FileContent(_ context.Context, owner, repo, path string) ([]b
 func TestWhichRepositoriesAreUnpublished(t *testing.T) {
 	const list = `{"repos":[{"repo":"org/Open","visibility":"public"},{"repo":"org/closed","visibility":"private"},` +
 		`{"repo":"org/odd","visibility":"unknown"},{"repo":"org/two","visibility":"private"},{"repo":"org/two","visibility":"public"}]}`
-	set := PrivateScan{PublicList: "org/rules:fleet/visibility.json"}
+	set := hostconfig.PrivateScan{PublicList: "org/rules:fleet/visibility.json"}
 	for _, c := range []struct {
-		scan          PrivateScan
+		scan          hostconfig.PrivateScan
 		list, repo    string
 		private, want bool
 	}{
-		{scan: PrivateScan{}, repo: "org/open", private: true, want: true}, // no list configured
+		{scan: hostconfig.PrivateScan{}, repo: "org/open", private: true, want: true}, // no list configured
 		{scan: set, list: list, repo: "org/unlisted", private: true, want: true},
 		{scan: set, list: list, repo: "org/closed", private: true, want: true},
 		{scan: set, list: list, repo: "org/open", private: true},
@@ -201,7 +202,7 @@ func TestWhichRepositoriesAreUnpublished(t *testing.T) {
 		{scan: set, list: "<html>", repo: "org/closed", private: true},
 		{scan: set, list: `{"repos":[]}`, repo: "org/closed", private: true},
 		{scan: set, list: `{"repos":[{"repository":"org/closed"}]}`, repo: "org/closed", private: true},
-		{scan: PrivateScan{ScanAll: true}, repo: "org/closed", private: true},
+		{scan: hostconfig.PrivateScan{ScanAll: true}, repo: "org/closed", private: true},
 	} {
 		g := GitPipelineExecutor{PrivateScan: c.scan, Forge: listForge{list: c.list}}
 		if got := g.unpublished(context.Background(), c.repo, c.private); got != c.want {
@@ -234,7 +235,7 @@ func TestAJobInAMirroredRepositoryIsScanned(t *testing.T) {
 		})
 		f.g.ForgeURL = "file://" + f.g.ForgeURL
 		f.g.Forge = mirroredForge{f.g.Forge}
-		f.g.PrivateScan = PrivateScan{PublicList: "org/rules:list.json"}
+		f.g.PrivateScan = hostconfig.PrivateScan{PublicList: "org/rules:list.json"}
 		out := f.attempt()
 		if files := f.branchFiles(); strings.Contains(files, "work.txt") {
 			t.Fatalf("%s: the job pushed:\n%s", outcome, files)

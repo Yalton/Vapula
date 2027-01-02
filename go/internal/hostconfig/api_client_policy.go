@@ -10,8 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"vapula.dev/vapula/internal/scheduler"
 )
 
 // APIClientPolicyFile is the file beside config.json that holds what each
@@ -40,7 +38,7 @@ func ParseAPIClientPolicy(raw []byte) ([]VapulaAPIClient, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := scheduler.ParsePrivateScan(p.PrivateScan); err != nil {
+	if _, err := ParsePrivateScan(p.PrivateScan); err != nil {
 		return nil, fmt.Errorf("private_scan: %w", err)
 	}
 	return p.Clients, nil

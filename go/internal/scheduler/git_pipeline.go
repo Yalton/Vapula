@@ -11,6 +11,7 @@ import (
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/runner"
 	"vapula.dev/vapula/internal/store"
 )
@@ -96,7 +97,7 @@ type GitPipelineExecutor struct {
 	// it across vapulad restarts.
 	JobsDir string
 
-	PrivateScan PrivateScan // checked before a push to a public repository
+	PrivateScan hostconfig.PrivateScan // checked before a push to a public repository
 }
 
 // ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.

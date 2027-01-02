@@ -1,7 +1,6 @@
 package scheduler
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -15,22 +14,9 @@ import (
 	"strings"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
-
-// PrivateScan is config.json "private_scan": the private data a job's branch
-// must not carry to a repository the public can read: every one the forge does
-// not call private, every one PublicList says is public, and every watcher
-// repair. Patterns and Allow replace the defaults.
-type PrivateScan struct {
-	Patterns map[string]string `json:"patterns,omitempty"` // kind -> regexp
-	Allow    string            `json:"allow,omitempty"`    // matches that may be published
-	Base     string            `json:"base,omitempty"`     // set per job
-	// PublicList is "owner/name:path" of a file on the forge listing the
-	// repositories that are mirrored elsewhere and who can read the mirror.
-	PublicList string `json:"public_list,omitempty"`
-	ScanAll    bool   `json:"-"` // set when private_scan has a mistake
-}
 
 var privateDefaults = map[string]string{
 	"private address": `\b(?:192\.168|10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b`,
@@ -41,46 +27,6 @@ var privateDefaults = map[string]string{
 
 // Documentation and placeholder values (RFC 2606 names, noreply senders).
 const privateAllow = `@(?:[\w-]+\.)*(?:example(?:\.com|\.org|\.net)?|test|invalid)$|^(?:noreply|git)@|@users\.noreply\.|@\dx\.|(?:/home/|/Users/|\\Users\\)(?:user|username|you|example|runner|worker)$|^example\.lan$`
-
-// ParsePrivateScan reads config.json "private_scan". On a mistake it returns
-// the built-in patterns (the zero value) and what is wrong.
-func ParsePrivateScan(raw []byte) (PrivateScan, error) {
-	var p PrivateScan
-	if len(raw) == 0 {
-		return p, nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&p); err != nil {
-		return PrivateScan{}, err
-	}
-	exprs := maps.Clone(p.Patterns)
-	if exprs == nil {
-		exprs = map[string]string{}
-	}
-	if p.Allow != "" {
-		exprs["allow"] = p.Allow
-	}
-	for _, name := range slices.Sorted(maps.Keys(exprs)) {
-		re, err := regexp.Compile(exprs[name])
-		if err != nil {
-			return PrivateScan{}, fmt.Errorf("%s: %w", name, err)
-		}
-		if re.MatchString("") {
-			return PrivateScan{}, fmt.Errorf("%s: the pattern matches empty text", name)
-		}
-	}
-	if _, _, _, ok := p.publicList(); p.PublicList != "" && !ok {
-		return PrivateScan{}, errors.New(`public_list: want "owner/name:path"`)
-	}
-	return p, nil
-}
-
-func (p PrivateScan) publicList() (owner, repo, path string, ok bool) {
-	name, path, _ := strings.Cut(p.PublicList, ":")
-	owner, repo, _ = strings.Cut(name, "/")
-	return owner, repo, path, owner != "" && repo != "" && path != ""
-}
 
 // unpublished reports whether repo ("owner/name") can be pushed to unscanned:
 // the forge calls it private and no public mirror of it is listed. A list that
@@ -107,7 +53,7 @@ type mirror struct{ Repo, Visibility string }
 // any mirror that is not marked "private" as public, and an unlisted
 // repository as private.
 func (g GitPipelineExecutor) mirroredPublicly(ctx context.Context, repo string) (bool, error) {
-	owner, name, path, _ := g.PrivateScan.publicList()
+	owner, name, path, _ := g.PrivateScan.PublicListFile()
 	files, ok := g.Forge.(adapters.FileReader)
 	if !ok {
 		return false, errors.New("the forge cannot read files")
@@ -137,9 +83,9 @@ func (g GitPipelineExecutor) mirroredPublicly(ctx context.Context, repo string) 
 	return false, nil
 }
 
-// mark records, in the git directory the worker cannot reach, that pushes
+// markPrivateScan records, in the git directory the worker cannot reach, that pushes
 // from this checkout are scanned.
-func (p PrivateScan) mark(repoDir, base, payload string, unpublished bool) error {
+func markPrivateScan(p hostconfig.PrivateScan, repoDir, base, payload string, unpublished bool) error {
 	if unpublished && !strings.Contains(payload, `"red_repair":true`) {
 		return nil
 	}
@@ -157,7 +103,7 @@ func (g GitPipelineExecutor) markRestored(ctx context.Context, item *store.WorkI
 	}
 	meta, _ := g.Forge.GetRepo(ctx, target.ForgeOwner(), target.Name)
 	unpublished := g.unpublished(ctx, target.ForgeOwner()+"/"+target.Name, meta.Private)
-	return errors.Join(isolateGitDir(ctx, repo), g.PrivateScan.mark(repo, base, item.PayloadJSON, unpublished))
+	return errors.Join(isolateGitDir(ctx, repo), markPrivateScan(g.PrivateScan, repo, base, item.PayloadJSON, unpublished))
 }
 
 // scanPush refuses a push whose commits or messages since the base branch
@@ -171,7 +117,7 @@ func scanPush(ctx context.Context, repoDir, askpass string) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	var p PrivateScan
+	var p hostconfig.PrivateScan
 	if err := errors.Join(err, json.Unmarshal(raw, &p)); err != nil {
 		return err
 	}
