@@ -215,6 +215,16 @@ Headroom proxy routes requests. Three things matter:
   reads as down; a `systemd-socket-proxyd` unit on `127.0.0.1:8787` gives it a
   loopback entrance as well.
 
+## A background watch that crashes
+
+A panic in one of vapulad's background watches (intake, scheduler, fault watch,
+canary and the others started in `go/cmd/vapulad/main.go`) does not end
+vapulad. It is logged with its stack, filed once as an agent fault, and the
+watch starts again after a minute, then after twice as long each time, up to an
+hour. While a watch waits to start again `/healthz` answers 503 and names it. A
+watch that hangs without panicking is not detected, and a panic inside a job
+still ends the process.
+
 ## Security
 
 Workers never hold a subscription credential: the broker issues each frontier
