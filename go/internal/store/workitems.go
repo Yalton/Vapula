@@ -144,19 +144,19 @@ func (s *Store) ActiveExternalIDForThread(ctx context.Context, threadID, repo, e
 	return id, err
 }
 
-// StopWorkItemsForThread records the owner's stop on the work items matching
-// threadID or (repo, externalID) that have not ended. One still waiting for a
-// slot goes back to the owner, so it never launches; a running one is only
-// marked, and its job writes its end over the mark. An ended item is left as
-// it is.
+// StopWorkItemsForThread records the owner's stop on the thread's items that
+// are not done or failed: a running one is marked, for its job to write over,
+// and any other waits for the owner. stopped_from is for Review again.
 func (s *Store) StopWorkItemsForThread(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
 	return s.updateItems(ctx, `
 		UPDATE work_items
 		SET phase = 'stopped', error_kind = 'stopped', error_detail = 'stopped by operator', updated_at = ?,
-		    state = CASE WHEN state = ? THEN ? ELSE state END
-		WHERE state IN (?, ?, ?, ?) AND `+threadItems,
-		threadItemArgs(threadID, repo, externalID, now.Unix(), WorkStateQueued, WorkStateNeedsOwner,
-			WorkStateQueued, WorkStateClaimed, WorkStateRunning, WorkStateVerifying)...)
+		    state = CASE WHEN state IN (?, ?, ?) THEN ? ELSE state END,
+		    payload_json = CASE WHEN phase = 'stopped' OR NOT json_valid(payload_json) THEN payload_json
+		                        ELSE json_set(payload_json, '$.stopped_from', phase) END
+		WHERE state IN (?, ?, ?, ?, ?, ?, ?) AND `+threadItems,
+		threadItemArgs(threadID, repo, externalID, now.Unix(), WorkStateQueued, WorkStateBlocked, WorkStateHeld, WorkStateNeedsOwner,
+			WorkStateQueued, WorkStateClaimed, WorkStateRunning, WorkStateVerifying, WorkStateNeedsOwner, WorkStateBlocked, WorkStateHeld)...)
 }
 
 // ReassignWorkItemForThread moves a non-done work item matching threadID or

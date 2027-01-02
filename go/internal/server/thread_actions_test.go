@@ -48,7 +48,7 @@ func postAction(t *testing.T, url, action, body string) map[string]any {
 }
 
 func TestStopOnAJobThatEndedChangesNothing(t *testing.T) {
-	for _, state := range []string{"needs_owner", "blocked", "failed", "done"} {
+	for _, state := range []string{"failed", "done"} {
 		t.Run(state, func(t *testing.T) {
 			_, ts, st := newTestServer(t)
 			actionFixture(t, st, state, "")
@@ -70,6 +70,51 @@ func TestStopKeepsTheThreadsPullRequest(t *testing.T) {
 	th, err := st.GetThread(context.Background(), "d-a1")
 	if err != nil || th == nil || th.State != "stopped" || th.PRNumber != 7 {
 		t.Fatalf("thread = %+v, %v; want stopped with PR 7", th, err)
+	}
+}
+
+// Stop ends a job that waits for the owner, in its work item too, and what
+// could be done with it before still can.
+func TestStopEndsAJobThatWaitsForTheOwner(t *testing.T) {
+	waiting := []struct{ state, phase string }{
+		{"needs_owner", store.PhaseReviewFailed}, {"blocked", "no_changes"}, {"held", store.PhaseClaimConflict},
+	}
+	after := []struct{ action, body string }{
+		{"retry", ""}, {"handoff", `{"contact":"claude"}`}, {"messages", `{"text":"go on"}`},
+	}
+	for _, w := range waiting {
+		for _, a := range after {
+			t.Run(w.state+" then "+a.action, func(t *testing.T) {
+				_, ts, st := newTestServer(t)
+				actionFixture(t, st, w.state, w.phase)
+				postAction(t, ts.URL, "stop", "")
+				ctx := context.Background()
+				item, _, err := st.WorkItemByID(ctx, "direct:d-a1")
+				if err != nil || item.State != store.WorkStateNeedsOwner || item.Phase != "stopped" {
+					t.Fatalf("item = %s/%s, %v; want needs_owner/stopped", item.State, item.Phase, err)
+				}
+				th, err := st.GetThread(ctx, "d-a1")
+				if err != nil || th == nil || th.State != "stopped" || th.PRNumber != 7 {
+					t.Fatalf("thread = %+v, %v; want stopped with PR 7", th, err)
+				}
+				postAction(t, ts.URL, a.action, a.body)
+				if item, _, err = st.WorkItemByID(ctx, "direct:d-a1"); err != nil || item.State != store.WorkStateQueued {
+					t.Fatalf("item after %s = %s, %v; want queued", a.action, item.State, err)
+				}
+			})
+		}
+	}
+}
+
+func TestReviewAgainAfterStop(t *testing.T) {
+	_, ts, st := newTestServer(t)
+	actionFixture(t, st, "needs_owner", store.PhaseReviewFailed)
+	postAction(t, ts.URL, "stop", "")
+	postAction(t, ts.URL, "stop", "")
+	postAction(t, ts.URL, "review-again", "")
+	item, _, err := st.WorkItemByID(context.Background(), "direct:d-a1")
+	if err != nil || item.State != store.WorkStateQueued || item.Phase != store.PhaseReviewAgain {
+		t.Fatalf("item = %s/%s, %v; want queued for review", item.State, item.Phase, err)
 	}
 }
 
