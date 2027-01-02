@@ -28,6 +28,8 @@ def test_pool_list_shows_running_runs_and_stale_runners(capsys):
          "labels": [], "runner": "current", "images": "stale"},
         {"name": "delta", "enabled": False, "live": True, "active_runs": 0, "free_cores": 4, "cores": 4,
          "labels": [], "disabled_reason": "updating"},
+        {"name": "epsilon", "enabled": True, "live": True, "active_runs": 0, "free_cores": 4, "cores": 4,
+         "labels": [], "runner": "current", "images": "unknown"},
     ]}
     cli.pool_list(argparse.Namespace(json=False), lambda path: pool)
     lines = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[1:] if line.strip()}
@@ -35,6 +37,8 @@ def test_pool_list_shows_running_runs_and_stale_runners(capsys):
     assert lines["beta"][1:5] == ["offline", "4/4", "0", "stale"]
     assert " ".join(lines["beta"]).endswith("update failed: install.sh exited 1")
     assert lines["gamma"][1:6] == ["ready", "4/4", "0", "images", "stale"]
+    # vap-zvnc: a host that never recorded its images' hash is not "current".
+    assert lines["epsilon"][1:6] == ["ready", "4/4", "0", "images", "unknown"]
     assert lines["delta"][1:5] == ["disabled", "4/4", "0", "unknown"] and lines["delta"][-1] == "updating"
 
 
