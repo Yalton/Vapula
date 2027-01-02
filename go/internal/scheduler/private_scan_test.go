@@ -26,7 +26,7 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		private             bool
 		want                string
 		other               string // a second, empty file
-		held, gone          bool
+		gone                bool
 		merged              string // a file added by a merge commit itself
 		payload             string
 		scan                PrivateScan
@@ -40,7 +40,6 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 		{name: "a folder called home", file: "clean", other: "app/ho" + "me/page.tsx"},
 		{name: "a published private name may be deleted", file: "clean", gone: true},
 		{name: "a name added by a merge", file: "clean", merged: "host-" + scanIP, want: "private address in a file name"},
-		{name: "held checkout", file: scanIP, held: true, want: "private address in notes.txt"},
 		{name: "message", file: "clean", message: "see " + scanLAN, want: ".lan name in a commit message"},
 		{name: "documentation examples", file: "a@example.com git@host.org " + "/ho" + "me/user/x 192.0.2.1 icon@2x.png", message: "Co-Authored-By: A <noreply@anthropic.com>"},
 		{name: "repair in a private repository", file: scanIP, private: true, payload: `{"red_repair":true}`, want: "private address in notes.txt"},
@@ -112,15 +111,6 @@ func TestAPushWithPrivateDataIsRefused(t *testing.T) {
 			write(notes, "gone")
 			run("add", notes)
 			run("commit", "-q", "-m", "tidy")
-			if c.held { // as holdCheckout leaves it for the owner's release
-				for _, step := range []error{os.RemoveAll(filepath.Join(repo, ".git")),
-					os.Rename(hostGitDir(repo), filepath.Join(repo, ".git")), os.Rename(repo, filepath.Join(root, "job-1"))} {
-					if step != nil {
-						t.Fatal(step)
-					}
-				}
-				repo = filepath.Join(root, "job-1")
-			}
 			out, err := runGit(ctx, repo, "", "push", "-q", "origin", "HEAD:refs/heads/job")
 			if c.want == "" {
 				if err != nil {

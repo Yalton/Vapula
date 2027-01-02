@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -11,9 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/store"
 )
+
+type releaseForge struct{ adapters.Forge }
+
+func (releaseForge) GetRepo(context.Context, string, string) (adapters.RepoMeta, error) {
+	return adapters.RepoMeta{}, nil
+}
 
 func gitIn(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -45,7 +54,7 @@ func postRelease(t *testing.T, url string) (int, map[string]any) {
 func TestReleasePushesAStoppedChatsWorkToABranch(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	pipeline := scheduler.GitPipelineExecutor{JobsDir: filepath.Join(root, "jobs"), ForgeURL: "http://forge.example", ForgeToken: "tok"}
+	pipeline := scheduler.GitPipelineExecutor{JobsDir: filepath.Join(root, "jobs"), ForgeURL: root, Forge: releaseForge{}, ForgeToken: "tok"}
 	srv, ts, st := newTestServer(t)
 	srv.SetThreadReleaser(pipeline)
 	if err := st.CreateThread(ctx, store.Thread{ID: "d-r1", Kind: "direct", Contact: "local", Repo: "org/a"}); err != nil {
@@ -69,30 +78,26 @@ func TestReleasePushesAStoppedChatsWorkToABranch(t *testing.T) {
 		t.Fatalf("release with no checkout = %d %v, want 409 nothing to release", code, body)
 	}
 
-	// The forge, and the checkout the job left with an uncommitted change.
-	origin := filepath.Join(root, "origin.git")
+	// The forge, and a held bundle carrying the job's work.
+	origin, work, heldDir := filepath.Join(root, "org", "a.git"), filepath.Join(root, "work"), filepath.Join(root, "held-work")
+	if err := os.MkdirAll(filepath.Dir(origin), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(heldDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	gitIn(t, root, "init", "-q", "--bare", "-b", "main", origin)
-	held := pipeline.HeldCheckoutDir(&item)
-	if err := os.MkdirAll(filepath.Dir(held), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	gitIn(t, root, "clone", "-q", origin, held)
-	if err := os.WriteFile(filepath.Join(held, "a.txt"), []byte("base\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitIn(t, held, "add", "-A")
-	gitIn(t, held, "commit", "-q", "-m", "base")
-	gitIn(t, held, "push", "-q", "origin", "HEAD:main")
-	gitIn(t, held, "fetch", "-q", "origin")
-	// Nothing new yet: HEAD is on the forge's main.
-	if code, _ := postRelease(t, ts.URL+"/api/threads/d-r1/release"); code != http.StatusConflict {
-		t.Fatalf("release with nothing new = %d, want 409", code)
-	}
-	if err := os.WriteFile(filepath.Join(held, "a.txt"), []byte("the agent's work\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gitIn(t, held, "config", "user.name", "t")
-	gitIn(t, held, "config", "user.email", "t@example.com")
+	gitIn(t, root, "clone", "-q", origin, work)
+	_ = os.WriteFile(filepath.Join(work, "a.txt"), []byte("base\n"), 0o644)
+	gitIn(t, work, "add", "a.txt")
+	gitIn(t, work, "commit", "-q", "-m", "base")
+	gitIn(t, work, "push", "-q", "origin", "HEAD:main")
+	fork := gitIn(t, work, "rev-parse", "HEAD")
+	_ = os.WriteFile(filepath.Join(work, "a.txt"), []byte("the agent's work\n"), 0o644)
+	gitIn(t, work, "commit", "-q", "-am", "work")
+	gitIn(t, work, "update-ref", "refs/vapula/held", "HEAD")
+	sum := sha256.Sum256([]byte(item.ID))
+	gitIn(t, work, "bundle", "create", "-q", filepath.Join(heldDir, fmt.Sprintf("d-r1-%x@%s@t.bundle", sum[:6], fork)), fork+"..refs/vapula/held")
 
 	code, body := postRelease(t, ts.URL+"/api/threads/d-r1/release")
 	if code != http.StatusOK {

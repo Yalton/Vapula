@@ -287,13 +287,3 @@ func (g GitPipelineExecutor) PruneHeldDaily(ctx context.Context) {
 		}
 	}
 }
-
-// HeldCheckoutDir is where an earlier vapulad kept item's whole checkout.
-// Only Release still reads it; remove with that read by 2027-01-13 (vap-r628h).
-func (g GitPipelineExecutor) HeldCheckoutDir(item *store.WorkItem) string {
-	root := g.heldDir("held-checkouts")
-	if root == "" {
-		return ""
-	}
-	return filepath.Join(root, filepath.Base(g.namedJobDir(item)))
-}
