@@ -71,11 +71,7 @@ func (s *Store) SetStartFromForThread(ctx context.Context, threadID, repo, exter
 		UPDATE work_items SET payload_json = json_set(
 			CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END, '$.`+StartFromKey+`', ?)
 		WHERE state = ?
-		  AND (
-		    external_id = ?
-		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		    OR payload_json LIKE ?
-		  )`, branch, WorkStateQueued, threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
+		  AND `+threadItems, threadItemArgs(threadID, repo, externalID, branch, WorkStateQueued)...)
 	return err
 }
 

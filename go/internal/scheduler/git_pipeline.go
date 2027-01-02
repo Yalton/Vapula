@@ -141,14 +141,20 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		js.Stage, js.Outcome = stageFinished, &saved
 		_ = js.save(dir)
 	}
-	g.finishAttempt(ctx, js, out)
-	g.noteFleetPull(ctx, item, js, dir, out)
 	hold := holdsWork(item, out.FinalState)
 	if keepsWork(item, js, out) && !stopped(ctx) {
 		note, keep := g.keepWork(ctx, item, js, dir, target)
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
 		hold = hold || keep
+		if stopped(ctx) { // a stop ended the wait for the forge: do not requeue
+			out = g.finish(ctx, item, out)
+			stop := out
+			js.Outcome = &stop // a restart must not replay the requeue
+			_ = js.save(dir)
+		}
 	}
+	g.finishAttempt(context.WithoutCancel(ctx), js, out)
+	g.noteFleetPull(ctx, item, js, dir, out)
 	if hold {
 		out.Kept = g.holdWork(context.WithoutCancel(ctx), item, dir, js)
 	}
@@ -231,6 +237,11 @@ func (g GitPipelineExecutor) runJob(ctx context.Context, item *store.WorkItem, j
 		return g.reviewGate(ctx, run, headSHA)
 	}
 	vs.holdForReview = func() string { return localHoldReason(js) }
+	vs.keepApproval = func(from, to string) {
+		if js.Review != nil && js.Review.Approved == from {
+			js.Review.Approved = to
+		}
+	}
 	return resumeHandler(js)(g, ctx, run)
 }
 
@@ -259,13 +270,13 @@ type jobRun struct {
 //     forge (OpenOrUpdatePR; the PR saved in verifySnapshot.PR) instead of
 //     making it again.
 //   - Errors: transient ones are retried, and other errors end the job. A
-//     forge that is down is retried (retryWhileForgeDown); before any work
-//     exists the item is then requeued (PhaseForgeUnavailable), and once the
-//     work is committed it waits longer (publishRetryWindow) and goes to the
-//     owner, because a requeue would throw the work away. A model server
-//     that is down requeues the item (model_unavailable). In the CI and
-//     merge stage only the CI poll rides out a forge that is down; the merge,
-//     the rebase push and the PR reads do not retry yet (vap-poba).
+//     forge that is away is waited for where the job is, with no limit
+//     (retryWhileForgeDown, waitForCI). A forge that answers and fails is
+//     retried for a window; before any work exists the item is then requeued
+//     (PhaseForgeUnavailable), and once the work is committed it waits longer
+//     (publishRetryWindow) and goes to the owner, because a requeue would
+//     throw the work away. A model server that is down requeues the item
+//     (model_unavailable).
 //
 // Stages, in order: start (stage_start.go: clone, worker, saved state), agent
 // (stage_agent.go), check and repair (stage_check.go with worker_verify.go),
@@ -303,18 +314,6 @@ func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, o
 		out = stoppedOutcome(out)
 	}
 	g.recordBenchEnd(ctx, item, out)
-	threadID := itemThreadID(item)
-	st := out.FinalState
-	switch {
-	case out.Phase == PhaseStopped:
-		st = "stopped"
-	case out.PRNumber > 0 && out.FinalState != store.WorkStateNeedsOwner:
-		// A PR that waits for the owner (a review that did not finish) says
-		// so on the job page, not "done" (vap-iu4c).
-		st = "pr"
-	}
-	// A stopped job's context is cancelled; its record must still be written.
-	g.updateThread(context.WithoutCancel(ctx), threadID, st, out.ErrorDetail, out.PRNumber, out.PRURL)
 	fmt.Printf("vapulad work_item=%s repo=%s state=%s phase=%s pr=%d url=%s err=%s\n",
 		item.ID, item.Repo, out.FinalState, out.Phase, out.PRNumber, out.PRURL, out.ErrorDetail)
 	return out

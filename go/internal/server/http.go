@@ -46,11 +46,16 @@ type Server struct {
 	// faultBeads files agent fault beads (agent_faults.go); nil means the
 	// bd CLI. Tests set a fake.
 	faultBeads faultBeads
+	// faultFiling makes looking for a fault's bead and filing it one step, so
+	// jobs that meet one outage together file one.
+	faultFiling sync.Mutex
 	// signInAlerts remembers which signed-out providers were paged
 	// (signin_alerts.go).
 	signInAlerts signInAlerts
 	// ownerAlert pages the owner (SetOwnerAlert); nil pages nothing.
 	ownerAlert OwnerAlerter
+	// stopped are the background watches that panicked (watches.go).
+	stopped stoppedWatches
 	// faultWatch remembers which causes of waiting fault beads the owner
 	// was told about (fault_watch.go).
 	faultWatch  faultWatch
@@ -283,6 +288,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusServiceUnavailable, "store unavailable", "", nil)
 			return
 		}
+	}
+	if names := s.stopped.list(); names != "" {
+		writeError(w, r, http.StatusServiceUnavailable, "background watch stopped: "+names, "", nil)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,

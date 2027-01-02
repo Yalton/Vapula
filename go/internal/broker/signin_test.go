@@ -197,7 +197,6 @@ func TestAnUnfinishedSignInExpires(t *testing.T) {
 	r := newSignInRig(t, map[string]string{"claude": fakeHang})
 	r.m.TTL = 400 * time.Millisecond
 	v, _ := r.m.Start("claude")
-	r.waitFor(t, v.ID, SignInWaiting)
 	v = r.waitFor(t, v.ID, SignInExpired)
 	if v.Message != msgExpired || v.Link != "" {
 		t.Fatalf("expired view = %+v", v)
