@@ -40,7 +40,6 @@ func (s *Server) handleThreadReviewAgain(w http.ResponseWriter, r *http.Request)
 		writeError(w, r, http.StatusConflict, "Review again is only for a job whose review did not finish; use Retry to run this job again", "id", nil)
 		return
 	}
-	_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "Reviewing the pull request again", th.PRNumber, th.PRURL)
 	if updated, err := s.store.GetThread(r.Context(), id); err == nil && updated != nil {
 		writeJSON(w, http.StatusOK, s.threadToUI(*updated))
 		return
@@ -49,9 +48,9 @@ func (s *Server) handleThreadReviewAgain(w http.ResponseWriter, r *http.Request)
 }
 
 // reviewAgainOffered says the job page offers Review again: the job's work
-// item waits for the owner with a review that did not finish. The thread's
-// own state says "pr" for such a job (GitPipelineExecutor.finish), so only
-// the work item decides.
+// item waits for the owner with a review that did not finish. The thread says
+// needs_owner for other ends too (store.ThreadStateFor), so only the work item
+// decides.
 func (s *Server) reviewAgainOffered(ctx context.Context, th store.Thread) bool {
 	if th.PRNumber <= 0 {
 		return false

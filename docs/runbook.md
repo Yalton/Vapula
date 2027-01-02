@@ -227,7 +227,7 @@ rebased, pushed, checked by CI again and then merged, up to `max_rebases`
 times. A conflict ends the job as a rebase conflict. An earlier review approval
 stands after such a rebase.
 
-Vapula's commits carry the author and committer `Vapula Bot <vapula@localhost>`
+Vapula's commits carry the author and committer `Vapula Bot <vapula@noreply.localhost>`
 and are not signed. A project whose commits must carry another address names it
 in the `.fleet.json` on its default branch:
 

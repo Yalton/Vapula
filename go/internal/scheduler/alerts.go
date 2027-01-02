@@ -40,10 +40,12 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 	if outcome.FinalState == store.WorkStateQueued || item.SourceKind == SourceKindBench {
 		return
 	}
+	// What the thread will say once the end is stored, after this.
+	threadState := store.ThreadStateFor(outcome.FinalState, outcome.Phase, item.PRNumber)
 	if store.IsDrill(item.PayloadJSON) {
 		// A drill reaches no Inbox, page, feed or bead: the session that
 		// submitted it reads its end through the job API.
-		s.markEndRoute(ctx, item, notify.RouteDrill)
+		s.markEndRoute(ctx, item, notify.RouteDrill, threadState)
 		return
 	}
 	e := s.jobEnd(item, outcome)
@@ -54,7 +56,7 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 		if err := s.FileAgentFault(ctx, f); err != nil {
 			fmt.Printf("vapulad agent fault not filed item=%s err=%v\n", item.ID, err)
 		} else {
-			s.markEndRoute(ctx, item, notify.RouteFault)
+			s.markEndRoute(ctx, item, notify.RouteFault, threadState)
 		}
 	}
 	s.Signals.JobEnded(ctx, e) // a nil Signals sends nothing
@@ -63,19 +65,18 @@ func (s *Scheduler) signalEnd(ctx context.Context, item *store.WorkItem, outcome
 // markEndRoute records that item's end went to route, not the owner, so the
 // owner's Inbox skips the job while it stays in the state it ended in. A
 // route routeStop already recorded for this end is kept.
-func (s *Scheduler) markEndRoute(ctx context.Context, item *store.WorkItem, route string) {
+func (s *Scheduler) markEndRoute(ctx context.Context, item *store.WorkItem, route, state string) {
 	threadID := itemThreadID(item)
 	if threadID == "" || s.Store == nil {
 		return
 	}
-	th, err := s.Store.GetThread(ctx, threadID)
-	if err != nil || th == nil {
+	if th, err := s.Store.GetThread(ctx, threadID); err != nil || th == nil {
 		return
 	}
-	if r, err := s.Store.ThreadStopRouteOf(ctx, threadID); err != nil || (route != notify.RouteDrill && r != nil && r.State == th.State) {
+	if r, err := s.Store.ThreadStopRouteOf(ctx, threadID); err != nil || (route != notify.RouteDrill && r != nil && r.State == state) {
 		return
 	}
-	if err := s.Store.SetThreadStopRoute(ctx, threadID, store.ThreadStopRoute{Route: route, State: th.State}, time.Now()); err != nil {
+	if err := s.Store.SetThreadStopRoute(ctx, threadID, store.ThreadStopRoute{Route: route, State: state}, time.Now()); err != nil {
 		fmt.Printf("vapulad end route not recorded item=%s err=%v\n", item.ID, err)
 	}
 }

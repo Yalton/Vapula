@@ -65,6 +65,10 @@ func (s *Store) EnqueueWorkItem(ctx context.Context, item WorkItem, now time.Tim
 // EnqueueNewWorkItem is EnqueueWorkItem, and reports whether the item was new:
 // one already present is left as it is and reports false.
 func (s *Store) EnqueueNewWorkItem(ctx context.Context, item WorkItem, now time.Time) (bool, error) {
+	return insertWorkItem(ctx, s.db, item, now)
+}
+
+func insertWorkItem(ctx context.Context, db execer, item WorkItem, now time.Time) (bool, error) {
 	if item.State == "" {
 		item.State = WorkStateQueued
 	}
@@ -85,7 +89,7 @@ func (s *Store) EnqueueNewWorkItem(ctx context.Context, item WorkItem, now time.
 	}
 	item.UpdatedAt = ts
 
-	res, err := s.db.ExecContext(ctx, `
+	res, err := db.ExecContext(ctx, `
 		INSERT INTO work_items (
 			id, source_kind, repo, external_id, epic_id, agent_id, tier, priority,
 			state, phase, depends_on_json, lock_keys_json, payload_json, created_at, updated_at
@@ -101,12 +105,18 @@ func (s *Store) EnqueueNewWorkItem(ctx context.Context, item WorkItem, now time.
 	return n > 0, err
 }
 
+// threadItems matches the work items of a thread; threadItemArgs fills it.
+const threadItems = `(external_id = ? OR (repo = ? AND LOWER(external_id) = LOWER(?)) OR payload_json LIKE ?)`
+
+func threadItemArgs(threadID, repo, externalID string, before ...any) []any {
+	return append(before, threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
+}
+
 // RequeueWorkItemForThread resets a failed/needs_owner/held/blocked work item matching
 // threadID or (repo, externalID) back to queued so the scheduler claims it again
 // under normal per-agent slot limits. Returns true if an existing item was requeued.
 func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
-	ts := now.Unix()
-	res, err := s.db.ExecContext(ctx, `
+	return s.updateItems(ctx, `
 		UPDATE work_items
 		SET state = ?, phase = 'requeued', error_kind = '', error_detail = '',
 		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?,
@@ -114,20 +124,9 @@ func (s *Store) RequeueWorkItemForThread(ctx context.Context, threadID, repo, ex
 		    -- (review_again.go), with every provider to choose from again
 		    payload_json = CASE WHEN json_valid(payload_json)
 		                        THEN json_remove(payload_json, '$.`+ReviewOnlyKey+`', '$.`+ProviderFailuresKey+`') ELSE payload_json END
-		WHERE state IN (?, ?, ?, ?)
-		  AND (
-		    external_id = ?
-		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		    OR payload_json LIKE ?
-		  )
-	`, WorkStateQueued, ts,
-		WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld, WorkStateBlocked,
-		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+		WHERE state IN (?, ?, ?, ?) AND `+threadItems,
+		threadItemArgs(threadID, repo, externalID, WorkStateQueued, now.Unix(),
+			WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld, WorkStateBlocked)...)
 }
 
 // ActiveExternalIDForThread is the external id of the work item running for
@@ -136,67 +135,40 @@ func (s *Store) ActiveExternalIDForThread(ctx context.Context, threadID, repo, e
 	var id string
 	err := s.db.QueryRowContext(ctx, `
 		SELECT external_id FROM work_items
-		WHERE state IN (?, ?, ?)
-		  AND (
-		    external_id = ?
-		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		    OR payload_json LIKE ?
-		  )
+		WHERE state IN (?, ?, ?) AND `+threadItems+`
 		ORDER BY updated_at DESC LIMIT 1
-	`, WorkStateClaimed, WorkStateRunning, WorkStateVerifying,
-		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`).Scan(&id)
+	`, threadItemArgs(threadID, repo, externalID, WorkStateClaimed, WorkStateRunning, WorkStateVerifying)...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	return id, err
 }
 
-// StopQueuedWorkItemForThread hands a work item matching threadID or (repo,
-// externalID) that is still waiting for a slot back to the owner as stopped,
-// so it never launches. A running item is stopped through its job instead.
-// Returns true if an item was stopped.
-func (s *Store) StopQueuedWorkItemForThread(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
-	res, err := s.db.ExecContext(ctx, `
+// StopWorkItemsForThread records the owner's stop on the thread's items that
+// are not done or failed: a running one is marked, for its job to write over,
+// and any other waits for the owner. A tamper mark stays, so Release refuses.
+func (s *Store) StopWorkItemsForThread(ctx context.Context, threadID, repo, externalID string, now time.Time) (bool, error) {
+	return s.updateItems(ctx, `
 		UPDATE work_items
-		SET state = ?, phase = 'stopped', error_kind = 'stopped', error_detail = 'stopped by operator',
-		    lease_owner = '', leased_until = 0, updated_at = ?
-		WHERE state = ?
-		  AND (
-		    external_id = ?
-		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		    OR payload_json LIKE ?
-		  )
-	`, WorkStateNeedsOwner, now.Unix(), WorkStateQueued,
-		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+		SET phase = 'stopped', error_kind = IIF(error_kind = 'tamper', error_kind, 'stopped'), error_detail = 'stopped by operator', updated_at = ?,
+		    state = CASE WHEN state IN (?, ?, ?) THEN ? ELSE state END,
+		    payload_json = CASE WHEN phase = 'stopped' OR NOT json_valid(payload_json) THEN payload_json
+		                        ELSE json_set(payload_json, '$.stopped_from', phase) END
+		WHERE state IN (?, ?, ?, ?, ?, ?, ?) AND `+threadItems,
+		threadItemArgs(threadID, repo, externalID, now.Unix(), WorkStateQueued, WorkStateBlocked, WorkStateHeld, WorkStateNeedsOwner,
+			WorkStateQueued, WorkStateClaimed, WorkStateRunning, WorkStateVerifying, WorkStateNeedsOwner, WorkStateBlocked, WorkStateHeld)...)
 }
 
 // ReassignWorkItemForThread moves a non-done work item matching threadID or
 // (repo, externalID) to newAgentID and requeues it under normal slot limits.
 func (s *Store) ReassignWorkItemForThread(ctx context.Context, threadID, repo, externalID, newAgentID string, now time.Time) (bool, error) {
-	ts := now.Unix()
-	res, err := s.db.ExecContext(ctx, `
+	return s.updateItems(ctx, `
 		UPDATE work_items
 		SET agent_id = ?, state = ?, phase = 'handoff', error_kind = '', error_detail = '',
 		    attempts = 0, lease_owner = '', leased_until = 0, updated_at = ?
-		WHERE state IN (?, ?, ?, ?, ?)
-		  AND (
-		    external_id = ?
-		    OR (repo = ? AND LOWER(external_id) = LOWER(?))
-		    OR payload_json LIKE ?
-		  )
-	`, newAgentID, WorkStateQueued, ts,
-		WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld, WorkStateBlocked, WorkStateQueued,
-		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	return n > 0, nil
+		WHERE state IN (?, ?, ?, ?, ?) AND `+threadItems,
+		threadItemArgs(threadID, repo, externalID, newAgentID, WorkStateQueued, now.Unix(),
+			WorkStateNeedsOwner, WorkStateFailed, WorkStateHeld, WorkStateBlocked, WorkStateQueued)...)
 }
 
 // SetWorkItemAgent moves a work item to agentID, keeping its state and its
@@ -259,7 +231,9 @@ func (s *Store) ClaimNextWorkItem(
 // ClaimNextWorkItemHolding is ClaimNextWorkItem that also passes over the
 // queued items holds keeps waiting for their provider's usage (vap-dqju.1).
 // A passed-over item stays queued, untouched, and is claimed on a later
-// tick once its agent no longer holds. The skip ids are passed over too.
+// tick once its agent no longer holds. Items skip names are passed over too;
+// it is asked inside the claim's transaction, so it knows of every job whose
+// end was committed before (vap-cb9lc).
 func (s *Store) ClaimNextWorkItemHolding(
 	ctx context.Context,
 	owner string,
@@ -267,7 +241,7 @@ func (s *Store) ClaimNextWorkItemHolding(
 	holds UsageHolds,
 	leaseTTL time.Duration,
 	now time.Time,
-	skip ...string,
+	skip ...func(id string) bool,
 ) (*WorkItem, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -318,7 +292,7 @@ func (s *Store) ClaimNextWorkItemHolding(
 		if anyLocked(c.LockKeys, heldLocks) {
 			continue
 		}
-		if holds.reason(c, gates) != "" || slices.Contains(skip, c.ID) {
+		if holds.reason(c, gates) != "" || slices.ContainsFunc(skip, func(f func(string) bool) bool { return f(c.ID) }) {
 			continue
 		}
 		chosen = c
@@ -407,14 +381,14 @@ func followUpCanOverride(state, phase, errKind string) bool {
 // (done, blocked, failed, held, needs_owner, queued) atomically releases all resource_locks.
 //
 // It returns the state it stored, which is not newState when an owner's
-// message waited for the attempt's end, and writes the job's thread from that
-// state in the same transaction (vap-96by2). Callers act on the returned
-// state, not on the one they asked for.
+// message waited for the attempt's end (vap-96by2): callers act on the
+// returned state, not on the one they asked for. An end or a requeue writes
+// the job's thread from the stored item in the same transaction
+// (writeThreadTx); nothing else writes a job's end to its thread.
 func (s *Store) TransitionWorkItem(
 	ctx context.Context,
 	id, newState, phase, errKind, errDetail string,
 	now time.Time,
-	thread ...ThreadEnd,
 ) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -424,7 +398,6 @@ func (s *Store) TransitionWorkItem(
 
 	release := newState == WorkStateQueued || ends(newState)
 
-	overridden := false
 	if followUpCanOverride(newState, phase, errKind) {
 		// The owner wrote while this attempt ran: run again with the message (vap-ygek.36).
 		again, err := takeFollowUpPending(ctx, tx, id)
@@ -432,7 +405,6 @@ func (s *Store) TransitionWorkItem(
 			return "", err
 		}
 		if again {
-			overridden = true
 			newState, phase, errKind, errDetail = WorkStateQueued, "follow_up", "", ""
 		}
 	}
@@ -459,13 +431,8 @@ func (s *Store) TransitionWorkItem(
 			return "", err
 		}
 	}
-	for _, t := range thread {
-		if overridden {
-			err = requeueThreadTx(ctx, tx, t.ID)
-		} else if t.State != "" {
-			err = updateThreadResult(ctx, tx, t)
-		}
-		if err != nil {
+	if release {
+		if err := writeThreadTx(ctx, tx, id); err != nil {
 			return "", err
 		}
 	}
@@ -545,7 +512,7 @@ func (s *Store) ListInterruptedWorkItems(ctx context.Context, ownerID string) ([
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, source_kind, repo, external_id, epic_id, agent_id, priority,
 		       state, phase, error_kind, error_detail, depends_on_json, payload_json,
-		       lease_owner, attempts, infra_attempts
+		       lease_owner, attempts, infra_attempts, pr_number, pr_url
 		FROM work_items
 		WHERE state IN (?, ?) AND lease_owner = ?
 		ORDER BY created_at ASC, id ASC
@@ -560,7 +527,7 @@ func (s *Store) ListInterruptedWorkItems(ctx context.Context, ownerID string) ([
 		var depsJSON string
 		if err := rows.Scan(&w.ID, &w.SourceKind, &w.Repo, &w.ExternalID, &w.EpicID, &w.AgentID,
 			&w.Priority, &w.State, &w.Phase, &w.ErrorKind, &w.ErrorDetail, &depsJSON, &w.PayloadJSON,
-			&w.LeaseOwner, &w.Attempts, &w.InfraAttempts); err != nil {
+			&w.LeaseOwner, &w.Attempts, &w.InfraAttempts, &w.PRNumber, &w.PRURL); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(depsJSON), &w.DependsOn)
@@ -775,8 +742,9 @@ func (s *Store) ListAwaitingOwnerMerge(ctx context.Context) ([]WorkItem, error) 
 // FinishWaitingWorkItem ends a work item, still in state from, whose pull
 // request was merged or closed before it ran again: it becomes done with
 // its PR left to settle (PhasePROpened), and no longer counts as an open
-// job. It reports false when the item is no longer in state from.
-func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from string, now time.Time) (bool, error) {
+// job. prURL fills in a link the item lacks, and the thread is written from
+// the item. It reports false when the item is no longer in state from.
+func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from, prURL string, now time.Time) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -785,8 +753,9 @@ func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from string, now 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE work_items
 		SET state = ?, phase = ?, error_kind = '', error_detail = '',
-		    lease_owner = '', leased_until = 0, updated_at = ?
-		WHERE id = ? AND state = ?`, WorkStateDone, PhasePROpened, now.Unix(), id, from)
+		    lease_owner = '', leased_until = 0, updated_at = ?,
+		    pr_url = CASE WHEN pr_url = '' THEN ? ELSE pr_url END
+		WHERE id = ? AND state = ?`, WorkStateDone, PhasePROpened, now.Unix(), prURL, id, from)
 	if err != nil {
 		return false, err
 	}
@@ -795,6 +764,9 @@ func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from string, now 
 	}
 	// A claimed item may hold resource locks.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM resource_locks WHERE work_item_id = ?`, id); err != nil {
+		return false, err
+	}
+	if err := writeThreadTx(ctx, tx, id); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()

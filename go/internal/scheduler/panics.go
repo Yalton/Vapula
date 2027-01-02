@@ -76,23 +76,19 @@ func (s *Scheduler) panickedOutcome(ctx context.Context, item *store.WorkItem, p
 	return outcome
 }
 
-// execute runs item's attempt, or holds it before it starts. executorState is
-// the state the executor wrote on the thread, "" when it wrote none.
-func (s *Scheduler) execute(ctx context.Context, item *store.WorkItem) (outcome ExecutionOutcome, executorState string) {
+// execute runs item's attempt, or holds it before it starts.
+func (s *Scheduler) execute(ctx context.Context, item *store.WorkItem) (outcome ExecutionOutcome) {
 	jobCtx, untrack := s.Stops.track(withForgeAwayReport(ctx, s.FileAgentFault), itemThreadID(item))
 	defer untrack()
-	var held bool
 	if problem := Recovered("job "+item.ID, func() {
+		var held bool
 		if outcome, held = s.holdBeforeStart(ctx, item); !held {
 			outcome = s.Executor.ExecuteWorkItem(jobCtx, item)
 		}
 	}); problem != "" {
-		return s.panickedOutcome(ctx, item, problem), ""
+		return s.panickedOutcome(ctx, item, problem)
 	}
-	if held {
-		return outcome, ""
-	}
-	return outcome, outcome.FinalState
+	return outcome
 }
 
 // runRecovered is runAsync for a goroutine of its own. A panic after the
@@ -101,8 +97,7 @@ func (s *Scheduler) execute(ctx context.Context, item *store.WorkItem) (outcome 
 // so the same panic does not repeat.
 func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time) {
 	var end ExecutionOutcome
-	var written string // the state the executor wrote on the thread, if any
-	problem := Recovered("job "+item.ID, func() { s.runAsync(ctx, item, leaseTTL, nowFn, &end, &written) })
+	problem := Recovered("job "+item.ID, func() { s.runAsync(ctx, item, leaseTTL, nowFn, &end) })
 	if problem == "" {
 		return
 	}
@@ -111,7 +106,6 @@ func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leas
 		end = s.panickedOutcome(ctx, item, problem)
 	case store.WorkStateQueued:
 		// The detail may say where unfinished work was saved: it stays.
-		written = ""
 		end.FinalState, end.Phase, end.ErrorKind = store.WorkStateNeedsOwner, PhaseJobPanicked, ""
 		end.ErrorDetail = strings.TrimSpace(end.ErrorDetail + " " + problem)
 	}
@@ -126,7 +120,7 @@ func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leas
 		}
 	})
 	// Last, as in runAsync: a queued job may be claimed again at once.
-	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, end, written, nowFn()) })
+	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, end, nowFn()) })
 	// Filed here, not through signalEnd, which may be what panicked.
 	Recovered("job "+item.ID+" fault report", func() {
 		if s.FileAgentFault == nil {
