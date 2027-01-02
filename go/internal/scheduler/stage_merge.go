@@ -96,12 +96,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	if maxRebases <= 0 {
 		maxRebases = config.DefaultLimits().MaxRebases
 	}
-	var hasCI bool
-	// An error leaves hasCI false: the PR then waits for the owner.
-	_ = retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
-		hasCI, e = g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
-		return e
-	})
+	hasCI := g.hasCIWorkflows(ctx, owner, repoName, baseBranch)
 	// Every PR is reviewed once its CI is green, whoever merges it
 	// (vap-fx5p). A rebase onto the base after a merge conflict is not
 	// reviewed again: it brings in only the base's commits, and at most a
@@ -117,6 +112,9 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	}
 	for rebaseAttempt := 0; rebaseAttempt <= maxRebases; rebaseAttempt++ {
 		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI, auth.OnlyIf != nil)
+		if vs, ok := checks.(*verifySession); ok && vs.ciJudges() && (ciErr != nil || ciState == adapters.CINone) && ctx.Err() == nil {
+			return g.notJudged(ctx, vs, repoDir, askpass, owner, repoName, branch, baseBranch, pr, ciErr)
+		}
 		if ciErr != nil && ownerMerges && ctx.Err() == nil {
 			// CI that has not finished is the owner's to watch; the PR is
 			// still reviewed first.
@@ -206,6 +204,16 @@ func resolveMergeAuth(auth adapters.GitAuthority, owner, integrationBranch, base
 		}
 	}
 	return auth
+}
+
+// hasCIWorkflows reports whether the base branch has CI of its own. An error
+// counts as none: the PR then waits for the owner.
+func (g GitPipelineExecutor) hasCIWorkflows(ctx context.Context, owner, repoName, baseBranch string) (has bool) {
+	_ = retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
+		has, e = g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
+		return e
+	})
+	return has
 }
 
 // ciWaitWindow says how often the job polls CI on its PR, how long one check

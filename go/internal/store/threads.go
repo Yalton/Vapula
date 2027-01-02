@@ -174,39 +174,27 @@ func (s *Store) GetThread(ctx context.Context, id string) (*Thread, error) {
 
 // UpdateThreadResult updates a thread's state, reason, and PR metadata.
 func (s *Store) UpdateThreadResult(ctx context.Context, id, state, reason string, prNumber int, prURL string) error {
-	return updateThreadResult(ctx, s.db, ThreadEnd{ID: id, State: state, Reason: reason, PRNumber: prNumber, PRURL: prURL})
-}
-
-// ThreadEnd is what a job's thread says once TransitionWorkItem has stored
-// the job's state. State "" changes nothing unless the stored state is not the
-// one asked for.
-type ThreadEnd struct {
-	ID, State, Reason string
-	PRNumber          int
-	PRURL             string
+	return updateThreadResult(ctx, s.db, id, state, reason, prNumber, prURL)
 }
 
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
-func updateThreadResult(ctx context.Context, db execer, t ThreadEnd) error {
+func updateThreadResult(ctx context.Context, db execer, id, state, reason string, prNumber int, prURL string) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err := db.ExecContext(ctx, `
 		UPDATE vap_threads
 		SET state = ?, reason = ?, pr_number = ?, pr_url = ?, updated_at = ?, version = version + 1
 		WHERE id = ?
-	`, t.State, t.Reason, t.PRNumber, t.PRURL, now, t.ID)
+	`, state, reason, prNumber, prURL, now, id)
 	return err
 }
 
-// requeueThreadTx marks a thread queued again, keeping its pull request.
-func requeueThreadTx(ctx context.Context, tx *sql.Tx, id string) error {
-	_, err := tx.ExecContext(ctx, `
-		UPDATE vap_threads
-		SET state = ?, reason = '', updated_at = ?, version = version + 1
-		WHERE id = ?
-	`, WorkStateQueued, time.Now().UTC().Format(time.RFC3339), id)
+// SetThreadContact moves a thread to another agent, keeping its state.
+func (s *Store) SetThreadContact(ctx context.Context, id, contact string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE vap_threads SET contact = ?, updated_at = ?, version = version + 1 WHERE id = ?`,
+		contact, time.Now().UTC().Format(time.RFC3339), id)
 	return err
 }
 

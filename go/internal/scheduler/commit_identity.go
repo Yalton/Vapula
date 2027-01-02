@@ -14,7 +14,7 @@ import (
 // The author and committer of vapulad's commits for a project that names none.
 const (
 	defaultCommitName  = "Vapula Bot"
-	defaultCommitEmail = "vapula@localhost"
+	defaultCommitEmail = "vapula@noreply.localhost"
 )
 
 // commitAuthorKey is the .fleet.json object {"name", "email"} in which a

@@ -125,6 +125,8 @@ type verifySnapshot struct {
 	// EnvMissing names what the worker lacks for the verify command
 	// (verify_env.go, vap-i355).
 	EnvMissing string `json:"env_missing,omitempty"`
+	// RepoHasCI is kept so that a restart judges the PR as it was opened.
+	RepoHasCI *bool `json:"repo_has_ci,omitempty"`
 	// PR is the job's pull request once it is open, so a restart picks it
 	// up instead of opening a second one.
 	PR *adapters.PullRequest `json:"pr,omitempty"`
