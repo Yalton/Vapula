@@ -24,8 +24,10 @@ func (panicExecutor) ExecuteWorkItem(_ context.Context, item *store.WorkItem) Ex
 func (panicExecutor) ResumableWorker(context.Context, *store.WorkItem) (string, bool) {
 	return "", false
 }
-func (panicExecutor) SaveInterrupted(context.Context, *store.WorkItem) string { return "work was saved" }
-func (panicExecutor) CleanupJobs([]*store.WorkItem)                           {}
+func (panicExecutor) SaveInterrupted(context.Context, *store.WorkItem) string {
+	return "work was saved"
+}
+func (panicExecutor) CleanupJobs([]*store.WorkItem) {}
 
 // vap-l88us: a panic ends its own job with one agent fault; the scheduler and
 // the other jobs go on. A panic while the end is reported ends it the same way.
