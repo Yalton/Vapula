@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +38,24 @@ type Runner struct {
 // agyFiles are what agy needs of its home to be signed in: every form of
 // the token a version of agy has written, never its history or caches.
 var agyFiles = []string{"antigravity-oauth-token*", "installation_id", "settings.json"}
+
+// SignedIn drops providers with no sign-in on this installation (vap-pgsc9).
+func (r Runner) SignedIn(providers []string) []string {
+	var statuses map[string]harnesses.BrokerProviderStatus
+	if r.Broker.Available() && (slices.Contains(providers, "claude") || slices.Contains(providers, "codex")) {
+		statuses, _ = r.Broker.Status()
+	}
+	return slices.DeleteFunc(slices.Clone(providers), func(p string) bool {
+		switch p {
+		case "claude", "codex":
+			return !r.Broker.Available() || (statuses != nil && statuses[p].State == "needs-login")
+		case "antigravity":
+			m, _ := filepath.Glob(filepath.Join(r.AgyAuthDir, "antigravity-cli", "antigravity-oauth-token*"))
+			return r.AgyAuthDir == "" || len(m) == 0
+		}
+		return false
+	})
+}
 
 // Turn asks the target's model, "provider/model", to write one file and
 // checks that it did. There is no fallback.
@@ -124,6 +144,9 @@ func NoPaidCredits(ctx context.Context, read CreditReader, images ...string) err
 			}
 			return nil
 		}
+	}
+	if errors.Is(err, harnesses.ErrAgyNotSignedIn) {
+		return fmt.Errorf("%w: %s", harnesses.ErrAgyNotSignedIn, tail(err.Error()))
 	}
 	return fmt.Errorf("the AI credit balance could not be read: %s", tail(fmt.Sprint(err)))
 }

@@ -146,7 +146,7 @@ else
   messages="$(git -C "$ROOT" log -1 --format=%B)"
 fi
 # A broker change can only be checked once the new broker runs (deploy_broker).
-changed="$(printf '%s\n' "$changed" | grep -Ev '^go/(internal/broker|cmd/vapula-broker)/' | grep '^go/' | paste -sd, - || true)"
+changed="$(printf '%s\n' "$changed" | grep -Ev '^go/(internal/broker|cmd/vapula-broker)/' | grep -E '^(go/|controller/worker-image/|bin/vapula$)' | paste -sd, - || true)"
 check_flags=""
 [ -z "$new_image" ] || check_flags="-image-changed"
 if [ "$first_install" = yes ]; then

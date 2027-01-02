@@ -2,20 +2,23 @@
 // build before it goes live (controller/deploy.sh). It is not vapulad, which
 // ignores its arguments and would start as a daemon.
 //
-// It exits 10 when the new build must not go live, 11 when the day's checks
-// are used up, and 0 otherwise.
+// It exits 10 when the new build must not go live, 11 when a provider could
+// not be checked so the next deploy tries again, and 0 otherwise.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
@@ -44,7 +47,9 @@ func main() {
 	cfg, err := config.LoadFromOS()
 	exitOn(err)
 	runner, models := newRunner(cfg, *image)
-	ctx, cancel := context.WithTimeout(context.Background(), providercheck.Deadline)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, providercheck.Deadline)
 	defer cancel()
 	if *probe != "" {
 		if strings.HasPrefix(*probe, "antigravity/") {
@@ -58,7 +63,7 @@ func main() {
 	if *changed != "" {
 		paths = strings.Split(*changed, ",")
 	}
-	providers := providercheck.Providers(paths, *imageChanged)
+	providers := runner.SignedIn(providercheck.Providers(paths, *imageChanged))
 	if len(providers) == 0 {
 		fmt.Println("provider check: nothing this change touches")
 		return
@@ -73,10 +78,14 @@ func main() {
 		fmt.Println("provider check: this build already failed; not checked again, the old version stays")
 		os.Exit(exitBlocked)
 	}
+	var creditFault string
 	if slices.Contains(providers, "antigravity") {
 		if err := providercheck.NoPaidCredits(ctx, runner.ReadCredits, "fleet-worker:latest", *image); err != nil {
-			fmt.Println("provider check: antigravity SKIPPED,", err)
 			providers = slices.DeleteFunc(providers, func(p string) bool { return p == "antigravity" })
+			if !errors.Is(err, harnesses.ErrAgyNotSignedIn) {
+				fmt.Println("provider check: antigravity SKIPPED,", err)
+				creditFault = "antigravity skipped: " + err.Error()
+			}
 		}
 	}
 	now := time.Now()
@@ -110,7 +119,7 @@ func main() {
 		state.Failed = append(state.Failed, *build)
 		exitOn(state.Save(statePath))
 	}
-	if faults := providercheck.Faults(results); faults != "" {
+	if faults := strings.TrimSpace(creditFault + "\n" + providercheck.Faults(results)); faults != "" {
 		title, what := "Provider check: a provider program failed before a deploy", "The deploy went ahead."
 		if blocked {
 			title = "Provider check: a new build was kept from going live"
@@ -120,6 +129,9 @@ func main() {
 	}
 	if blocked {
 		os.Exit(exitBlocked)
+	}
+	if creditFault != "" || providercheck.Incomplete(results) {
+		os.Exit(exitOverCap)
 	}
 }
 
@@ -137,7 +149,9 @@ func exitOn(err error) {
 // model.
 func newRunner(cfg config.Config, image string) (providercheck.Runner, map[string]string) {
 	models := server.AgentModels(cfg)
-	models[providercheck.Local] = cfg.ModelID
+	if cfg.ModelBaseURL != "" {
+		models[providercheck.Local] = cfg.ModelID
+	}
 	return providercheck.Runner{
 		Driver: harnesses.CLIDriver{Backend: harnesses.ACPBackend{
 			ModelBaseURL: cfg.ModelBaseURL, ModelID: cfg.ModelID, ModelAPIKey: cfg.ModelAPIKey,

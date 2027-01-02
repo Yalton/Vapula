@@ -1,8 +1,11 @@
 package providercheck
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +26,8 @@ func TestProvidersFollowWhatChanged(t *testing.T) {
 		{nil, false, nil},
 		{[]string{"docs/design.md", "go/internal/harnesses/types_test.go"}, false, nil},
 		{nil, true, every},
+		{[]string{"controller/worker-image/Dockerfile"}, false, every},
+		{[]string{"bin/vapula"}, false, every},
 		{[]string{"go/internal/harnesses/routing.go"}, false, every},
 		{[]string{"go/internal/harnesses/types.go"}, false, every},
 		{[]string{"go/internal/harnesses/docker_backend.go"}, false, []string{"claude", "antigravity", "local"}},
@@ -219,5 +224,74 @@ func TestADamagedRecordIsAnErrorAndEmpty(t *testing.T) {
 	}
 	if _, err := LoadState(path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestIncompleteReportsUncheckedProviders(t *testing.T) {
+	if Incomplete([]Result{{Verdict: Passed}}) {
+		t.Fatal("all passed should not be incomplete")
+	}
+	if Incomplete([]Result{{Verdict: Broken}}) {
+		t.Fatal("broken blocks the deploy and is not incomplete")
+	}
+	for _, v := range []Verdict{OutOfUsage, Environment, Inconclusive} {
+		if !Incomplete([]Result{{Verdict: Passed}, {Verdict: v}}) {
+			t.Errorf("verdict %s should make the check incomplete", v)
+		}
+	}
+}
+
+func TestSignedInLeavesOutUnsignedInProviders(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "admin.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = bufio.NewReader(conn).ReadString('\n')
+			_ = json.NewEncoder(conn).Encode(map[string]any{
+				"ok": true,
+				"providers": map[string]any{
+					"claude": map[string]any{"state": "ok"},
+					"codex":  map[string]any{"state": "needs-login"},
+				},
+			})
+			_ = conn.Close()
+		}
+	}()
+
+	all := []string{"claude", "codex", "antigravity", Local}
+	r := Runner{Broker: harnesses.BrokerAdminClient{SocketPath: sock}, AgyAuthDir: ""}
+	if got := r.SignedIn(all); !slices.Equal(got, []string{"claude", Local}) {
+		t.Fatalf("SignedIn(broker partial, no agy) = %v, want [claude local]", got)
+	}
+	noBroker := Runner{Broker: harnesses.BrokerAdminClient{SocketPath: filepath.Join(t.TempDir(), "missing.sock")}}
+	if got := noBroker.SignedIn(all); !slices.Equal(got, []string{Local}) {
+		t.Fatalf("SignedIn(no broker, no agy) = %v, want [local]", got)
+	}
+	auth := t.TempDir()
+	token := filepath.Join(auth, "antigravity-cli", "antigravity-oauth-token")
+	if err := os.MkdirAll(filepath.Dir(token), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(token, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.AgyAuthDir = auth
+	if got := r.SignedIn(all); !slices.Equal(got, []string{"claude", "antigravity", Local}) {
+		t.Fatalf("SignedIn(with agy token) = %v, want [claude antigravity local]", got)
+	}
+	// ErrAgyNotSignedIn from ReadCredits is preserved so main can drop antigravity quietly.
+	err = NoPaidCredits(context.Background(), func(context.Context, string) (float64, error) {
+		return 0, harnesses.ErrAgyNotSignedIn
+	}, "live")
+	if !errors.Is(err, harnesses.ErrAgyNotSignedIn) {
+		t.Fatalf("NoPaidCredits lost ErrAgyNotSignedIn: %v", err)
 	}
 }
