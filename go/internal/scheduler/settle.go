@@ -37,7 +37,7 @@ func (s *Scheduler) asStored(ctx context.Context, item *store.WorkItem, outcome 
 // would have. Any other end is stored first, so a restart never runs a
 // finished job again, and the cleanup is told what was stored: a message that
 // waited for this end queues the job instead (vap-96by2).
-func (s *Scheduler) settle(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome, executorState string, now time.Time) {
+func (s *Scheduler) settle(ctx context.Context, item *store.WorkItem, outcome ExecutionOutcome, now time.Time) {
 	s.settling.Store(item.ID, true)
 	defer s.settling.Delete(item.ID)
 	cleanup := outcome.Cleanup
@@ -46,26 +46,8 @@ func (s *Scheduler) settle(ctx context.Context, item *store.WorkItem, outcome Ex
 		cleanup = nil
 	}
 	stored, err := s.Store.TransitionWorkItem(ctx, item.ID, outcome.FinalState, outcome.Phase, outcome.ErrorKind,
-		outcome.ErrorDetail, now, threadEnd(item, outcome, executorState))
+		outcome.ErrorDetail, now)
 	if err == nil && cleanup != nil {
 		cleanup(stored)
 	}
-}
-
-// threadEnd is what the job's thread says after this end. The executor wrote
-// it for the state it ended in; only a state the scheduler changed is written
-// again, so the job page does not keep the old one (vap-rsir).
-func threadEnd(item *store.WorkItem, outcome ExecutionOutcome, executorState string) store.ThreadEnd {
-	end := store.ThreadEnd{ID: itemThreadID(item)}
-	if outcome.FinalState == executorState {
-		return end
-	}
-	end.State, end.Reason = outcome.FinalState, outcome.ErrorDetail
-	end.PRNumber, end.PRURL = outcome.PRNumber, outcome.PRURL
-	if end.PRNumber == 0 {
-		end.PRNumber, end.PRURL = item.PRNumber, item.PRURL
-	} else if end.State != store.WorkStateNeedsOwner {
-		end.State = "pr"
-	}
-	return end
 }

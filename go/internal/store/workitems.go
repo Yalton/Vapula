@@ -407,14 +407,14 @@ func followUpCanOverride(state, phase, errKind string) bool {
 // (done, blocked, failed, held, needs_owner, queued) atomically releases all resource_locks.
 //
 // It returns the state it stored, which is not newState when an owner's
-// message waited for the attempt's end, and writes the job's thread from that
-// state in the same transaction (vap-96by2). Callers act on the returned
-// state, not on the one they asked for.
+// message waited for the attempt's end (vap-96by2): callers act on the
+// returned state, not on the one they asked for. An end or a requeue writes
+// the job's thread from the stored item in the same transaction
+// (writeThreadTx); nothing else writes a job's end to its thread.
 func (s *Store) TransitionWorkItem(
 	ctx context.Context,
 	id, newState, phase, errKind, errDetail string,
 	now time.Time,
-	thread ...ThreadEnd,
 ) (string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -424,7 +424,6 @@ func (s *Store) TransitionWorkItem(
 
 	release := newState == WorkStateQueued || ends(newState)
 
-	overridden := false
 	if followUpCanOverride(newState, phase, errKind) {
 		// The owner wrote while this attempt ran: run again with the message (vap-ygek.36).
 		again, err := takeFollowUpPending(ctx, tx, id)
@@ -432,7 +431,6 @@ func (s *Store) TransitionWorkItem(
 			return "", err
 		}
 		if again {
-			overridden = true
 			newState, phase, errKind, errDetail = WorkStateQueued, "follow_up", "", ""
 		}
 	}
@@ -459,13 +457,8 @@ func (s *Store) TransitionWorkItem(
 			return "", err
 		}
 	}
-	for _, t := range thread {
-		if overridden {
-			err = requeueThreadTx(ctx, tx, t.ID)
-		} else if t.State != "" {
-			err = updateThreadResult(ctx, tx, t)
-		}
-		if err != nil {
+	if release {
+		if err := writeThreadTx(ctx, tx, id); err != nil {
 			return "", err
 		}
 	}
@@ -545,7 +538,7 @@ func (s *Store) ListInterruptedWorkItems(ctx context.Context, ownerID string) ([
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, source_kind, repo, external_id, epic_id, agent_id, priority,
 		       state, phase, error_kind, error_detail, depends_on_json, payload_json,
-		       lease_owner, attempts, infra_attempts
+		       lease_owner, attempts, infra_attempts, pr_number, pr_url
 		FROM work_items
 		WHERE state IN (?, ?) AND lease_owner = ?
 		ORDER BY created_at ASC, id ASC
@@ -560,7 +553,7 @@ func (s *Store) ListInterruptedWorkItems(ctx context.Context, ownerID string) ([
 		var depsJSON string
 		if err := rows.Scan(&w.ID, &w.SourceKind, &w.Repo, &w.ExternalID, &w.EpicID, &w.AgentID,
 			&w.Priority, &w.State, &w.Phase, &w.ErrorKind, &w.ErrorDetail, &depsJSON, &w.PayloadJSON,
-			&w.LeaseOwner, &w.Attempts, &w.InfraAttempts); err != nil {
+			&w.LeaseOwner, &w.Attempts, &w.InfraAttempts, &w.PRNumber, &w.PRURL); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(depsJSON), &w.DependsOn)
@@ -775,8 +768,9 @@ func (s *Store) ListAwaitingOwnerMerge(ctx context.Context) ([]WorkItem, error) 
 // FinishWaitingWorkItem ends a work item, still in state from, whose pull
 // request was merged or closed before it ran again: it becomes done with
 // its PR left to settle (PhasePROpened), and no longer counts as an open
-// job. It reports false when the item is no longer in state from.
-func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from string, now time.Time) (bool, error) {
+// job. prURL fills in a link the item lacks, and the thread is written from
+// the item. It reports false when the item is no longer in state from.
+func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from, prURL string, now time.Time) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -785,8 +779,9 @@ func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from string, now 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE work_items
 		SET state = ?, phase = ?, error_kind = '', error_detail = '',
-		    lease_owner = '', leased_until = 0, updated_at = ?
-		WHERE id = ? AND state = ?`, WorkStateDone, PhasePROpened, now.Unix(), id, from)
+		    lease_owner = '', leased_until = 0, updated_at = ?,
+		    pr_url = CASE WHEN pr_url = '' THEN ? ELSE pr_url END
+		WHERE id = ? AND state = ?`, WorkStateDone, PhasePROpened, now.Unix(), prURL, id, from)
 	if err != nil {
 		return false, err
 	}
@@ -795,6 +790,9 @@ func (s *Store) FinishWaitingWorkItem(ctx context.Context, id, from string, now 
 	}
 	// A claimed item may hold resource locks.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM resource_locks WHERE work_item_id = ?`, id); err != nil {
+		return false, err
+	}
+	if err := writeThreadTx(ctx, tx, id); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()

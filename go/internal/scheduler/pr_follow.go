@@ -13,8 +13,8 @@ import (
 
 // Phases a pr_opened work item moves to once its pull request is settled.
 const (
-	phasePRMerged = "pr_merged"
-	phasePRClosed = "pr_closed"
+	phasePRMerged = store.PhasePRMerged
+	phasePRClosed = store.PhasePRClosed
 )
 
 // FollowOwnerPRs settles the beads of jobs that left a pull request for the
@@ -98,7 +98,7 @@ func (s *Scheduler) settleBeadPR(ctx context.Context, item *store.WorkItem, pr a
 			fmt.Printf("vapulad bead close failed bead=%s db=%s err=%v\n", item.ExternalID, db, cerr)
 			return false
 		}
-		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now, store.ThreadEnd{ID: itemThreadID(item)})
+		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now)
 		return true
 	}
 	if lab, ok := s.Beads.(adapters.BeadLabeler); ok {
@@ -110,13 +110,9 @@ func (s *Scheduler) settleBeadPR(ctx context.Context, item *store.WorkItem, pr a
 	if rerr := s.Beads.Release(ctx, db, item.ExternalID); rerr != nil {
 		return false
 	}
-	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now, store.ThreadEnd{ID: itemThreadID(item)})
+	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now)
 	return true
 }
-
-// errKindOwnerPRRed marks an item whose PR, waiting for the owner, has red
-// CI; its error detail is the red head commit, so each one is reported once.
-const errKindOwnerPRRed = "owner_pr_ci_red"
 
 // ciStatusReader is the CI part of a forge.
 type ciStatusReader interface {
@@ -129,7 +125,7 @@ type ciStatusReader interface {
 // commit (vap-ygek.25).
 func (s *Scheduler) reportRedOwnerPR(ctx context.Context, item *store.WorkItem, db string, target adapters.RepoTarget, pr adapters.PullRequest, now time.Time) {
 	ci, ok := s.PRs.(ciStatusReader)
-	if !ok || pr.HeadSHA == "" || (item.ErrorKind == errKindOwnerPRRed && item.ErrorDetail == pr.HeadSHA) {
+	if !ok || pr.HeadSHA == "" || (item.ErrorKind == store.ErrKindOwnerPRRed && item.ErrorDetail == pr.HeadSHA) {
 		return
 	}
 	state, err := ci.GetCIStatus(ctx, target.ForgeOwner(), target.Name, pr.HeadSHA)
@@ -151,7 +147,7 @@ func (s *Scheduler) reportRedOwnerPR(ctx context.Context, item *store.WorkItem, 
 	if lab, ok := s.Beads.(adapters.BeadLabeler); ok {
 		_ = lab.AddLabel(ctx, db, item.ExternalID, "needs-owner")
 	}
-	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, store.PhasePROpened, errKindOwnerPRRed, pr.HeadSHA, now, store.ThreadEnd{ID: itemThreadID(item)})
+	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, store.PhasePROpened, store.ErrKindOwnerPRRed, pr.HeadSHA, now)
 	fmt.Printf("vapulad: owner PR #%d of %s is red at %s; bead noted\n", number, item.ExternalID, shortSHA(pr.HeadSHA))
 }
 
@@ -171,12 +167,12 @@ func (s *Scheduler) settleDirectPR(ctx context.Context, item *store.WorkItem, pr
 		if !s.settleNamedBead(ctx, item, true, number, url) {
 			return false
 		}
-		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now, store.ThreadEnd{ID: itemThreadID(item)})
+		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRMerged, "", "", now)
 	case strings.EqualFold(pr.State, "closed"):
 		if !s.settleNamedBead(ctx, item, false, number, url) {
 			return false
 		}
-		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now, store.ThreadEnd{ID: itemThreadID(item)})
+		_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, phasePRClosed, "", "", now)
 	default:
 		return false
 	}
@@ -209,7 +205,7 @@ func (s *Scheduler) settleWaitingPR(ctx context.Context, item *store.WorkItem, f
 	if err != nil || !prSpent(pr) {
 		return false
 	}
-	if ok, err := s.Store.FinishWaitingWorkItem(ctx, item.ID, from, now); err != nil || !ok {
+	if ok, err := s.Store.FinishWaitingWorkItem(ctx, item.ID, from, pr.URL, now); err != nil || !ok {
 		return false
 	}
 	url := item.PRURL
@@ -226,9 +222,6 @@ func (s *Scheduler) settleWaitingPR(ctx context.Context, item *store.WorkItem, f
 	}
 	threadID := itemThreadID(item)
 	s.threadNotice(ctx, threadID, item, now, "pr_settled", text)
-	if threadID != "" {
-		_ = s.Store.UpdateThreadResult(ctx, threadID, "pr", "", item.PRNumber, url)
-	}
 	fmt.Printf("vapulad: %s waited to run again but PR #%d is %s; ended\n", item.ID, item.PRNumber, how)
 	item.State, item.Phase, item.PRURL = store.WorkStateDone, store.PhasePROpened, url
 	// Ended; a bead that cannot be updated now is settled by the next pass.

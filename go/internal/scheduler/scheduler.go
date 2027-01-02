@@ -327,11 +327,6 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	}
 	untrack()
 	hbCancel()
-	executorState := outcome.FinalState
-	if held {
-		executorState = "" // no executor ran, so none wrote the thread
-	}
-
 	maxLaunch := s.MaxLaunchFailures
 	if maxLaunch <= 0 {
 		maxLaunch = config.DefaultLimits().MaxLaunchFailures
@@ -404,6 +399,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 
 	if outcome.PRNumber > 0 {
 		_ = s.Store.SetWorkItemPR(ctx, item.ID, outcome.PRNumber, outcome.PRURL, nowFn())
+		item.PRNumber, item.PRURL = outcome.PRNumber, outcome.PRURL
 	}
 	if outcome.FinalState == store.WorkStateDone && outcome.Phase == "merged" {
 		s.settleNamedBead(ctx, item, true, outcome.PRNumber, outcome.PRURL)
@@ -430,7 +426,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	s.signalEnd(ctx, item, stored)
 	s.settleWalk(ctx, item, stored)
 
-	s.settle(ctx, item, outcome, executorState, nowFn())
+	s.settle(ctx, item, outcome, nowFn())
 }
 
 // recordBeadOutcome records how a bead job ended on the bead itself: closed
@@ -515,14 +511,13 @@ func extractDatabase(payloadJSON string) string {
 // held, which is never retried on its own, and the job goes to the owner, so
 // it does not show "queued" forever.
 func (s *Scheduler) settleClaimConflict(ctx context.Context, item *store.WorkItem, db, bead string, claimErr error, now time.Time) {
-	threadID := itemThreadID(item)
 	if r, ok := s.Beads.(adapters.BeadReader); ok {
 		if b, err := r.Get(ctx, db, bead); err == nil && strings.EqualFold(b.Status, "closed") {
-			_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, "bead-closed", "", "", now, store.ThreadEnd{ID: threadID, State: "stopped",
-				Reason: "Bead " + bead + " was closed outside Vapula before this job started, so there was nothing left to do.", PRNumber: item.PRNumber, PRURL: item.PRURL})
+			_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateDone, store.PhaseBeadClosed, "",
+				"Bead "+bead+" was closed outside Vapula before this job started, so there was nothing left to do.", now)
 			return
 		}
 	}
-	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateHeld, "claim-conflict", "claim_conflict", claimErr.Error(), now, store.ThreadEnd{ID: threadID, State: store.WorkStateNeedsOwner,
-		Reason: "Vapula could not claim bead " + bead + ", so the job did not start: " + claimErr.Error(), PRNumber: item.PRNumber, PRURL: item.PRURL})
+	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateHeld, store.PhaseClaimConflict, "claim_conflict",
+		"Vapula could not claim bead "+bead+", so the job did not start: "+claimErr.Error(), now)
 }
