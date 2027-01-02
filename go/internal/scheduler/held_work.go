@@ -189,9 +189,7 @@ func (g GitPipelineExecutor) bundleWork(ctx context.Context, dir string, secrets
 	if err != nil {
 		return "", fmt.Errorf("git write-tree: %s", tree)
 	}
-	name, email := g.commitIdentity()
-	commit, err := runGit(ctx, repoDir, "", "-c", "user.name="+name, "-c", "user.email="+email,
-		"commit-tree", tree, "-p", fork, "-m", fmt.Sprintf(savedWorkMessage, filepath.Base(dir)))
+	commit, err := runGit(ctx, repoDir, "", "commit-tree", tree, "-p", fork, "-m", fmt.Sprintf(savedWorkMessage, filepath.Base(dir)))
 	if err != nil {
 		return "", fmt.Errorf("git commit-tree: %s", commit)
 	}
@@ -249,9 +247,11 @@ func (g GitPipelineExecutor) restoreHeld(ctx context.Context, repo, askpass, clo
 	// forge may refuse that; the clone usually has it, and the bundle's fetch
 	// fails below when it does not.
 	_, _ = runGit(ctx, repo, askpass, "fetch", "-q", "origin", fork)
-	name, email := g.commitIdentity()
+	// A full clone: origin/HEAD is the default branch.
+	if err := setCommitIdentity(ctx, repo, askpass, "origin/HEAD"); err != nil {
+		return err
+	}
 	for _, args := range [][]string{
-		{"config", "user.name", name}, {"config", "user.email", email},
 		{"fetch", "-q", bundle, heldRef}, {"checkout", "-q", "FETCH_HEAD"},
 		// So forkPoint counts it as the forge's, even with its branch gone.
 		{"update-ref", "refs/remotes/held/fork", fork},

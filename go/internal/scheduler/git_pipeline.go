@@ -97,9 +97,6 @@ type GitPipelineExecutor struct {
 	JobsDir string
 
 	PrivateScan PrivateScan // checked before a push to a public repository
-	// CommitName and CommitEmail are the author and committer of the commits
-	// vapulad makes; empty takes config's default.
-	CommitName, CommitEmail string
 }
 
 // ExecuteWorkItem runs the full git + container + verify + PR pipeline for item.
