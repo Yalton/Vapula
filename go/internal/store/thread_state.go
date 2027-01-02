@@ -25,19 +25,17 @@ func ThreadStateFor(state, phase string, prNumber int) string {
 	case phase == PhaseClaimConflict:
 		// Held so nothing retries it, but only the owner can go on.
 		return WorkStateNeedsOwner
-	case state == WorkStateQueued || state == WorkStateHeld || state == WorkStateNeedsOwner:
-		// A job still to run, or one that waits for the owner, says so even
-		// with a pull request open (vap-iu4c).
-		return state
-	case prNumber > 0:
+	case state == WorkStateDone && prNumber > 0:
+		// Only a finished job reads as its pull request: one that waits,
+		// runs again or failed says so (vap-iu4c).
 		return "pr"
 	}
 	return state
 }
 
 // writeThreadTx writes the thread of work item id from the item as tx stored
-// it. Following the owner's pull request (merged, closed, red) leaves the
-// thread alone: it already links the PR, whose state is read from the forge,
+// it. Following the owner's pull request (merged, closed, red) of a done job
+// leaves the thread alone: it already links the PR, whose state is read from the forge,
 // and a newer item of the same thread may be running.
 func writeThreadTx(ctx context.Context, tx *sql.Tx, id string) error {
 	var w WorkItem
@@ -48,7 +46,7 @@ func writeThreadTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if err != nil {
 		return err
 	}
-	if w.Phase == PhasePRMerged || w.Phase == PhasePRClosed || w.ErrorKind == ErrKindOwnerPRRed {
+	if w.State == WorkStateDone && (w.Phase == PhasePRMerged || w.Phase == PhasePRClosed || w.ErrorKind == ErrKindOwnerPRRed) {
 		return nil
 	}
 	return updateThreadResult(ctx, tx, workItemThreadID(&w),

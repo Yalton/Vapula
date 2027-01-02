@@ -7,15 +7,12 @@ import (
 	"vapula.dev/vapula/internal/store"
 )
 
-// skippedBySettling lists the jobs whose end is being stored and cleaned up
-// after. A message can queue such a job again while its cleanup still works in
-// the job directory, so no attempt may claim it until that is done.
-func (s *Scheduler) skippedBySettling() (ids []string) {
-	s.settling.Range(func(id, _ any) bool {
-		ids = append(ids, id.(string))
-		return true
-	})
-	return ids
+// isSettling reports whether id's end is being stored and cleaned up after. A
+// message can queue such a job again while its cleanup still works in the job
+// directory, so no attempt may claim it until that is done.
+func (s *Scheduler) isSettling(id string) bool {
+	_, ok := s.settling.Load(id)
+	return ok
 }
 
 // asStored is outcome with the state TransitionWorkItem will store for it: a

@@ -27,7 +27,7 @@ func TestTransitionReturnsAndWritesTheStoredState(t *testing.T) {
 		AgentID: "local", PayloadJSON: `{"thread_id":"d-1"}`}, now); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := st.ClaimNextWorkItemHolding(ctx, "o", nil, nil, time.Hour, now, "direct:d-1"); ok || err != nil {
+	if _, ok, err := st.ClaimNextWorkItemHolding(ctx, "o", nil, nil, time.Hour, now, func(id string) bool { return id == "direct:d-1" }); ok || err != nil {
 		t.Fatalf("a skipped item was claimed: ok=%v err=%v", ok, err)
 	}
 	end := func(want, wantThread string) {

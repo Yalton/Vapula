@@ -181,7 +181,7 @@ func (s *Scheduler) Tick(ctx context.Context, maxBatch int) (int, error) {
 
 	launched := 0
 	for i := 0; i < maxBatch; i++ {
-		item, ok, err := s.Store.ClaimNextWorkItemHolding(ctx, s.OwnerID, slots, holds, leaseTTL, nowFn(), s.skippedBySettling()...)
+		item, ok, err := s.Store.ClaimNextWorkItemHolding(ctx, s.OwnerID, slots, holds, leaseTTL, nowFn(), s.isSettling)
 		if err != nil {
 			return launched, err
 		}

@@ -259,7 +259,9 @@ func (s *Store) ClaimNextWorkItem(
 // ClaimNextWorkItemHolding is ClaimNextWorkItem that also passes over the
 // queued items holds keeps waiting for their provider's usage (vap-dqju.1).
 // A passed-over item stays queued, untouched, and is claimed on a later
-// tick once its agent no longer holds. The skip ids are passed over too.
+// tick once its agent no longer holds. Items skip names are passed over too;
+// it is asked inside the claim's transaction, so it knows of every job whose
+// end was committed before (vap-cb9lc).
 func (s *Store) ClaimNextWorkItemHolding(
 	ctx context.Context,
 	owner string,
@@ -267,7 +269,7 @@ func (s *Store) ClaimNextWorkItemHolding(
 	holds UsageHolds,
 	leaseTTL time.Duration,
 	now time.Time,
-	skip ...string,
+	skip ...func(id string) bool,
 ) (*WorkItem, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -318,7 +320,7 @@ func (s *Store) ClaimNextWorkItemHolding(
 		if anyLocked(c.LockKeys, heldLocks) {
 			continue
 		}
-		if holds.reason(c, gates) != "" || slices.Contains(skip, c.ID) {
+		if holds.reason(c, gates) != "" || slices.ContainsFunc(skip, func(f func(string) bool) bool { return f(c.ID) }) {
 			continue
 		}
 		chosen = c
