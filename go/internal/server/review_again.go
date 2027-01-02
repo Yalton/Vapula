@@ -40,7 +40,6 @@ func (s *Server) handleThreadReviewAgain(w http.ResponseWriter, r *http.Request)
 		writeError(w, r, http.StatusConflict, "Review again is only for a job whose review did not finish; use Retry to run this job again", "id", nil)
 		return
 	}
-	_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "Reviewing the pull request again", th.PRNumber, th.PRURL)
 	if updated, err := s.store.GetThread(r.Context(), id); err == nil && updated != nil {
 		writeJSON(w, http.StatusOK, s.threadToUI(*updated))
 		return

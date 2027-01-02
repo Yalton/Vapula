@@ -125,8 +125,8 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			return
 		}
 		// Record the stop first: a running job then writes its own end over
-		// it, keeping its PR if it opened one.
-		if err := s.store.UpdateThreadResult(r.Context(), id, "stopped", "stopped by operator", th.PRNumber, th.PRURL); err != nil {
+		// it. The store writes the thread from the items it stops.
+		if _, err := s.store.StopWorkItemsForThread(r.Context(), id, th.Repo, threadExternalID(*th), time.Now()); err != nil {
 			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 			return
 		}
@@ -134,13 +134,9 @@ func (s *Server) registerThreadRoutes(directSvc jobs.DirectService) {
 			s.sessions.Cancel(id)
 		}
 		// A running job ends at whatever stage it is in (verify, publish, CI
-		// wait) and is not reattached after a restart; a job still waiting
-		// for a slot never launches.
-		if s.jobStops == nil || !s.jobStops.Stop(id) {
-			if _, err := s.store.StopQueuedWorkItemForThread(r.Context(), id, th.Repo, threadExternalID(*th), time.Now()); err != nil {
-				writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
-				return
-			}
+		// wait) and is not reattached after a restart.
+		if s.jobStops != nil {
+			s.jobStops.Stop(id)
 		}
 		if th, err = s.store.GetThread(r.Context(), id); err != nil || th == nil {
 			writeError(w, r, http.StatusNotFound, "thread not found", "id", nil)
@@ -264,6 +260,28 @@ func (s *Server) handleThreadMessage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": "queued"})
 }
 
+// enqueueAgain queues a new direct item for th, for a Retry or a hand-off
+// that found no item of the thread to queue again.
+func (s *Server) enqueueAgain(ctx context.Context, kind string, th store.Thread, agent, startFrom string, now time.Time) error {
+	body := map[string]any{"thread_id": th.ID, "contact": agent, "instruction": th.Instruction}
+	if startFrom != "" {
+		body[store.StartFromKey] = startFrom
+	}
+	if th.BaseBranch != "" { // the base the job API client chose
+		body["base_branch"] = th.BaseBranch
+	}
+	payload, _ := json.Marshal(body)
+	return s.store.EnqueueForThread(ctx, store.WorkItem{
+		ID:          kind + ":" + th.ID + ":" + now.UTC().Format("20060102T150405.000000000"),
+		SourceKind:  "direct",
+		Repo:        th.Repo,
+		ExternalID:  th.ID + "-" + kind + "-" + now.UTC().Format("150405"),
+		AgentID:     agent,
+		Priority:    1,
+		PayloadJSON: string(payload),
+	}, now)
+}
+
 func (s *Server) handleThreadRetry(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	th, err := s.store.GetThread(r.Context(), id)
@@ -289,29 +307,11 @@ func (s *Server) handleThreadRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !requeued {
-		body := map[string]any{
-			"thread_id":   id,
-			"contact":     th.Contact,
-			"instruction": th.Instruction,
+		if err := s.enqueueAgain(r.Context(), "retry", *th, th.Contact, startFrom, now); err != nil {
+			writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
+			return
 		}
-		if startFrom != "" {
-			body[store.StartFromKey] = startFrom
-		}
-		if th.BaseBranch != "" { // the base the job API client chose
-			body["base_branch"] = th.BaseBranch
-		}
-		payload, _ := json.Marshal(body)
-		_ = s.store.EnqueueWorkItem(r.Context(), store.WorkItem{
-			ID:          "retry:" + id + ":" + now.UTC().Format("20060102T150405.000000000"),
-			SourceKind:  "direct",
-			Repo:        th.Repo,
-			ExternalID:  id + "-retry-" + now.UTC().Format("150405"),
-			AgentID:     th.Contact,
-			Priority:    1,
-			PayloadJSON: string(payload),
-		}, now)
 	}
-	_ = s.store.UpdateThreadResult(r.Context(), id, "queued", "", th.PRNumber, th.PRURL)
 	if updated, err := s.store.GetThread(r.Context(), id); err == nil && updated != nil {
 		writeJSON(w, http.StatusOK, s.threadToUI(*updated))
 		return
@@ -337,37 +337,19 @@ func (s *Server) handleThreadHandoff(w http.ResponseWriter, r *http.Request) {
 	if releasedConflict(w, r, th) {
 		return
 	}
-	extID := strings.TrimPrefix(id, "bead-")
-	if prefix, _, ok := strings.Cut(th.Title, ": "); ok && strings.TrimSpace(prefix) != "" {
-		extID = strings.TrimSpace(prefix)
-	}
 	now := time.Now()
-	reassigned, err := s.store.ReassignWorkItemForThread(r.Context(), id, th.Repo, extID, target, now)
+	reassigned, err := s.store.ReassignWorkItemForThread(r.Context(), id, th.Repo, threadExternalID(*th), target, now)
 	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 		return
 	}
 	if !reassigned {
-		body := map[string]any{
-			"thread_id":   id,
-			"contact":     target,
-			"instruction": th.Instruction,
-		}
-		if th.BaseBranch != "" { // the base the job API client chose
-			body["base_branch"] = th.BaseBranch
-		}
-		payload, _ := json.Marshal(body)
-		_ = s.store.EnqueueWorkItem(r.Context(), store.WorkItem{
-			ID:          "handoff:" + id + ":" + now.UTC().Format("20060102T150405.000000000"),
-			SourceKind:  "direct",
-			Repo:        th.Repo,
-			ExternalID:  id + "-handoff-" + now.UTC().Format("150405"),
-			AgentID:     target,
-			Priority:    1,
-			PayloadJSON: string(payload),
-		}, now)
+		err = s.enqueueAgain(r.Context(), "handoff", *th, target, "", now)
 	}
-	if err := s.store.ReassignThread(r.Context(), id, target, "queued", ""); err != nil {
+	if err == nil {
+		err = s.store.SetThreadContact(r.Context(), id, target)
+	}
+	if err != nil {
 		writeError(w, r, http.StatusInternalServerError, err.Error(), "", nil)
 		return
 	}

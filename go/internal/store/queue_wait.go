@@ -25,7 +25,7 @@ type QueueWait struct {
 }
 
 // QueueWaitForThread explains the queued work item of a thread, matched the
-// same way as StopQueuedWorkItemForThread. It returns nil when the thread has
+// same way as StopWorkItemsForThread. It returns nil when the thread has
 // no queued item.
 func (s *Store) QueueWaitForThread(ctx context.Context, threadID, repo, externalID string, agentSlots map[string]int, holds UsageHolds, now time.Time) (*QueueWait, error) {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -154,10 +154,9 @@ func stuckItemTx(ctx context.Context, tx *sql.Tx, threadID, repo, externalID str
 	err := tx.QueryRowContext(ctx, `
 		SELECT id, agent_id, state, error_kind, error_detail FROM work_items
 		WHERE state IN (?, ?, ?)
-		  AND (external_id = ? OR (repo = ? AND LOWER(external_id) = LOWER(?)) OR payload_json LIKE ?)
+		  AND `+threadItems+`
 		ORDER BY updated_at DESC LIMIT 1
-	`, WorkStateHeld, WorkStateFailed, WorkStateNeedsOwner,
-		threadID, repo, externalID, `%"thread_id":"`+threadID+`"%`).Scan(&w.ItemID, &w.Agent, &w.Blocker, &kind, &detail)
+	`, threadItemArgs(threadID, repo, externalID, WorkStateHeld, WorkStateFailed, WorkStateNeedsOwner)...).Scan(&w.ItemID, &w.Agent, &w.Blocker, &kind, &detail)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
