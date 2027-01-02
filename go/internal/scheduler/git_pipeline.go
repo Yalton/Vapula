@@ -141,8 +141,6 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		js.Stage, js.Outcome = stageFinished, &saved
 		_ = js.save(dir)
 	}
-	g.finishAttempt(ctx, js, out)
-	g.noteFleetPull(ctx, item, js, dir, out)
 	hold := holdsWork(item, out.FinalState)
 	if keepsWork(item, js, out) && !stopped(ctx) {
 		note, keep := g.keepWork(ctx, item, js, dir, target)
@@ -150,8 +148,13 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		hold = hold || keep
 		if stopped(ctx) { // a stop ended the wait for the forge: do not requeue
 			out = g.finish(ctx, item, out)
+			stop := out
+			js.Outcome = &stop // a restart must not replay the requeue
+			_ = js.save(dir)
 		}
 	}
+	g.finishAttempt(context.WithoutCancel(ctx), js, out)
+	g.noteFleetPull(ctx, item, js, dir, out)
 	if hold {
 		out.Kept = g.holdWork(context.WithoutCancel(ctx), item, dir, js)
 	}

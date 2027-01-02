@@ -184,6 +184,10 @@ func TestSavingWorkDoesNotTrapAJob(t *testing.T) {
 		if out := f.g.ExecuteWorkItem(ctx, item); out.FinalState != store.WorkStateNeedsOwner || out.Phase != PhaseStopped {
 			t.Fatalf("stopped job ended %s/%s", out.FinalState, out.Phase)
 		}
+		tries, err := f.st.ListAttempts(context.Background(), "d-5")
+		if err != nil || len(tries) != 1 || tries[0].Phase != PhaseStopped {
+			t.Fatalf("the attempt history says %+v %v; want stopped", tries, err)
+		}
 	})
 	t.Run("cleanup", func(t *testing.T) {
 		f, item, _ := fixture(t, harnesses.OutcomeFailed)
