@@ -82,7 +82,7 @@ func queueFive(t *testing.T, base string) func() map[string]string {
 		"picks":  {"bot", "nova", ""},
 		"local":  {"bot", "qwen", ""},
 		"basic":  {"backups", "claude", ""},
-		"marked": {"bot", "claude", `,"owner_asked":"the owner asked for this fix"`},
+		"marked": {"owner", "claude", `,"owner_asked":"the owner asked for this fix"`},
 	}
 	ids := map[string]string{}
 	for name, j := range jobs {

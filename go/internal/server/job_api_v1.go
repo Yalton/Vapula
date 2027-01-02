@@ -19,6 +19,33 @@ import (
 	"vapula.dev/vapula/internal/store"
 )
 
+// ownerAskedRefusal answers a scoped client that sends owner_asked: work a
+// bot, automation or schedule starts may not carry the owner's mark.
+const ownerAskedRefusal = "owner_asked is the owner's"
+
+// ownerOnlyFields checks the job fields only an owner token may use, and
+// makes an absent past_usage_gate "inherit". False means it has answered.
+func ownerOnlyFields(w http.ResponseWriter, r *http.Request, c *VapulaAPIClient, pastGate *string, ownerAsked string) bool {
+	switch *pastGate {
+	case "":
+		*pastGate = "inherit"
+	case "inherit", "off":
+	case "on":
+		if c.scoped() {
+			writeError(w, r, http.StatusForbidden, "past_usage_gate on is the owner's", "past_usage_gate", nil)
+			return false
+		}
+	default:
+		writeError(w, r, http.StatusBadRequest, "past_usage_gate must be inherit, on or off", "past_usage_gate", nil)
+		return false
+	}
+	if ownerAsked != "" && c.scoped() {
+		writeError(w, r, http.StatusForbidden, ownerAskedRefusal, "owner_asked", nil)
+		return false
+	}
+	return true
+}
+
 // The bearer-token job API (vap-ygek.10; docs/job-api.md), ported from the
 // retired Python controller only as far as its callers use it: Ancilla's
 // orchestrator and the operation map list jobs and agents and submit direct
@@ -347,17 +374,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 			}
 			ref = order.WorkID
 		}
-		switch body.PastUsageGate {
-		case "":
-			body.PastUsageGate = "inherit"
-		case "inherit", "off":
-		case "on":
-			if c.scoped() {
-				writeError(w, r, http.StatusForbidden, "past_usage_gate on is the owner's", "past_usage_gate", nil)
-				return
-			}
-		default:
-			writeError(w, r, http.StatusBadRequest, "past_usage_gate must be inherit, on or off", "past_usage_gate", nil)
+		if !ownerOnlyFields(w, r, c, &body.PastUsageGate, body.OwnerAsked) {
 			return
 		}
 		if body.BaseBranch != "" && (!validBranchName.MatchString(body.BaseBranch) || strings.Contains(body.BaseBranch, "..")) {

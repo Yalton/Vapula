@@ -54,7 +54,8 @@ func jobsMCPTools() []map[string]any {
 				"start_from": str("A branch of repo to start from, such as saved earlier work; Vapula fetches it for the worker. The job still works on its own branch"),
 				"owner_asked": str("Only when the owner asked for this job: what they asked for, in a few words. " +
 					"It then passes Claude's weekly usage line (not the five-hour line) and the start is logged. " +
-					"Leave it out for work an automation, a schedule or another bot started on its own"),
+					"Leave it out for work an automation, a schedule or another bot started on its own. " +
+					"Only an owner token may set it; a scoped token is refused"),
 				"large": map[string]any{"type": "boolean", "description": "A large job: counted against the day's large-job budget " +
 					"(see large_job_budget) and refused with large_budget_exhausted past it. Needs a frontier agent (frontier, Nova) as contact. A frontier job whose task names a size:l bead (a bead: <id> line) counts as large without it"},
 			}, "task"),
