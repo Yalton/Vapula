@@ -219,7 +219,7 @@ func (s *Scheduler) launch(ctx context.Context, item *store.WorkItem, leaseTTL t
 	go func() {
 		defer s.wg.Done()
 		defer s.active.Add(-1)
-		s.runAsync(context.WithoutCancel(ctx), item, leaseTTL, nowFn)
+		s.runRecovered(context.WithoutCancel(ctx), item, leaseTTL, nowFn)
 	}()
 }
 
@@ -320,17 +320,8 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}()
 
-	jobCtx, untrack := s.Stops.track(ctx, itemThreadID(item))
-	outcome, held := s.holdBeforeStart(ctx, item)
-	if !held {
-		outcome = s.Executor.ExecuteWorkItem(jobCtx, item)
-	}
-	untrack()
+	outcome, executorState := s.execute(ctx, item)
 	hbCancel()
-	executorState := outcome.FinalState
-	if held {
-		executorState = "" // no executor ran, so none wrote the thread
-	}
 
 	maxLaunch := s.MaxLaunchFailures
 	if maxLaunch <= 0 {
