@@ -6,9 +6,10 @@
 FROM python:3.13-slim-trixie@sha256:3dd7cc108ec1493442514f5c2a871af6af0ec31d768ff6e378a93340c3b3db5f
 # build-essential, so a dependency without a wheel can compile. ffmpeg (with
 # ffprobe), because media test fixtures call it (SlopSuite chef/render, vap-oho0).
+# libsm6 and libice6, because Blender 4.5 needs libSM.so.6 and libICE.so.6 (vap-ue840).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash build-essential ca-certificates curl ffmpeg git jq procps unzip xz-utils \
+        bash build-essential ca-certificates curl ffmpeg git jq libice6 libsm6 procps unzip xz-utils \
     && rm -rf /var/lib/apt/lists/*
 # The same uv and pytest as the fleet worker image. A project's own
 # dependencies are installed by its run command.
