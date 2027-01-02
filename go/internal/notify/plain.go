@@ -148,7 +148,7 @@ func FaultPhone(repo, phase string) string {
 	if phase == "disk_full" {
 		return "Vapula's state disk is almost full."
 	}
-	if phase == "watch_panicked" {
+	if phase == "watch_panicked" || phase == "job_panicked" {
 		return "Part of Vapula crashed."
 	}
 	if phase == "config_mistake" {
