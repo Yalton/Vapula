@@ -320,7 +320,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}()
 
-	jobCtx, untrack := s.Stops.track(ctx, itemThreadID(item))
+	jobCtx, untrack := s.Stops.track(withForgeAwayReport(ctx, s.FileAgentFault), itemThreadID(item))
 	outcome, held := s.holdBeforeStart(ctx, item)
 	if !held {
 		outcome = s.Executor.ExecuteWorkItem(jobCtx, item)

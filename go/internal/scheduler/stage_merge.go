@@ -109,7 +109,12 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	if maxRebases <= 0 {
 		maxRebases = config.DefaultLimits().MaxRebases
 	}
-	hasCI, _ := g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
+	var hasCI bool
+	// An error leaves hasCI false: the PR then waits for the owner.
+	_ = retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
+		hasCI, e = g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
+		return e
+	})
 	// Every PR is reviewed once its CI is green, whoever merges it
 	// (vap-fx5p). A rebase onto the base after a merge conflict is not
 	// reviewed again: it brings in only the base's commits, and at most a
@@ -293,14 +298,20 @@ func (g GitPipelineExecutor) waitForCI(
 	}
 	deadline := time.Now().Add(waitTimeout)
 	noneSince := time.Time{}
+	var wait forgeWait
 	for {
 		state, err := g.Forge.GetCIStatus(ctx, owner, repoName, headSHA)
 		if err != nil && !adapters.IsTransient(err) {
 			return adapters.CINone, fmt.Errorf("poll CI status: %w", err)
 		}
 		if err != nil {
-			// The forge is down for a while: keep waiting until the deadline.
+			// The forge is down for a while: keep waiting until the deadline,
+			// which does not run while the forge is away.
 			state = adapters.CIPending
+			if forgeAway(err) {
+				wait.note(ctx, err)
+				deadline = time.Now().Add(waitTimeout)
+			}
 		}
 		switch state {
 		case adapters.CISuccess, adapters.CIFailure:

@@ -390,8 +390,16 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `max_rebases` | `2` | rebases of a PR after a merge conflict |
 | `max_ci_repairs` | `3` | agent rounds that fix a PR whose CI failed: each gets the failing CI log lines, and its fix is pushed to the PR |
 | `max_review_repairs` | `2` | agent rounds that fix what the PR reviewer asked to change, before the PR goes to the owner |
-| `forge_retry_window` | `2m` | how long a starting job retries a forge that is down before it is requeued |
+| `forge_retry_window` | `2m` | how long a starting job retries a forge that answers with errors before it is requeued |
 | `publish_retry_window` | `15m` | the same, once the work is committed and only publishing remains |
+
+**A forge that is away** (no connection, or a proxy answering 502, 503, 504 or
+520 to 524 for it) is waited for without limit, by both windows and by the CI
+wait: the job stays where it is, keeps its work and its agent slot, and runs no
+model meanwhile, then goes on when the forge answers. After 30 minutes the
+waiting jobs file one fault for an agent. Stopping the job ends the wait.
+A forge that answers and refuses (401, 403, 404, a rejected push) ends the
+step at once, and one that answers 500 or 429 is retried for the window.
 
 Per-agent slots (`max_concurrent`) and `idle_minutes` stay in the agent
 settings; a repository's `.fleet.json` cannot change these limits.

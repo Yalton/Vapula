@@ -259,13 +259,13 @@ type jobRun struct {
 //     forge (OpenOrUpdatePR; the PR saved in verifySnapshot.PR) instead of
 //     making it again.
 //   - Errors: transient ones are retried, and other errors end the job. A
-//     forge that is down is retried (retryWhileForgeDown); before any work
-//     exists the item is then requeued (PhaseForgeUnavailable), and once the
-//     work is committed it waits longer (publishRetryWindow) and goes to the
-//     owner, because a requeue would throw the work away. A model server
-//     that is down requeues the item (model_unavailable). In the CI and
-//     merge stage only the CI poll rides out a forge that is down; the merge,
-//     the rebase push and the PR reads do not retry yet (vap-poba).
+//     forge that is away is waited for where the job is, with no limit
+//     (retryWhileForgeDown, waitForCI). A forge that answers and fails is
+//     retried for a window; before any work exists the item is then requeued
+//     (PhaseForgeUnavailable), and once the work is committed it waits longer
+//     (publishRetryWindow) and goes to the owner, because a requeue would
+//     throw the work away. A model server that is down requeues the item
+//     (model_unavailable).
 //
 // Stages, in order: start (stage_start.go: clone, worker, saved state), agent
 // (stage_agent.go), check and repair (stage_check.go with worker_verify.go),
