@@ -106,6 +106,21 @@ func TestStopEndsAJobThatWaitsForTheOwner(t *testing.T) {
 	}
 }
 
+// Release refuses a change a guard stopped by this mark (scheduler/release.go).
+func TestStopKeepsTheTamperMark(t *testing.T) {
+	_, ts, st := newTestServer(t)
+	actionFixture(t, st, "queued", "")
+	ctx := context.Background()
+	if _, err := st.TransitionWorkItem(ctx, "direct:d-a1", store.WorkStateNeedsOwner, "tamper_check", "tamper", "changed a guard", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	postAction(t, ts.URL, "stop", "")
+	item, _, err := st.WorkItemByID(ctx, "direct:d-a1")
+	if err != nil || item.Phase != "stopped" || item.ErrorKind != "tamper" {
+		t.Fatalf("item = %s/%s, %v; want stopped, still tamper", item.Phase, item.ErrorKind, err)
+	}
+}
+
 func TestReviewAgainAfterStop(t *testing.T) {
 	_, ts, st := newTestServer(t)
 	actionFixture(t, st, "needs_owner", store.PhaseReviewFailed)
