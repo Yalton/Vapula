@@ -18,13 +18,13 @@ func (g GitPipelineExecutor) startFromBranch(ctx context.Context, item *store.Wo
 	if strings.HasPrefix(from, "-") || strings.Contains(from, "..") {
 		return fmt.Sprintf("start_from %q is not a valid branch name", from)
 	}
-	if out, err := runGit(ctx, repoDir, askpass, "fetch", "-q", "origin", "+refs/heads/"+from+":refs/remotes/origin/"+from); err != nil {
+	if out, err := g.gitToForge(ctx, repoDir, askpass, "fetch", "-q", "origin", "+refs/heads/"+from+":refs/remotes/origin/"+from); err != nil {
 		return fmt.Sprintf("could not fetch the start_from branch %s: %s", from, strings.TrimSpace(out))
 	}
 	if out, err := runGit(ctx, repoDir, askpass, "checkout", "-q", "-B", branch, "refs/remotes/origin/"+from); err != nil {
 		return fmt.Sprintf("could not start %s from %s: %s", branch, from, strings.TrimSpace(out))
 	}
-	if out, err := runGit(ctx, repoDir, askpass, "push", "-q", "--force", "origin", "HEAD:refs/heads/"+branch); err != nil {
+	if out, err := g.gitToForge(ctx, repoDir, askpass, "push", "-q", "--force", "origin", "HEAD:refs/heads/"+branch); err != nil {
 		return fmt.Sprintf("could not push %s at the head of %s: %s", branch, from, strings.TrimSpace(out))
 	}
 	sha, err := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD")

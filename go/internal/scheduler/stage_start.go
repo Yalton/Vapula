@@ -94,9 +94,9 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 		return nil, out, false
 	}
 	branch := BranchName(item.ExternalID)
-	continued, out, err := checkoutItemBranch(ctx, item, repoDir, askpass, branch, baseBranch)
+	continued, out, err := g.takeUpBranch(ctx, item, repoDir, askpass, branch, baseBranch)
 	if err != nil {
-		return envBlocked("git checkout of " + branch + " failed: " + out)
+		return nil, checkoutFailed(branch, out, err), false
 	}
 	if from := store.StartFrom(item.PayloadJSON); from != "" && itemBench(item) == nil {
 		if problem := g.startFromBranch(ctx, item, repoDir, askpass, branch, from); problem != "" {
@@ -510,4 +510,14 @@ func promptSteps(item *store.WorkItem, repoDir, baseBranch, prompt string) (stri
 		tryIt += alreadyDoneInstruction(baseBranch)
 	}
 	return prompt, tryIt, nil
+}
+
+// checkoutFailed is how a job ends whose branch could not be taken up: queued
+// again while the forge is down, else blocked on its environment.
+func checkoutFailed(branch, out string, err error) ExecutionOutcome {
+	detail := "git checkout of " + branch + " failed: " + out
+	if forgeDown(err) {
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: detail}
+	}
+	return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: detail}
 }
