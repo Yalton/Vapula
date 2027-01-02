@@ -99,6 +99,7 @@ func (s *Server) checkDefaultBranches(ctx context.Context) {
 		}
 	}
 	if len(repos) == 0 || s.forge == nil {
+		s.defaultBranch.pass = "" // a list put back later is said again
 		return
 	}
 	reader, ok := s.forge.(adapters.BranchStatusReader)
