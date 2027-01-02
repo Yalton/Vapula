@@ -101,6 +101,11 @@ func TestGitCannotConnectIsAway(t *testing.T) {
 	if err == nil || !forgeAway(gitOp(out, err)) {
 		t.Fatalf("not taken as away: %q %v", out, err)
 	}
+	// A server that takes the connection and never answers ends this way.
+	hung := "fatal: unable to access 'http://forge/o/r.git/': Operation timed out after 300000 milliseconds with 0 bytes received"
+	if !forgeAway(&gitError{out: hung}) {
+		t.Fatalf("not taken as away: %q", hung)
+	}
 }
 
 // Taking up an earlier branch and starting from a named one wait for a forge

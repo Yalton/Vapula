@@ -111,6 +111,7 @@ var awayGitErrors = []string{
 	"connection reset by peer",
 	"connection refused",
 	"connection timed out",
+	"operation timed out",
 	"failed to connect",
 	"could not resolve host",
 	"no route to host",
