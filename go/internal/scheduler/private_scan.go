@@ -163,11 +163,10 @@ func (g GitPipelineExecutor) markRestored(ctx context.Context, item *store.WorkI
 // scanPush refuses a push whose commits or messages since the base branch
 // hold private data. The error names the kind and the file, never the text.
 func scanPush(ctx context.Context, repoDir, askpass string) error {
-	gd := filepath.Join(repoDir, ".git") // a held checkout: the host's own
-	if hostGitEnv(repoDir) != nil {
-		gd = hostGitDir(repoDir)
+	if hostGitEnv(repoDir) == nil {
+		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(gd, "vapula-private-scan"))
+	raw, err := os.ReadFile(filepath.Join(hostGitDir(repoDir), "vapula-private-scan"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

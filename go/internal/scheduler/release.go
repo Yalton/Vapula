@@ -15,14 +15,13 @@ import (
 // Releasing a chat (vap-dqju.5): the owner ends a stopped direct job by
 // having its unpublished work pushed to a branch of its own, so they can go
 // on from it by hand. The work is the bundle the job left in held-work
-// (holdWork), or a checkout an earlier vapulad kept; a job that left neither
-// has nothing to release.
+// (holdWork); a job that left none has nothing to release.
 
 // ReleaseBranchPrefix starts every branch a release pushes.
 const ReleaseBranchPrefix = "vapula/released/"
 
 var (
-	// ErrNothingToRelease: the job left no checkout, or no change in it that
+	// ErrNothingToRelease: the job left no held bundle, or no change in it that
 	// the forge does not already have.
 	ErrNothingToRelease = errors.New("this chat has no unpublished work on the Vapula host to release")
 	// ErrReleaseRefused: a guard stopped the job's change, and pushing it
@@ -38,16 +37,13 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 		return "", ErrReleaseRefused
 	}
 	bundle, fork := g.heldBundle(filepath.Base(g.namedJobDir(item)))
-	repo := g.HeldCheckoutDir(item)
 	if bundle == "" {
-		if st, err := os.Stat(filepath.Join(repo, ".git")); repo == "" || err != nil || !st.IsDir() {
-			if g.Store != nil { // the record says what became of the work
-				if kept := g.Store.ThreadKept(ctx, threadID); kept != "" {
-					return "", fmt.Errorf("%w (%s)", ErrNothingToRelease, kept)
-				}
+		if g.Store != nil { // the record says what became of the work
+			if kept := g.Store.ThreadKept(ctx, threadID); kept != "" {
+				return "", fmt.Errorf("%w (%s)", ErrNothingToRelease, kept)
 			}
-			return "", ErrNothingToRelease
 		}
+		return "", ErrNothingToRelease
 	}
 	target, err := adapters.ParseRepoTarget(item.Repo, g.ForgeURL, g.ForgeToken, g.GitHubToken)
 	if err != nil {
@@ -66,14 +62,12 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	// Everything not on the forge goes out as one commit, after the same
 	// cleanup and guards a published change gets (publishWork): a job
 	// stopped mid-run never reached them.
-	if bundle != "" {
-		repo = filepath.Join(tmp, "repo")
-		if err := restoreHeld(ctx, repo, askpass, target.CloneURL, bundle, fork); err != nil {
-			return "", err
-		}
-		if err := g.markRestored(ctx, item, target, repo, askpass, fork); err != nil {
-			return "", err
-		}
+	repo := filepath.Join(tmp, "repo")
+	if err := restoreHeld(ctx, repo, askpass, target.CloneURL, bundle, fork); err != nil {
+		return "", err
+	}
+	if err := g.markRestored(ctx, item, target, repo, askpass, fork); err != nil {
+		return "", err
 	}
 	// The job's broker grant was revoked when it ended, so no secret of its
 	// own is left to look for; sign-in files and tokens still are.
@@ -103,10 +97,8 @@ func (g GitPipelineExecutor) Release(ctx context.Context, item *store.WorkItem, 
 	if out, err := runGit(ctx, repo, askpass, "push", "origin", sha+":refs/heads/"+branch); err != nil {
 		return "", fmt.Errorf("git push: %s", out)
 	}
-	if bundle != "" {
-		_ = os.Remove(bundle) // the forge holds it now
-		g.recordKept(ctx, item.ID, "The unpublished work was pushed to branch "+branch+"; the bundle is removed from the Vapula host.")
-	}
+	_ = os.Remove(bundle) // the forge holds it now
+	g.recordKept(ctx, item.ID, "The unpublished work was pushed to branch "+branch+"; the bundle is removed from the Vapula host.")
 	return branch, nil
 }
 

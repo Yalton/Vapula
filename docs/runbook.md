@@ -349,10 +349,6 @@ files). Vapula keeps at most 100 bundles for up to 14 days, removes the oldest
 first, and logs each removal. It prunes at start, once a day and after each new
 bundle.
 
-A vapulad before this one kept whole checkouts in `<state dir>/held-checkouts/`.
-Vapula no longer adds to or prunes that directory; releasing a chat still reads
-it.
-
 Each deploy that rebuilds vapulad puts its binaries in
 `~/agent-fleet/releases/<commit>/` and points `~/agent-fleet/current` at it.
 Every deploy then keeps the newest 5 releases and always the live one
