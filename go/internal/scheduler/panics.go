@@ -105,17 +105,25 @@ func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leas
 	if problem == "" {
 		return
 	}
+	written := end.FinalState // the state the thread already says, if any
 	switch end.FinalState {
 	case "": // the attempt never returned
 		end = s.panickedOutcome(ctx, item, problem)
 	case store.WorkStateQueued:
-		end.FinalState, end.Phase, end.ErrorDetail = store.WorkStateNeedsOwner, PhaseJobPanicked, problem
+		// The detail may say where unfinished work was saved: it stays.
+		written = ""
+		end.FinalState, end.Phase, end.ErrorKind = store.WorkStateNeedsOwner, PhaseJobPanicked, ""
+		end.ErrorDetail = strings.TrimSpace(end.ErrorDetail + " " + problem)
 	}
-	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, end, "", nowFn()) })
+	stored := end // what will be stored: a waiting follow-up queues the job
+	Recovered("job "+item.ID+" follow-up", func() { stored = s.asStored(ctx, item, end) })
+	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, end, written, nowFn()) })
 	Recovered("job "+item.ID+" bead", func() {
-		s.recordBeadOutcome(ctx, item, end, nowFn)
-		if namedBeadEnded(end) {
-			s.releaseNamedBead(ctx, item, end)
+		s.recordBeadOutcome(ctx, item, stored, nowFn)
+		if stored.FinalState == store.WorkStateDone && stored.Phase == "merged" {
+			s.settleNamedBead(ctx, item, true, stored.PRNumber, stored.PRURL)
+		} else if namedBeadEnded(stored) {
+			s.releaseNamedBead(ctx, item, stored)
 		}
 	})
 	// Filed here, not through signalEnd, which may be what panicked.
