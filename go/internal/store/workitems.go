@@ -545,7 +545,7 @@ func (s *Store) ListInterruptedWorkItems(ctx context.Context, ownerID string) ([
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, source_kind, repo, external_id, epic_id, agent_id, priority,
 		       state, phase, error_kind, error_detail, depends_on_json, payload_json,
-		       lease_owner, attempts, infra_attempts
+		       lease_owner, attempts, infra_attempts, pr_number, pr_url
 		FROM work_items
 		WHERE state IN (?, ?) AND lease_owner = ?
 		ORDER BY created_at ASC, id ASC
@@ -560,7 +560,7 @@ func (s *Store) ListInterruptedWorkItems(ctx context.Context, ownerID string) ([
 		var depsJSON string
 		if err := rows.Scan(&w.ID, &w.SourceKind, &w.Repo, &w.ExternalID, &w.EpicID, &w.AgentID,
 			&w.Priority, &w.State, &w.Phase, &w.ErrorKind, &w.ErrorDetail, &depsJSON, &w.PayloadJSON,
-			&w.LeaseOwner, &w.Attempts, &w.InfraAttempts); err != nil {
+			&w.LeaseOwner, &w.Attempts, &w.InfraAttempts, &w.PRNumber, &w.PRURL); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(depsJSON), &w.DependsOn)

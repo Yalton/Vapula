@@ -559,3 +559,38 @@ func TestALateSaveKeepsTheRecordOfTheBundle(t *testing.T) {
 		t.Fatalf("after the late save the record lost the bundle: %q", f.kept())
 	}
 }
+
+// vap-eyul2: a restart reads the item's pull request, so the work of a job
+// that has one is held and not pushed, as at any other stop.
+func TestARestartHoldsTheWorkOfAnItemThatHasAPullRequest(t *testing.T) {
+	d := &killedDriver{stopAfterEditDriver{edits: []map[string]string{{"work.txt": "half done\n"}},
+		outcomes: []harnesses.RunResult{{}}}}
+	f := newKeepWorkFixture(t, d)
+	ctx := context.Background()
+	item, ok, err := f.st.ClaimNextWorkItem(ctx, "vapulad", map[string]int{"frontier": 1}, time.Minute, time.Now())
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	died := make(chan struct{})
+	go func() {
+		defer close(died)
+		f.g.ExecuteWorkItem(ctx, item)
+	}()
+	<-died
+	if err := f.st.SetWorkItemPR(ctx, f.id, 7, "https://forge.example/org/r/pulls/7", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Its worker is gone, so the restart saves rather than reattaches.
+	js, err := loadJobState(f.g.namedJobDir(item))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.g.containers().Remove(js.WorkerName)
+	s := &Scheduler{Store: f.st, Executor: f.g, OwnerID: "vapulad"}
+	if _, err := s.ReattachInterrupted(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(f.branchFiles(), "work.txt") || len(heldBundles(f.state)) != 1 {
+		t.Fatalf("branch %q, held %v; want the work held and not pushed", f.branchFiles(), heldBundles(f.state))
+	}
+}
