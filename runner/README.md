@@ -295,7 +295,7 @@ are open to change once step 1 has been measured.
 | `max_runs` | 2 | Runs at once, counted from the accepted upload until the run's directory is gone. Registered with the controller, which sends no run to a host that has this many. |
 | `max_connections` | 32 | Connections at once; one more is closed at once. Must be above `max_runs`. |
 | `max_connections_per_address` | 8 (mine) | Connections at once from one source address; one more is closed at once. At most `max_connections`. Machines behind one address translation share it. |
-| `default_cpus` | 4 (spec) | Cores for a request that names none. |
+| `default_cpus` | 2 | Cores for a request that names none. |
 | `max_cpus` | every core | The most one request may ask for. Registered with the controller, which sends no larger run here. |
 | `pool_cpus` | `max_cpus`, or every core | A whole number: the cores this host gives to the pool over all its runs at once. The controller counts each run's cores down from it. Set it above `max_cpus` to hold several runs of up to `max_cpus` each. |
 | `default_memory`, `max_memory` | `8g`, `8g` | Memory limit for a run, and the most a request may ask for (a number with `b`, `k`, `m` or `g`). |

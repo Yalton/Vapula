@@ -207,7 +207,7 @@ _PROFILE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 def run_file_name(profile=None):
     """The repository file a run reads: run.toml, or run.NAME.toml for a profile."""
     return RUN_FILE if not profile else f".vapula/run.{profile}.toml"
-DEFAULT_CPUS = 4                    # the spec's; Vapula counts a run's cores, so the request always says
+DEFAULT_CPUS = 2                    # a 4-core pool host takes two; Vapula counts cores, so the request always says
 MAX_ROUTER_WAIT = 600               # seconds; the longest Vapula holds a request that waits for a host
 MAX_WAIT = 14400                    # seconds; the longest --wait: a longer wait than one request asks again
 EARLY_PAUSE = 10                    # seconds at most before asking again when "no host free" came before its span was over
@@ -2267,7 +2267,7 @@ def main(argv=None):
     running.add_argument("--gpus", action="store_true",
                          help="give the run the host's GPUs (default: .vapula/run.toml gpus); pair with --requires gpu")
     running.add_argument("--cpus", type=_positive, metavar="N",
-                         help="cores to request (default: .vapula/run.toml, else 4)")
+                         help=f"cores to request (default: .vapula/run.toml, else {DEFAULT_CPUS})")
     running.add_argument("--memory", metavar="SIZE",
                          help="memory limit to request, e.g. 8g or 4096m (default: .vapula/run.toml, else the runner's)")
     running.add_argument("--timeout", type=_positive, metavar="SECONDS",
