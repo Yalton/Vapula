@@ -105,15 +105,14 @@ func (c CLIBeadsClient) timeout() time.Duration {
 func (c CLIBeadsClient) run(ctx context.Context, database string, args ...string) ([]byte, error) {
 	rctx, cancel := context.WithTimeout(ctx, c.timeout())
 	defer cancel()
-	dir := ""
+	// A database is the beads folder bd runs in. A bare database name is not
+	// one: bd 1.4 finds nothing by it, so it is refused here with the reason.
 	if database != "" {
-		if st, err := os.Stat(database); err == nil && st.IsDir() {
-			dir = database
-		} else {
-			args = append(args, "--db", database)
+		if st, err := os.Stat(database); err != nil || !st.IsDir() {
+			return nil, fmt.Errorf("bd %s: no beads folder for %q", strings.Join(args, " "), database)
 		}
 	}
-	cmd := BDCommand(rctx, c.Bin, dir, args...)
+	cmd := BDCommand(rctx, c.Bin, database, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

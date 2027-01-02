@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -260,8 +261,12 @@ func (s *Server) handlePinProjectBead(w http.ResponseWriter, r *http.Request, ps
 		return
 	}
 	dir := s.resolveBeadsDir(pr.Repo)
-	if dir == "" {
+	if dir == "" && filepath.IsAbs(pr.Database) {
 		dir = pr.Database
+	}
+	if dir == "" {
+		writeError(w, r, http.StatusServiceUnavailable, "No beads folder was found for "+pr.Repo+"; nothing was changed.", "", nil)
+		return
 	}
 	b, err := s.projectBeads.Get(r.Context(), dir, bead)
 	if err != nil && !errNoBead(err) {

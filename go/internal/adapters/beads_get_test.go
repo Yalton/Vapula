@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -22,5 +23,22 @@ func TestCLIBeadsGetReadsAClosedBead(t *testing.T) {
 	}
 	if _, err := (CLIBeadsClient{Bin: bd}).Get(context.Background(), dir, "other"); err == nil {
 		t.Fatal("Get of a bead bd cannot show returned no error")
+	}
+}
+
+// bd 1.4 finds nothing by a bare database name, so it is refused before bd
+// runs (vap-lnmdg).
+func TestABareDatabaseNameNeverReachesBd(t *testing.T) {
+	ran := filepath.Join(t.TempDir(), "ran")
+	bd := filepath.Join(t.TempDir(), "bd")
+	if err := os.WriteFile(bd, []byte("#!/bin/sh\ntouch "+ran+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := CLIBeadsClient{Bin: bd}.ListReady(context.Background(), "vap")
+	if err == nil || !strings.Contains(err.Error(), `no beads folder for "vap"`) {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("bd ran")
 	}
 }
