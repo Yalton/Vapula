@@ -103,7 +103,8 @@ func (g GitPipelineExecutor) judgedByCI(ctx context.Context, vs *verifySession, 
 // unrunNote says on a PR that CI judges which command did not run.
 func (v *verifySession) unrunNote() string {
 	return fmt.Sprintf("The verify command `%s` could not run in the worker, which lacks %s, on `%s` too. "+
-		"The repository's own checks judge this change: what the command does after that point did not run.",
+		"The repository's own checks judge this change: what the command does after that point did not run, and a real failure "+
+		"that ends with the same exit code looks the same here, so only those checks would catch it.",
 		shortCommand(v.commandText()), v.envMissing, v.baseBranch)
 }
 

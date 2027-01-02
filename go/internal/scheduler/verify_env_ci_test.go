@@ -71,7 +71,8 @@ func TestMissingToolThatReachesForDockerIsMergedOnGreenCI(t *testing.T) {
 	forge := green()
 	out, _ := runNoTool(t, dockerFallback, "agent", forge)
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" || len(forge.mergeReqs) != 1 ||
-		strings.HasPrefix(forge.prTitles[0], "WIP:") || !strings.Contains(out.ErrorDetail, "lacks a Docker daemon") {
+		strings.HasPrefix(forge.prTitles[0], "WIP:") || !strings.Contains(out.ErrorDetail, "lacks a Docker daemon") ||
+		!strings.Contains(out.ErrorDetail, "same exit code") {
 		t.Fatalf("outcome = %+v titles=%q merges=%d, want done/merged", out, forge.prTitles, len(forge.mergeReqs))
 	}
 }
