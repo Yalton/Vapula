@@ -121,26 +121,37 @@ func TestSchedulerKeepsRequeuingWhileTheForgeIsDown(t *testing.T) {
 	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "b", SourceKind: "bead", ExternalID: "b", Repo: "o/r", EpicID: "ep", AgentID: "local"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	// A later job of a repository the forge serves, for the same slot.
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "c", SourceKind: "bead", ExternalID: "c", Repo: "o/fine", EpicID: "ep", AgentID: "local"}, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
 	defer func(d time.Duration) { forgeAwayFaultAfter = d }(forgeAwayFaultAfter)
 	forgeAwayFaultAfter = 0
 	var faults []AgentFault
 	runs, down := 0, config.DefaultLimits().MaxStarts+3
 	sched := &Scheduler{OwnerID: "v", Store: st, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute,
 		FileAgentFault: func(_ context.Context, f AgentFault) error { faults = append(faults, f); return nil },
-		Executor: &stubWorkExecutor{fn: func(*store.WorkItem) ExecutionOutcome {
+		Executor: &stubWorkExecutor{fn: func(it *store.WorkItem) ExecutionOutcome {
+			if order = append(order, it.ID); it.ID == "c" {
+				return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged"}
+			}
 			if runs++; runs > down {
 				return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged"}
 			}
 			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorDetail: "get repo: 500"}
 		}}}
-	for i := 0; i <= down; i++ {
+	for i := 0; i <= down+1; i++ {
 		if n, err := sched.Tick(ctx, 1); n != 1 || err != nil {
 			t.Fatalf("tick %d = %d, %v", i, n, err)
 		}
 		sched.Wait()
 	}
 	items, _ := st.ListWorkItemsByEpic(ctx, "ep")
-	if len(items) != 1 || items[0].State != store.WorkStateDone || runs != down+1 {
+	if order[1] != "c" {
+		t.Fatalf("order = %v; the waiting job holds up the other", order)
+	}
+	if len(items) != 2 || items[0].State != store.WorkStateDone || runs != down+1 {
 		t.Fatalf("items = %+v after %d runs; want done once the forge answers", items, runs)
 	}
 	if len(faults) != 1 || faults[0].Title != forgeAwayTitle {

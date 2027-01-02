@@ -234,6 +234,8 @@ func (f *ForgejoClient) CommitStatuses(ctx context.Context, owner, repo, sha str
 		}
 		if state == "pending" && (st.Description == "Waiting to run" || st.Description == "Blocked by required conditions") {
 			state = CheckQueued
+		} else if state == "skipped" {
+			state = "success" // as GitHub's
 		}
 		out = append(out, CommitStatus{Context: st.Context, State: state, TargetURL: st.TargetURL, At: st.UpdatedAt})
 	}

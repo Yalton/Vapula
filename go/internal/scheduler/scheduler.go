@@ -145,9 +145,8 @@ type Scheduler struct {
 	// (vap-yk2y.3); nil sends nothing.
 	Signals *notify.Signals
 
-	// forgeOut is how long jobs have been queued again for a forge that fails.
-	forgeMu  sync.Mutex
-	forgeOut forgeWait
+	// forgeOut is, by repository, the forgeWait of jobs queued again for it.
+	forgeOut sync.Map
 
 	wg     sync.WaitGroup
 	active atomic.Int64
@@ -356,14 +355,15 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	if maxInfra <= 0 {
 		maxInfra = config.DefaultLimits().MaxInfraRequeues
 	}
-	s.forgeMu.Lock()
 	if outcome.Phase == PhaseForgeUnavailable {
 		_ = s.Store.UncountStart(ctx, item.ID)
-		s.forgeOut.note(withForgeAwayReport(ctx, s.FileAgentFault), errors.New(outcome.ErrorDetail))
-	} else {
-		s.forgeOut = forgeWait{} // the job got past the forge
+		since, _ := s.forgeOut.LoadOrStore(item.Repo, forgeWait{})
+		wait := since.(forgeWait)
+		wait.note(withForgeAwayReport(ctx, s.FileAgentFault), errors.New(outcome.ErrorDetail))
+		s.forgeOut.Store(item.Repo, wait)
+	} else if !held {
+		s.forgeOut.Delete(item.Repo)
 	}
-	s.forgeMu.Unlock()
 
 	if outcome.Phase == "model_unavailable" {
 		// Counted apart from item.Attempts, which also counts restart requeues.
