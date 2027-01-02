@@ -1293,6 +1293,16 @@ once became yalt/orchestrator PR 166).
   output. Vapula never merges it, the bead stays open, and the item goes to
   the owner as `verify_failed_pr_open`. A later run that passes rewrites the
   title without `WIP:`.
+- **The worker image lacks a tool:** the command fails as it does on the base
+  branch, with the same exit code, because a program is not found (also after
+  one repair turn) or there is no Docker daemon. With CI workflows in the repository, Vapula opens a
+  normal pull request whose body names the command that could not run, and the
+  checks judge it: green on the pushed commit merges it as usual (review and
+  merge authority still apply), red gets the CI repair rounds. With no check
+  on that commit, or checks still running at the wait limit, nothing is merged,
+  the title gets `WIP:` and the job ends `verify_failed_pr_open`. With no CI
+  workflow, or for a missing network, it ends that way at once. Green checks say nothing about what the command does after the missing
+  tool (`a && b`), so the repository's CI has to cover it.
 
 Before the squashed commit is made, and before a CI repair round's commit is
 pushed, Vapula checks the change itself:

@@ -137,7 +137,10 @@ type verifySession struct {
 	// envMissing names what the worker lacks when the verify command
 	// cannot pass in it, base branch included (verify_env.go).
 	envMissing string
-	pr         *adapters.PullRequest // the job's PR once it is open
+	// repoHasCI is the forge's answer whether the base branch has CI, once
+	// asked (judgedByCI); not saved.
+	repoHasCI *bool
+	pr        *adapters.PullRequest // the job's PR once it is open
 
 	// onStage, when set, records the job's stage and this session's state
 	// (job.json), so a vapulad restart resumes where the job was.
@@ -257,6 +260,7 @@ func (v *verifySession) afterTurn(ctx context.Context, emit func(harnesses.Event
 // true when the run failed and the agent should repair it.
 func (v *verifySession) check(ctx context.Context, emit func(harnesses.Event)) bool {
 	cmd := v.command()
+	v.envMissing = "" // what an earlier run lacked says nothing about this one
 	res, err := v.runMain(ctx, cmd, emit)
 	if err == errNotCommitted {
 		v.state = verifyIncomplete
@@ -507,7 +511,9 @@ func (v *verifySession) reverify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if res.ExitCode != 0 {
+	// A run that still lacks only the same tool is judged by CI again.
+	what, _ := missingEnv(res.Output)
+	if res.ExitCode != 0 && !(v.ciJudges() && what == v.envMissing && res.ExitCode == v.lastExit) {
 		return fmt.Errorf("verify failed after rebase (exit %d): %s", res.ExitCode, tailText(res.Output, 2000))
 	}
 	return nil

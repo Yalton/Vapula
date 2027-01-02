@@ -93,14 +93,15 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 
 	failing := vs.state == verifyFailing || vs.state == verifyIncomplete
 	prTitle := commitMsg
-	if failing {
+	judged := g.judgedByCI(ctx, vs, forgeOwner, repoName, baseBranch)
+	if failing && !judged {
 		// Forgejo and Gitea refuse to merge a PR whose title starts with WIP:.
 		prTitle = "WIP: " + commitMsg
 	}
 	// OpenOrUpdatePR finds the PR an earlier attempt opened, so it is safe to retry.
 	var pr adapters.PullRequest
 	err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
-		pr, e = g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, prTitle, prBody(vs))
+		pr, e = g.Forge.OpenOrUpdatePR(ctx, forgeOwner, repoName, branch, baseBranch, prTitle, prBody(vs, judged))
 		return e
 	})
 	if err != nil {
@@ -115,15 +116,18 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 // steps.
 func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.WorkItem, vs *verifySession,
 	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID string, pr adapters.PullRequest) ExecutionOutcome {
-	if vs.envMissing != "" {
-		// Short, with no output: the PR body has it (vap-i355).
-		return ExecutionOutcome{
-			FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed_pr_open", ErrorKind: "code_fail",
-			ErrorDetail: fmt.Sprintf("%s. PR #%d is open and will not be merged.", vs.failureSummary(), pr.Number),
-			PRNumber:    pr.Number, PRURL: pr.URL,
+	judged := g.judgedByCI(ctx, vs, forgeOwner, repoName, baseBranch)
+	if vs.envMissing != "" && !judged {
+		return vs.envStopped(pr)
+	}
+	if judged {
+		// The checks that count ran on the commit this job pushed, whatever
+		// the forge still says the PR's head is.
+		if sha, err := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD"); err == nil {
+			pr.HeadSHA = strings.TrimSpace(sha)
 		}
 	}
-	if vs.state == verifyFailing || vs.state == verifyIncomplete {
+	if !judged && (vs.state == verifyFailing || vs.state == verifyIncomplete) {
 		return ExecutionOutcome{
 			FinalState: store.WorkStateNeedsOwner, Phase: "verify_failed_pr_open", ErrorKind: "code_fail",
 			ErrorDetail: fmt.Sprintf("%s; PR #%d is open and will not be merged: %s",
@@ -148,6 +152,10 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 	if untested && out.FinalState == store.WorkStateDone && out.Phase == store.PhasePROpened && out.ErrorDetail == "" {
 		out.ErrorDetail = noVerifyCommandNote
 	}
+	// A repair round comes back through here, and has the note already.
+	if judged && out.Phase != "verify_failed_pr_open" && !strings.Contains(out.ErrorDetail, vs.unrunNote()) {
+		out.ErrorDetail = strings.TrimSpace(vs.unrunNote() + " " + out.ErrorDetail)
+	}
 	return out
 }
 
@@ -155,8 +163,9 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 // for the owner.
 const noVerifyCommandNote = "Left for the owner to merge: the base branch's .fleet.json declares no verify_command, so no test checked this change."
 
-// prBody is the PR description. A failing PR says why it is marked WIP.
-func prBody(vs *verifySession) string {
+// prBody is the PR description. A failing PR says why it is marked WIP, and
+// one CI judges says which command did not run.
+func prBody(vs *verifySession, judged bool) string {
 	body := "Automated PR created by Vapula Go core (`vapulad`)."
 	if vs != nil && vs.state == verifyPassed && len(vs.flaky) > 0 {
 		body += fmt.Sprintf("\n\nThe verify command failed once, and the failed tests passed when rerun on their own, so the failure was taken as flaky: `%s`.",
@@ -172,6 +181,9 @@ func prBody(vs *verifySession) string {
 	}
 	if vs == nil || (vs.state != verifyFailing && vs.state != verifyIncomplete) {
 		return body
+	}
+	if judged {
+		return body + fmt.Sprintf("\n\n**%s**\n\n```\n%s\n```", vs.unrunNote(), tailText(vs.lastOutput, 3000))
 	}
 	body += fmt.Sprintf("\n\n**%s.** This PR is marked WIP and Vapula will not merge it.\n\n```\n%s\n```",
 		vs.failureSummary(), tailText(vs.lastOutput, 3000))
