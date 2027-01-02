@@ -1,16 +1,19 @@
-"""The pruner: delete warm slots nobody uses any more (docs/compute-offload.md, "Pruning").
+"""The pruner: delete warm slots, cache volumes and run images nobody uses any more (docs/compute-offload.md, "Pruning").
 
 At start-up and every `prune_interval` seconds, and at once when the start of a run finds the
-work root's disk short (`prune_min_free_bytes`), one pass of `warm.Slots.prune`:
+work root's disk short (`prune_min_free_bytes`), one pass:
 
-- a slot not used for `prune_unused_seconds` (14 days) is deleted;
+- a slot or cache volume not used for `prune_unused_seconds` (14 days) is deleted;
 - a volume with this runner's labels that has no usable record is deleted, once a pass has seen
   it so for an hour, and a record whose volume is gone is forgotten;
-- least recently used slots are deleted while all are over `warm_budget_bytes` together.
+- least recently used slots and cache volumes are deleted while all are over
+  `warm_budget_bytes` together;
+- an allowed run image not used for `prune_image_unused_seconds` (30 days) is removed, unless a
+  run uses it or another tag points at it.
 
-What it never touches is said, and kept, in `warm.Slots.prune`: only volumes Docker lists by this
-runner's instance label and kind=warm, never one a run holds, never a cache volume, an image or
-another runner's volume. Cache volumes and images are not pruned yet. Standard library only.
+What it never touches is said, and kept, in `warm.Slots.prune`, `caches.Caches.prune` and
+`ImageUsage`: never a volume a run holds, as a slot only what Docker lists by this runner's
+instance label and kind=warm, and never an image that is not allowed. Standard library only.
 
 Like the sweeper it has a thread of its own, every docker call it makes is bounded in time
 (`execute._docker_call`, which kills the command's whole process group at the limit), a pass

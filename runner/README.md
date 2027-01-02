@@ -17,12 +17,10 @@ the data port.
 | `vapula_runner/disk.py` | where Docker keeps its volumes, and what is free there |
 | `vapula_runner/warm_limits.py` | how large one slot may get: the host's limit, and more for a repository the host names |
 | `vapula_runner/sweep.py` | the crash sweeper: removes containers and run directories that no live run owns |
-| `vapula_runner/prune.py` | the pruner: deletes warm slots unused for two weeks, on a timer |
+| `vapula_runner/prune.py` | the pruner: on a timer, deletes warm slots, cache volumes and run images that are no longer used |
 | `vapula_runner/__main__.py` | the daemon |
 | `images/` | the run images |
 | `install.sh`, `systemd/vapula-runner.service` | the install on a pool host: the unit, the configuration, the fence for the run network, the data port; and the uninstall ("Installing on a pool host") |
-
-Not here yet: pruning of unused run images.
 
 Tickets are signed by the controller, which holds each runner's secret
 (`compute.runners`). A client machine holds a job API token and no runner's
@@ -309,7 +307,7 @@ are open to change once step 1 has been measured.
 | `max_caches` | 8 | Most cache volumes one request may name. |
 | `warm_max_slots` | 3 (spec, not measured) | Warm slots kept per repository on this runner; the least recently used free one is evicted for a new tree. 0 switches warm slots off: every run is cold. |
 | `warm_max_slot_bytes` | 5368709120 (spec, not measured) | Most bytes one slot may hold after a run. A slot found larger is deleted and the run's result says so. |
-| `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; over it, the least recently used free slots are deleted. Cache volumes are not counted yet. |
+| `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; and cache volumes together; over it, the least recently used free slots and cache volumes are deleted. |
 | `warm_repository_max_bytes` | none | Repositories that may keep a larger slot on this host when their run file asks for it (`[warm] max_size`): an object of at most 64 full names, as in the `origin` remote, to bytes, each at most `warm_budget_bytes`, such as `{"example-owner/example-app": 15032385536}`. A run that asks for more than it may keep here is cold. |
 | `warm_large_min_free_bytes` | 42949672960 (chosen, not measured) | What must stay free on the disk slots are kept on once a slot above `warm_max_slot_bytes`, and every slot in use, grew to its limit. With less the run is cold. |
 | `warm_max_total_slots` | 64 (mine, not measured) | Most warm slots this runner keeps over all repositories together, at least 1. A new tree evicts the least recently used free one; if runs hold them all, the run is cold. |
@@ -1010,7 +1008,7 @@ slot is deleted and the result says so. A repository named in
 while the disk keeps `warm_large_min_free_bytes` free (`warm_limits.py`);
 a run that asks for more than it may have is cold, never given a smaller
 slot that would cut it off. `warm_budget_bytes` (40 GB) over
-all slots: least recently used first. A slot that cannot be removed is
+all slots and cache volumes: least recently used first. A slot that cannot be removed is
 passed over for the next least recently used one, and at most 16 removals
 are tried to make room for one run. The first three are the design's
 starting guesses and have not been measured against any real build.
@@ -1049,13 +1047,18 @@ directory (asked for at most once a minute; the run never waits for it and canno
   record, once passes have seen it so for an hour. Such a volume would be
   replaced, not used, by the next run of its tree;
 - forgets a record whose volume is gone (asked of Docker again by name);
-- deletes least recently used slots while all are over `warm_budget_bytes`.
+- deletes cache volumes by the same rules of age and record, never one a run
+  holds;
+- deletes least recently used slots and cache volumes while all are over
+  `warm_budget_bytes` together;
+- deletes an allowed run image not used for `prune_image_unused_seconds`
+  (30 days), unless a run uses it or another tag points at it (`0` keeps all).
 
-What a pass can touch is what `docker volume ls` returns for the three
+For slots, what a pass can touch is what `docker volume ls` returns for the three
 labels `vapula.runner=1`, `vapula.runner.kind=warm` and this runner's
 `vapula.runner.instance`, and is named `vrun-warm-*`; before each removal
-the volume's labels are read again. So it never removes a cache volume
-(`vrun-cache-*`), an image, another runner's slot or anything unlabelled,
+the volume's labels are read again. So it never takes a cache volume
+(`vrun-cache-*`), another runner's slot or anything unlabelled for a slot,
 whatever the records say. It never removes a slot a run holds: a slot is
 made (volume, record and the run's hold) in one stretch under one lock, and
 every decision of a pass is made under that lock.
@@ -1085,8 +1088,10 @@ every decision of a pass is made under that lock.
   after a minute. Every docker call is bounded (60 seconds) and killed with
   its process group at the limit. The pruner has a thread of its own and
   SIGTERM stops a pass before its next removal.
-- Not built: pruning of cache volumes and of images, and `vapula pool
-  prune`. The 16, the hour and the 10 minutes are mine and not measured.
+- **On demand.** `vapula pool prune [HOST]` asks the runners for a pass now;
+  with `--all` it deletes every slot and cache volume that no run holds,
+  whatever its age.
+- The 16, the hour and the 10 minutes are mine and not measured.
 
 **One run per slot.** A second run for a tree whose slot is held runs cold
 at once, in a fresh directory, and its result says so.
@@ -1197,7 +1202,8 @@ trusted.
   those that have no next run after an hour ("Warm slots", pruning).
 - Warm slots stay until their tree's next run replaces them, the repository
   or the host is over its bounds, or they have not been used for
-  `prune_unused_seconds` (14 days). Cache volumes are not pruned yet.
+  `prune_unused_seconds` (14 days). Cache volumes go by the same age and the
+  same budget ("Pruning").
 - No Docker log of a run's output: the container runs with
   `--log-driver none`, and the output exists only in the stream to the
   client.
