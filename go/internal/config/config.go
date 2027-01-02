@@ -70,10 +70,6 @@ type Config struct {
 	FromEnv map[string]bool
 }
 
-// The author and committer of Vapula's commits unless the install sets one.
-const (
-)
-
 // LoadFromOS loads Config from the current process environment.
 func LoadFromOS() (Config, error) {
 	return Load(os.LookupEnv)
