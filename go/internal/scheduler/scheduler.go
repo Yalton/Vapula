@@ -298,7 +298,7 @@ func (s *Scheduler) Wait() {
 	s.wg.Wait()
 }
 
-func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time) {
+func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time, end *ExecutionOutcome) {
 	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateRunning, "running", "", "", nowFn())
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
@@ -321,6 +321,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 	}()
 
 	outcome, executorState := s.execute(ctx, item)
+	defer func() { *end = outcome }() // for runRecovered, should what follows panic
 	hbCancel()
 
 	maxLaunch := s.MaxLaunchFailures

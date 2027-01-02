@@ -34,7 +34,7 @@ func (panicExecutor) CleanupJobs([]*store.WorkItem) {}
 func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 	for _, tc := range []struct{ name, id, phase string }{
 		{"in the executor", "bad", PhaseJobPanicked},
-		{"while reporting its end", "good", PhaseJobPanicked},
+		{"while reporting its end", "good", "verify_failed"}, // the job's own end is kept
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -55,7 +55,13 @@ func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 			}
 			if tc.id == "good" { // a job that ends needs_owner, whose report panics
 				sched.Executor = needsOwnerExecutor{}
-				sched.FileAgentFault = func(context.Context, AgentFault) error { panic("pager") }
+				sched.FileAgentFault = func(_ context.Context, f AgentFault) error {
+					if f.Phase != PhaseJobPanicked {
+						panic("pager")
+					}
+					faults = append(faults, f)
+					return nil
+				}
 			}
 			if n, err := sched.Tick(ctx, 1); n != 1 || err != nil {
 				t.Fatalf("tick = %d, %v", n, err)
@@ -71,6 +77,9 @@ func TestAPanickingJobEndsAloneWithAFault(t *testing.T) {
 			}
 			if tc.id == "bad" && (len(faults) != 1 || faults[0].Phase != PhaseJobPanicked || !strings.Contains(faults[0].Detail, "panicExecutor") || !strings.Contains(faults[0].Detail, "work was saved")) {
 				t.Errorf("faults = %+v, want one naming where it panicked", faults)
+			}
+			if tc.id == "good" && (len(faults) != 1 || !strings.Contains(faults[0].Detail, "pager")) {
+				t.Errorf("faults = %+v, want one for the crash", faults)
 			}
 			if sched.ActiveCount() != 0 {
 				t.Errorf("active = %d, want the slot free", sched.ActiveCount())

@@ -96,18 +96,36 @@ func (s *Scheduler) execute(ctx context.Context, item *store.WorkItem) (outcome 
 }
 
 // runRecovered is runAsync for a goroutine of its own. A panic after the
-// attempt, while its end is dealt with, still stores an end for the job.
+// attempt, while its end is dealt with, keeps the end the job had: a merged
+// job stays merged. Only one that would be queued again waits for the owner,
+// so the same panic does not repeat.
 func (s *Scheduler) runRecovered(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time) {
-	problem := Recovered("job "+item.ID, func() { s.runAsync(ctx, item, leaseTTL, nowFn) })
+	var end ExecutionOutcome
+	problem := Recovered("job "+item.ID, func() { s.runAsync(ctx, item, leaseTTL, nowFn, &end) })
 	if problem == "" {
 		return
 	}
-	outcome := s.panickedOutcome(ctx, item, problem)
-	// Stored first: telling about it may be what panicked.
-	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, outcome, "", nowFn()) })
+	switch end.FinalState {
+	case "": // the attempt never returned
+		end = s.panickedOutcome(ctx, item, problem)
+	case store.WorkStateQueued:
+		end.FinalState, end.Phase, end.ErrorDetail = store.WorkStateNeedsOwner, PhaseJobPanicked, problem
+	}
+	Recovered("job "+item.ID+" end", func() { s.settle(ctx, item, end, "", nowFn()) })
 	Recovered("job "+item.ID+" bead", func() {
-		s.recordBeadOutcome(ctx, item, outcome, nowFn)
-		s.releaseNamedBead(ctx, item, outcome)
+		s.recordBeadOutcome(ctx, item, end, nowFn)
+		if namedBeadEnded(end) {
+			s.releaseNamedBead(ctx, item, end)
+		}
 	})
-	Recovered("job "+item.ID+" fault report", func() { s.signalEnd(ctx, item, outcome) })
+	// Filed here, not through signalEnd, which may be what panicked.
+	Recovered("job "+item.ID+" fault report", func() {
+		if s.FileAgentFault == nil {
+			return
+		}
+		if err := s.FileAgentFault(ctx, AgentFault{Title: "Vapula crashed while ending a job in " + item.Repo,
+			Repo: item.Repo, Phase: PhaseJobPanicked, Detail: problem}); err != nil {
+			fmt.Printf("vapulad agent fault not filed item=%s err=%v\n", item.ID, err)
+		}
+	})
 }
