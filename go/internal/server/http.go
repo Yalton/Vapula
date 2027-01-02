@@ -54,6 +54,8 @@ type Server struct {
 	signInAlerts signInAlerts
 	// ownerAlert pages the owner (SetOwnerAlert); nil pages nothing.
 	ownerAlert OwnerAlerter
+	// stopped are the background watches that panicked (watches.go).
+	stopped stoppedWatches
 	// faultWatch remembers which causes of waiting fault beads the owner
 	// was told about (fault_watch.go).
 	faultWatch  faultWatch
@@ -286,6 +288,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusServiceUnavailable, "store unavailable", "", nil)
 			return
 		}
+	}
+	if names := s.stopped.list(); names != "" {
+		writeError(w, r, http.StatusServiceUnavailable, "background watch stopped: "+names, "", nil)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
