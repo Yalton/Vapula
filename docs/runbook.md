@@ -398,6 +398,10 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 wait: the job stays where it is, keeps its work and its agent slot, and runs no
 model meanwhile, then goes on when the forge answers. After 30 minutes the
 waiting jobs file one fault for an agent. Stopping the job ends the wait.
+Two steps still end with their window: saving the work of a job whose end is
+already decided (the work is then held), and the review's comment on the pull
+request. Certificate errors and an address the client cannot use are not a
+forge that is away.
 A forge that answers and refuses (401, 403, 404, a rejected push) ends the
 step at once, and one that answers 500 or 429 is retried for the window.
 

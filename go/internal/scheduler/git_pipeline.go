@@ -148,6 +148,9 @@ func (g GitPipelineExecutor) ExecuteWorkItem(ctx context.Context, item *store.Wo
 		note, keep := g.keepWork(ctx, item, js, dir, target)
 		out.ErrorDetail = strings.TrimSpace(out.ErrorDetail + " " + note)
 		hold = hold || keep
+		if stopped(ctx) { // a stop ended the wait for the forge: do not requeue
+			out = g.finish(ctx, item, out)
+		}
 	}
 	if hold {
 		out.Kept = g.holdWork(context.WithoutCancel(ctx), item, dir, js)

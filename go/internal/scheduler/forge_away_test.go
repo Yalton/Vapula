@@ -3,9 +3,12 @@ package scheduler
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
+	"vapula.dev/vapula/internal/harnesses"
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/store"
@@ -132,5 +135,83 @@ func TestTheJobsBranchStepsWaitForAForgeThatIsAway(t *testing.T) {
 			t.Errorf("%s: gave up while the forge was away", name)
 		}
 		cancel()
+	}
+}
+
+// refusePushes makes every push to bare fail as a forge that is away does, and
+// returns the file that says a push was tried.
+func refusePushes(t *testing.T, bare string) string {
+	t.Helper()
+	tried := filepath.Join(bare, "push-tried")
+	hook := "#!/bin/sh\necho 'Connection refused' >&2\ntouch '" + tried + "'\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bare, "hooks", "pre-receive"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return tried
+}
+
+// The wait to save unfinished work ends where nothing else could end it: a
+// stop ends the job for good, and a cleanup, which no stop reaches, gives up
+// after its window and holds the work.
+func TestSavingWorkDoesNotTrapAJob(t *testing.T) {
+	defer func(p time.Duration) { forgeRetryPause = p }(forgeRetryPause)
+	forgeRetryPause = time.Millisecond
+	fixture := func(t *testing.T, outcome harnesses.RunOutcome) (*keepWorkFixture, *store.WorkItem, string) {
+		f := newKeepWorkFixture(t, &stopAfterEditDriver{edits: []map[string]string{{"first.txt": "x\n"}},
+			outcomes: []harnesses.RunResult{{Outcome: outcome, ErrorDetail: "it ended"}}})
+		f.g.ResolveAgent = func(string) harnesses.AgentEngine {
+			return harnesses.AgentEngine{Runtime: "antigravity", Provider: "antigravity", Model: "gemini-3.8-flash-medium"}
+		}
+		f.g.PublishRetryWindow = 10 * time.Millisecond
+		items, err := f.st.ListWorkItemsByEpic(context.Background(), "ep")
+		if err != nil || len(items) != 1 {
+			t.Fatalf("items %v %v", items, err)
+		}
+		return f, &items[0], refusePushes(t, f.bare)
+	}
+	t.Run("stop", func(t *testing.T) {
+		f, item, tried := fixture(t, harnesses.OutcomeUsageLimit)
+		ctx, cancel := context.WithCancelCause(context.Background())
+		go func() {
+			for range 2000 {
+				if _, err := os.Stat(tried); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel(ErrJobStopped)
+		}()
+		if out := f.g.ExecuteWorkItem(ctx, item); out.FinalState != store.WorkStateNeedsOwner || out.Phase != PhaseStopped {
+			t.Fatalf("stopped job ended %s/%s", out.FinalState, out.Phase)
+		}
+	})
+	t.Run("cleanup", func(t *testing.T) {
+		f, item, _ := fixture(t, harnesses.OutcomeFailed)
+		out := f.g.ExecuteWorkItem(context.Background(), item)
+		done := make(chan struct{})
+		go func() { out.Cleanup(store.WorkStateQueued); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("the cleanup still waits for the forge (job ended %s/%s)", out.FinalState, out.Phase)
+		}
+	})
+}
+
+// A request the client can never make is not a forge that is away.
+func TestAPermanentRequestErrorIsNotAway(t *testing.T) {
+	srv := httptest.NewTLSServer(http.NotFoundHandler()) // a certificate nobody trusts
+	defer srv.Close()
+	for _, address := range []string{srv.URL, "ftp://forge.invalid/x"} {
+		_, err := http.Get(address)
+		if err == nil || forgeAway(err) {
+			t.Errorf("%s: %v taken as away", address, err)
+		}
+	}
+	if _, err := http.Get("http://127.0.0.1:1"); err == nil || !forgeAway(err) {
+		t.Errorf("a refused connection is not taken as away: %v", err)
+	}
+	if out := "The requested URL returned error: 526"; forgeAway(&gitError{out: out}) {
+		t.Errorf("%q taken as away", out)
 	}
 }

@@ -299,6 +299,7 @@ func (g GitPipelineExecutor) waitForCI(
 	deadline := time.Now().Add(waitTimeout)
 	noneSince := time.Time{}
 	var wait forgeWait
+	polled := time.Now()
 	for {
 		state, err := g.Forge.GetCIStatus(ctx, owner, repoName, headSHA)
 		if err != nil && !adapters.IsTransient(err) {
@@ -308,11 +309,15 @@ func (g GitPipelineExecutor) waitForCI(
 			// The forge is down for a while: keep waiting until the deadline,
 			// which does not run while the forge is away.
 			state = adapters.CIPending
+			noneSince = time.Time{}
 			if forgeAway(err) {
 				wait.note(ctx, err)
-				deadline = time.Now().Add(waitTimeout)
+				deadline = deadline.Add(time.Since(polled))
 			}
+		} else {
+			wait.since = time.Time{}
 		}
+		polled = time.Now()
 		switch state {
 		case adapters.CISuccess, adapters.CIFailure:
 			return state, nil

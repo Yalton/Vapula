@@ -45,6 +45,9 @@ type Server struct {
 	// faultBeads files agent fault beads (agent_faults.go); nil means the
 	// bd CLI. Tests set a fake.
 	faultBeads faultBeads
+	// faultFiling makes looking for a fault's bead and filing it one step, so
+	// jobs that meet one outage together file one.
+	faultFiling sync.Mutex
 	// signInAlerts remembers which signed-out providers were paged
 	// (signin_alerts.go).
 	signInAlerts signInAlerts
