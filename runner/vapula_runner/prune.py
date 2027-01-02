@@ -6,8 +6,8 @@ work root's disk short (`prune_min_free_bytes`), one pass:
 - a slot or cache volume not used for `prune_unused_seconds` (14 days) is deleted;
 - a volume with this runner's labels that has no usable record is deleted, once a pass has seen
   it so for an hour, and a record whose volume is gone is forgotten;
-- least recently used slots and cache volumes are deleted while all are over
-  `warm_budget_bytes` together;
+- while slots and cache volumes are over `warm_budget_bytes` together, least recently used
+  slots are deleted, and cache volumes only when no free slot is left;
 - an allowed run image not used for `prune_image_unused_seconds` (30 days) is removed, unless a
   run uses it or another tag points at it.
 

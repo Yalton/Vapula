@@ -54,11 +54,6 @@ func (s *Server) namedModels(providers ...string) map[string][]string {
 	}
 	add := func(p, m string) {
 		p, m = strings.TrimSpace(p), strings.TrimSpace(m)
-		// agy's list is read for its Gemini models only (harnesses.ParseAgyModels),
-		// so it says nothing about another name.
-		if p == "antigravity" && !strings.HasPrefix(m, "gemini-") {
-			return
-		}
 		if slices.Contains(providers, p) && m != "" {
 			out[p] = append(out[p], m)
 		}
@@ -82,7 +77,13 @@ func (s *Server) namedModels(providers ...string) map[string][]string {
 // then every modelCheckInterval, until ctx ends.
 func (s *Server) CheckModels(ctx context.Context) {
 	for {
-		s.models.Check(ctx, s.namedModels(reviewProviders...))
+		named := s.namedModels(reviewProviders...)
+		// agy's list is read for its Gemini models only (harnesses.ParseAgyModels),
+		// so it says nothing about another name.
+		named["antigravity"] = slices.DeleteFunc(named["antigravity"], func(m string) bool {
+			return !strings.HasPrefix(m, "gemini-")
+		})
+		s.models.Check(ctx, named)
 		select {
 		case <-ctx.Done():
 			return

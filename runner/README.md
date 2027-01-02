@@ -307,7 +307,7 @@ are open to change once step 1 has been measured.
 | `max_caches` | 8 | Most cache volumes one request may name. |
 | `warm_max_slots` | 3 (spec, not measured) | Warm slots kept per repository on this runner; the least recently used free one is evicted for a new tree. 0 switches warm slots off: every run is cold. |
 | `warm_max_slot_bytes` | 5368709120 (spec, not measured) | Most bytes one slot may hold after a run. A slot found larger is deleted and the run's result says so. |
-| `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner may hold together; and cache volumes together; over it, the least recently used free slots and cache volumes are deleted. |
+| `warm_budget_bytes` | 42949672960 (spec, not measured) | Most bytes all slots of this runner and cache volumes may hold together; over it, the least recently used free slots are deleted, and cache volumes only when no free slot is left. |
 | `warm_repository_max_bytes` | none | Repositories that may keep a larger slot on this host when their run file asks for it (`[warm] max_size`): an object of at most 64 full names, as in the `origin` remote, to bytes, each at most `warm_budget_bytes`, such as `{"example-owner/example-app": 15032385536}`. A run that asks for more than it may keep here is cold. |
 | `warm_large_min_free_bytes` | 42949672960 (chosen, not measured) | What must stay free on the disk slots are kept on once a slot above `warm_max_slot_bytes`, and every slot in use, grew to its limit. With less the run is cold. |
 | `warm_max_total_slots` | 64 (mine, not measured) | Most warm slots this runner keeps over all repositories together, at least 1. A new tree evicts the least recently used free one; if runs hold them all, the run is cold. |
@@ -1008,7 +1008,7 @@ slot is deleted and the result says so. A repository named in
 while the disk keeps `warm_large_min_free_bytes` free (`warm_limits.py`);
 a run that asks for more than it may have is cold, never given a smaller
 slot that would cut it off. `warm_budget_bytes` (40 GB) over
-all slots and cache volumes: least recently used first. A slot that cannot be removed is
+all slots and cache volumes: slots go first, the least recently used of them first. A slot that cannot be removed is
 passed over for the next least recently used one, and at most 16 removals
 are tried to make room for one run. The first three are the design's
 starting guesses and have not been measured against any real build.
@@ -1049,8 +1049,9 @@ directory (asked for at most once a minute; the run never waits for it and canno
 - forgets a record whose volume is gone (asked of Docker again by name);
 - deletes cache volumes by the same rules of age and record, never one a run
   holds;
-- deletes least recently used slots and cache volumes while all are over
-  `warm_budget_bytes` together;
+- while slots and cache volumes are over `warm_budget_bytes` together,
+  deletes least recently used slots, and cache volumes only when no free slot
+  is left;
 - deletes an allowed run image not used for `prune_image_unused_seconds`
   (30 days), unless a run uses it or another tag points at it (`0` keeps all).
 
@@ -1088,9 +1089,9 @@ every decision of a pass is made under that lock.
   after a minute. Every docker call is bounded (60 seconds) and killed with
   its process group at the limit. The pruner has a thread of its own and
   SIGTERM stops a pass before its next removal.
-- **On demand.** `vapula pool prune [HOST]` asks the runners for a pass now;
-  with `--all` it deletes every slot and cache volume that no run holds,
-  whatever its age.
+- **On demand.** `vapula pool prune [--host NAME]` asks the runners for a pass
+  now; with `--all` that pass takes slots and cache volumes that no run holds
+  whatever their age, within the same limits per pass.
 - The 16, the hour and the 10 minutes are mine and not measured.
 
 **One run per slot.** A second run for a tree whose slot is held runs cold

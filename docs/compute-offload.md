@@ -648,8 +648,8 @@ packs the runner of the commit it deploys into `runner.tar.gz` on the
 controller host, with the same two hashes in `runner.sha256` and
 `images.sha256`, in `compute.runner_bundle_dir` (default
 `~/agent-fleet/runner-bundle`). The pool listing compares them: the `RUNNER`
-column of `vapula pool list` says `current`, `stale`, `images stale`, or
-`unknown` for a runner from before the hashes.
+column of `vapula pool list` says `current`, `stale`, `images stale`,
+`images unknown`, or `unknown` for a runner from before the hashes.
 
 A runner with `self_update` on updates itself (`runner/vapula_runner/update.py`,
 vap-mqap.2). The controller puts the deployed hashes in every heartbeat

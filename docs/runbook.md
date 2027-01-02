@@ -1977,8 +1977,8 @@ the controller names its hashes in every heartbeat answer, and a runner
 whose code or run images differ waits until it has no run, takes no new
 one, downloads it, checks it, runs its `install.sh install` (with
 `--build-images` when the images differ) and restarts. `vapula pool list`
-shows each host's `RUNNER` as `current`, `stale`, `images stale` or
-`unknown`, and a failed update in `NOTE`; the runner logs why and tries the
+shows each host's `RUNNER` as `current`, `stale`, `images stale`,
+`images unknown` or `unknown`, and a failed update in `NOTE`; the runner logs why and tries the
 same update again after ten minutes.
 
 To turn it on for a host installed without it, once, on the host as the
@@ -2112,9 +2112,9 @@ The runner prunes by itself: warm slots unused for 14 days
 (`prune_unused_seconds`) every hour (`prune_interval`), and at once when a
 run starts with less than 10 GB free (`prune_min_free_bytes`). Containers
 and run directories a crash left are removed when the runner starts and
-every five minutes. Not built yet: pruning of cache volumes (`vrun-cache-*`)
-and of images, and `vapula pool prune`. Until then, to empty a host's warm
-slots and caches by hand, with no run under way:
+every five minutes. The same pass deletes unused cache volumes
+(`vrun-cache-*`) and run images, and `vapula pool prune --all` asks for one
+now. To empty a host's warm slots and caches by hand, with no run under way:
 
 ```sh
 # on the host
