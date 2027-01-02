@@ -142,6 +142,9 @@ func New(cfg config.Config, st *store.Store, opts ...Option) *Server {
 	s.agyCredits.fault = s.fileAgyCreditsFault
 	s.agyModels = newAgyModels(cfg.WorkerImage)
 	s.usageGuard = newUsageGuard(cfg.StateDir, vcfg.UsageGuard.ReadingsFile, s.brokerStatus)
+	if vcfg.UsageGuard.ReadingsFile == "" {
+		s.usageGuard.source = usageSources{s.usageGuard.source, newAgyUsageSource(cfg.WorkerImage)}
+	}
 	for _, opt := range opts {
 		opt(s)
 	}

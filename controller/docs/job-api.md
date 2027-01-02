@@ -132,7 +132,7 @@ The rule:
 - Basic work, work the owner asked for, and a provider without a limit never need a reading. A provider without a limit whose week is known to be at 100 percent has `has_room: false`, so nobody is sent there; naming it still answers yes.
 - A provider that is signed out, refused a job for its usage limit, or is out of credits has `has_room: false`, limit or not, so nobody is sent there; naming one without a limit still answers yes, with the reason.
 - A provider that cannot be read keeps its last good reading with its old `read_at`, and `reason` says what fails. The readings are kept in `<state dir>/usage-readings.json` across restarts.
-- A provider never read has no `used_percent`. The broker does not read Gemini, so on a normal install it has none.
+- A provider never read has no `used_percent`. The broker does not read Gemini; vapulad reads its week with `agy -p /usage`, which starts no model run, in the worker image at most every 10 minutes. Without an Antigravity sign-in it has none. Only its week is read, so its five-hour line holds nothing.
 
 Settings are `fleet.usage_guard` in the settings (`GET`/`PUT /api/settings`); what is left out takes these defaults, and the next save keeps them:
 
