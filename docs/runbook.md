@@ -1762,7 +1762,7 @@ ended `merged` or `failed` more than 7 days ago (`engine.WORKSPACE_RETENTION`). 
 forgets it. A `stalled` or `stopped` one can be retried, so its workspaces stay
 until it is deleted. Nothing is removed while one of its workers runs, a
 verification runs in one of its checkouts, or the controller still owes it
-follow-through (review pulls, closing beads, undelivered callbacks).
+follow-through (review pulls, closing beads).
 One sweep clears at most 10 threads; a backlog is cleared a minute apart. The scanner's own
 workspaces (`<owner>-<repo>-issue-<n>`, `-bead-`, `-pr-`) are not touched.
 
@@ -1849,18 +1849,15 @@ In the controller's `config.json` (`~/.config/vapula/config.json` on
 ```json
 "compute": {
   "enabled": true,
-  "images": ["run-python:local", "run-dotnet8:local"],
-  "exclusive_labels": [],
   "runners": []
 }
 ```
 
-`images` is the allowlist a run request's image must be on; each runner
-keeps its own as well. `runners` is written by the next step, not by hand.
-vapulad does not enforce `images` (each runner keeps its own allowlist),
-and `enabled` is only reported by `GET /api/v1/compute/pool`: the routes
-are always registered. A scoped client that may use the pool needs
-`"may_run_compute": true` in its `api_clients` entry.
+`runners` is written by the next step, not by hand. Each runner enforces its
+own image allowlist, and `enabled` is only reported by
+`GET /api/v1/compute/pool`: the routes are always registered. A scoped
+client that may use the pool needs `"may_run_compute": true` in its
+`api_clients` entry.
 
 ### Holding the pool to its power supply
 
@@ -1995,7 +1992,8 @@ given, so give every option the host was installed with. A host without
 
 ### Keeping runs off a host
 
-Three ways, and none of them stops a run that is already on the host.
+Two ways, and neither stops a run that is already on the host (the power
+gate above handles shared power supply load).
 
 **Other work that takes a lock file.** Name the file in the runner's
 configuration on that host, as the runner's account, and restart the
@@ -2025,64 +2023,17 @@ vapula pool enable NAME
 
 It takes effect at the next host choice, with no restart. A disabled host
 is given no run, also not one that names it (`vapula run --host NAME`
-answers 75, `NAME is not an enabled pool host`), and stays disabled when
-its runner or the controller restarts. `list` shows each host as disabled,
-no runner, silent, busy, in use, loaded or open, with the reason, and its
-idle cores under `IDLE`.
+answers 75), and stays disabled when its runner or the controller restarts.
+`list` shows each host as `disabled`, `offline`, `busy`, or `ready`, with
+any disable reason or runner update error in `NOTE`.
 
-**Cores in use by other work.** A run of N cores is given only to a host
-with N cores idle over the whole host: all its cores, less those that work
-Vapula did not start is using, less those of the pool runs it has. This is
-what keeps runs off pool hosts while somebody's benchmark or test
-run is going on there without a lock file; nothing is configured for it.
-The runner measures the cores in use from `/proc/stat` over the last 30
-seconds and takes off what its own runs used, so a pool run does not make
-its host look busy. When no host has the room, runs wait up to their
-`--wait`; `vapula run --host NAME` waits too, and is not started on top of
-the other work (ask for fewer `--cpus` to get onto a host that is in
-use). Other work often holds a host for an hour or two: `--wait` takes up
-to 14400 seconds (four hours; the default is 120), and a run that waits
-says about once a minute how long it has waited and why each host is
-passed over. To see why a host is passed over:
-
-```sh
-vapula pool list                                # NOTE: why a host takes no run
-vapula run --dry-run --cpus 4 -- true           # "passed over: NAME (9.6 of 12 cores are in use by other work, 2.4 idle)"
-```
-
-`IDLE` is `-` for a host whose runner does not report it (a runner from
-before this, or a host without a readable `/proc/stat`): every core of it
-counts as idle, as before, so update the runner on a host other people use.
-A host given to the pool with all its cores is still filled: other work of
-up to half a core is let pass.
-
-**CPU pressure.** Pressure says a host has more to do than it has cores,
-not that its cores are in use: a 12-core host read 0.45 with ten of
-its twelve cores busy. The rule above is the one that keeps runs off a host
-in use; this one is kept for a host that is oversubscribed. A host whose CPU pressure (`some avg10` of
-`/proc/pressure/cpu`, a percent of time) is above `compute.high_pressure`
-(default 20) is given no run; when every host that fits is above it, runs
-wait up to their `--wait` and are not started on a loaded host. `vapula run
---host NAME` still goes there. Set another number for the pool with
-`"high_pressure": N` under `compute` in `config.json`, or for one host in
-its entry of `compute.runners`, and restart the controller; 100 turns the
-rule off. The default is a guess: read `pressure` in the pool listing while
-a host does its ordinary work before changing it.
-
-### Labels and exclusive labels
+### Labels
 
 A host's `labels` (the install's `--label`) say what it offers, and a run
 goes only to a host that has every label it requires (`vapula run
 --requires`, or `requires` in the repository's `.vapula/run.toml`). To
 change them, run the install again with the new set and
 `--secrets-from-config`.
-
-`compute.exclusive_labels` on the controller names labels that take a whole
-host, such as `gpu`: a run that requires one is given only a host with no
-run on it, and that host is given nothing else until it ends. Runs that do
-not require the label may still use the host when no exclusive run is
-there. The list is read at each host choice, after the restart that loads
-the changed `config.json`.
 
 ### Budgets
 
@@ -2102,9 +2053,8 @@ the changed `config.json`.
   refuses a configuration that has it.
 
 `GET /api/v1/compute/pool` (what `vapula run --dry-run` reads) shows each
-host's cores, free cores, idle cores, running runs and warm disk use, and
-whether it is disabled, busy with other work, in use by other work or
-above its pressure threshold.
+host's cores, free cores, active runs, runner staleness, warm-slot flags,
+and whether it is disabled, live, or busy with other work.
 
 ### Pruning
 

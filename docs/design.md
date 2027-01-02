@@ -852,8 +852,6 @@ the broker (`provider_usage()` in `agent-fleet-scan.py`):
 - Claude also needs its five-hour window under the threshold;
 - a broker that is down, or a provider that needs login, gives that provider no
   capacity, so frontier work stays queued rather than running blind.
-- Antigravity, signed in, needs its `quota` window (the worst model bucket)
-  under the threshold; see [Antigravity](#antigravity).
 
 Because the check runs before the claim, a closed gate leaves work untouched
 for the next cycle rather than claimed but unworked. Each scan logs the
@@ -901,23 +899,6 @@ no Antigravity login, mints no grant, rewrites nothing and forwards nothing.
   or Codex worker holds only a short-lived, budgeted broker grant. Pick
   Antigravity only for work you would trust with the account itself.
 
-**Usage gate.** The broker's status runs `agy -p /usage --output-format json`
-against the master home (`fleet/antigravity.usage_window`), under an exclusive
-lock that worker copies wait on, at most once per two minutes. That command
-starts no agent turn and spends no quota. Every object in its output that
-carries `remainingFraction` (or `remaining_fraction`, or a remaining
-percentage) is a quota bucket. Used percent is `100 * (1 - fraction)`, and the
-worst bucket becomes one `quota` window, with its `resetTime` as the reset.
-That window feeds the same 70% gate and the per-agent and per-project
-overrides. No sign-in reads as `off`, an expired one as `needs-login`, and
-output with no bucket is a poll error. All three are unknown usage, which is
-gated. The `/usage` JSON is not documented. The parser was first written from
-the `retrieveUserQuota` shape described by
-[agy-quota](https://github.com/tingyi365/agy-quota), then checked against real
-agy 1.4.12 replies on a Google AI Pro account (2026-11-03 and 2026-11-07,
-vap-oq1a). Its buckets sit in `command.data.groups[].buckets[]`, each with
-`remaining_fraction` and `reset_time`.
-
 **Never paid credits** (the owner, 2026-12-28; vap-j235). Every `agy` the
 fleet starts, worker or reviewer, gets `--settings {"useG1Credits":false}`
 (`harnesses.AgyNoCreditsSettings`). That setting lives in the process's argv,
@@ -946,22 +927,16 @@ The `result` has `status` (`SUCCESS` or `ERROR`), `error`, `response` and
 `usage`. A permission headless agy cannot ask for is denied with a plain
 `... auto-denied ...` line, which Vapula shows as an error.
 
-**Limits.** Antigravity is off by default: no default agent uses it, and an
-agent must pick the Antigravity engine. Auto never picks it; only agents pinned
-to it run on it. At most one Antigravity worker runs at a time
-(`FLEET_ANTIGRAVITY_MAX_WORKERS`). `antigravity.claim_home` counts live copies
-and makes the new one under one lock, so the scanner and Vapula cannot both
-take the last slot; a full cap (`launch.ProviderBusy`) waits like a busy local
-slot and is never a failed launch. `individual quota reached` and
-`Your AI credits balance is too low to continue.` pause the job for usage, it
-never falls back to local, and the broker's cached usage is dropped so the gate
-sees the refusal at once. `MODEL_CAPACITY_EXHAUSTED` and a bare
-`RESOURCE_EXHAUSTED` are Google's shared capacity or a rate limit, not the
-account's quota: a direct job retries in place after 60 s, doubling to 30 min,
-at most six times in a row; the scanner resumes the saved work at its next
-scan. `Authentication expired. Please log back in.` stalls the job until the
-owner signs in again. An `AGY_ERROR` line or exit code 3 ends the attempt as an
-error.
+**Limits.** Concurrency is set per agent by `max_concurrent` in `settings.json`
+(default 4 for Antigravity in `go/cmd/vapulad/main.go` and
+`go/internal/server/settings.go`); there is no provider-wide one-worker cap.
+Antigravity is part of `DefaultProviderOrder` (`go/internal/harnesses/routing.go`)
+for frontier agents and can also be pinned on an agent. There is no pre-run
+quota poll (`agy -p /usage`); only the paid-credit gate above and after-the-fact
+refusal markers apply. In `go/internal/harnesses/classify.go`, `individual quota reached`,
+`credits balance is too low`, and `resource_exhausted` classify as a usage limit,
+and `authentication expired` or `authentication failed or timed out` classify as
+a sign-in failure.
 
 **Every role.** Antigravity plans, reviews, leads teams and builds like any
 other provider, and it may review its own builds (vap-cfs7). A read-only role

@@ -49,7 +49,7 @@ var retiredConfigKeys = map[string][]string{
 		"max_compute_runs", "max_compute_cores", "max_compute_runs_per_hour"},
 	"coordination":               {"heartbeat_seconds", "lease_seconds"},
 	"coordination.principals.[]": {"contacts"},
-	"compute":                    {"exclusive_hold_seconds", "high_pressure", "reference_archive_budget_bytes"},
+	"compute":                    {"exclusive_hold_seconds", "exclusive_labels", "high_pressure", "images", "reference_archive_budget_bytes"},
 	"compute.runners.[]":         {"high_pressure"},
 	"orchestrator":               {"digest_interval_seconds", "daily_cap", "max_daily_weekly_pct"},
 }

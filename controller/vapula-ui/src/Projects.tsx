@@ -159,7 +159,7 @@ export function Projects({ contacts, onOpenThread, onAuthLost, mode = "epics", o
   }
 
   return <div className="col-span-2 flex min-h-0 min-w-0 bg-(--surface-main) max-sm:col-span-1 max-sm:flex-col">
-    <section className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:h-60 max-sm:w-full max-sm:border-b" aria-label="Project repositories">
+    <section className="flex w-[22rem] shrink-0 flex-col border-r border-white/8 bg-(--surface-band) max-sm:max-h-72 max-sm:w-full max-sm:border-b" aria-label="Project repositories">
       <header className="border-b border-white/8 px-5 py-5">
         <div className="text-[11px] font-semibold uppercase tracking-[.16em] text-violet-300">Project runs</div>
         <h1 className="mt-1 text-xl font-semibold text-white">Projects</h1>
@@ -237,24 +237,19 @@ export function Projects({ contacts, onOpenThread, onAuthLost, mode = "epics", o
           }}
           agents={contacts.filter((c) => !c.archived)}
           onRelease={(row) => {
-            const written = Object.keys(row.plan_beads ?? {}).length;
             if (row.state === "planning" && !mayHaveBeads(row)) {
-              if (!window.confirm(`Stop planning this project? ${agentName(row.agent)}'s planning chat stops; nothing was written to beads.`)) return;
+              if (!window.confirm("Release this project? Vapula marks it released and stops creating or approving beads from this plan; nothing was written to beads.")) return;
               api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
               return;
             }
             if (unapprovedPlan(row)) {
-              if (!window.confirm(`Release this project before its plan is approved? The ${written || "any"} beads written from the plan `
-                + "are closed as dropped, except any someone has started or claimed: those are left open and listed.")) return;
+              const written = Object.keys(row.plan_beads ?? {}).length;
+              if (!window.confirm(`Release this project before its plan is approved? Vapula marks it released; the ${written || "any"} plan:pending beads stay open under Waiting for approval.`)) return;
               api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
               return;
             }
-            const pinned = Object.keys(row.bead_pins ?? {}).length;
-            if (!window.confirm(`Release this project? The fleet stops ${agentName(row.agent)}'s work on ${row.epics.join(", ")}`
-              + (pinned ? ` and the ${pinned} bead${pinned === 1 ? "" : "s"} you gave to another agent` : "") + ": "
-              + "each bead it holds is labelled fleet:held, its work is pushed to a vapula/released/ branch (an open pull "
-              + "request is left open, never merged), and it is handed back to you. Vapula then takes off the labels it "
-              + "wrote and the epics are free. Remove fleet:held from a bead to let the fleet take it again.")) return;
+            if (!window.confirm(`Release this project? Vapula marks it released and stops queuing new beads for ${row.epics.join(", ") || "this project"}. `
+              + "Jobs already running keep going, no beads are labelled fleet:held or pushed to a release branch, and existing bead labels stay as they are.")) return;
             api.releaseProject(row.id).then((reply) => replace(reply.project)).catch(fail);
           }}
           onHandOff={(row, agent) => {
@@ -340,8 +335,7 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
         <span className="font-semibold text-white">{agentName(p.agent)}</span>
         <span className="font-mono text-xs text-violet-300">{planning ? `planned from a ${p.source}` : p.epics.join(", ")}</span>
-        <span className="text-xs text-slate-400" data-testid="project-run">{planning ? planningState(p) : cancelled ? (p.state === "releasing" ? (unapprovedPlan(p)
-            ? "Releasing: closing the plan's beads" : "Releasing: holding its beads, then taking its labels off") : "Released")
+        <span className="text-xs text-slate-400" data-testid="project-run">{planning ? planningState(p) : cancelled ? "Released"
           : p.run ? runState(p.run.state, p.run.usage_wait_until, p.scan) : "Beads not readable now"}
           {!cancelled && !planning && p.run && p.run.needs_owner > 0 && ` · ${p.run.needs_owner} waiting on you`}</span>
         <span className="flex-1" />
@@ -394,21 +388,18 @@ function ProjectList({ projects, shown, onShow, agentName, agents, onRetry, onGa
         <button type="button" onClick={() => onRelease(p)} className="text-xs text-slate-300 hover:text-red-200 hover:underline">
           {p.state === "planning" && !mayHaveBeads(p) ? "Stop planning" : "Release project"}</button>
       </div>}
-      {p.writing ? <p role="status" data-testid="project-writing" className="mt-2 text-xs text-slate-400">
-        {cancelled ? "Holding its beads and taking the labels off the epics…"
-          : p.state === "creating" ? "Writing the plan's beads…" : "Writing the agent and usage labels on the epics…"}</p>
+      {!cancelled && p.writing ? <p role="status" data-testid="project-writing" className="mt-2 text-xs text-slate-400">
+        {p.state === "creating" ? "Writing the plan's beads…" : "Writing the agent and usage labels on the epics…"}</p>
       : p.state === "creating" ? <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
         {p.labels === "partial" ? <>Not every bead of the plan was written; nothing runs until all are:<FailedEpics project={p} /></>
           : "The plan's beads are not written yet."}
         <button type="button" onClick={() => onRetry(p)} className="mt-1 block font-semibold text-amber-50 underline">Write the rest</button>
       </div>
-      : !planning && p.labels !== "applied" && <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
-        {cancelled ? (p.labels === "pending" ? "Its beads are not held and the labels are not taken off the epics yet."
-            : <>Not every bead was held or epic cleared; the labels stay on until all are:<FailedEpics project={p} /></>)
-          : p.labels === "pending" ? "The agent and usage labels are not written on the epics yet; the fleet does not know about this project."
+      : !cancelled && !planning && p.labels !== "applied" && <div role="alert" data-testid="project-labels" className="mt-2 rounded-lg bg-amber-300/10 px-3 py-2 text-xs text-amber-100">
+        {p.labels === "pending" ? "The agent and usage labels are not written on the epics yet; the fleet does not know about this project."
           : <>Not every epic got its labels, so the fleet does not run all of this project:<FailedEpics project={p} /></>}
         <button type="button" onClick={() => onRetry(p)} className="mt-1 font-semibold text-amber-50 underline">
-          {cancelled ? "Try the release again" : "Write the labels again"}</button>
+          Write the labels again</button>
       </div>}
     </div>; })}
   </section>;
@@ -695,8 +686,7 @@ const PLANNING_BUSY = ["queued", "starting", "planning"];
 const PLAN_STATES = ["planning", "creating", "awaiting-approval"];
 /** Its breakdown's beads may exist: a write began (plan_pending) or recorded some. */
 const mayHaveBeads = (p: Project) => !!p.plan_pending || Object.keys(p.plan_beads ?? {}).length > 0;
-/** Planned from a spec or concept and never approved, or approved but its pins not on yet: a release
- * closes its beads as dropped instead of holding them. */
+/** Planned from a spec or concept and not yet approved (its plan:pending beads stay open if released). */
 const unapprovedPlan = (p: Project) => (p.source === "spec" || p.source === "concept") && (!p.approved || !!p.plan_pending);
 
 function planningState(p: Project): string {

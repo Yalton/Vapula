@@ -14,6 +14,7 @@ func TestRetiredKeysAreNotMistakes(t *testing.T) {
 		"orchestrator":{"timezone":"UTC","daily_cap":3,"max_daily_weekly_pct":5,"digest_interval_seconds":60},
 		"api_clients":[{"name":"a","token_sha256":"h","callback_secret":"s","may_merge_review":true,
 			"may_report_outcomes":true,"max_compute_runs":2}],
+		"compute":{"enabled":true,"images":["run-go:local"],"exclusive_labels":["gpu"]},
 		"coordination":{"enabled":true,"principals":[{"id":"p","token_sha256":"h","scopes":[],"repos":[]}]}}`))
 	if err != nil || unknown != nil {
 		t.Fatalf("err %v, unknown %v", err, unknown)
