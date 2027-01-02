@@ -74,6 +74,24 @@ func TestJobsInARepoWithAnIntegrationBranchStartFromItAndMergeIntoIt(t *testing.
 	}
 }
 
+// The sender is the default branch's, also for a job that starts from another
+// branch (vap-j96is).
+func TestAnIntegrationBranchJobTakesTheSenderOfTheDefaultBranch(t *testing.T) {
+	root, bare := seedRepo(t, `{"verify_command": "true", "integration_branch": "integration", "commit_author": {"email": "main@example.invalid"}}`)
+	seed := filepath.Join(root, "seed")
+	_ = os.WriteFile(filepath.Join(seed, ".fleet.json"), []byte(`{"verify_command": "true", "integration_branch": "integration", "commit_author": {"email": "other@example.invalid"}}`), 0o644)
+	gitIn(t, seed, "-c", "commit.gpgsign=false", "commit", "-q", "-a", "-m", "on integration only")
+	gitIn(t, seed, "push", "-q", bare, "HEAD:integration")
+
+	forge := &baseForge{fakePublishForge: &fakePublishForge{prs: map[int]adapters.PullRequest{7: {State: "open"}}}}
+	if out := runIntegrationJob(t, root, forge); out.Phase != "merged" {
+		t.Fatalf("outcome = %+v; want merged", out)
+	}
+	if got := gitIn(t, bare, "log", "-1", "--format=%ae %ce", "vapula/r-1"); got != "main@example.invalid main@example.invalid" {
+		t.Fatalf("job commit is from %s; want the default branch's address", got)
+	}
+}
+
 // git_authority.merge still decides: "pr" leaves the integration PR for the
 // owner.
 func TestAnIntegrationBranchKeepsAnExplicitMergeMode(t *testing.T) {

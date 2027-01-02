@@ -238,12 +238,14 @@ func (s *Server) WatchPower(ctx context.Context) {
 			return
 		}
 		now := time.Now()
-		cp.mu.Lock()
-		cp.takeReading(load, measured, err, now)
-		if err == nil && !cp.power.fresh(now) {
-			err = fmt.Errorf("the newest one is from %s", measured.Format(time.RFC3339))
-		}
-		cp.mu.Unlock()
+		func() {
+			cp.mu.Lock()
+			defer cp.mu.Unlock() // a panic here is recovered by Watch and must not keep the pool locked
+			cp.takeReading(load, measured, err, now)
+			if err == nil && !cp.power.fresh(now) {
+				err = fmt.Errorf("the newest one is from %s", measured.Format(time.RFC3339))
+			}
+		}()
 		if (err != nil) != failing { // said once when it starts to fail, and once when it is back
 			failing = err != nil
 			if failing {

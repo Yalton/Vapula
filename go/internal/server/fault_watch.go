@@ -82,8 +82,22 @@ func (s *Server) checkFaults(ctx context.Context, alert OwnerAlerter, now time.T
 	if err != nil {
 		return // the beads cannot be read: filing pages for itself when it fails
 	}
+	due, causes := s.dueFaults(waiting, now)
+	if len(due) == 0 {
+		return
+	}
+	text := waitingFaultText(due, s.waitAfter(), s.SignalsConfig().Helper())
+	alert(ctx, "faults-waiting:"+strings.Join(causes, ","), "Vapula: a problem is waiting", text, s.waitingFaultLink(due))
+	_ = s.store.RecordAlert(ctx, strings.ReplaceAll(text, "\n", " "), now)
+}
+
+// dueFaults are the waiting beads the next page is about and their causes,
+// marked as told; none when no page is due. It unlocks by defer: Watch
+// recovers a panic, and a lock left behind would stop the restarted watch.
+func (s *Server) dueFaults(waiting []adapters.SourceBead, now time.Time) ([]adapters.SourceBead, []string) {
 	w := &s.faultWatch
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.notified == nil {
 		w.notified = map[string]time.Time{}
 	}
@@ -110,18 +124,14 @@ func (s *Server) checkFaults(ctx context.Context, alert OwnerAlerter, now time.T
 		}
 	}
 	if len(due) == 0 || now.Sub(w.lastPage) < faultPageEvery {
-		w.mu.Unlock()
-		return
+		return nil, nil
 	}
 	for _, c := range causes {
 		w.notified[c] = now
 	}
 	sort.Strings(causes)
 	w.lastPage = now
-	w.mu.Unlock()
-	text := waitingFaultText(due, s.waitAfter(), s.SignalsConfig().Helper())
-	alert(ctx, "faults-waiting:"+strings.Join(causes, ","), "Vapula: a problem is waiting", text, s.waitingFaultLink(due))
-	_ = s.store.RecordAlert(ctx, strings.ReplaceAll(text, "\n", " "), now)
+	return due, causes
 }
 
 // faultWaitKey is the cause a waiting bead's notification is held back by:
