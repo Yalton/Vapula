@@ -239,3 +239,35 @@ func TestADeclaredDatabaseWinsOverAStaleStubNamedAfterTheRepository(t *testing.T
 		t.Fatalf("resolveBeadsDir without a declaration = %q, want %q", got, filepath.Dir(stale))
 	}
 }
+
+// An old local folder does not hide the shared database of the same
+// repository, found by name or by declared database; alone, it is kept.
+func TestAServerFolderWinsOverALocalOne(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	beads := filepath.Join(root, "agent-fleet", "beads")
+	folder := func(name, mode string) string {
+		dir := filepath.Join(beads, name)
+		if err := os.MkdirAll(filepath.Join(dir, ".beads"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		meta := fmt.Sprintf(`{"dolt_mode":%q,"dolt_database":"Stack"}`, mode)
+		if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(meta), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	declared := func(string) string { return "Stack" }
+	local := folder("business-Stack", "embedded")
+	for _, by := range []func(string) string{nil, declared} {
+		if got := resolveBeadsDirDeclared("business/Stack", by); got != local {
+			t.Fatalf("with only a local folder: %q, want %q", got, local)
+		}
+	}
+	shared := folder("server-Stack", "server")
+	for _, by := range []func(string) string{nil, declared} {
+		if got := resolveBeadsDirDeclared("business/Stack", by); got != shared {
+			t.Fatalf("with both folders: %q, want %q", got, shared)
+		}
+	}
+}

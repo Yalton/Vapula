@@ -121,14 +121,30 @@ func stubForDatabase(root, db string) string {
 	if err != nil {
 		return ""
 	}
+	var found []string
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
 		if stubDatabase(dir) == db {
+			found = append(found, dir)
+		}
+	}
+	return preferServerFolder(found)
+}
+
+// preferServerFolder is the first of dirs on the shared server, else the first
+// of them, or "". An old local folder must not hide the shared database of the
+// same repository (vap-z72iz).
+func preferServerFolder(dirs []string) string {
+	for _, dir := range dirs {
+		if meta, err := readStubMetadata(dir); err == nil && meta["dolt_mode"] == "server" {
 			return dir
 		}
+	}
+	if len(dirs) > 0 {
+		return dirs[0]
 	}
 	return ""
 }

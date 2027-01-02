@@ -598,26 +598,23 @@ func resolveBeadsDirDeclared(repo string, declared func(repo string) string) str
 		"server-" + name,
 		"server-" + strings.ReplaceAll(name, "-", "_"),
 	}
-	for _, c := range candidates {
-		p := filepath.Join(root, c)
-		if st, err := os.Stat(filepath.Join(p, ".beads")); err == nil && st.IsDir() {
-			return p
-		}
-	}
 	want := normRepoKey(name)
 	if entries, err := os.ReadDir(root); err == nil {
 		for _, e := range entries {
-			if !e.IsDir() {
-				continue
-			}
-			n := strings.TrimPrefix(e.Name(), "server-")
-			if normRepoKey(n) == want {
-				p := filepath.Join(root, e.Name())
-				if st, err := os.Stat(filepath.Join(p, ".beads")); err == nil && st.IsDir() {
-					return p
-				}
+			if e.IsDir() && normRepoKey(strings.TrimPrefix(e.Name(), "server-")) == want {
+				candidates = append(candidates, e.Name())
 			}
 		}
+	}
+	var found []string
+	for _, c := range candidates {
+		p := filepath.Join(root, c)
+		if st, err := os.Stat(filepath.Join(p, ".beads")); err == nil && st.IsDir() {
+			found = append(found, p)
+		}
+	}
+	if dir := preferServerFolder(found); dir != "" {
+		return dir
 	}
 	return beadsDirFromServer(root, name)
 }
