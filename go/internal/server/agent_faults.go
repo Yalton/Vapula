@@ -153,6 +153,8 @@ func (s *Server) fileAgentFault(ctx context.Context, f scheduler.AgentFault) err
 		return fmt.Errorf("no fault database is set")
 	}
 	label := agentFaultLabel + ":" + f.Phase
+	s.faultFiling.Lock()
+	defer s.faultFiling.Unlock()
 	open, err := beads.WithLabel(ctx, db, label, false)
 	if err != nil {
 		return fmt.Errorf("list agent faults: %w", err)

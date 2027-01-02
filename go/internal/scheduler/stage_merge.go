@@ -63,8 +63,9 @@ func isMergeConflictErr(err error) bool {
 //
 // It waits for CI and auto-merges the PR while the scheduler
 // still holds resource_locks, preventing sibling beads from branching off an
-// unmerged base and conflicting (vap-cwb8). On conflict it rebases onto the
-// updated base, re-verifies, force-pushes, and retries merge.
+// unmerged base and conflicting (vap-cwb8). On conflict, or when the branch
+// is behind a fast-forward-only base (merge_style.go), it rebases onto the
+// updated base, re-verifies, force-pushes, waits for CI and retries merge.
 func (g GitPipelineExecutor) publishAndMergePR(
 	ctx context.Context,
 	item *store.WorkItem,
@@ -109,7 +110,12 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	if maxRebases <= 0 {
 		maxRebases = config.DefaultLimits().MaxRebases
 	}
-	hasCI, _ := g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
+	var hasCI bool
+	// An error leaves hasCI false: the PR then waits for the owner.
+	_ = retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
+		hasCI, e = g.Forge.HasCIWorkflows(ctx, owner, repoName, baseBranch)
+		return e
+	})
 	// Every PR is reviewed once its CI is green, whoever merges it
 	// (vap-fx5p). A rebase onto the base after a merge conflict is not
 	// reviewed again: it brings in only the base's commits, and at most a
@@ -167,27 +173,13 @@ func (g GitPipelineExecutor) publishAndMergePR(
 			return out
 		}
 
-		mergeErr := g.mergePR(ctx, owner, repoName, branch, baseBranch, pr.Number, headSHA, auth)
-		if mergeErr == nil {
-			return ExecutionOutcome{
-				FinalState: store.WorkStateDone,
-				Phase:      "merged",
-				PRNumber:   pr.Number,
-				PRURL:      pr.URL,
-			}
-		}
-		if !isMergeConflictErr(mergeErr) || rebaseAttempt == maxRebases {
-			return ExecutionOutcome{
-				FinalState:  store.WorkStateNeedsOwner,
-				Phase:       "merge_failed",
-				ErrorKind:   "merge_conflict",
-				ErrorDetail: fmt.Sprintf("merge PR #%d failed: %v", pr.Number, mergeErr),
-				PRNumber:    pr.Number,
-				PRURL:       pr.URL,
-			}
+		out, rebase := g.landPR(ctx, landing{repoDir: repoDir, askpass: askpass, owner: owner, repoName: repoName,
+			branch: branch, baseBranch: baseBranch, pr: pr, auth: auth}, headSHA, rebaseAttempt == maxRebases)
+		if !rebase {
+			return out
 		}
 
-		newSHA, rerr := g.rebaseAndReverify(ctx, repoDir, askpass, branch, baseBranch, checks)
+		newSHA, rerr := g.rebaseAndReverify(ctx, repoDir, askpass, branch, baseBranch, headSHA, checks)
 		if rerr != nil {
 			return ExecutionOutcome{
 				FinalState:  store.WorkStateNeedsOwner,
@@ -197,6 +189,9 @@ func (g GitPipelineExecutor) publishAndMergePR(
 				PRNumber:    pr.Number,
 				PRURL:       pr.URL,
 			}
+		}
+		if m, ok := checks.(headMover); ok {
+			m.movedHead(headSHA, newSHA)
 		}
 		headSHA = newSHA
 	}
@@ -253,7 +248,7 @@ func ciNoneNote(hasCI bool) string {
 
 // mergePR merges the PR at headSHA, riding out a forge that is down; a merge
 // whose reply was lost counts as done.
-func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branch, baseBranch string, number int, headSHA string, auth adapters.GitAuthority) error {
+func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branch, baseBranch string, number int, headSHA, method string, auth adapters.GitAuthority) error {
 	tries := 0
 	mergeErr := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
 		// A lost reply may hide a merge that went through: ask before merging again.
@@ -268,7 +263,7 @@ func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branc
 			SourceBranch:  branch,
 			TargetBranch:  baseBranch,
 			IsDefaultBase: true,
-			Method:        "merge",
+			Method:        method,
 			Authority:     auth,
 		})
 	})
@@ -293,15 +288,26 @@ func (g GitPipelineExecutor) waitForCI(
 	}
 	deadline := time.Now().Add(waitTimeout)
 	noneSince := time.Time{}
+	var wait forgeWait
+	polled := time.Now()
 	for {
 		state, err := g.Forge.GetCIStatus(ctx, owner, repoName, headSHA)
 		if err != nil && !adapters.IsTransient(err) {
 			return adapters.CINone, fmt.Errorf("poll CI status: %w", err)
 		}
 		if err != nil {
-			// The forge is down for a while: keep waiting until the deadline.
+			// The forge is down for a while: keep waiting until the deadline,
+			// which does not run while the forge is away.
 			state = adapters.CIPending
+			noneSince = time.Time{}
+			if forgeAway(err) {
+				wait.note(ctx, err)
+				deadline = deadline.Add(time.Since(polled))
+			}
+		} else {
+			wait.since = time.Time{}
 		}
+		polled = time.Now()
 		switch state {
 		case adapters.CISuccess, adapters.CIFailure:
 			return state, nil
@@ -340,7 +346,7 @@ type rebaseChecks interface {
 
 func (g GitPipelineExecutor) rebaseAndReverify(
 	ctx context.Context,
-	repoDir, askpass, branch, baseBranch string,
+	repoDir, askpass, branch, baseBranch, pushed string, // the head the forge has
 	checks rebaseChecks,
 ) (string, error) {
 	if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
@@ -348,7 +354,8 @@ func (g GitPipelineExecutor) rebaseAndReverify(
 	}); err != nil {
 		return "", fmt.Errorf("git fetch origin %s: %v", baseBranch, err)
 	}
-	before, _ := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD")
+	before := clearForRebase(ctx, repoDir, askpass)
+	pushed = leaseHead(ctx, repoDir, askpass, branch, pushed, before)
 	if out, err := runGit(ctx, repoDir, askpass, "rebase", "origin/"+baseBranch); err != nil {
 		// A conflict only in arc's generated blocks is resolved, and arc
 		// rewrites them from the rebased tree (vap-h959); only a job with a
@@ -381,7 +388,10 @@ func (g GitPipelineExecutor) rebaseAndReverify(
 		}
 	}
 	if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
-		return gitOp(runGit(ctx, repoDir, askpass, "push", "--force-with-lease", "origin", branch))
+		// The lease names the commit the forge has: the clone has one
+		// branch, so git keeps no record of the job branch there.
+		lease := "--force-with-lease=" + branch + ":" + pushed
+		return gitOp(runGit(ctx, repoDir, askpass, "push", lease, "origin", branch))
 	}); err != nil {
 		return "", fmt.Errorf("git push --force-with-lease: %v", err)
 	}

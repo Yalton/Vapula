@@ -110,7 +110,7 @@ func archConflictRepo(t *testing.T, prNotes string, fixture ...bool) string {
 func TestRebaseResolvesAnArcOnlyConflict(t *testing.T) {
 	dir := archConflictRepo(t, "notes\n")
 	checks := &fakeArcChecks{repoDir: dir}
-	sha, err := GitPipelineExecutor{}.rebaseAndReverify(context.Background(), dir, "", "job", "main", checks)
+	sha, err := GitPipelineExecutor{}.rebaseAndReverify(context.Background(), dir, "", "job", "main", "origin/job", checks)
 	if err != nil {
 		t.Fatalf("rebase: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestRebaseLeavesAConflictOutsideTheArcBlock(t *testing.T) {
 	dir := archConflictRepo(t, "notes\nthe job's own notes\n")
 	before := git(t, dir, "rev-parse", "HEAD")
 	checks := &fakeArcChecks{repoDir: dir}
-	_, err := GitPipelineExecutor{}.rebaseAndReverify(context.Background(), dir, "", "job", "main", checks)
+	_, err := GitPipelineExecutor{}.rebaseAndReverify(context.Background(), dir, "", "job", "main", "origin/job", checks)
 	if err == nil || !strings.Contains(err.Error(), "conflicted") {
 		t.Fatalf("err = %v, want the conflict", err)
 	}
@@ -150,7 +150,7 @@ func TestRebaseLeavesAConflictOutsideTheArcBlock(t *testing.T) {
 // Without a worker to run arc in, nothing is resolved.
 func TestRebaseWithoutChecksAbortsAnArcConflict(t *testing.T) {
 	dir := archConflictRepo(t, "notes\n")
-	if _, err := (GitPipelineExecutor{}).rebaseAndReverify(context.Background(), dir, "", "job", "main", nil); err == nil {
+	if _, err := (GitPipelineExecutor{}).rebaseAndReverify(context.Background(), dir, "", "job", "main", "origin/job", nil); err == nil {
 		t.Fatal("want the conflict")
 	}
 	if rebaseInProgress(context.Background(), dir, "") {
@@ -180,7 +180,7 @@ func TestRebaseSkipsACommitThatOnlyRegeneratedTheMap(t *testing.T) {
 	write(t, dir, "architecture/app.c4", arcMap(5, "notes\n"))
 	git(t, dir, "commit", "-q", "-am", "arc sync")
 	checks := &fakeArcChecks{repoDir: dir}
-	if _, err := (GitPipelineExecutor{}).rebaseAndReverify(context.Background(), dir, "", "job", "main", checks); err != nil {
+	if _, err := (GitPipelineExecutor{}).rebaseAndReverify(context.Background(), dir, "", "job", "main", "origin/job", checks); err != nil {
 		t.Fatalf("rebase: %v", err)
 	}
 	if log := git(t, dir, "log", "--format=%s", "origin/main..job"); log != "chore(arch): regenerate the architecture map after rebasing onto main\njob" {
@@ -203,7 +203,7 @@ func TestRebaseLeavesAConflictInAFileThatQuotesTheMarkers(t *testing.T) {
 	dir := archConflictRepo(t, "notes\n", true)
 	before := git(t, dir, "rev-parse", "HEAD")
 	checks := &fakeArcChecks{repoDir: dir}
-	if _, err := (GitPipelineExecutor{}).rebaseAndReverify(context.Background(), dir, "", "job", "main", checks); err == nil {
+	if _, err := (GitPipelineExecutor{}).rebaseAndReverify(context.Background(), dir, "", "job", "main", "origin/job", checks); err == nil {
 		t.Fatal("want the conflict")
 	}
 	if checks.regenerated != 0 || git(t, dir, "rev-parse", "HEAD") != before || rebaseInProgress(context.Background(), dir, "") {
@@ -217,7 +217,7 @@ func TestRebaseUndoesAFailedRegeneration(t *testing.T) {
 	dir := archConflictRepo(t, "notes\n")
 	before := git(t, dir, "rev-parse", "HEAD")
 	checks := &fakeArcChecks{repoDir: dir, fail: true}
-	if _, err := (GitPipelineExecutor{}).rebaseAndReverify(context.Background(), dir, "", "job", "main", checks); err == nil || !strings.Contains(err.Error(), "boom") {
+	if _, err := (GitPipelineExecutor{}).rebaseAndReverify(context.Background(), dir, "", "job", "main", "origin/job", checks); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("err = %v", err)
 	}
 	if git(t, dir, "rev-parse", "HEAD") != before || git(t, dir, "status", "--porcelain") != "" || git(t, dir, "rev-parse", "origin/job") != before {

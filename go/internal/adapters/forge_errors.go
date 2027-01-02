@@ -14,6 +14,11 @@ type StatusError struct {
 	Forge, Method, Path string
 	Code                int
 	Body                string
+	// Refused marks a 5xx that is the forge's answer to the request, not an
+	// outage: asking again gets the same answer.
+	Refused bool
+	// Busy marks a 4xx that means "not yet": the same request may pass later.
+	Busy bool
 }
 
 func (e *StatusError) Error() string {
@@ -37,6 +42,12 @@ func IsTransient(err error) bool {
 	}
 	var se *StatusError
 	if errors.As(err, &se) {
+		if se.Busy {
+			return true
+		}
+		if se.Refused {
+			return false
+		}
 		return se.Code >= 500 || se.Code == http.StatusTooManyRequests
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
