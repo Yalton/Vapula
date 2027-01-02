@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -205,5 +206,34 @@ func TestRunningThreadShowsItsWorkersLiveUsage(t *testing.T) {
 	}
 	if lu, ok := get("d-local")["live_usage"]; ok {
 		t.Fatalf("local job live_usage = %+v; want none", lu)
+	}
+}
+
+// vap-trzoj: the periodic check of named models asks Antigravity's list too,
+// and only about Gemini ids, the only names that list holds.
+func TestThePeriodicModelCheckCoversAntigravity(t *testing.T) {
+	srv, ts, _ := newTestServer(t)
+	srv.agyModels = &agyModels{read: func(context.Context) ([]harnesses.ModelInfo, error) {
+		return []harnesses.ModelInfo{{ID: "gemini-4-neon-medium"}}, nil
+	}}
+	cfg, _ := getSettingsReply(t, ts.URL)
+	for _, review := range []string{"gemini-withdrawn", "claude-via-agy"} {
+		code, out := putFleet(t, ts.URL, cfg.Version, `{"usage_threshold":70,"local_endpoint":"","review_models":{"antigravity":"`+review+`"}}`)
+		if code != http.StatusOK {
+			t.Fatalf("save %s = %d %v", review, code, out)
+		}
+		cfg, _ = getSettingsReply(t, ts.URL)
+		done, cancel := context.WithCancel(context.Background())
+		cancel() // one check, then it returns
+		srv.CheckModels(done)
+	}
+	var missing []string
+	for _, e := range srv.Models().Entries() {
+		if e.Provider == "antigravity" {
+			missing = append(missing, e.Named)
+		}
+	}
+	if !slices.Equal(missing, []string{"gemini-withdrawn"}) {
+		t.Fatalf("antigravity models found missing = %v, want only gemini-withdrawn", missing)
 	}
 }
