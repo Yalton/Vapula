@@ -71,7 +71,7 @@ type MergeRequest struct {
 	SourceBranch  string
 	TargetBranch  string
 	IsDefaultBase bool
-	Method        string // "merge" | "squash"
+	Method        string // "merge", "squash", "fast-forward-only", ...
 	Authority     GitAuthority
 }
 

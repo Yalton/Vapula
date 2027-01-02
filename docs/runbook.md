@@ -215,6 +215,25 @@ Headroom proxy routes requests. Three things matter:
   reads as down; a `systemd-socket-proxyd` unit on `127.0.0.1:8787` gives it a
   loopback entrance as well.
 
+## Merge styles and the commit identity
+
+Vapula reads which merge styles a repository allows from the forge; there is no
+setting. A repository that allows merge commits gets one. Otherwise Vapula uses
+the repository's default style, or the first style it allows. GitHub
+repositories get a merge commit.
+
+With fast-forward only, a pull request whose branch is behind its base is
+rebased, pushed, checked by CI again and then merged, up to `max_rebases`
+times. A conflict ends the job as a rebase conflict. An earlier review approval
+stands after such a rebase.
+
+Vapula's commits carry the author and committer `Vapula Bot <vapula@localhost>`
+and are not signed. For a repository that refuses that address, set
+`VAPULA_COMMIT_EMAIL` (and, if wanted, `VAPULA_COMMIT_NAME`) in
+`~/.config/agent-fleet/vapulad-go.env` on the vapulad host and restart
+vapulad. The setting is general: it applies to every repository, and to jobs
+started after the restart.
+
 ## Security
 
 Workers never hold a subscription credential: the broker issues each frontier
@@ -387,7 +406,7 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `checkin_interval` | `30m` | how often a running job's record gets a line saying what its agent did since the last one (the job API's `checkin`); `0s` never. Only `idle_timeout` stops a job; there is no total-time cap |
 | `ci_poll_interval` | `15s` | how often a PR's CI is checked |
 | `ci_wait_timeout` | `15m` | how long to wait for a PR's CI |
-| `max_rebases` | `2` | rebases of a PR after a merge conflict |
+| `max_rebases` | `2` | rebases of a PR after a merge conflict, or because a fast-forward-only base moved on |
 | `max_ci_repairs` | `3` | agent rounds that fix a PR whose CI failed: each gets the failing CI log lines, and its fix is pushed to the PR |
 | `max_review_repairs` | `2` | agent rounds that fix what the PR reviewer asked to change, before the PR goes to the owner |
 | `forge_retry_window` | `2m` | how long a starting job retries a forge that answers with errors before it is requeued |
