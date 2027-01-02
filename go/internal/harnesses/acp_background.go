@@ -1,6 +1,7 @@
 package harnesses
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -54,4 +55,24 @@ func (s *ACPSession) backgroundWait(onEvent func(Event)) (string, bool) {
 			Text: "the turn ended with background commands started in it; asking the agent to wait for them", Timestamp: time.Now()})
 	}
 	return backgroundNudge(started), true
+}
+
+const thoughtCutoffPrompt = "Your previous turn ended mid-reasoning before you called a tool or wrote a final answer (likely at the output limit). Keep reasoning brief: apply your changes now or write your final answer."
+
+var errMidThoughtEnd = errors.New("the agent stopped mid-reasoning without replying or calling a tool")
+
+// turnNudge nudges for unfinished background commands or a mid-reasoning cutoff (vap-dtcsx).
+func (s *ACPSession) turnNudge(onEvent func(Event)) (string, error) {
+	if next, ok := s.backgroundWait(onEvent); ok {
+		return next, nil
+	} else if !s.thoughtOnly {
+		return "", nil
+	} else if s.thoughtNudges >= 1 {
+		return "", errMidThoughtEnd
+	}
+	s.thoughtNudges++
+	if onEvent != nil {
+		onEvent(Event{ID: fmt.Sprintf("thought-cutoff-%d", s.thoughtNudges), Kind: "thought_cutoff", Text: "the turn ended mid-reasoning with no reply or tool call; asking the agent to continue briefly", Timestamp: time.Now()})
+	}
+	return thoughtCutoffPrompt, nil
 }

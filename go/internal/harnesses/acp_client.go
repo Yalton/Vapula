@@ -120,6 +120,9 @@ type ACPSession struct {
 	// (acp_background.go); nudges counts the turns given to wait for them.
 	background []string
 	nudges     int
+
+	thoughtOnly   bool // current turn's last update was reasoning with no reply or tool after
+	thoughtNudges int
 	// canLoad is the agent's loadSession capability; subagents are the
 	// subagent sessions seen this run (acp_subagents.go).
 	canLoad   bool
@@ -301,7 +304,7 @@ func (b ACPBackend) runCLI(ctx context.Context, spec RunSpec, onEvent func(Event
 
 	last, err := sess.RunPromptLoop(runCtx, "/workspace", spec.Prompt, onEvent)
 	if err != nil {
-		if runCtx.Err() != nil {
+		if runCtx.Err() != nil || errors.Is(err, errMidThoughtEnd) {
 			return last, err
 		}
 		// The stream ending usually means the agent is exiting; give it a
@@ -323,6 +326,7 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 	prior := recoverACPRequests(s.sent)
 	s.nextID.Store(prior.maxID)
 	s.earlier = prior.earlierPrompts()
+	s.thoughtNudges = prior.thoughtNudges
 	answered := prior.answered
 	answerPermission := func(reqID any, method string) {
 		if method != "session/request_permission" || answered[fmt.Sprint(reqID)] {
@@ -339,11 +343,9 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 		return "", err
 	}
 
-	curPrompt := initialPrompt
-	pendingPrompt := prior.promptID
+	curPrompt, pendingPrompt := initialPrompt, prior.promptID
 	var lastMsg string
-	var retryStart time.Time
-	retries := 0
+	retryStart, retries := time.Time{}, 0
 	for {
 		if ctx.Err() != nil {
 			return lastMsg, ctx.Err()
@@ -448,7 +450,9 @@ func (s *ACPSession) RunPromptLoop(ctx context.Context, cwd, initialPrompt strin
 			curPrompt = next
 			continue
 		}
-		if next, ok := s.backgroundWait(onEvent); ok {
+		if next, err := s.turnNudge(onEvent); err != nil {
+			return "", err
+		} else if next != "" {
 			curPrompt = next
 			continue
 		}
@@ -477,6 +481,7 @@ func (s *ACPSession) steered() (string, bool) {
 // onUpdate; a response to an earlier prompt (replayed after a reattach) ends
 // that prompt's turn in s.earlier.
 func (s *ACPSession) waitForResponse(sc *bufio.Scanner, wantID int64, onUpdate func(map[string]any), onRequest func(any, string)) (map[string]any, error) {
+	s.thoughtOnly = false
 	for sc.Scan() {
 		s.lineOff = s.readOff
 		s.readOff += int64(len(sc.Bytes())) + 1
@@ -520,6 +525,7 @@ func (s *ACPSession) handleSessionUpdate(u map[string]any, msgBuf *strings.Build
 	kind, _ := u["sessionUpdate"].(string)
 	switch kind {
 	case "agent_thought_chunk":
+		s.thoughtOnly = len(s.earlier) == 0
 		if onEvent != nil {
 			onEvent(Event{ID: fmt.Sprintf("th-o%d", s.lineOff), Kind: "acp_thought", Timestamp: time.Now()})
 		}
@@ -532,10 +538,12 @@ func (s *ACPSession) handleSessionUpdate(u map[string]any, msgBuf *strings.Build
 		}
 		if content, ok := u["content"].(map[string]any); ok {
 			if txt, _ := content["text"].(string); txt != "" {
+				s.thoughtOnly = s.thoughtOnly && strings.TrimSpace(txt) == ""
 				msgBuf.WriteString(txt)
 			}
 		}
 	case "tool_call", "tool_call_update":
+		s.thoughtOnly = false
 		flushMsg()
 		if pid := backgroundStarted(u); pid != "" {
 			s.background = append(s.background, pid)
@@ -624,6 +632,7 @@ func (s *ACPSession) newSession(sc *bufio.Scanner, cwd string, newID int64) erro
 type acpPrior struct {
 	maxID, initID, newID, promptID int64
 	sessions                       int             // session/new requests sent
+	thoughtNudges                  int             // mid-thought nudges already sent
 	prompts                        []int64         // every session/prompt sent, in order
 	answered                       map[string]bool // agent requests already answered
 }
@@ -662,6 +671,9 @@ func recoverACPRequests(sent []map[string]any) acpPrior {
 		case "session/prompt":
 			p.promptID = id
 			p.prompts = append(p.prompts, id)
+			if ps, _ := m["params"].(map[string]any); extractACPContent(ps["prompt"]) == thoughtCutoffPrompt {
+				p.thoughtNudges++
+			}
 		}
 	}
 	return p
