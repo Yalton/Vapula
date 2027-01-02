@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // The runner bundle is the runner code controller/deploy.sh last shipped to
@@ -25,7 +27,7 @@ const (
 )
 
 // runnerBundleDir is compute.runner_bundle_dir, else ~/agent-fleet/runner-bundle.
-func runnerBundleDir(cfg VapulaComputeConfig) string {
+func runnerBundleDir(cfg hostconfig.VapulaComputeConfig) string {
 	if d := strings.TrimSpace(cfg.RunnerBundleDir); d != "" {
 		return d
 	}

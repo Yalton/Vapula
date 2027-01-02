@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/notify"
 	"vapula.dev/vapula/internal/ownertext"
 	"vapula.dev/vapula/internal/scheduler"
@@ -32,8 +33,8 @@ func (e endsBlocked) ExecuteWorkItem(ctx context.Context, item *store.WorkItem) 
 func stopRouteServer(t *testing.T) (*Server, *httptest.Server, *store.Store, *fakeFaultBeads) {
 	t.Helper()
 	srv, ts, st := newTestServer(t, WithAPIClients(
-		VapulaAPIClient{Name: "cibot", TokenSHA256: tokenHash("tok-ci"), Repos: []string{"acme/*"}, Mailboxes: []string{"cibot-desk"}},
-		VapulaAPIClient{Name: "ownerbot", TokenSHA256: tokenHash("tok-owner"), Owner: true},
+		hostconfig.VapulaAPIClient{Name: "cibot", TokenSHA256: tokenHash("tok-ci"), Repos: []string{"acme/*"}, Mailboxes: []string{"cibot-desk"}},
+		hostconfig.VapulaAPIClient{Name: "ownerbot", TokenSHA256: tokenHash("tok-owner"), Owner: true},
 	))
 	fb := &fakeFaultBeads{}
 	srv.faultBeads = fb
@@ -216,9 +217,9 @@ func TestStopSenderIsOnlyAScopedClient(t *testing.T) {
 // with the same report is mailed again.
 func TestStopRoutesFollowWhoCanStillRead(t *testing.T) {
 	srv, ts, st := newTestServer(t, WithAPIClients(
-		VapulaAPIClient{Name: "first", TokenSHA256: tokenHash("tok-1"), Repos: []string{"acme/*"}, Mailboxes: []string{"shared-desk"}},
-		VapulaAPIClient{Name: "second", TokenSHA256: tokenHash("tok-2"), Repos: []string{"acme/*"}, Mailboxes: []string{"shared-desk"}},
-		VapulaAPIClient{Name: "revoked", Repos: []string{"acme/*"}},
+		hostconfig.VapulaAPIClient{Name: "first", TokenSHA256: tokenHash("tok-1"), Repos: []string{"acme/*"}, Mailboxes: []string{"shared-desk"}},
+		hostconfig.VapulaAPIClient{Name: "second", TokenSHA256: tokenHash("tok-2"), Repos: []string{"acme/*"}, Mailboxes: []string{"shared-desk"}},
+		hostconfig.VapulaAPIClient{Name: "revoked", Repos: []string{"acme/*"}},
 	))
 	ctx := context.Background()
 	e := notify.JobEnd{ItemID: "direct:d-x", ExternalID: "d-x", Repo: "acme/app", FinalState: store.WorkStateBlocked,
@@ -268,7 +269,7 @@ func TestStopRoutesFollowWhoCanStillRead(t *testing.T) {
 // that name and send mail that looks like Vapula's.
 func TestNoClientHoldsVapulasMailboxName(t *testing.T) {
 	srv, _, _ := newTestServer(t, WithAPIClients(
-		VapulaAPIClient{Name: "sly", TokenSHA256: tokenHash("tok-s"), Repos: []string{"acme/*"}, Mailboxes: []string{stopMailSender, "sly-desk"}},
+		hostconfig.VapulaAPIClient{Name: "sly", TokenSHA256: tokenHash("tok-s"), Repos: []string{"acme/*"}, Mailboxes: []string{stopMailSender, "sly-desk"}},
 	))
 	boxes := srv.standingMailboxes()
 	if _, ok := boxes[stopMailSender]; ok || boxes["sly-desk"] != "sly" {

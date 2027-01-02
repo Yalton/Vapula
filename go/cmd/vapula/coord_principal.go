@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"io"
 
-	"vapula.dev/vapula/internal/server"
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 type listFlag []string
@@ -50,14 +50,14 @@ func coordPrincipalCommand(args []string, stdout, stderr io.Writer) int {
 		}
 		*path = p
 	}
-	edit := server.CoordPrincipalEdit{ID: name, BeadsActor: *actor, Revoke: *revoke, Enable: *enable}
+	edit := hostconfig.CoordPrincipalEdit{ID: name, BeadsActor: *actor, Revoke: *revoke, Enable: *enable}
 	if len(repos) > 0 {
 		edit.Repos = repos
 	}
 	if len(scopes) > 0 {
 		edit.Scopes = scopes
 	}
-	token, err := server.EditCoordPrincipal(*path, edit)
+	token, err := hostconfig.EditCoordPrincipal(*path, edit)
 	if err != nil {
 		fmt.Fprintf(stderr, "vapula coord-principal: %v\n", err)
 		return 1

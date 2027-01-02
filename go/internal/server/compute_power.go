@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // The pool's hosts share one power supply, and it is the ceiling on how much can run at once
@@ -18,33 +20,14 @@ import (
 // the starts of heavy runs so that each shows in the reading before the next, and stops the
 // newest run when the load stays above a second limit. docs/compute-offload.md, "Power".
 
-// VapulaPowerConfig is `compute.power` of config.json. With no source nothing is read or held.
-type VapulaPowerConfig struct {
-	// Source names the kind of reading (powerMeters); URL and Query are what that kind needs.
-	Source string `json:"source"`
-	URL    string `json:"url"`
-	Query  string `json:"query"`
-	// StartMax is the highest load, in percent, at which a run may start.
-	StartMax float64 `json:"start_max,omitempty"`
-	// StopAbove is the load above which, after StopAfterSeconds, the newest run is stopped.
-	StopAbove        float64 `json:"stop_above,omitempty"`
-	StopAfterSeconds int     `json:"stop_after_seconds,omitempty"`
-	// A run of HeavyCPUs cores or more starts HeavySpacingSeconds after the one before it.
-	HeavyCPUs           float64 `json:"heavy_cpus,omitempty"`
-	HeavySpacingSeconds int     `json:"heavy_spacing_seconds,omitempty"`
-	ReadEverySeconds    int     `json:"read_every_seconds,omitempty"`
-	// NeedReading names the hosts that are given no run while there is no reading.
-	NeedReading []string `json:"hosts_that_need_a_reading,omitempty"`
-}
-
 // powerMeter is one way to read the load of the power supply, in percent, and when it was measured.
 type powerMeter interface {
 	Read(ctx context.Context) (load float64, measured time.Time, err error)
 }
 
 // powerMeters are the kinds of reading `source` can name.
-var powerMeters = map[string]func(VapulaPowerConfig) powerMeter{
-	"prometheus": func(c VapulaPowerConfig) powerMeter { return prometheusMeter{url: c.URL, series: c.Query} },
+var powerMeters = map[string]func(hostconfig.VapulaPowerConfig) powerMeter{
+	"prometheus": func(c hostconfig.VapulaPowerConfig) powerMeter { return prometheusMeter{url: c.URL, series: c.Query} },
 }
 
 // prometheusMeter takes the newest sample of the one series a selector names. It asks for the
@@ -90,7 +73,7 @@ func (m prometheusMeter) Read(ctx context.Context) (float64, time.Time, error) {
 
 // powerGate is what the router knows of the power supply. cp.mu guards it. A nil gate holds nothing.
 type powerGate struct {
-	cfg       VapulaPowerConfig
+	cfg       hostconfig.VapulaPowerConfig
 	meter     powerMeter
 	load      float64
 	readAt    time.Time // when the last good reading was measured
@@ -98,7 +81,7 @@ type powerGate struct {
 	lastHeavy time.Time // when the last heavy run was given a host
 }
 
-func newPowerGate(cfg VapulaPowerConfig) *powerGate {
+func newPowerGate(cfg hostconfig.VapulaPowerConfig) *powerGate {
 	if cfg.Source == "" {
 		return nil
 	}

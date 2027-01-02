@@ -1,4 +1,4 @@
-package server
+package hostconfig
 
 import (
 	"bytes"
@@ -89,7 +89,7 @@ func decodeAPIClientPolicy(raw []byte) (p apiClientPolicy, err error) {
 			switch {
 			case c.Owner:
 				return p, fmt.Errorf("client %q: an owner token has no mailboxes; give them to a scoped client", c.Name)
-			case !standingMailboxName.MatchString(b):
+			case !StandingMailboxName.MatchString(b):
 				return p, fmt.Errorf("client %q: mailbox %q must be 3-48 lowercase letters, digits and dashes, starting with a letter", c.Name, b)
 			case boxes[b] != "":
 				return p, fmt.Errorf("client %q: mailbox %q is already %q's", c.Name, b, boxes[b])

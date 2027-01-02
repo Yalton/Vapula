@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -22,16 +23,16 @@ func TestComputeRunGoesOnlyToARunnerThatTakesItsSize(t *testing.T) {
 	}
 	defer st.Close()
 	clientSum := sha256.Sum256([]byte("client-tok"))
-	runners := []VapulaComputeRunner{}
+	runners := []hostconfig.VapulaComputeRunner{}
 	for _, name := range []string{"small", "big", "old"} {
 		sum := sha256.Sum256([]byte(name + "-tok"))
-		runners = append(runners, VapulaComputeRunner{Name: name, TokenSHA256: hex.EncodeToString(sum[:]),
+		runners = append(runners, hostconfig.VapulaComputeRunner{Name: name, TokenSHA256: hex.EncodeToString(sum[:]),
 			TicketSecret: "0123456789abcdef0123456789abcdef"})
 	}
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
-		s.vapulaCfg = VapulaConfig{
-			APIClients: []VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(clientSum[:])}},
-			Compute:    VapulaComputeConfig{Enabled: true, Runners: runners},
+		s.vapulaCfg = hostconfig.VapulaConfig{
+			APIClients: []hostconfig.VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(clientSum[:])}},
+			Compute:    hostconfig.VapulaComputeConfig{Enabled: true, Runners: runners},
 		}
 		s.auth.AddBearerHash(hex.EncodeToString(clientSum[:]), "cli")
 	})

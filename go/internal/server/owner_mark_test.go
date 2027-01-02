@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // Only an owner token may mark a job as one the owner asked for; a scoped
@@ -44,8 +46,8 @@ func TestOnlyAnOwnerTokenMarksAJobOwnerAsked(t *testing.T) {
 // it through (vap-ryau9).
 func TestOnlyAnOwnerTokenSetsPastUsageGateOn(t *testing.T) {
 	_, ts, _ := newTestServer(t, WithPassword("s3cr3t"), WithAPIClients(
-		VapulaAPIClient{Name: "me", TokenSHA256: tokenHash("tok-owner"), Owner: true},
-		VapulaAPIClient{Name: "bot", TokenSHA256: tokenHash("tok-bot"), Contacts: []string{"local"},
+		hostconfig.VapulaAPIClient{Name: "me", TokenSHA256: tokenHash("tok-owner"), Owner: true},
+		hostconfig.VapulaAPIClient{Name: "bot", TokenSHA256: tokenHash("tok-bot"), Contacts: []string{"local"},
 			Repos: []string{"ancilla/*"}, MayHandOffProjects: true},
 	))
 	for _, path := range []string{"/api/contacts/local/threads", "/api/projects"} {

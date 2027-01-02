@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // The credentials status names what is set and never a secret or its hash
@@ -24,7 +26,7 @@ func TestCredentialStatusNamesWhatIsSetAndNoSecrets(t *testing.T) {
 	}
 	_, ts, _ := newTestServer(t)
 	// A client added after start shows, and says a restart is pending.
-	if _, err := EditAPIClient(cfgPath, APIClientEdit{Name: "later", Repos: []string{"a/b"}}); err != nil {
+	if _, err := hostconfig.EditAPIClient(cfgPath, hostconfig.APIClientEdit{Name: "later", Repos: []string{"a/b"}}); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := http.Get(ts.URL + "/api/operator-credentials")

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"vapula.dev/vapula/internal/hostconfig"
 )
 
 // fakeBeads puts a bd on PATH that answers for one enrolled repository,
@@ -431,7 +433,7 @@ func TestFleetMarksNeedSubmitPermission(t *testing.T) {
 
 	// A scoped client with no contacts cannot submit jobs even when
 	// may_submit_jobs is absent, so it also gets no fleet marks.
-	srv.vapulaCfg.APIClients = append(srv.vapulaCfg.APIClients, VapulaAPIClient{
+	srv.vapulaCfg.APIClients = append(srv.vapulaCfg.APIClients, hostconfig.VapulaAPIClient{
 		Name: "beads-only", TokenSHA256: tokenHash("tok-beads-only"),
 		Repos: []string{"vapula-bot/*"}, MayWriteBeads: true,
 	})

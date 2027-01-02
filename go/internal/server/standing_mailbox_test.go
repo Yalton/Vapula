@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -18,16 +19,16 @@ import (
 func standingMailboxFixture(t *testing.T) (*Server, string) {
 	t.Helper()
 	srv, ts, _ := newTestServer(t, WithPassword("s3cr3t"), func(s *Server) {
-		s.vapulaCfg.Coordination = CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
+		s.vapulaCfg.Coordination = hostconfig.CoordPrincipalsCfg{Enabled: true, Principals: []hostconfig.CoordPrincipalSpec{
 			{ID: "desk", TokenSHA256: tokenHash("desk-tok"), Scopes: ownerCoordScopes},
-			{ID: "bound", TokenSHA256: tokenHash("bound-tok"), Scopes: []string{scopeRegister, scopeDiscover, scopeMessage},
+			{ID: "bound", TokenSHA256: tokenHash("bound-tok"), Scopes: []string{hostconfig.ScopeRegister, hostconfig.ScopeDiscover, hostconfig.ScopeMessage},
 				Repos: []string{"agents/Vapula"}},
 		}}
 	}, WithAPIClients(
-		VapulaAPIClient{Name: "paperclip", TokenSHA256: tokenHash("tok-pc"), Repos: []string{"yalt/*"},
+		hostconfig.VapulaAPIClient{Name: "paperclip", TokenSHA256: tokenHash("tok-pc"), Repos: []string{"yalt/*"},
 			Mailboxes: []string{"paperclip-supervisor"}},
-		VapulaAPIClient{Name: "picker", TokenSHA256: tokenHash("tok-picker"), Repos: []string{"yalt/*"}},
-		VapulaAPIClient{Name: "other", TokenSHA256: tokenHash("tok-other"), Mailboxes: []string{"other-box"}},
+		hostconfig.VapulaAPIClient{Name: "picker", TokenSHA256: tokenHash("tok-picker"), Repos: []string{"yalt/*"}},
+		hostconfig.VapulaAPIClient{Name: "other", TokenSHA256: tokenHash("tok-other"), Mailboxes: []string{"other-box"}},
 	))
 	return srv, ts.URL
 }
@@ -214,11 +215,11 @@ func TestAPIClientPolicyChecksMailboxes(t *testing.T) {
 		{`{"clients":[{"name":"a","owner":true,"mailboxes":["box-a"]}]}`, "owner token has no mailboxes"},
 		{`{"clients":[{"name":"a","mailboxes":["box-a"]},{"name":"b","mailboxes":["box-a"]}]}`, `already "a"'s`},
 	} {
-		if _, err := ParseAPIClientPolicy([]byte(c.raw)); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := hostconfig.ParseAPIClientPolicy([]byte(c.raw)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("ParseAPIClientPolicy(%s) = %v, want %q", c.raw, err, c.want)
 		}
 	}
-	if got, err := ParseAPIClientPolicy([]byte(`{"clients":[{"name":"a","mailboxes":["paperclip-supervisor"]}]}`)); err != nil || got[0].Mailboxes[0] != "paperclip-supervisor" {
+	if got, err := hostconfig.ParseAPIClientPolicy([]byte(`{"clients":[{"name":"a","mailboxes":["paperclip-supervisor"]}]}`)); err != nil || got[0].Mailboxes[0] != "paperclip-supervisor" {
 		t.Errorf("a good mailbox = %v %v", got, err)
 	}
 }
