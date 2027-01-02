@@ -761,7 +761,10 @@ passed over so the jobs behind it start, and starts once the reason is gone.
   few words of what was asked. The job passes the weekly line (and the wait
   for its reading), not the five-hour line, and each start is logged:
   `usage guard: owner-asked start: reason="..."`. Work an automation, a
-  schedule or another bot started on its own does not carry the mark.
+  schedule or another bot started on its own does not carry the mark, so only
+  an owner token may set it: every scoped API client that sends `owner_asked`
+  is refused with 403. (`GET /api/v1/usage-guard?kind=owner-asked` still
+  answers any client; it only answers and logs.)
 - **Basic work:** the jobs of the API clients named in
   `fleet.usage_guard.basic_clients` (edit the file). Neither line holds them.
   Use a token of its own for the starter of sign-in renewals, backups,
