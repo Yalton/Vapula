@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -273,6 +274,15 @@ func (f *ForgejoClient) MergePR(ctx context.Context, owner, repo string, req Mer
 		payload["head_commit_id"] = req.HeadSHA
 	}
 	if _, err := f.doJSON(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/%s/pulls/%d/merge", owner, repo, req.PRNumber), payload, nil); err != nil {
+		var se *StatusError
+		if errors.As(err, &se) {
+			// Forgejo answers a fast-forward of a diverged branch with a 500,
+			// and any merge with a 405 while it still checks the PR. The
+			// latter is waited out for fast-forward only; a merge commit is
+			// handled as before.
+			se.Refused = strings.Contains(se.Body, "DivergingFastForwardOnly")
+			se.Busy = method == FastForwardOnly && strings.Contains(se.Body, "Please try again later")
+		}
 		return err
 	}
 	if req.SourceBranch != "" {

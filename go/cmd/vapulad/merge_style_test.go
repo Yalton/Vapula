@@ -27,6 +27,8 @@ import (
 const (
 	botName  = "Release Bot"
 	botEmail = "release-bot@example.invalid"
+
+	checking = -1 // Forgejo has not checked yet whether the PR can merge
 )
 
 type styleForge struct {
@@ -128,7 +130,10 @@ func (f *styleForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == "/pulls/1/merge":
 		f.merges = append(f.merges, body)
 		if f.beforeMerge != nil {
-			if code := f.beforeMerge(); code != 0 {
+			if code := f.beforeMerge(); code == checking {
+				reply(405, map[string]any{"message": "Please try again later"})
+				return
+			} else if code != 0 {
 				reply(code, map[string]any{"message": "refused by a rule"})
 				return
 			}
@@ -138,8 +143,11 @@ func (f *styleForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case body["head_commit_id"] != head:
 			reply(409, map[string]any{"message": "head out of date"})
-		case f.fastForward && (body["Do"] != "fast-forward-only" || !upToDate):
-			reply(405, map[string]any{"message": "not possible to fast-forward"})
+		case f.fastForward && body["Do"] != "fast-forward-only":
+			reply(405, map[string]any{"message": "style not allowed"})
+		case f.fastForward && !upToDate:
+			// As Forgejo 17 answers a branch that has diverged: a 500.
+			reply(500, map[string]any{"message": "Merge DivergingFastForwardOnly Error: exit status 128"})
 		case f.fastForward:
 			f.run("update-ref", "refs/heads/main", head)
 			reply(200, nil)
@@ -342,6 +350,17 @@ func TestFastForwardOnlyRepository(t *testing.T) {
 		if out.Phase != "rebase_conflict" || out.ErrorKind != "merge_conflict" || len(f.merges) != 0 {
 			t.Fatalf("outcome = %s/%s %s, merges %d; want a rebase conflict\n%s", out.Phase, out.ErrorKind, out.ErrorDetail, len(f.merges), log)
 		}
+	})
+	t.Run("the forge is still checking the pull request", func(t *testing.T) {
+		f, out, log := runStyleJob(t, func(f *styleForge) {
+			f.beforeMerge = func() int {
+				if len(f.merges) == 1 {
+					return checking
+				}
+				return 0
+			}
+		})
+		checkMerged(t, f, out, log, "fast-forward-only", 2)
 	})
 	t.Run("refused though up to date", func(t *testing.T) {
 		f, out, _ := runStyleJob(t, func(f *styleForge) { f.beforeMerge = func() int { return 405 } })
