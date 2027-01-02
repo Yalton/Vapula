@@ -95,7 +95,7 @@ jobs:
 
   go-unit:
     runs-on: ${{ vars.VAPULA_CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

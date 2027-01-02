@@ -860,3 +860,47 @@ def test_systemd_unit_uses_kill_mode_process():
     """vap-k4ax: systemd must signal only the Python runner, not child `docker start --attach` processes."""
     unit = (Path(__file__).resolve().parents[1] / "systemd" / "vapula-runner.service").read_text()
     assert "KillMode=process" in unit
+
+
+def _cached_run(fake, run_id, **changes):
+    ex.create_run_dir(fake.work_root, run_id)
+    return ex.Run(fake.spec(run_id=run_id, workspace=fake.work_root / f"vrun-{run_id}" / "workspace",
+                            caches=[ex.CacheVolume("vrun-cache-nuget", f"{ex.RUN_HOME}/.nuget")], **changes),
+                  docker=fake.docker)
+
+
+def _in_background(run):
+    thread = threading.Thread(target=lambda: list(run.output()), daemon=True)
+    thread.start()
+    thread.join(timeout=1.5)
+    return thread
+
+
+def test_a_run_waits_for_the_run_that_made_its_cache_even_one_that_fails(fake, monkeypatch):
+    monkeypatch.setenv("FAKE_DOCKER_MODE", "exit:3")
+    with _cached_run(fake, "first") as first, _cached_run(fake, "second", timeout=1) as second:
+        list(first.output())
+        waiting = _in_background(second)        # longer than its time limit, which has not begun
+        assert waiting.is_alive() and second.outcome is None
+        first.close()
+        waiting.join(timeout=5)
+        assert second.outcome == ex.EXITED
+        with _cached_run(fake, "third") as third:   # the cache is filled: the open second holds nobody up
+            list(third.output())
+            assert third.outcome == ex.EXITED
+
+
+def test_a_waiting_run_ends_when_the_runner_stops_and_a_restarted_runner_waits_for_nothing(fake):
+    with _cached_run(fake, "first") as first, _cached_run(fake, "second") as second:
+        first._ensure_caches()
+        waiting = _in_background(second)
+        assert waiting.is_alive()
+        second.cancel()                         # what Service.stop() does to every run
+        waiting.join(timeout=5)
+        assert second.outcome == ex.CANCELLED
+        # A restarted runner is a new process: the same volume, and the old claim means nothing to it.
+        code = ("import sys; from vapula_runner import execute as ex; list(ex.execute(ex.RunSpec('r1', sys.argv[1], "
+                "'run-python:local', ['true'], gid=1000, caches=[ex.CacheVolume('vrun-cache-nuget', "
+                "ex.RUN_HOME + '/.nuget')]), docker=sys.argv[2:]))")
+        subprocess.run([sys.executable, "-c", code, str(fake.workspace), *fake.docker], check=True,
+                       timeout=20, cwd=Path(__file__).resolve().parents[1])

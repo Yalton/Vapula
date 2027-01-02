@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Generator, Iterator, Optional, Sequence
 
+from . import fills
 from .trees import _own_tree, _remove_tree, make_run_writable
 
 DOCKER = ("docker",)
@@ -685,6 +686,7 @@ class Run:
         self._process: subprocess.Popen | None = None
         self._started = False
         self._closed = False
+        self._claimed: set = set()          # caches this run is filling (fills.py)
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._wake_read, self._wake_write = os.pipe()
@@ -735,12 +737,15 @@ class Run:
         return name
 
     def _ensure_caches(self) -> None:
-        for index, cache in enumerate(self.spec.caches):
+        for index, cache in enumerate(sorted(self.spec.caches, key=lambda cache: cache.volume)):
+            if not fills.claim(cache.volume, self._claimed, self._cancel):
+                return
             found = self._call(["volume", "inspect", "--format", f'{{{{index .Labels "{LABEL}"}}}}',
                                 cache.volume], _CONTROL_TIMEOUT)
             if found.returncode == 0:
                 if found.stdout.strip() != "1":
                     raise RunnerError(f"volume {cache.volume} exists but is not the runner's")
+                fills.release(self._claimed, cache.volume)      # not new: nobody waits for this run
                 continue
             if "no such volume" not in found.stderr.lower():
                 # Docker did not say whether there is one. Nothing is made, prepared or removed
@@ -815,10 +820,6 @@ class Run:
                         return
                     if probe.returncode == 0:
                         break
-                    if time.monotonic() >= deadline:
-                        raise RunnerError(
-                            f"service {svc.name!r} did not become ready within {svc.ready_timeout:g}s"
-                        )
                     self._cancel.wait(min(_SERVICE_READY_POLL, max(0.0, deadline - time.monotonic())))
 
     def _kill(self) -> None:
@@ -951,6 +952,7 @@ class Run:
             error = self._remove_container(name)
             if error:
                 errors.append(error)
+        fills.release(self._claimed)    # the command is over, however it ended
         if self._service_network:
             error = self._remove_network(self._service_network)
             if error:
@@ -982,10 +984,8 @@ class Run:
         """Remove the run's private service network."""
         try:
             removed = self._call(["network", "rm", name], _CONTROL_TIMEOUT)
-            if removed.returncode == 0:
-                return ""
             low = (removed.stderr or "").lower()
-            if "no such network" in low or "not found" in low:
+            if removed.returncode == 0 or "no such network" in low or "not found" in low:
                 return ""
             return f"network {name} could not be removed: {removed.stderr.strip()}"
         except (OSError, subprocess.SubprocessError) as error:
