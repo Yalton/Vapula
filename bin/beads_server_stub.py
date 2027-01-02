@@ -50,10 +50,10 @@ from pathlib import Path
 # bd's errors for "no such database" and "a database with no beads schema".
 _MISSING = 'database "{database}" not found on Dolt server'
 _NO_SCHEMA = "table not found: issues"
-# Init writes a schema, migrations and config, which can take minutes on a
-# busy server; a cut-off init leaves a database every later call trusts.
+# Init writes a schema, migrations and config; each migration is slower the
+# more databases the server holds (over 5 minutes with 62), and a cut-off init leaves a database every later call trusts.
 # BEADS_INIT_TIMEOUT (whole seconds) overrides it.
-INIT_TIMEOUT = 300
+INIT_TIMEOUT = 900
 # The prefix goes into one SQL literal; nothing that could close it.
 _PREFIX = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 

@@ -286,7 +286,9 @@ def enroll(clone, given, dry_run):
         return f"would enroll: {plan}"
     ignore = clone / ".gitignore"
     saved = ignore.read_bytes() if ignore.is_file() else None
-    said = run([ENROLL, prefix, "--database", database], clone)
+    # Outlast the init limit inside, so that one ends the init and says why.
+    limit = migrate_tool._server_stub_module().init_timeout(0) + 300
+    said = run([ENROLL, prefix, "--database", database], clone, timeout=limit)
     keep_gitignore(ignore, saved)
     kept = re.search(r"kept the embedded database at (\S+)", said)
     if not kept:

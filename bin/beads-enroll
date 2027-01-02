@@ -15,7 +15,7 @@
 #
 # A database another clone or the fleet already made is attached without
 # writing to the server; only the first enroll of a prefix runs `bd init`.
-# BEADS_INIT_TIMEOUT (seconds, default 300) bounds that init. If it runs out,
+# BEADS_INIT_TIMEOUT (seconds, default 900) bounds that init. If it runs out,
 # rerun: a database it left without an issue_prefix, and with no issues, is
 # finished; one that already holds issues is refused and left unchanged.
 #
