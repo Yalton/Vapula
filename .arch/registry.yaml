@@ -147,7 +147,7 @@ concepts:
     env: [BEADS_INIT_TIMEOUT, BEADS_CREDENTIALS_FILE, BEADS_DOLT_PASSWORD]  # bin/beads_server_stub.py, shared by beads-enroll, beads-doctor and beads-migrate
   - id: go-core
     name: Go core packages
-    summary: Unified Go software-factory internal packages (config, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, ownertext, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench, catalog).
+    summary: Unified Go software-factory internal packages (config, hostconfig, adapters, store, scheduler, harnesses, verify, intake, maintenance, notify, ownertext, broker, runner, coord, jobs, teams, projects, server, cli, coordclient, bench, catalog).
     reason: Side-by-side Go core libraries developed cleanly without coupling to legacy Python concepts until cutover (epic vap-f9m4).
     paths: ["go/internal/**", "go/go.*"]
     storage:
@@ -271,7 +271,7 @@ boundaries:
       - "go/cmd/vapula/**/*{[!t],[!s]t,[!e]st,[!t]est,[!_]test}.go"
       - "go/internal/cli/**/*{[!t],[!s]t,[!e]st,[!t]est,[!_]test}.go"
     deny: ["go/internal/server/**", "go/cmd/vapulad/**"]
-    reason: The vapula command must not carry the whole web server; put code that both need, such as editing config.json, in a small package of its own that both import.
+    reason: The vapula command must not carry the whole web server; put code that both need in a small package of its own that both import, as go/internal/hostconfig is for config.json.
   # deny is every go/internal package except broker and config, new ones included unless the name starts with "con".
   - id: broker-stands-alone
     from: ["go/internal/broker/**", "go/cmd/vapula-broker/**"]

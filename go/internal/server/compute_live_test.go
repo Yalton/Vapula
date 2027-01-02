@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -25,9 +26,9 @@ func TestThePoolListSaysWhichHostsAreLive(t *testing.T) {
 	clientSum := sha256.Sum256([]byte("client-tok"))
 	hostSum := sha256.Sum256([]byte("h-tok"))
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
-		s.vapulaCfg = VapulaConfig{
-			APIClients: []VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(clientSum[:])}},
-			Compute: VapulaComputeConfig{Enabled: true, Runners: []VapulaComputeRunner{{Name: "h",
+		s.vapulaCfg = hostconfig.VapulaConfig{
+			APIClients: []hostconfig.VapulaAPIClient{{Name: "cli", TokenSHA256: hex.EncodeToString(clientSum[:])}},
+			Compute: hostconfig.VapulaComputeConfig{Enabled: true, Runners: []hostconfig.VapulaComputeRunner{{Name: "h",
 				TokenSHA256: hex.EncodeToString(hostSum[:]), TicketSecret: "0123456789abcdef0123456789abcdef"}}},
 		}
 		s.auth.AddBearerHash(hex.EncodeToString(clientSum[:]), "cli")

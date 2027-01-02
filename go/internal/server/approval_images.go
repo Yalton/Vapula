@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -55,7 +56,7 @@ func animatedPNG(data []byte) bool {
 // the owner in the Inbox (vap-dqju.9).
 func (s *Server) registerApprovalImageRoutes(cv *coordV1State) {
 	s.mux.HandleFunc("POST /api/v1/coordination/approvals/images", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.sessionWith(w, r, scopeMessage)
+		sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 		if !ok {
 			return
 		}

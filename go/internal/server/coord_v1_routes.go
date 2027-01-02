@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -31,8 +32,8 @@ type coordV1Session struct {
 
 type coordV1State struct {
 	mu           sync.RWMutex
-	principals   map[string]CoordPrincipalSpec // token_sha256 -> spec
-	principalIDs map[string]CoordPrincipalSpec // principal id -> spec
+	principals   map[string]hostconfig.CoordPrincipalSpec // token_sha256 -> spec
+	principalIDs map[string]hostconfig.CoordPrincipalSpec // principal id -> spec
 	sessionsByID map[string]*coordV1Session
 	byToken      map[string]*coordV1Session
 }
@@ -41,10 +42,10 @@ type coordV1State struct {
 // 16 KB the mail tools advertise.
 const maxMailBody = 16 << 10
 
-func newCoordV1State(cfg CoordPrincipalsCfg) *coordV1State {
+func newCoordV1State(cfg hostconfig.CoordPrincipalsCfg) *coordV1State {
 	st := &coordV1State{
-		principals:   make(map[string]CoordPrincipalSpec, len(cfg.Principals)),
-		principalIDs: make(map[string]CoordPrincipalSpec, len(cfg.Principals)),
+		principals:   make(map[string]hostconfig.CoordPrincipalSpec, len(cfg.Principals)),
+		principalIDs: make(map[string]hostconfig.CoordPrincipalSpec, len(cfg.Principals)),
 		sessionsByID: make(map[string]*coordV1Session),
 		byToken:      make(map[string]*coordV1Session),
 	}
@@ -65,10 +66,10 @@ func bearerTokenFrom(r *http.Request) string {
 	return strings.TrimSpace(hdr[7:])
 }
 
-func (c *coordV1State) authPrincipal(r *http.Request) (CoordPrincipalSpec, bool) {
+func (c *coordV1State) authPrincipal(r *http.Request) (hostconfig.CoordPrincipalSpec, bool) {
 	tok := bearerTokenFrom(r)
 	if tok == "" {
-		return CoordPrincipalSpec{}, false
+		return hostconfig.CoordPrincipalSpec{}, false
 	}
 	sum := sha256.Sum256([]byte(tok))
 	c.mu.RLock()
@@ -117,15 +118,15 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 			BeadID     string `json:"beadId"`
 			InstanceID string `json:"instanceId"`
 		}
-		if !p.allows(scopeRegister) {
-			writeScopeError(w, r, scopeRegister)
+		if !p.Allows(hostconfig.ScopeRegister) {
+			writeScopeError(w, r, hostconfig.ScopeRegister)
 			return
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, r, http.StatusBadRequest, "invalid JSON", "", nil)
 			return
 		}
-		if !p.mayUseRepo(strings.TrimSpace(body.Repository)) {
+		if !p.MayUseRepo(strings.TrimSpace(body.Repository)) {
 			writeRepoError(w, r, body.Repository)
 			return
 		}
@@ -178,7 +179,7 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 			BeadID     string `json:"beadId"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if p, ok := cv.principalOf(sess); body.Repository != "" && (!ok || !p.mayUseRepo(strings.TrimSpace(body.Repository))) {
+		if p, ok := cv.principalOf(sess); body.Repository != "" && (!ok || !p.MayUseRepo(strings.TrimSpace(body.Repository))) {
 			writeRepoError(w, r, body.Repository)
 			return
 		}
@@ -226,7 +227,7 @@ func (s *Server) registerCoordV1SessionRoutes(cv *coordV1State) {
 
 func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	s.mux.HandleFunc("GET /api/v1/coordination/agents", func(w http.ResponseWriter, r *http.Request) {
-		var p CoordPrincipalSpec
+		var p hostconfig.CoordPrincipalSpec
 		callerRepo := ""
 		if sess, ok := cv.authSession(r); ok {
 			p, _ = cv.principalOf(sess)
@@ -235,8 +236,8 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 			writeError(w, r, http.StatusUnauthorized, "a valid bearer token is required", "", nil)
 			return
 		}
-		if !p.allows(scopeDiscover) {
-			writeScopeError(w, r, scopeDiscover)
+		if !p.Allows(hostconfig.ScopeDiscover) {
+			writeScopeError(w, r, hostconfig.ScopeDiscover)
 			return
 		}
 		rows, err := s.store.ListLiveCoordSessions(r.Context(), time.Now())
@@ -285,7 +286,7 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	s.mux.HandleFunc("GET /api/v1/coordination/mailboxes", s.handleStandingMailboxes(cv))
 
 	s.mux.HandleFunc("GET /api/v1/coordination/inbox", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.sessionWith(w, r, scopeMessage)
+		sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 		if !ok {
 			return
 		}
@@ -342,7 +343,7 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 	})
 
 	s.mux.HandleFunc("POST /api/v1/coordination/messages/{id}/ack", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.sessionWith(w, r, scopeMessage)
+		sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 		if !ok {
 			return
 		}
@@ -371,7 +372,7 @@ func (s *Server) registerCoordV1MailRoutes(cv *coordV1State) {
 // coordV1Send stores one message from the calling session.
 func (s *Server) coordV1Send(cv *coordV1State) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.sessionWith(w, r, scopeMessage)
+		sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 		if !ok {
 			return
 		}
@@ -479,7 +480,7 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 	})
 
 	s.mux.HandleFunc("GET /api/v1/coordination/approvals", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.sessionWith(w, r, scopeMessage)
+		sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 		if !ok {
 			return
 		}
@@ -495,7 +496,7 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 
 	// One batch of the asking agent's, withdrawn or not: check_answers with a batch id.
 	s.mux.HandleFunc("GET /api/v1/coordination/approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.sessionWith(w, r, scopeMessage)
+		sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 		if !ok {
 			return
 		}
@@ -514,7 +515,7 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 	// withdraw_questions: the batch leaves the owner's Inbox. A session that reconnected
 	// under a new id can still withdraw what its agent asked in this repository (vap-quw8).
 	s.mux.HandleFunc("POST /api/v1/coordination/approvals/{id}/withdraw", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.sessionWith(w, r, scopeMessage)
+		sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 		if !ok {
 			return
 		}
@@ -535,7 +536,7 @@ func (s *Server) registerCoordV1ApprovalRoutes(cv *coordV1State) {
 	})
 
 	s.mux.HandleFunc("POST /api/v1/coordination/approvals/items/{id}/acted", func(w http.ResponseWriter, r *http.Request) {
-		sess, ok := cv.sessionWith(w, r, scopeMessage)
+		sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 		if !ok {
 			return
 		}
@@ -618,7 +619,7 @@ func coordSessionID(principalID, instanceID string) string {
 
 // createApprovalBatch queues an agent's questions for the owner: POST /api/v1/coordination/approvals.
 func (s *Server) createApprovalBatch(cv *coordV1State, w http.ResponseWriter, r *http.Request) {
-	sess, ok := cv.sessionWith(w, r, scopeMessage)
+	sess, ok := cv.sessionWith(w, r, hostconfig.ScopeMessage)
 	if !ok {
 		return
 	}

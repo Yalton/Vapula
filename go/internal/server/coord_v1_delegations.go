@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -95,7 +96,7 @@ func (s *Server) coordDelegationFor(w http.ResponseWriter, r *http.Request, cv *
 		return nil, nil, false
 	}
 	p, known := cv.principalOf(sess)
-	if d == nil || !known || (sess.SessionID != d.SenderSession && sess.SessionID != d.ReceiverSession) || !p.mayUseRepo(d.Repo) {
+	if d == nil || !known || (sess.SessionID != d.SenderSession && sess.SessionID != d.ReceiverSession) || !p.MayUseRepo(d.Repo) {
 		writeCoordError(w, r, http.StatusNotFound, "DELEGATION_UNAVAILABLE", "delegation unavailable")
 		return nil, nil, false
 	}
@@ -103,7 +104,7 @@ func (s *Server) coordDelegationFor(w http.ResponseWriter, r *http.Request, cv *
 }
 
 func coordRecipientOnly(w http.ResponseWriter, r *http.Request, cv *coordV1State, sess *coordV1Session, d *store.CoordDelegation) bool {
-	if p, ok := cv.principalOf(sess); !ok || sess.SessionID != d.ReceiverSession || !p.allows(scopeDelegTake) {
+	if p, ok := cv.principalOf(sess); !ok || sess.SessionID != d.ReceiverSession || !p.Allows(hostconfig.ScopeDelegTake) {
 		writeCoordError(w, r, http.StatusForbidden, "RECIPIENT_ONLY", "only the recipient may do this")
 		return false
 	}
@@ -154,7 +155,7 @@ func (s *Server) handleCoordDelegationOffer(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	sender, ok := cv.principalOf(sess)
-	if !ok || !sender.allows(scopeDelegOffer) || strings.TrimSpace(sender.BeadsActor) == "" || cv.actorShared(sender) {
+	if !ok || !sender.Allows(hostconfig.ScopeDelegOffer) || strings.TrimSpace(sender.BeadsActor) == "" || cv.actorShared(sender) {
 		writeCoordError(w, r, http.StatusForbidden, "DELEGATION_NOT_ALLOWED", "delegation not allowed")
 		return
 	}
@@ -167,7 +168,7 @@ func (s *Server) handleCoordDelegationOffer(w http.ResponseWriter, r *http.Reque
 		writeError(w, r, http.StatusBadRequest, "repository must be owner/name", "repository", nil)
 		return
 	}
-	if !sender.mayUseRepo(repo) {
+	if !sender.MayUseRepo(repo) {
 		writeRepoError(w, r, repo)
 		return
 	}
@@ -197,13 +198,13 @@ func (s *Server) handleCoordDelegationOffer(w http.ResponseWriter, r *http.Reque
 	cv.mu.RLock()
 	target := cv.sessionsByID[b.ToSessionID]
 	cv.mu.RUnlock()
-	var recipient CoordPrincipalSpec
+	var recipient hostconfig.CoordPrincipalSpec
 	known := false
 	if target != nil && time.Now().Before(target.ExpiresAt) {
 		recipient, known = cv.principalOf(target)
 	}
-	if !known || target.SessionID == sess.SessionID || !recipient.allows(scopeDelegTake) ||
-		strings.TrimSpace(recipient.BeadsActor) == "" || cv.actorShared(recipient) || !recipient.mayUseRepo(repo) {
+	if !known || target.SessionID == sess.SessionID || !recipient.Allows(hostconfig.ScopeDelegTake) ||
+		strings.TrimSpace(recipient.BeadsActor) == "" || cv.actorShared(recipient) || !recipient.MayUseRepo(repo) {
 		writeCoordError(w, r, http.StatusNotFound, "RECIPIENT_UNAVAILABLE", "recipient unavailable")
 		return
 	}

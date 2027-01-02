@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/jobs"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/store"
@@ -25,13 +26,13 @@ const ownerAskedRefusal = "owner_asked is the owner's"
 
 // ownerOnlyFields checks the job fields only an owner token may use, and
 // makes an absent past_usage_gate "inherit". False means it has answered.
-func ownerOnlyFields(w http.ResponseWriter, r *http.Request, c *VapulaAPIClient, pastGate *string, ownerAsked string) bool {
+func ownerOnlyFields(w http.ResponseWriter, r *http.Request, c *hostconfig.VapulaAPIClient, pastGate *string, ownerAsked string) bool {
 	switch *pastGate {
 	case "":
 		*pastGate = "inherit"
 	case "inherit", "off":
 	case "on":
-		if c.scoped() {
+		if c.Scoped() {
 			writeError(w, r, http.StatusForbidden, "past_usage_gate on is the owner's", "past_usage_gate", nil)
 			return false
 		}
@@ -39,7 +40,7 @@ func ownerOnlyFields(w http.ResponseWriter, r *http.Request, c *VapulaAPIClient,
 		writeError(w, r, http.StatusBadRequest, "past_usage_gate must be inherit, on or off", "past_usage_gate", nil)
 		return false
 	}
-	if ownerAsked != "" && c.scoped() {
+	if ownerAsked != "" && c.Scoped() {
 		writeError(w, r, http.StatusForbidden, ownerAskedRefusal, "owner_asked", nil)
 		return false
 	}
@@ -87,7 +88,7 @@ func (s *Server) apiAgents(r *http.Request) ([]AgentSettings, error) {
 		return nil, err
 	}
 	c := requestClient(r)
-	if !c.scoped() {
+	if !c.Scoped() {
 		return cfg.Agents, nil
 	}
 	byID := map[string]AgentSettings{}
@@ -261,7 +262,7 @@ func (s *Server) apiJobs(r *http.Request, threads []store.Thread) []map[string]a
 func (s *Server) handleAPIJobs(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	f := store.APIJobFilter{Limit: 20}
-	if c := requestClient(r); c.scoped() {
+	if c := requestClient(r); c.Scoped() {
 		f.Client = c.Name
 	} else {
 		f.All = true
@@ -323,7 +324,7 @@ var unknownFieldRe = regexp.MustCompile(`unknown field "([^"]+)"`)
 func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c := requestClient(r)
-		if c.scoped() && c.MaySubmitJobs != nil && !*c.MaySubmitJobs {
+		if c.Scoped() && c.MaySubmitJobs != nil && !*c.MaySubmitJobs {
 			writeError(w, r, http.StatusForbidden, "this token may not submit jobs", "", nil)
 			return
 		}
@@ -383,7 +384,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 		}
 
 		// Scope first, so the branch check cannot probe other repositories.
-		if c.scoped() && !c.allowsRepo(repo) {
+		if c.Scoped() && !c.AllowsRepo(repo) {
 			writeError(w, r, http.StatusForbidden, "this token may not work in "+repo, "", nil)
 			return
 		}
@@ -426,7 +427,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 			writeError(w, r, http.StatusBadRequest, why, "contact", nil)
 			return
 		}
-		if why := c.submitRefusal(contact, repo, false); why != "" {
+		if why := c.SubmitRefusal(contact, repo, false); why != "" {
 			writeError(w, r, http.StatusForbidden, why, "", nil)
 			return
 		}
@@ -436,7 +437,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 				return
 			}
 		}
-		if c.scoped() {
+		if c.Scoped() {
 			open, limit, err := s.openJobs(r, c)
 			if err != nil {
 				writeError(w, r, http.StatusInternalServerError, "could not count this token's open jobs: "+err.Error(), "", nil)
@@ -492,7 +493,7 @@ func (s *Server) apiContact(r *http.Request, contact, tier string) (string, stri
 	}
 	switch {
 	case contact != "":
-		if c := requestClient(r); c.scoped() && !c.allowsContact(contact) {
+		if c := requestClient(r); c.Scoped() && !c.AllowsContact(contact) {
 			return "", "this token may not use agent " + contact
 		}
 		return "", "unknown agent " + contact

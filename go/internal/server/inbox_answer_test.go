@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -90,7 +91,7 @@ func TestInboxAnswerKeepsWhatThePageLeftOut(t *testing.T) {
 	principalSum := sha256.Sum256([]byte("desk-tok"))
 	ownerSum := sha256.Sum256([]byte("owner-tok"))
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
-		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
+		s.vapulaCfg = hostconfig.VapulaConfig{Coordination: hostconfig.CoordPrincipalsCfg{Enabled: true, Principals: []hostconfig.CoordPrincipalSpec{
 			{ID: "desk", TokenSHA256: hex.EncodeToString(principalSum[:]), Scopes: ownerCoordScopes}}}}
 		s.auth.AddBearerHash(hex.EncodeToString(ownerSum[:]), "owner")
 	})
@@ -170,7 +171,7 @@ func TestAskOwnerReportsAFailedSave(t *testing.T) {
 	}
 	principalSum := sha256.Sum256([]byte("desk-tok"))
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
-		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
+		s.vapulaCfg = hostconfig.VapulaConfig{Coordination: hostconfig.CoordPrincipalsCfg{Enabled: true, Principals: []hostconfig.CoordPrincipalSpec{
 			{ID: "desk", TokenSHA256: hex.EncodeToString(principalSum[:]), Scopes: ownerCoordScopes}}}}
 	})
 	do := func(path, token, body string) (int, map[string]any) {

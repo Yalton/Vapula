@@ -182,7 +182,7 @@ func (s *Server) registerMCPRoutes(mail coord.Service) {
 		}.Handle(r.Context(), req)
 	}))
 	s.mux.Handle("POST /mail-mcp", s.mcpEndpoint(func(r *http.Request, req coord.MCPRequest) map[string]any {
-		if c := requestClient(r); c.scoped() {
+		if c := requestClient(r); c.Scoped() {
 			return s.scopedMailMCP(r, c, req)
 		}
 		return mail.HandleMCP(r.Context(), s.ownerMailArgs(req))

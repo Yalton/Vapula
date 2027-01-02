@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/store"
 )
@@ -42,10 +43,10 @@ func jobAPIFixture(t *testing.T) (*Server, string, *store.Store) {
 	yes, no := true, false
 	srv, ts, st := newTestServer(t, WithPassword("s3cr3t"), WithForge(adapters.NewForgejoClient(forge.URL, "tok", 5*time.Second)),
 		WithAPIClients(
-			VapulaAPIClient{Name: "me", TokenSHA256: tokenHash("tok-owner"), Owner: true},
-			VapulaAPIClient{Name: "orch", TokenSHA256: tokenHash("tok-orch"), Contacts: []string{"claude", "local"},
+			hostconfig.VapulaAPIClient{Name: "me", TokenSHA256: tokenHash("tok-owner"), Owner: true},
+			hostconfig.VapulaAPIClient{Name: "orch", TokenSHA256: tokenHash("tok-orch"), Contacts: []string{"claude", "local"},
 				Repos: []string{"ancilla/*"}, MaySubmitJobs: &yes, MaxOpenJobs: 2},
-			VapulaAPIClient{Name: "map", TokenSHA256: tokenHash("tok-map"), Contacts: []string{"local"},
+			hostconfig.VapulaAPIClient{Name: "map", TokenSHA256: tokenHash("tok-map"), Contacts: []string{"local"},
 				Repos: []string{"yalt/map"}, MaySubmitJobs: &no},
 		))
 	settings := `{"version":1,"agents":[

@@ -10,12 +10,13 @@ import (
 	"testing"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
 // ownerCoordScopes are the scopes the owner's own presence principals hold
 // in config.json.
-var ownerCoordScopes = []string{scopeRegister, scopeDiscover, scopeMessage, scopeMessageAny}
+var ownerCoordScopes = []string{hostconfig.ScopeRegister, hostconfig.ScopeDiscover, hostconfig.ScopeMessage, hostconfig.ScopeMessageAny}
 
 // A principal's token is held to its scopes and repos (vap-ygek.38): the
 // handoff-pilot principals, with register only, cannot read or send mail,
@@ -26,15 +27,15 @@ func TestCoordinationHoldsAPrincipalToItsScopesAndRepos(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	spec := func(id string, scopes []string, repos ...string) CoordPrincipalSpec {
+	spec := func(id string, scopes []string, repos ...string) hostconfig.CoordPrincipalSpec {
 		sum := sha256.Sum256([]byte(id + "-tok"))
-		return CoordPrincipalSpec{ID: id, TokenSHA256: hex.EncodeToString(sum[:]), Scopes: scopes, Repos: repos}
+		return hostconfig.CoordPrincipalSpec{ID: id, TokenSHA256: hex.EncodeToString(sum[:]), Scopes: scopes, Repos: repos}
 	}
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
-		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
+		s.vapulaCfg = hostconfig.VapulaConfig{Coordination: hostconfig.CoordPrincipalsCfg{Enabled: true, Principals: []hostconfig.CoordPrincipalSpec{
 			spec("owner", ownerCoordScopes, "agents/*"),
-			spec("pilot", []string{scopeRegister}, "agents/lab"),
-			spec("lab", []string{scopeRegister, scopeMessage}, "agents/lab", "agents/other"),
+			spec("pilot", []string{hostconfig.ScopeRegister}, "agents/lab"),
+			spec("lab", []string{hostconfig.ScopeRegister, hostconfig.ScopeMessage}, "agents/lab", "agents/other"),
 			spec("mute", nil, "agents/*"),
 		}}}
 	})

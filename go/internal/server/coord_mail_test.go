@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"vapula.dev/vapula/internal/config"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -25,7 +26,7 @@ func TestCoordMailRefusesBadSendsAndForeignAcks(t *testing.T) {
 	defer st.Close()
 	sum := sha256.Sum256([]byte("desk-tok"))
 	srv := New(config.Config{StateDir: t.TempDir()}, st, func(s *Server) {
-		s.vapulaCfg = VapulaConfig{Coordination: CoordPrincipalsCfg{Enabled: true, Principals: []CoordPrincipalSpec{
+		s.vapulaCfg = hostconfig.VapulaConfig{Coordination: hostconfig.CoordPrincipalsCfg{Enabled: true, Principals: []hostconfig.CoordPrincipalSpec{
 			{ID: "desk", TokenSHA256: hex.EncodeToString(sum[:]), Scopes: ownerCoordScopes}}}}
 	})
 	call := func(method, path, token, body string) (int, map[string]any) {

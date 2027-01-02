@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/runner"
 )
 
@@ -101,8 +102,8 @@ type computeRunRecord struct {
 
 type computePoolState struct {
 	mu      sync.RWMutex
-	runners map[string]VapulaComputeRunner // token_sha256 -> runner
-	secrets map[string]string              // host name -> ticket_secret
+	runners map[string]hostconfig.VapulaComputeRunner // token_sha256 -> runner
+	secrets map[string]string                         // host name -> ticket_secret
 	hosts   map[string]*computeHostState
 	runs    map[string]*computeRunRecord
 	// disabled holds hosts the operator took out of scheduling, with the
@@ -113,9 +114,9 @@ type computePoolState struct {
 	power    *powerGate
 }
 
-func newComputePoolState(cfg VapulaComputeConfig) *computePoolState {
+func newComputePoolState(cfg hostconfig.VapulaComputeConfig) *computePoolState {
 	cp := &computePoolState{
-		runners:  make(map[string]VapulaComputeRunner),
+		runners:  make(map[string]hostconfig.VapulaComputeRunner),
 		secrets:  make(map[string]string),
 		hosts:    make(map[string]*computeHostState),
 		runs:     make(map[string]*computeRunRecord),
@@ -134,10 +135,10 @@ func newComputePoolState(cfg VapulaComputeConfig) *computePoolState {
 	return cp
 }
 
-func (cp *computePoolState) authRunner(r *http.Request) (VapulaComputeRunner, bool) {
+func (cp *computePoolState) authRunner(r *http.Request) (hostconfig.VapulaComputeRunner, bool) {
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(hdr) <= 7 || !strings.EqualFold(hdr[:7], "Bearer ") {
-		return VapulaComputeRunner{}, false
+		return hostconfig.VapulaComputeRunner{}, false
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(hdr[7:])))
 	hashHex := hex.EncodeToString(sum[:])
