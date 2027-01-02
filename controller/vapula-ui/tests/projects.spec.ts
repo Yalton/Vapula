@@ -326,7 +326,7 @@ test("allowing a project past the usage gate is confirmed first", async ({ page 
   await expect(gate).toHaveValue("on");
 });
 
-test("a project is released after a confirm, and the hold is followed", async ({ page }) => {
+test("a project is released after a confirm", async ({ page }) => {
   let listed = [project()];
   const asked: string[] = [];
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.accept(); });
@@ -334,19 +334,17 @@ test("a project is released after a confirm, and the hold is followed", async ({
     repo: "acme/watchtower", database: "watch", state: "ok", view: TWO_EPICS, enroll: ENROLLED } }));
   await page.route(/\/api\/projects(\?.*)?$/, (route) => route.fulfill({ json: { projects: listed } }));
   await page.route("**/api/projects/p-0123456789ab/release", (route) => {
-    const releasing = project({ state: "releasing", labels: "pending", writing: true });
-    listed = [{ ...releasing, state: "released", writing: false, labels: "applied" }];
-    return route.fulfill({ json: { project: releasing } });
+    const released = project({ state: "released", writing: false, labels: "applied" });
+    listed = [released];
+    return route.fulfill({ json: { project: released } });
   });
   await openProjects(page);
   await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const card = page.getByTestId("project");
   await card.getByRole("button", { name: "Release project" }).click();
-  expect(asked[0]).toContain("never merged");
-  await expect(card.getByTestId("project-run")).toContainText("Releasing");
-  await expect(card.getByTestId("project-writing")).toContainText("Holding its beads");
-  await expect(card.getByTestId("project-writing")).toHaveCount(0);  // the poll sees the write finish
+  expect(asked[0]).toContain("stops queuing new beads");
+  expect(asked[0]).toContain("Jobs already running keep going");
   await expect(card.getByTestId("project-run")).toHaveText("Released");
   await expect(card.getByTestId("project-labels")).toHaveCount(0);
   await expect(card.getByRole("button", { name: "Release project" })).toHaveCount(0);
@@ -625,11 +623,9 @@ test("a planned breakdown is created as beads, then approved or revised", async 
   await expect(page.getByTestId("project").locator(".font-mono").first()).toHaveText("w-9");
 });
 
-test("releasing a plan whose first write began says its beads are closed", async ({ page }) => {
+test("releasing an unapproved plan says its plan:pending beads stay open", async ({ page }) => {
   const rows = [project({ id: "p-0000000000cc", epics: [], agent: "claude", source: "concept", state: "planning",
-    labels: "pending", run: null, plan_beads: {}, plan_pending: true, approved: false, planning: null }),
-  project({ id: "p-0000000000dd", epics: [], agent: "claude", source: "concept", state: "releasing",
-    labels: "pending", run: null, plan_beads: {}, plan_pending: true, approved: true, planning: null })];
+    labels: "pending", run: null, plan_beads: {}, plan_pending: true, approved: false, planning: null })];
   const asked: string[] = [];
   page.on("dialog", (dialog) => { asked.push(dialog.message()); void dialog.dismiss(); });
   await page.route("**/api/projects/repo**", (route) => route.fulfill({ json: {
@@ -639,9 +635,8 @@ test("releasing a plan whose first write began says its beads are closed", async
   await page.getByLabel("Repository").fill("acme/watchtower");
   await page.getByRole("button", { name: "Open", exact: true }).click();
   const cards = page.getByTestId("project");
-  await expect(cards.nth(1).getByTestId("project-run")).toHaveText("Releasing: closing the plan's beads");
   await cards.nth(0).getByRole("button", { name: "Release project" }).click();
-  expect(asked[0]).toContain("closed as dropped");
+  expect(asked[0]).toContain("stay open under Waiting for approval");
 });
 
 test("beads waiting for approval outside any plan are approved or dismissed", async ({ page }) => {

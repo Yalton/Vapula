@@ -438,7 +438,7 @@ or restart is still needed.
 | Gitea URL, catalog/ops repositories, broker upstream, model service defaults, search, Beads host/backup, skills, Eyesol8, remote MCP tunnel, Docker bridge and browser exposure/origin | Settings page → `~/.config/agent-fleet/install.env.pending` on the host after the first UI save | Save in Other configuration, then run the guarded `controller/deploy.sh` and verify affected services. A marker makes later deploys read the UI-managed host values, so an older deploy-machine file cannot silently replace them. |
 | Repository list, new-repository owner, API client policy, coordination, team job limits, MCP origins and `public_url` | Settings page → `~/.config/vapula/config.json` on the host | Save in Other configuration, then restart `vapula.service`; the page shows pending restart until that happens. |
 | Owner password | Settings page → `password_scrypt` in `config.json` | Rotate under Credentials, then restart `vapula.service`. |
-| Job API and coordination tokens, callback signing secrets | Settings page → entries in `config.json`; new values are shown once | Create or rotate under Credentials, then restart `vapula.service`. |
+| Job API and coordination tokens | Settings page → entries in `config.json`; new values are shown once | Create or rotate under Credentials, then restart `vapula.service`. |
 | Fleet scanner and watchdog Gitea token | Settings page → `~/.config/agent-fleet/gitea-token` (private file) | Rotate under Credentials, then restart affected services. |
 | Vapula Gitea token | Settings page → `~/.config/vapula/gitea-token` (private file) | Rotate under Credentials, then restart `vapula.service`. Bootstrap may use a separate token; rotate each identity independently. |
 

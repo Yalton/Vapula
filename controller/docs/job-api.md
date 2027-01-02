@@ -190,8 +190,6 @@ The routes are always registered; `compute.enabled` is only reported by `GET /ap
 | --- | --- |
 | `enabled` | Reported by `GET /api/v1/compute/pool`; nothing else reads it |
 | `runners` | One entry per pool host: `name`, `token_sha256` (the hash of its runner token) and `ticket_secret` (signs that host's tickets). The secret is never logged or returned |
-| `images` | Read but not enforced by vapulad: a run may name any image, and the runner decides what it pulls |
-| `exclusive_labels` | Read but not used |
 | `power` | The reading of the power supply the hosts share, and the limits held to it (`docs/compute-offload.md`, "Power") |
 
 ### Who may call what
@@ -213,7 +211,7 @@ The client routes take any credential in [Authentication](#authentication). The 
 | `repo` | Bound into the ticket |
 | `dry_run` | Choose a host and sign a ticket, but record no run |
 
-Host choice: among hosts that are enabled, heard from within the last 5 minutes, carry every label in `requires` (and are `host`, when given), and whose runner allows a run of this size (`cpus` at most its `max_run_cpus`, `memory` at most its `max_run_memory_bytes`; a runner that registered neither is not limited), the one with the most free cores wins. There is no queue and no `wait`: the answer comes at once.
+Host choice (`go/internal/server/compute_capacity.go`, `compute_warm.go`, `compute_power.go`): among enabled hosts heard from within the last 5 minutes, not marked `busy`, carrying every label in `requires` (and matching `host`, when given), not barred by the power gate, fitting `cores`, `max_run_cpus`, `max_run_memory_bytes`, `max_runs`, and free cores, vapulad prefers a host holding a free warm slot for this tree, then one whose `warm_repository_max_bytes` allows the requested warm `max_bytes`, then the most free cores. There is no queue, no idle-core or CPU pressure filter, no exclusive-label lock, and no per-client compute limit: the answer comes at once.
 
 201:
 
@@ -233,7 +231,7 @@ Send the snapshot to `data_url` + `/v1/runs/<id>` with `Authorization: Vapula-Ti
 
 ### Warm slots in host choice
 
-Not used. A `warm` key in `request` reaches the runner unchanged (`runner/README.md`, "Warm slots"), but vapulad does not read the slots runners hold and does not prefer the host that holds a tree's slot.
+Runners list their slots in each heartbeat (`slots`) and their per-repository size overrides (`warm_repository_max_bytes`) at registration. When `request.warm` names `repo` and `tree`, vapulad computes the slot key (`go/internal/server/compute_warm.go`) and prefers a host holding that slot free, then one allowing `warm.max_bytes`, before breaking ties by free cores.
 
 ### GET /api/v1/compute/runs/{id}
 
@@ -249,7 +247,7 @@ A fresh five-minute ticket for an existing run, signed for no run request, so th
 
 ### GET /api/v1/compute/pool
 
-`{"enabled": <compute.enabled>, "configured_runners": N, "hosts": [...], "power": ...}`. `power` is null when `compute.power` is not configured, and otherwise `{"load": <percent or null>, "hold", "hold_large", "large_cpus"}`: `hold` says why no run starts now and `hold_large` why none of `large_cpus` cores or more does, each empty when nothing is held. `hosts` has one entry per registered host: `name`, `data_url`, `labels`, `cores`, `memory_mb`, `active_runs`, `free_cores`, `load_1m`, `runner_version`, `enabled`, `last_seen_at`, `max_run_cpus`, `max_run_memory_bytes`.
+`{"enabled": <compute.enabled>, "configured_runners": N, "hosts": [...], "power": ...}`. `power` is null when `compute.power` is not configured, and otherwise `{"load": <percent or null>, "hold", "hold_large", "large_cpus"}`: `hold` says why no run starts now and `hold_large` why none of `large_cpus` cores or more does, each empty when nothing is held. `hosts` has one entry per registered host: `name`, `data_url`, `labels`, `cores`, `memory_mb`, `active_runs`, `running`, `free_cores`, `max_runs`, `busy`, `busy_reason`, `host_cores`, `cores_in_use_elsewhere`, `load_1m`, `runner_version`, `runner`, `images`, `update_error`, `enabled`, `disabled_reason`, `last_seen_at`, `max_run_cpus`, `max_run_memory_bytes`, `live`, `warm_slots`, `slot`, `slot_room`.
 
 ### POST /api/v1/compute/hosts/register
 

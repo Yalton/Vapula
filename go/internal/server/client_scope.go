@@ -98,7 +98,7 @@ func (s *Server) guardScope(r *http.Request, c *hostconfig.VapulaAPIClient) (int
 	case isComputeManageRoute(route):
 		// may_manage_compute: disable, enable and prune pool hosts.
 	case strings.HasPrefix(route, "/api/v1/compute/") && c.MayRunCompute:
-		// A compute client: the pool checks its runs and limits.
+		// A compute client: allowed on /api/v1/compute/*; the router enforces no per-client limits.
 	case route == "/api/v1/jobs", route == "/api/v1/agents" && r.Method == http.MethodGet,
 		route == "/api/v1/usage-guard" && r.Method == http.MethodGet,
 		route == "/api/v1/large-jobs/budget" && r.Method == http.MethodGet:

@@ -1865,7 +1865,7 @@ def run(args):
             raise RunError(EX_USAGE if args.memory is not None else EX_CONFIG, str(error)) from None
     limit = _snapshot_limit()
 
-    # cpus is always said: Vapula counts the cores of every run and holds a client to its cap.
+    # cpus is always said: Vapula uses it for host sizing and free-core accounting.
     request = {"command": command, "cpus": args.cpus or described["cpus"] or DEFAULT_CPUS}
     if memory_text:
         request["memory"] = memory_text

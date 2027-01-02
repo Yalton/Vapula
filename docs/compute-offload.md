@@ -1,9 +1,6 @@
 # Compute offload — run a command on an idle host
 
-Status: built and in daily use (checked against the code 2026-12-12,
-vap-qc2p). This file began as the design, written 2026-11-13 for the
-Python controller, which was removed at the cutover (vap-gtqq). What runs
-today:
+Status: built and in daily use. What runs today:
 
 - **Client:** `bin/vapula run`, as described under
   [Client](#client-vapula-run) and [The repository file](#the-repository-file).
@@ -11,24 +8,23 @@ today:
 - **Runner:** `runner/vapula_runner/`, as described under [Runner](#runner),
   with warm build directories, pruning, the crash sweeper and the network
   fence. `runner/README.md` has the wire protocol, ticket format and install.
-- **Router:** much smaller than the design below. It is the Go
-  `go/internal/server/compute_routes.go`, and
-  `controller/docs/job-api.md` ("Compute pool") documents its routes. It
-  keeps hosts and runs in memory, with no tables, and it never queues.
-  When no host is free it answers 503 with `Retry-After`, and the client
-  asks again until `--wait` runs out. It chooses among live hosts with the
-  labels the run asks for, the most cpus and memory a host takes for one
-  run, and the most free cores.
+- **Router:** the Go router (`go/internal/server/compute_routes.go`,
+  `compute_capacity.go`, `compute_warm.go`, `compute_power.go`), documented
+  under [Router](#router) and in `controller/docs/job-api.md` ("Compute
+  offload"). It keeps hosts and runs in memory, with no tables and no queue.
+  When no host is free it answers 503 (`"reason": "no host free"`,
+  `Retry-After: 5`), and the client polls again until `--wait` runs out. It
+  chooses among enabled, live, non-busy hosts that carry the required labels
+  and fit the run's size (`cores`, `max_run_cpus`, `max_run_memory_bytes`,
+  `max_runs`, free cores, power gate), ranking free warm slot first, then
+  `slot_room`, then most free cores.
 
-Not built, though the sections below describe it:
-- the `compute_hosts` and `compute_runs` tables, and the router's queue;
-- exclusive labels;
-- the router's use of pressure, busy, idle-core and warm-slot data (the
-  runner reports them; the router ignores them);
-- per-client limits and the image allowlist on the router;
-- `GET /runs`;
-- the MCP tools;
-- verify routed through the pool.
+Not enforced by the Go router:
+- persistent `compute_hosts`/`compute_runs` tables and a router queue;
+- idle-core gating, CPU pressure gating, and exclusive labels;
+- per-client compute limits and a controller-side image allowlist (each
+  runner enforces its own image allowlist);
+- `GET /runs`, MCP compute tools, and verify routed through the pool.
 
 `vapula pool disable`, `enable` and `prune` are served by vapulad
 (`vap-no9n`). They need the owner's token or `may_manage_compute`.
@@ -139,27 +135,17 @@ Behaviour:
 - Exits with the command's exit status. If declared outputs cannot be
   fetched or are refused, exit status `0` becomes `70`; a non-zero exit
   status is left alone.
-- `--clean` and `[warm]` are accepted in step 1 and do nothing until warm
-  slots are wired.
 - Interrupting it (Ctrl-C, or the caller's own timeout killing it) cancels
   the run and removes the container, unless `--detach` was given.
 - `--wait` may be up to 14400 seconds (four hours); a larger figure is held
-  to that, with a note. The router holds one request for at most 600
-  seconds, so the client keeps one deadline and asks again in spans of at
-  most 600 seconds (the last one is what is left) until a host takes the
-  run or the deadline has passed; only then does it exit 75, with `no host
-  free within N seconds` naming the whole wait. Every other refusal ends
-  the wait at once, as before. Each span is a new queued run that the
-  router ends itself when the span is over, so between spans nothing is
-  queued, and a run that waits longer than one span gives up its place in
-  the arrival order every ten minutes: runs that asked later can be placed
-  before it. While it waits the client says so on standard error: `waiting
-  for a free host, up to N seconds` once, then at most one line a minute,
-  `still no free host after S of N seconds (HOST: why it is passed over;
-  ...)`, the reasons being those `--dry-run` prints, read from the pool
-  listing when the client asks again. Interrupting the wait hangs up on
-  the router, which cancels the queued run when it notices; nothing is
-  left queued.
+  to that, with a note. The Go router does not queue: when no host is free
+  it answers 503 (`"reason": "no host free"`, `Retry-After: 5`) at once,
+  and the client polls again until the `--wait` deadline passes; only then
+  does it exit 75, with `no host free within N seconds`. Every other refusal
+  ends the wait at once. While it waits the client prints at most one line a
+  minute on standard error, `still no free host after S of N seconds
+  (HOST: why it is passed over; ...)`, computed from `GET /pool` with the
+  same client rules `--dry-run` uses.
 
 ### Exit codes that mean "not your command"
 
@@ -191,7 +177,7 @@ loadgate's deny message and the worker instructions both name the fallback
 A repository opts in and describes its needs in `.vapula/run.toml`:
 
 ```toml
-image    = "gitea.example/fleet/run-dotnet8:latest"   # must be on the controller's allowlist
+image    = "gitea.example/fleet/run-dotnet8:latest"   # must be on the runner's allowlist
 requires = ["dotnet8"]
 cpus     = 8
 timeout  = 3600
@@ -260,9 +246,7 @@ from Dockerfiles under `runner/images/` (owner decision, 2026-11-13). The
 first are `run-dotnet8`, `run-godot47` (Godot 4.7 mono, headless, with the
 .NET 8 SDK), `run-python`, `run-go` (Go 1.26, with gcc for `go test -race`) and
 `run-rust` (rustup, gcc and the Linux -dev packages of GUI and game crates). A repository names one of them; it does not
-supply its own Dockerfile. The repository file still takes any image on
-the controller's allowlist, so per-repository images can be allowed later
-without changing the format.
+supply its own Dockerfile. Each runner enforces its own image allowlist.
 
 A run installs none of the repository's dependencies: the command does,
 into the workspace or the worker home. The home is a 1 GiB tmpfs mounted
@@ -314,101 +298,77 @@ dominating short runs, the follow-up is a manifest exchange (client sends
 paths and hashes, runner asks only for what it lacks); it is deliberately
 not in version 1.
 
-Shallow history is supported for CLI uploads. MCP by-reference submission
-accepts a repository and commit. The controller fetches a files-only Gitea
-archive and buffers the compressed snapshot in a temporary file for upload
-to the runner. Runners never hold Gitea credentials.
-
-Set `compute.reference_archive_budget_bytes` in the controller's
-`config.json` to limit the total compressed temporary-file bytes across all
-clients. It takes a positive integer and defaults to 2 GiB (2147483648
-bytes). Each reference run reserves 1 GiB, or the entire budget if it is
-smaller, before entering the host queue. That reservation is also the
-maximum compressed archive size for the run. The controller releases it
-when dispatch ends and the temporary file is closed. If the reservation
-would exceed the budget, the controller returns HTTP 429 with
-`Retry-After: 60` and creates no run. CLI snapshot uploads go directly to
-the runner and use none of this budget.
-
 ## Router
 
-Design; the built router is far smaller (see the status at the top and
-`controller/docs/job-api.md`). As designed: a new controller module beside `job_api.py`. It owns two tables added to
-`store_schema.py`:
-
-- `compute_hosts`: name, labels, cores (what the host gives the pool),
-  memory, runner version, data URL, last heartbeat, last pressure reading,
-  running runs, enabled flag (and the owner's reason when it is off),
-  whether its runner says the host is busy with other work (and why), all
-  the cores the host has and how many of them other work is using, and
-  what its runner takes: runs at once, and the most cpus and memory of one
-  run.
-- `compute_runs`: id, client, repository hint, command, requested labels,
-  cores (and the cpus and memory as asked), host, state,
-  queued/started/finished times, exit status, failure reason.
+The Go router lives in `go/internal/server/compute_routes.go`,
+`compute_capacity.go`, `compute_warm.go`, and `compute_power.go`. It keeps
+registered hosts and runs in memory only (no database tables): a restart
+forgets registrations until runners get 409 on their next heartbeat and
+register again, and adopts still-running runs from their heartbeats or
+results. Disabled hosts persist in `vap_compute_disabled`.
 
 ### Choosing a host
 
-1. Keep hosts that are enabled, heartbeated within 15 seconds, do not say
-   they are busy with other work (see "Staying out of the way of other
-   work"), carry every required label, and have the image available or
-   pullable.
-2. Drop hosts whose runner does not take a run of this size (cpus or
-   memory above its limit for one run), whose free cores (cores minus
-   cores promised to running runs) are below the request, or which already
-   hold as many runs as their runner takes at once. Runs are counted from
-   the router's own record, not from the last heartbeat.
-3. Drop hosts holding an exclusive run, and, if the request is exclusive,
-   hosts with any run.
-4. Drop hosts that do not have as many cores idle as the run asks for:
-   all the host's cores, less those in use by work Vapula did not start,
-   less those of the pool runs it already has (see "Staying out of the way
-   of other work"). This holds for a run that names the host too.
-5. Drop hosts whose CPU pressure is above the threshold, unless the run
-   names the host (`--host`).
-6. Of the rest, prefer a host that holds a free warm slot for this tree
-   (see "Warm build directories"), then one whose configuration lets the
-   repository keep as large a slot as it asks for; then take the most idle cores (hosts
-   without reported idle cores rank after those with them); break ties
-   by lowest CPU pressure, then most free cores.
-7. If none remain, queue the request in arrival order until `--wait`
-   expires, then answer 75. A request that no enabled host could ever take
-   (labels no host has, or a size above every host's limits) is not queued:
-   it is answered at once, also 75.
+The Go router (`go/internal/server/compute_capacity.go`, `compute_warm.go`,
+`compute_power.go`) applies these rules:
 
-The Go router (`go/internal/server/compute_capacity.go`) applies steps 1
-and 2: enabled, live, not busy, the labels, the size of one run, the free
-cores and the number of runs (vap-lia4), and of step 6 the warm slot
-(`compute_warm.go`, vap-d0k7) and then the most free cores. A run counts on its host from its
-lease until its result is in: while its runner lists it in `running_runs`,
-and, before the runner first lists it, for five and a half minutes, the life
-of its ticket and one heartbeat more, so a lease nobody took up does not hold
-a place for good. A full or busy host makes the answer "no host free", so
-the client waits. The idle-core, pressure and exclusive-label
-rules and the queue are not in the Go router yet: a client waits and asks
-again instead of queueing.
+1. Keep configured hosts that have registered, are enabled, heartbeated
+   within 5 minutes (`hostLiveWindow`), carry every required label, and
+   match `--host` when given.
+2. Drop hosts whose `cores` are below `ceil(cpus)` or whose runner does not
+   take a run of this size (`cpus > max_run_cpus` or
+   `memory > max_run_memory_bytes`, when the runner registered limits).
+3. Drop hosts that have no room right now: marked `busy` by their runner
+   (see "Staying out of the way of other work"), holding `max_runs` active
+   runs, having fewer free cores (`cores - promised`) than `ceil(promised)`,
+   or barred by `compute.power` (`hosts_that_need_a_reading` with no fresh
+   reading). A run counts on its host from its lease until its result is in:
+   while its runner lists it in `running_runs`, and, before the runner first
+   lists it, for 5m30s (`leasedRunWindow`), so an unused lease does not hold
+   a place forever.
+4. Of the remaining hosts, prefer one that holds a free warm slot for this
+   tree (`compute_warm.go`), then one whose `warm_repository_max_bytes`
+   allows the repository's requested warm `max_size`, then the most free
+   cores.
+5. Check the pool-wide power gate (`compute_power.go`): refuse with
+   `"no host free"` if load is above `start_max`, or if the run requests at
+   least `heavy_cpus` within `heavy_spacing_seconds` of the previous heavy
+   start.
+6. With no host available, answer 503 immediately — there is no router
+   queue. Answer `"no host free"` (with `Retry-After: 5`) when a configured
+   host could take the run later (offline, not registered yet, busy, full,
+   or held by power), so `vapula run --wait` polls again. Answer
+   `"no host can take the run"` when no configured host matches the labels,
+   pin, or run size, so `vapula run` exits 75 at once.
 
-A host label may be marked exclusive in configuration (for example `gpu`,
-in `compute.exclusive_labels` on the controller): a run that requires it
-takes the whole host. It is given only a host with no run on it, and while
-it runs that host is given nothing else, whatever cores it has free. This
-replaces the hand-rolled `flock` box lock in a benchmark harness's
-`tools/remote-bot-eval`.
+The router does **not** filter or rank on idle cores (`cores_in_use_elsewhere`),
+CPU pressure (`compute.high_pressure`), or exclusive labels
+(`compute.exclusive_labels`).
 
-A run that does not require the label may still use a host that carries it,
-whenever no exclusive run is there: the label says what the host has, and
-only requiring it asks for the host whole. An exclusive request that finds
-its hosts busy queues like any other and is not answered "no host can take
-the run". While it waits, the host it could take that has the fewest runs
-is kept from the runs queued behind it, so that it empties; without that, a
-host that always has some small run on it would never be free. No host is
-kept back while one it could take has no run on it and is only promised to a
-run ahead in the queue. A waiting exclusive run can so close one host to
-other runs for as long as it waits; who may require such a label is not
-restricted yet.
+### What the client (`bin/vapula`) applies
 
-The rule is the router's. A runner does not know which labels are
-exclusive, and a runner standing alone has no such rule.
+- For an actual run, the client does not choose the host: it sends
+  `POST /api/v1/compute/runs` and polls again on 503 `"no host free"` until
+  `--wait` expires (capped at 14400 seconds), backing off on runner busy/full
+  refusals and brief controller restarts.
+- For `--dry-run` and the periodic `still no free host` wait lines,
+  `bin/vapula` (`_choice`, lines 1287–1384) evaluates `GET /api/v1/compute/pool`
+  using:
+  - power holds (`power.hold`, and `power.hold_large` when `cpus >= large_cpus`);
+  - host eligibility: `enabled`, `live`, not `busy`, required `labels`,
+    `--host` pin, `cores >= ceil(cpus)`, `max_run_cpus`, and
+    `max_run_memory_bytes`;
+  - warm-runner preference: when the request has `[warm]` and any eligible
+    host has `warm_slots: true`, non-warm hosts are dropped (slightly
+    stricter than the Go router, which ranks warm hosts ahead without
+    dropping non-warm ones);
+  - current capacity: `free_cores >= ceil(cpus)` and `running < max_runs`;
+  - ranking: free warm `slot` first, then `slot_room`, then most
+    `free_cores`, tie-broken by host name.
+- `_choice` also contains checks for `exclusive_labels`/`exclusive`,
+  `idle_cores`/`idle_slack`, and `over_pressure`/`pressure`/`high_pressure`.
+  Because the Go router does not emit those fields in `GET /pool`, those
+  checks pass every host through against `vapulad`.
 
 ### GPU runs
 
@@ -422,7 +382,7 @@ lost when the runner is installed again. A request asks with
 `"gpus": true` (`vapula run --gpus`, or `gpus = true` in the repository
 file); the runner adds `--gpus <its setting>` to the container and nothing
 else. The request never names devices. Routing to a GPU host is the label's
-job: label the host `gpu`, mark the label exclusive, and run
+job: label the host `gpu` and run
 
 ```
 vapula run --requires gpu --gpus -- nvidia-smi
@@ -433,8 +393,9 @@ Docker cannot find a GPU driver the runner says so in its error.
 
 ### Staying out of the way of other work
 
-A pool host is somebody's machine first. Four things keep runs off it, and
-none of them touches a run that is already there:
+A pool host is somebody's machine first. Two host-level controls and the
+power gate keep runs off it; neither host control touches a run that is
+already there:
 
 - **The host says it is busy with other work** (`vap-oq6f.54`). The
   runner's configuration may name lock files (`busy_locks`). Before each
@@ -464,82 +425,10 @@ none of them touches a run that is already there:
   `api_clients` entry. A disabled host gets no run, pinned or not, and is
   not waited for. It stays disabled when its runner registers again and
   when vapulad restarts (the `vap_compute_disabled` table).
-- **Other work is using the host's cores** (`vap-oq6f.58`). A run of N
-  cores is given only to a host with N cores idle, counted over the whole
-  host: all its cores, less those in use by work that is not the pool's,
-  less those of the pool runs it already has. This is the rule that keeps
-  a run off a host where somebody's benchmark, test run or transcode is
-  going on and holds no lock. When no host has the room the run waits in
-  the queue as for a full pool, up to `--wait`. A run that names its host
-  with `--host` obeys it as well: the point is not to slow down work the
-  pool does not own, and naming the host does not make that work matter
-  less. To look into a host that is in use, ask for fewer cores.
-- **The host is short of CPU** (`vap-oq6f.32`). Runners report pressure
-  from `/proc/pressure/cpu`: the time tasks spend waiting for a CPU, which
-  says a host has more to do than it has cores. A host above the threshold is dropped, not ranked
-  last: when every host that fits is above it, the run waits in the queue
-  as it does for a full pool, up to `--wait`, and is not started on a host
-  that is already short. A run that names its host with `--host` is the one
-  exception: naming a loaded host is how one is looked into.
 
-**Cores in use.** The runner reads the first line of `/proc/stat` with
-every heartbeat: the time all cores together spent busy (user, nice,
-system, irq, softirq and steal; not idle, and not waiting for a disk) out
-of all the time there was. That share times the number of cores is the
-cores in use on the host. From it the runner takes what its own runs used,
-and reports the rest as `cores_in_use_elsewhere`, with `host_cores`, all
-the cores the host has (`cores` stays what it gives the pool).
-
-- What a run *used* is taken off, read from its container's cgroup
-  (`cpu.stat`, `usage_usec`), not what it *may* use. A run that is allowed
-  four cores and is using none yet would otherwise hide four cores of
-  somebody else's work, and a second run would be started on top of that
-  work. The router counts a pool run once, on its side, for the cores it
-  may use: so a pool run working at its limit on an otherwise idle host
-  leaves `cores_in_use_elsewhere` near zero and does not make the host
-  look busy to the router that put it there.
-- Where the container's count cannot be read (cgroup v1, or a layout other
-  than Docker's two under cgroup v2), and for the one span in which a run
-  ended and its cgroup went with it, the run is taken off for the cores it
-  is allowed. That errs towards a host looking idle; the other way round a
-  pool run would count as other work and close the host to the pool.
-- The runner's own process (unpacking a snapshot, packing outputs) is
-  taken off as well. Its helper containers are not: they are short and
-  held to one core.
-- The figure is the mean over the last 30 seconds, each span between two
-  heartbeats weighted by its length, so one spike or one quiet second does
-  not flip a host. A job that starts on a host therefore shows in full
-  after 30 seconds, and a sixth of it after the first heartbeat. A span in
-  which a counter went backwards is left out. Until a runner has two
-  samples it sends `host_cores` alone.
-- Other work of up to half a core is let pass (`idle_slack` in the pool
-  listing): a run of N cores is given to a host with N minus 0.5 idle. No
-  host is wholly idle, and without it a host that gives the pool all its
-  cores could never be filled.
-
-This is the check that matters for a host other people use. On 2026-11-15
-a 12-core host reported a pressure of 0.45 while a ten-thread test run
-was going on there, and 3.56 a minute after it ended: ten threads on twelve
-cores wait for nothing, so the pressure stayed near zero while the host was
-almost fully used, and a pool run of four cores would have been started on
-top of it. By the cores in use the same host reads about ten of twelve in
-use and two idle.
-
-**Pressure.** What is measured is the `some avg10` line: the percent of the last ten
-seconds in which at least one task waited for a CPU. It is a share of time
-between 0 and 100, not a load figure that grows with the number of tasks,
-so the threshold is compared as it is on hosts of any size and is not
-divided by the host's cores. Hosts still differ in what is normal for them,
-so the threshold is `compute.high_pressure` for the pool (default 20) and
-may be set per host (`high_pressure` in the host's entry of
-`compute.runners`). The default is a guess; no pool host has been measured.
-
-Each state shows in `GET /pool` (`enabled` and `disabled_reason`, `busy`
-and `busy_reason`, `host_cores`, `cores_in_use_elsewhere` and `idle_cores`,
-`over_pressure` and `high_pressure`) and in `vapula
-pool list`, whose NOTE column gives the reason. `vapula run --dry-run` prints, under
-the host it would be given, one `passed over:` line for each host that
-could take the run and is given none now, with the reason.
+Runners also report `host_cores` and `cores_in_use_elsewhere` from
+`/proc/stat` and `GET /pool` echoes them, but the Go router does not gate
+or rank hosts on idle cores or CPU pressure.
 
 **Power** (`vap-kpp2`). Hosts that share a power supply share its ceiling,
 which no figure of a single host shows. With `compute.power` in the
@@ -547,7 +436,7 @@ controller's configuration the router reads the supply's load, in percent,
 every `read_every_seconds` (15), and holds the pool to it:
 
 - Above `start_max` (80) no new run starts. The answer is "no host free",
-  so a client with `--wait` queues.
+  so a client with `--wait` polls again.
 - A run of `heavy_cpus` (4) cores or more starts at least
   `heavy_spacing_seconds` (120) after the one before it, so that the first
   shows in the reading before the second starts. Smaller runs are not spaced.
@@ -567,46 +456,24 @@ Without `source` nothing is read or held. `GET /pool` shows it as `power`:
 the `load`, and in `hold` and `hold_large` why no run, or none of
 `large_cpus` cores or more, starts now.
 
-A runner from before `busy` says nothing of it and is read as not busy; one
-from before `cores_in_use_elsewhere`, or on a kernel whose `/proc/stat`
-cannot be read, says nothing of its cores and every one of them counts as
-idle, as before. A controller from before a key refuses a registration or
-heartbeat that has it (400); the runner then sends the form that
-controller knows, logs one warning, and tries the full form again every
-five minutes and when it registers anew.
-
 ### API
 
-As designed. The built routes are in `controller/docs/job-api.md`: all of
-these except `GET /runs`, and `POST /runs` never queues. Under
-`/api/v1/compute`, added to the route table in `job_api.py`:
+Under `/api/v1/compute` (`go/internal/server/compute_routes.go`,
+`compute_manage.go`; full reference in `controller/docs/job-api.md`):
 
 | Verb and path | Caller | Purpose |
 |---|---|---|
-| `POST /runs` | client | create a run; answers host, data URL and ticket, or queues |
-| `GET /runs/{id}` | client | state, host, exit status |
+| `POST /runs` | client | lease a host, data URL and ticket, or answer 503 immediately |
+| `GET /runs/{id}` | client | state, host, exit status, failure reason |
 | `POST /runs/{id}/stop` | client | cancel |
-| `POST /runs/{id}/ticket` | client | a fresh ticket for its own run: status, outputs and cancel on the runner, never a start |
-| `GET /runs` | client | this client's recent runs |
-| `GET /pool` | client | hosts, labels, free cores, idle cores, pressure, whether each is disabled, busy elsewhere, in use by other work or above its pressure threshold, queue length, the power supply's load |
-| `POST /hosts/register` | runner | announce name, labels, cores, version, data URL, and the runs and run size it takes |
-| `POST /hosts/heartbeat` | runner | pressure, running runs, whether the host is busy with other work, its cores and how many other work is using; answers runs to stop |
-| `POST /runs/{id}/result` | runner | exit status, timings, failure reason |
-
-### MCP tools
-
-Not built. As designed, added to `TOOLS` in `controller/vapula/mcp.py`, each a thin wrapper over a
-route above, following the existing `_route` pattern:
-
-- `compute_pool`: what is free right now.
-- `list_runs`, `run_status`, `stop_run`.
-- `submit_run`: repository, commit, command. For committed code only, since
-  the MCP server cannot see a caller's files. It returns a run id at once;
-  `run_status` returns the tail of the output and the exit status. MCP
-  clients cut long calls, so this never blocks for the length of a run.
-
-Submitting a dirty working tree is done with the CLI. This split is an
-owner decision.
+| `POST /runs/{id}/ticket` | client | a fresh ticket for the run: status, outputs and cancel on the runner, never a start |
+| `GET /pool` | client | hosts, labels, free cores, active runs, `busy`, `enabled`, `live`, warm-slot flags, runner staleness, power state |
+| `POST /hosts/{name}/disable`, `/enable` | manager | take a host out of scheduling or put it back |
+| `POST /pool/prune` | manager | queue a warm-slot/cache prune for runners |
+| `POST /hosts/register` | runner | announce data URL, labels, cores, version/hashes, limits, warm-slot settings, busy state |
+| `POST /hosts/heartbeat` | runner | running runs, slots, load, busy state, prune/update status; answers runs to stop, prune request, wanted hashes |
+| `POST /runs/{id}/result` | runner | exit status, state |
+| `GET /runner/bundle` | runner | download the deployed runner bundle for `self_update` |
 
 ## Runner
 
@@ -725,18 +592,17 @@ runner differs from the paragraphs above:
   mounted into the run before the command starts, so it must be known by
   name. A snapshot that holds files under a warm path is refused, and
   outputs beneath a warm path are not copied back.
-- **The router follows the slot** (`vap-oq6f.45`; `controller/docs/job-api.md`,
-  "Warm slots in host choice"). Runners list their slots in the heartbeat
-  (at most 64, by key, with whether a run holds each); the router computes
+- **The router follows the slot** (`vap-oq6f.45`, `vap-d0k7`;
+  `go/internal/server/compute_warm.go`). Runners list their slots in the
+  heartbeat (by key, with whether a run holds each); the router computes
   the same key for the request it signs and prefers a host that lists it
-  free. A host whose CPU pressure is above the threshold is not among the
-  hosts that fit at all (`vap-oq6f.32`). It is a preference among the
-  hosts that fit: a run never waits for its slot. A runner from before warm
-  slots is not sent a request with `warm` while another host could take it.
-- **Per client means per token.** The slot's key is the authenticated
-  client name of the ticket with the repository and the tree, so two
-  agents with different tokens in one working tree have two slots, each
-  counted towards the repository's three.
+  free, then one whose `warm_repository_max_bytes` allows the requested
+  `max_size`. It is a preference among the hosts that fit: a run never
+  waits for its slot.
+- **Per-ticket client name.** The slot's key is built from the client name
+  in the ticket, the repository, and the tree. In Go, `vapulad` signs
+  every run ticket for the fixed client name `cli`
+  (`go/internal/server/compute_warm.go`).
 - **The client's times are not trusted alone.** The runner keeps the list
   of the last snapshot's files per slot and gives a new or changed file its
   own present time, so an edit made during a run, or on a machine whose
@@ -839,117 +705,54 @@ opens the data port in ufw to a named source range when ufw is active.
 Compute offload gives every permitted client the ability to execute
 arbitrary commands on pool hosts. The controls are:
 
-- A new boolean scope on `ApiClient`, `may_run_compute`, checked on every
-  compute route. Off by default.
-- Per-client limits: concurrent runs, cores per run, runs per hour. A
-  request that ended without ever having a host (no host free, no host can
-  take the run, stopped while it queued) is not one of the hour's runs, so
-  asking a busy pool again does not use the hour up. Such requests are held
-  to ten a minute per client instead, and each one that waits is one of the
-  client's concurrent runs while it waits.
-- Runners use their own token type and can only register, heartbeat and
-  report. A runner token cannot submit jobs or runs.
-- An image allowlist on the controller. A repository file names an image;
-  it cannot name container flags. The router signs each ticket for the run
-  request it approved (image, command, limits, network, caches, outputs),
-  and the runner refuses to start any other request with that ticket, so
-  what the controller allowed is what runs. The runner's own allowlist and
-  limits still apply beneath it. The ticket does not cover the snapshot.
+- A boolean scope on `api_clients`, `may_run_compute`, checked on every
+  compute route (`go/internal/server/client_scope.go`). Off by default.
+  There are no per-client compute run, core, or hourly rate limits in
+  `vapulad`.
+- Runners use their own token type (`compute.runners`) and can only
+  register, heartbeat, download the runner bundle, and report results. A
+  runner token cannot submit jobs or runs.
+- Signed run tickets and per-runner image allowlists. A repository file
+  names an image; it cannot name container flags. The router signs each
+  ticket for the run request bytes, and the runner refuses to start any
+  other request with that ticket and enforces its own image allowlist and
+  limits. The ticket does not cover the snapshot.
 - The container hardening and network rule above. A run cannot see the
   host's files, other runs, Docker, or local services.
-- Every run is recorded with client, command, host and exit status.
+- Active and recent runs are kept in memory with run id, host, command,
+  state, and exit status.
 
 A run's command and snapshot come from an agent and are untrusted. Nothing
 on a pool host may treat run output as instructions or configuration.
 
 ## Fleet workers
 
-The worker image gains `bin/vapula`, and a worker's token gets
-`may_run_compute` through the existing credential broker. Worker
-instructions say when to use it. Workers already run with `--cpus 4` and
-8 GB, so one worker cannot take the controller host down alone; the value
-here is that a heavy test finishes sooner on an idle host and several
-workers do not queue behind four cores each.
-
-Worker containers are deliberately limited in what they can reach on the
-network and may not be able to connect to a pool host's data port. This
-must be checked before the worker step. If they cannot, the controller
-relays for them: the worker uploads its snapshot to the controller and
-reads output from it, and the controller forwards both to the runner
-(owner decision, 2026-11-13). The worker network is not opened to pool
-hosts. The relay was never built: workers reach the pool hosts' data ports and
-use the direct path like workstation clients. A direct run carries on
-through a controller restart; the restarted controller learns the run
-again from its runner's next heartbeat or result (vap-696t).
+The worker image carries `bin/vapula`. Workers reach pool hosts' data ports
+directly, like workstation clients; no controller relay exists. A direct run
+carries on through a controller restart; the restarted controller learns the
+run again from its runner's next heartbeat or result (`vap-696t`).
 
 Workers are not gated (owner decision, 2026-11-13). They get the command
-and instructions, nothing enforced inside the container. Separately, the
-controller's own verify step (`verify()` in `controller/fleet/isolation.py`)
-runs through the pool when compute is enabled and a host is free, and
-locally as today otherwise. That moves the heaviest predictable load off
-the controller host without depending on any agent's judgement. Measure how
-often workers offload on their own before building a gate for them.
+and instructions, nothing enforced inside the container. Verify steps in
+`vapulad` do not route through the pool.
 
 ## Failure handling
 
-- **Runner dies mid-run**: heartbeat stops; after 30 seconds the router
-  marks the run failed with reason `runner lost` and the client exits 70.
-  When the runner starts again, its first sweep removes the run's container
-  and directory and reports the run as failed: the run the router gave up
-  stays failed, with the runner's reason in place of `runner lost`.
+- **Runner dies mid-run**: heartbeat stops; after 5 minutes
+  (`hostLiveWindow`) the host stops taking new leases. When the runner
+  starts again, its crash sweeper removes the leftover container and
+  workspace directory.
 - **Client dies mid-run**: the runner notices the closed stream and cancels,
   unless the run was detached.
 - **Controller restarts mid-run**: the stream is direct, so the run
   continues; the runner retries its result report until accepted.
 - **Timeout**: the runner stops the container, the client exits 124 with a
   one-line reason, matching `timeout(1)`.
-- **Queue**: a queued request holds no resources; when `--wait` expires the
-  client exits 75. A `--wait` above 600 seconds is several queued requests
-  one after the other (see the client's behaviour above).
-
-## Build order
-
-Each step ends with a command the owner can run to see it work.
-
-1. **Runner and `vapula run`, one host, no router.** Host and secret from
-   client configuration. Proves snapshot of a dirty tree, container,
-   caches, streaming, exit codes, cleanup. Test: in a .NET repository worktree
-   with an uncommitted change, `vapula run -- dotnet test
-   tests/Core.Tests --filter <one test>` on `worker-a`; then confirm
-   `docker ps -a` and the work root on `worker-a` are empty.
-2. **Router**: tables, registration, heartbeat, host choice, queue, tickets,
-   scope. Second host added. Test: two concurrent runs land on different
-   hosts; a third with `--cpus` above what is free queues and then exits
-   75.
-3. **Exclusive labels**, limits, the crash sweeper, **warm slots and
-   pruning**. Test: run the same test twice in one tree and see the second
-   skip most of the build; create a fourth tree's slot and see the oldest
-   removed; `vapula pool prune --all`, then confirm `docker volume ls` on
-   the host shows none of the runner's volumes.
-4. **MCP tools** and by-reference submission.
-5. **Worker image and broker scope**, worker instructions, the relay if the
-   worker network needs it, and the controller's verify step routed
-   through the pool.
-6. **Runner install script and runbook section**, including the firewall
-   rule and how to add a host.
-
-Controller tests run as CI does, from `controller/`:
-`python -m pytest <tests> -n 8 --dist loadgroup -q -p no:cacheprovider`.
-Runner tests that need Docker follow the existing convention and skip when
-`FLEET_AGENT_IMAGE` names no real image.
-
-## Open questions for the owner
-
-- **Warm slot defaults.** Three slots per repository, 5 GB per slot and
-  40 GB per host are starting guesses. Set them from what step 1 measures
-  for a .NET project's build output.
-- **Verify through the pool.** The verify step runs network-isolated today.
-  Pool runs have outbound network by default. Verify runs sent to the pool
-  must keep `network = "none"`; confirm the run images carry everything
-  verify needs offline.
+- **No host free**: the router does not queue; the client polls on 503 until
+  `--wait` expires and then exits 75.
 
 ## Related
 
 - `docs/design.md`: the fleet's design and its isolation model.
-- `controller/docs/job-api.md`: tokens, scopes and the existing API.
-- `controller/fleet/isolation.py`: the container hardening this reuses.
+- `controller/docs/job-api.md`: tokens, scopes and the compute API.
+- `runner/README.md`: runner wire protocol, tickets, warm slots, and install.

@@ -132,10 +132,8 @@ type VapulaAPIClient struct {
 
 // VapulaComputeConfig holds compute-pool runner registrations and policy.
 type VapulaComputeConfig struct {
-	Enabled         bool                  `json:"enabled"`
-	Images          []string              `json:"images"`
-	ExclusiveLabels []string              `json:"exclusive_labels"`
-	Runners         []VapulaComputeRunner `json:"runners"`
+	Enabled bool                  `json:"enabled"`
+	Runners []VapulaComputeRunner `json:"runners"`
 	// RunnerBundleDir is where controller/deploy.sh puts the runner bundle
 	// and its hashes; empty means ~/agent-fleet/runner-bundle (vap-mqap).
 	RunnerBundleDir string `json:"runner_bundle_dir,omitempty"`
