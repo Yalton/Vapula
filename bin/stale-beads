@@ -24,6 +24,8 @@ library only; runs `bd` and `git` in --repo.
 from __future__ import annotations
 
 import argparse
+import importlib.machinery
+import importlib.util
 import json
 import re
 import subprocess
@@ -79,9 +81,18 @@ def stale(beads: list[dict], root: Path, dead: str = "") -> list[dict]:
     return out
 
 
+def bd_env(repo: Path) -> dict:
+    """The environment for a bd call on *repo* (beads_server_stub.bd_env), with
+    the server host beads-migrate reads from the environment or client config."""
+    loader = importlib.machinery.SourceFileLoader("beads_migrate", str(Path(__file__).resolve().parent / "beads-migrate"))
+    migrate = importlib.util.module_from_spec(importlib.util.spec_from_loader("beads_migrate", loader))
+    loader.exec_module(migrate)
+    return migrate._server_stub_module().bd_env(repo, migrate.HOST)
+
+
 def open_beads(repo: Path) -> list[dict]:
     done = subprocess.run(["bd", "list", "--json", "-n", "0", "--status", "open,blocked,deferred"],
-                          cwd=repo, capture_output=True, text=True, check=True)
+                          cwd=repo, capture_output=True, text=True, check=True, env=bd_env(repo))
     return json.loads(done.stdout or "[]")
 
 
@@ -103,7 +114,7 @@ def main(argv=None) -> int:
             return 1
         for bead_id in args.close:
             subprocess.run(["bd", "close", bead_id, "--reason", "stale-beads: " + by_id[bead_id]["reason"]],
-                           cwd=args.repo, check=True)
+                           cwd=args.repo, check=True, env=bd_env(args.repo))
         return 0
     if args.json:
         json.dump(found, sys.stdout, indent=2)

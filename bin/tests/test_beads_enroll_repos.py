@@ -89,11 +89,12 @@ def fake_tools(er, monkeypatch, repo, before, after):
     ran = []
     state = {"enrolled": False}
 
-    def run(cmd, cwd, timeout=600):
+    def run(cmd, cwd, timeout=600, env=None):
         cmd = [str(c) for c in cmd]
         if cmd[0] == er.BD and "issue_prefix" in cmd:
             return '{"value": "lg"}'
         if cmd[0] == er.ENROLL:
+            assert timeout > er.migrate_tool._server_stub_module().init_timeout(0) >= 900
             ran.append("enroll " + " ".join(cmd[1:]))
             kept = repo / ".beads.embedded-1"
             (repo / ".beads").rename(kept)
