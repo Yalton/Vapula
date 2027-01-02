@@ -331,7 +331,7 @@ func runningFor(ran map[string]time.Duration, checks []adapters.CommitStatus, er
 	}
 	now = map[string]time.Duration{}
 	for _, c := range checks {
-		if c.State != "success" && c.State != adapters.CheckQueued {
+		if adapters.ReadAnswer([]adapters.CommitStatus{c}, nil, nil) == adapters.CIPending {
 			now[c.Context] = ran[c.Context] + took
 			longest = max(longest, now[c.Context])
 		}

@@ -32,6 +32,7 @@ type fakeBranchForge struct {
 	statuses []map[string]any
 	repoDown bool
 	down     string // a path part that answers 500: "branches" or "commits"
+	away     bool   // the down part answers 502, as a proxy does
 	hits     int
 }
 
@@ -74,7 +75,12 @@ func (f *fakeBranchForge) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		down := f.down != "" && strings.Contains(r.URL.Path, "/"+f.down+"/")
+		away := f.away
 		f.mu.Unlock()
+		if down && away {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		if down {
 			http.Error(w, `{"message":"broken"}`, http.StatusInternalServerError)
 			return
@@ -644,7 +650,7 @@ func TestTheDefaultBranchWatchActsOnEachAnswer(t *testing.T) {
 			saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = []string{"agents/Vapula"} })
 			ff.set("aaa111", "", c.checks...)
 			ff.mu.Lock()
-			ff.down = c.down
+			ff.down, ff.away = c.down, true
 			ff.mu.Unlock()
 			srv.checkDefaultBranches(context.Background())
 			if green := srv.defaultBranch.green["agents/Vapula"] == "aaa111"; len(fb.created) != c.beads || green != c.green {
