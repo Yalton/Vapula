@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,10 +49,7 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err != nil {
 		return envBlocked("get repo: " + err.Error())
 	}
-	baseBranch := repoMeta.DefaultBranch
-	if baseBranch == "" {
-		baseBranch = "main"
-	}
+	baseBranch := cmp.Or(repoMeta.DefaultBranch, "main")
 	// A job API client may choose the branch (vap-ygek.10): the job starts
 	// from it and its pull request targets it, instead of the integration
 	// branch. Choosing the default branch is no choice: callers send it when
@@ -91,10 +89,14 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err := errors.Join(isolateGitDir(ctx, repoDir), g.PrivateScan.mark(repoDir, baseBranch, item.PayloadJSON, g.unpublished(ctx, forgeOwner+"/"+repoName, repoMeta.Private))); err != nil {
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
+	defaultBranch := cmp.Or(repoMeta.DefaultBranch, "main")
+	if out := g.setJobCommitIdentity(ctx, repoDir, askpass, defaultBranch, itemBench(item) == nil); out.FinalState != "" {
+		return nil, out, false
+	}
 	branch := BranchName(item.ExternalID)
-	continued, out, err := checkoutItemBranch(ctx, item, repoDir, askpass, branch, baseBranch)
+	continued, out, err := g.takeUpBranch(ctx, item, repoDir, askpass, branch, baseBranch)
 	if err != nil {
-		return envBlocked("git checkout of " + branch + " failed: " + out)
+		return nil, checkoutFailed(branch, out, err), false
 	}
 	if from := store.StartFrom(item.PayloadJSON); from != "" && itemBench(item) == nil {
 		if problem := g.startFromBranch(ctx, item, repoDir, askpass, branch, from); problem != "" {
@@ -108,8 +110,6 @@ func (g GitPipelineExecutor) startJob(ctx context.Context, item *store.WorkItem,
 	if err := excludeJobScratch(repoDir); err != nil {
 		return envBlocked("could not set up the checkout: " + err.Error())
 	}
-	_, _ = runGit(ctx, repoDir, askpass, "config", "user.name", "Vapula Bot")
-	_, _ = runGit(ctx, repoDir, askpass, "config", "user.email", "vapula@localhost")
 
 	// The pre-flight access check (CIT-227 leg 1): a job whose worker would
 	// discover a missing credential hours from now is refused here, before any
@@ -510,4 +510,14 @@ func promptSteps(item *store.WorkItem, repoDir, baseBranch, prompt string) (stri
 		tryIt += alreadyDoneInstruction(baseBranch)
 	}
 	return prompt, tryIt, nil
+}
+
+// checkoutFailed is how a job ends whose branch could not be taken up: queued
+// again while the forge is down, else blocked on its environment.
+func checkoutFailed(branch, out string, err error) ExecutionOutcome {
+	detail := "git checkout of " + branch + " failed: " + out
+	if forgeDown(err) {
+		return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorKind: "forge_unavailable", ErrorDetail: detail}
+	}
+	return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "env_blocked", ErrorKind: "env_error", ErrorDetail: detail}
 }

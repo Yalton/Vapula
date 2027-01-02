@@ -47,7 +47,9 @@ func (g GitPipelineExecutor) keepForNextAttempt(ctx context.Context, item *store
 	queued.FinalState = store.WorkStateQueued
 	if out.PRNumber <= 0 && keepsWork(item, js, queued) {
 		var note string
-		note, hold = g.keepWork(ctx, item, js, dir, target)
+		// No stop and no lease reaches a cleanup, and a restart removes the
+		// folder: a forge that stays away gets the work held instead.
+		note, hold = g.keepWork(withForgeWaitEnding(ctx), item, js, dir, target)
 		fmt.Printf("vapulad kept work item=%s held=%v %s\n", item.ID, hold, note)
 		return hold
 	}

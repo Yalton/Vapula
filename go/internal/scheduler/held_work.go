@@ -189,8 +189,7 @@ func (g GitPipelineExecutor) bundleWork(ctx context.Context, dir string, secrets
 	if err != nil {
 		return "", fmt.Errorf("git write-tree: %s", tree)
 	}
-	commit, err := runGit(ctx, repoDir, "", "-c", "user.name=Vapula Bot", "-c", "user.email=vapula@localhost",
-		"commit-tree", tree, "-p", fork, "-m", fmt.Sprintf(savedWorkMessage, filepath.Base(dir)))
+	commit, err := runGit(ctx, repoDir, "", "commit-tree", tree, "-p", fork, "-m", fmt.Sprintf(savedWorkMessage, filepath.Base(dir)))
 	if err != nil {
 		return "", fmt.Errorf("git commit-tree: %s", commit)
 	}
@@ -240,7 +239,7 @@ func (g GitPipelineExecutor) heldBundle(job string) (path, fork string) {
 }
 
 // restoreHeld checks a held bundle out on a fresh clone in repo.
-func restoreHeld(ctx context.Context, repo, askpass, cloneURL, bundle, fork string) error {
+func (g GitPipelineExecutor) restoreHeld(ctx context.Context, repo, askpass, cloneURL, bundle, fork string) error {
 	if _, err := runGit(ctx, filepath.Dir(repo), askpass, "clone", "-q", cloneURL, repo); err != nil {
 		return fmt.Errorf("git clone of %s failed", cloneURL)
 	}
@@ -248,8 +247,11 @@ func restoreHeld(ctx context.Context, repo, askpass, cloneURL, bundle, fork stri
 	// forge may refuse that; the clone usually has it, and the bundle's fetch
 	// fails below when it does not.
 	_, _ = runGit(ctx, repo, askpass, "fetch", "-q", "origin", fork)
+	// A full clone: origin/HEAD is the default branch.
+	if err := setCommitIdentity(ctx, repo, askpass, "refs/remotes/origin/HEAD"); err != nil {
+		return err
+	}
 	for _, args := range [][]string{
-		{"config", "user.name", "Vapula Bot"}, {"config", "user.email", "vapula@localhost"},
 		{"fetch", "-q", bundle, heldRef}, {"checkout", "-q", "FETCH_HEAD"},
 		// So forkPoint counts it as the forge's, even with its branch gone.
 		{"update-ref", "refs/remotes/held/fork", fork},

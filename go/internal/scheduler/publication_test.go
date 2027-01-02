@@ -28,6 +28,8 @@ type fakePublishForge struct {
 	prs         map[int]adapters.PullRequest // what GetPR returns
 	prErrors    []error                      // returned by the matching GetPR call when not nil
 	prCalls     int
+	openErrors  []error // returned by the matching OpenOrUpdatePR call when not nil
+	openCalls   int
 }
 
 func (f *fakePublishForge) GetPR(_ context.Context, _, _ string, number int) (adapters.PullRequest, error) {
@@ -57,6 +59,11 @@ func (f *fakePublishForge) HasCIWorkflows(context.Context, string, string, strin
 }
 
 func (f *fakePublishForge) OpenOrUpdatePR(_ context.Context, _, _, _, _, title, body string) (adapters.PullRequest, error) {
+	idx := f.openCalls
+	f.openCalls++
+	if idx < len(f.openErrors) && f.openErrors[idx] != nil {
+		return adapters.PullRequest{}, f.openErrors[idx]
+	}
 	f.prTitles = append(f.prTitles, title)
 	f.prBodies = append(f.prBodies, body)
 	return adapters.PullRequest{Number: 7, URL: "https://forge.example/pulls/7"}, nil
