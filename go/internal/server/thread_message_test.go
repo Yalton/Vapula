@@ -70,6 +70,9 @@ func TestAMessageToAJobWhosePRClosedIsRefused(t *testing.T) {
 		ExternalID: "d-c1", AgentID: "local", PayloadJSON: `{"thread_id":"d-c1"}`}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.SetWorkItemPR(ctx, "direct:d-c1", 5, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.TransitionWorkItem(ctx, "direct:d-c1", store.WorkStateDone, "pr_opened", "", "", time.Now()); err != nil {
 		t.Fatal(err)
 	}

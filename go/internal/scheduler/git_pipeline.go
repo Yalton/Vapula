@@ -314,18 +314,6 @@ func (g GitPipelineExecutor) finish(ctx context.Context, item *store.WorkItem, o
 		out = stoppedOutcome(out)
 	}
 	g.recordBenchEnd(ctx, item, out)
-	threadID := itemThreadID(item)
-	st := out.FinalState
-	switch {
-	case out.Phase == PhaseStopped:
-		st = "stopped"
-	case out.PRNumber > 0 && out.FinalState != store.WorkStateNeedsOwner:
-		// A PR that waits for the owner (a review that did not finish) says
-		// so on the job page, not "done" (vap-iu4c).
-		st = "pr"
-	}
-	// A stopped job's context is cancelled; its record must still be written.
-	g.updateThread(context.WithoutCancel(ctx), threadID, st, out.ErrorDetail, out.PRNumber, out.PRURL)
 	fmt.Printf("vapulad work_item=%s repo=%s state=%s phase=%s pr=%d url=%s err=%s\n",
 		item.ID, item.Repo, out.FinalState, out.Phase, out.PRNumber, out.PRURL, out.ErrorDetail)
 	return out
