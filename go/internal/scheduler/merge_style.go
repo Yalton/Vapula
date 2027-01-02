@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"vapula.dev/vapula/internal/adapters"
 	"vapula.dev/vapula/internal/store"
@@ -51,6 +52,28 @@ func (g GitPipelineExecutor) behindBase(ctx context.Context, repoDir, askpass, b
 	}
 	common, err := runGit(ctx, repoDir, askpass, "merge-base", base, headSHA)
 	return err == nil && common != base
+}
+
+// clearForRebase drops what a vapulad killed during an earlier rebase left in
+// the checkout (a half-finished rebase, files its verify command changed), any
+// of which git would refuse to rebase over; the job's work is all committed by
+// now. It returns HEAD.
+func clearForRebase(ctx context.Context, repoDir, askpass string) string {
+	_, _ = runGit(ctx, repoDir, askpass, "rebase", "--abort")
+	_, _ = runGit(ctx, repoDir, askpass, "reset", "-q", "--hard")
+	head, _ := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD")
+	return head
+}
+
+// leaseHead is the commit the rebase's push may replace: pushed, or head when
+// the forge already has this checkout's own head, which a vapulad killed
+// between a push and saving it does not know.
+func leaseHead(ctx context.Context, repoDir, askpass, branch, pushed, head string) string {
+	out, err := runGit(ctx, repoDir, askpass, "ls-remote", "origin", "refs/heads/"+branch)
+	if err == nil && head != "" && strings.HasPrefix(out, head+"\t") {
+		return head
+	}
+	return pushed
 }
 
 // landing is the PR publishAndMergePR wants merged.

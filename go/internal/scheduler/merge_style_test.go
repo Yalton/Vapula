@@ -115,3 +115,43 @@ func TestARestartAfterAFastForwardRebaseKeepsTheApproval(t *testing.T) {
 		t.Fatalf("polled %v, merge calls %+v; want the rebased head merged", rf.polled, reqs)
 	}
 }
+
+// A vapulad killed during a rebase leaves files its verify command changed, or
+// one killed after the push never saved the head it pushed. The next rebase
+// gets past both, and still refuses to replace a commit the job did not make.
+func TestARebaseAfterAKilledOneCarriesOn(t *testing.T) {
+	ctx := context.Background()
+	dir := archConflictRepo(t, "notes\n")
+	stale := git(t, dir, "rev-parse", "HEAD")
+	rebase := func() error {
+		_, err := GitPipelineExecutor{}.rebaseAndReverify(ctx, dir, "", "job", "main", stale, &fakeArcChecks{repoDir: dir})
+		return err
+	}
+	onMain := func(name string) {
+		other := t.TempDir()
+		git(t, other, "clone", "-q", git(t, dir, "remote", "get-url", "origin"), ".")
+		write(t, other, name, "x\n")
+		git(t, other, "add", "-A")
+		git(t, other, "commit", "-q", "-m", name)
+		git(t, other, "push", "-q", "origin", "HEAD:main")
+	}
+	write(t, dir, "src/job.go", "package changed_by_verify\n")
+	if err := rebase(); err != nil {
+		t.Fatalf("over a changed file: %v", err)
+	}
+	onMain("second.txt")
+	if err := rebase(); err != nil { // stale is no longer what the forge has
+		t.Fatalf("with an unsaved pushed head: %v", err)
+	}
+
+	other := t.TempDir()
+	git(t, other, "clone", "-q", "--branch", "job", git(t, dir, "remote", "get-url", "origin"), ".")
+	write(t, other, "theirs.txt", "x\n")
+	git(t, other, "add", "-A")
+	git(t, other, "commit", "-q", "-m", "somebody else")
+	git(t, other, "push", "-q", "origin", "job")
+	onMain("third.txt")
+	if err := rebase(); err == nil || git(t, other, "ls-remote", "origin", "refs/heads/job")[:40] != git(t, other, "rev-parse", "HEAD") {
+		t.Fatalf("err = %v; want the push refused and their commit kept", err)
+	}
+}

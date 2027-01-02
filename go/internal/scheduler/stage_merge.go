@@ -338,7 +338,8 @@ func (g GitPipelineExecutor) rebaseAndReverify(
 	}); err != nil {
 		return "", fmt.Errorf("git fetch origin %s: %v", baseBranch, err)
 	}
-	before, _ := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD")
+	before := clearForRebase(ctx, repoDir, askpass)
+	pushed = leaseHead(ctx, repoDir, askpass, branch, pushed, before)
 	if out, err := runGit(ctx, repoDir, askpass, "rebase", "origin/"+baseBranch); err != nil {
 		// A conflict only in arc's generated blocks is resolved, and arc
 		// rewrites them from the rebased tree (vap-h959); only a job with a
