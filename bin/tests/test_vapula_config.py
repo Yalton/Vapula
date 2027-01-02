@@ -23,7 +23,7 @@ def load_cli():
 
 VIEW = {
     "service": [{"key": "model_api_key", "value": "set", "source": "env VAPULA_MODEL_API_KEY"}],
-    "limits": [{"key": "limits.ci_wait_timeout", "value": "40m", "source": "config.json", "note": "how long to wait for a PR's CI"}],
+    "limits": [{"key": "limits.ci_wait_timeout", "value": "40m", "source": "config.json", "note": "how long one check of a PR may run"}],
     "agents": [],
     "repo": {"repo": "org/app", "read": True,
              "values": [{"key": "verify_command", "value": "make check", "source": ".fleet.json"}]},
@@ -59,7 +59,7 @@ def test_config_show_prints_each_value_with_its_source(server, capsys):
     assert load_cli().main(["config", "show", "org/app"]) == 0
     out = capsys.readouterr().out
     assert server == [("/api/v1/config/effective?repo=org%2Fapp", "Bearer test-token")]
-    assert "limits.ci_wait_timeout  40m  config.json  how long to wait for a PR's CI" in out
+    assert "limits.ci_wait_timeout  40m  config.json  how long one check of a PR may run" in out
     assert "repository org/app" in out
     assert "verify_command  make check  .fleet.json" in out
 

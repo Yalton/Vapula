@@ -613,8 +613,8 @@ func queuedWorkItemsTx(ctx context.Context, tx *sql.Tx) ([]WorkItem, error) {
 			state, phase, attempts, infra_attempts, depends_on_json, lock_keys_json,
 			payload_json, pr_number, pr_url, created_at, updated_at
 		FROM work_items
-		WHERE state = ?
-		ORDER BY priority ASC, created_at ASC, id ASC
+		WHERE state = ? -- a job that waits for its forge goes behind all others
+		ORDER BY IIF(phase = 'forge_unavailable', updated_at, 0) ASC, priority ASC, created_at ASC, id ASC
 	`, WorkStateQueued)
 	if err != nil {
 		return nil, err

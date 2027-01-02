@@ -29,6 +29,8 @@ const (
 	botEmail = "release-bot@example.invalid"
 
 	checking = -1 // Forgejo has not checked yet whether the PR can merge
+
+	oldHead = "0123456789012345678901234567890123456789" // what the forge says the PR's head is
 )
 
 type styleForge struct {
@@ -80,7 +82,7 @@ func (f *styleForge) advance(name, body string) {
 
 func (f *styleForge) pr() map[string]any {
 	return map[string]any{"number": 1, "state": "open", "html_url": "http://forge.invalid/pulls/1",
-		"head": map[string]any{"ref": f.head}, "base": map[string]any{"ref": "main"}}
+		"head": map[string]any{"ref": f.head, "sha": oldHead}, "base": map[string]any{"ref": "main"}}
 }
 
 func (f *styleForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -122,11 +124,11 @@ func (f *styleForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if f.onPoll != nil {
 				f.onPoll(len(f.polls))
 			}
-			reply(200, map[string]any{"state": "pending", "statuses": []any{1}})
+			reply(200, map[string]any{"statuses": []any{map[string]any{"context": "ci", "status": "pending", "description": "Has started running"}}})
 			return
 		}
 		f.green[sha] = true
-		reply(200, map[string]any{"state": "success", "statuses": []any{1}})
+		reply(200, map[string]any{"statuses": []any{map[string]any{"context": "ci", "status": "success"}}})
 	case path == "/pulls/1/merge":
 		f.merges = append(f.merges, body)
 		if f.beforeMerge != nil {
@@ -290,6 +292,9 @@ func checkMerged(t *testing.T, f *styleForge, out scheduler.ExecutionOutcome, lo
 	}
 	last := f.merges[len(f.merges)-1]
 	head, _ := last["head_commit_id"].(string)
+	if f.polls[oldHead] != 0 {
+		t.Fatalf("CI polled on %v; want the pushed commit, not the head the forge still names", f.polls)
+	}
 	if last["Do"] != style || !f.green[head] {
 		t.Fatalf("merge call %v; want %s of a head CI passed (%v)", last, style, f.green)
 	}
@@ -380,5 +385,33 @@ func TestMergeCommitRepositoryIsUnchanged(t *testing.T) {
 	checkMerged(t, f, out, log, "merge", 1)
 	if len(f.polls) != 1 || !strings.Contains(log, "| Merge") {
 		t.Fatalf("CI polled on %v; want one head and a merge commit:\n%s", f.polls, log)
+	}
+}
+
+// "Please try again later" says both that Forgejo still checks the pull request
+// and that it conflicts: git tells them apart (vap-0784a).
+func TestTryAgainLaterOnAMergeCommitRepository(t *testing.T) {
+	for _, c := range []struct {
+		name, landed, phase string
+		merges              int
+	}{
+		{"still checking", "other.txt", "merged", 2},
+		{"a conflict", "work.txt", "rebase_conflict", 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, out, log := runStyleJob(t, func(f *styleForge) {
+				f.fastForward = false
+				f.onPoll = func(int) { f.advance(c.landed, "somebody else\n") }
+				f.beforeMerge = func() int {
+					if c.phase != "merged" || len(f.merges) == 1 {
+						return checking
+					}
+					return 0
+				}
+			})
+			if out.Phase != c.phase || len(f.merges) != c.merges || len(f.polls) != 1 {
+				t.Fatalf("outcome = %s %s, merges %d, heads %d; want %s after %d\n%s", out.Phase, out.ErrorDetail, len(f.merges), len(f.polls), c.phase, c.merges, log)
+			}
+		})
 	}
 }

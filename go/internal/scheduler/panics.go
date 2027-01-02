@@ -84,6 +84,9 @@ func (s *Scheduler) execute(ctx context.Context, item *store.WorkItem) (outcome 
 		var held bool
 		if outcome, held = s.holdBeforeStart(ctx, item); !held {
 			outcome = s.Executor.ExecuteWorkItem(jobCtx, item)
+			if outcome.Phase != PhaseForgeUnavailable {
+				s.forgeOut.Delete(item.Repo)
+			}
 		}
 	}); problem != "" {
 		return s.panickedOutcome(ctx, item, problem)

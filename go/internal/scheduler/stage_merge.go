@@ -1,8 +1,10 @@
 package scheduler
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -42,17 +44,8 @@ func loadGitAuthority(repoDir string) adapters.GitAuthority {
 	return readRepoPolicyFromDir(repoDir).GitAuthority
 }
 
-func isMergeConflictErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	s := strings.ToLower(err.Error())
-	return strings.Contains(s, "405") ||
-		strings.Contains(s, "409") ||
-		strings.Contains(s, "conflict") ||
-		strings.Contains(s, "not mergeable") ||
-		strings.Contains(s, "already")
-}
+// errNotMergeable is the forge refusing a merge that a rebase may make possible.
+var errNotMergeable = errors.New("the pull request conflicts with its base, or cannot merge as it is")
 
 // publishAndMergePR waits for CI and merges only when auth, the base
 // branch's git_authority read before the agent ran (verifySession.
@@ -97,14 +90,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		PRURL:      pr.URL,
 	}
 
-	pollInterval, waitTimeout := g.ciWaitWindow()
-
 	headSHA := pr.HeadSHA
-	if headSHA == "" {
-		if sha, err := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD"); err == nil {
-			headSHA = strings.TrimSpace(sha)
-		}
-	}
 
 	maxRebases := g.MaxRebases
 	if maxRebases <= 0 {
@@ -125,7 +111,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 		return out, stop
 	}
 	for rebaseAttempt := 0; rebaseAttempt <= maxRebases; rebaseAttempt++ {
-		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI || auth.OnlyIf != nil, pollInterval, waitTimeout)
+		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI, auth.OnlyIf != nil)
 		if vs, ok := checks.(*verifySession); ok && vs.ciJudges() && (ciErr != nil || ciState == adapters.CINone) && ctx.Err() == nil {
 			return g.notJudged(ctx, vs, repoDir, askpass, owner, repoName, branch, baseBranch, pr, ciErr)
 		}
@@ -230,23 +216,18 @@ func (g GitPipelineExecutor) hasCIWorkflows(ctx context.Context, owner, repoName
 	return has
 }
 
-// ciWaitWindow says how often and for how long the job polls CI on its PR;
-// what the executor leaves unset falls back to the default limits.
-func (g GitPipelineExecutor) ciWaitWindow() (pollInterval, waitTimeout time.Duration) {
-	pollInterval, waitTimeout = g.CIPollInterval, g.CIWaitTimeout
-	if pollInterval <= 0 {
-		pollInterval = config.DefaultLimits().CIPollInterval
-	}
-	if waitTimeout <= 0 {
-		waitTimeout = config.DefaultLimits().CIWaitTimeout
-	}
-	return pollInterval, waitTimeout
+// ciWaitWindow says how often the job polls CI on its PR, how long one check
+// may run, and how long the checks may wait for a runner; what the executor
+// leaves unset falls back to the default limits.
+func (g GitPipelineExecutor) ciWaitWindow() (poll, run, queue time.Duration) {
+	def := config.DefaultLimits()
+	return cmp.Or(g.CIPollInterval, def.CIPollInterval), cmp.Or(g.CIWaitTimeout, def.CIWaitTimeout), cmp.Or(g.CIQueueTimeout, def.CIQueueTimeout)
 }
 
 // ciNoneNote says why a PR no check ran on waits for the owner: Vapula does
 // not merge work nothing verified (CIT-762). hasCI tells the two ways a PR
 // comes back CINone — the repository has no CI workflow at all, or one exists
-// but reported no status on this head within the polls.
+// but reported no status on this head in time.
 func ciNoneNote(hasCI bool) string {
 	if hasCI {
 		return "Left for the owner to merge: no CI check reported a status on this PR's commit, so nothing verified the change and Vapula will not merge it."
@@ -255,8 +236,10 @@ func ciNoneNote(hasCI bool) string {
 }
 
 // mergePR merges the PR at headSHA, riding out a forge that is down; a merge
-// whose reply was lost counts as done.
-func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branch, baseBranch string, number int, headSHA, method string, auth adapters.GitAuthority) error {
+// whose reply was lost counts as done. The error is errNotMergeable when the
+// branch conflicts with its base, which clean knows while the forge only says
+// "try again later".
+func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branch, baseBranch string, number int, headSHA, method string, auth adapters.GitAuthority, clean func() bool) error {
 	tries := 0
 	mergeErr := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
 		// A lost reply may hide a merge that went through: ask before merging again.
@@ -265,7 +248,7 @@ func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branc
 				return nil
 			}
 		}
-		return g.Forge.MergePR(ctx, owner, repoName, adapters.MergeRequest{
+		err := g.Forge.MergePR(ctx, owner, repoName, adapters.MergeRequest{
 			PRNumber:      number,
 			HeadSHA:       headSHA,
 			SourceBranch:  branch,
@@ -274,6 +257,10 @@ func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branc
 			Method:        method,
 			Authority:     auth,
 		})
+		if err != nil && adapters.ReadAnswer(nil, err, clean) == adapters.CIConflict {
+			return fmt.Errorf("%w: %v", errNotMergeable, err)
+		}
+		return err
 	})
 	if mergeErr != nil {
 		// The reply was lost (a timeout or a proxy error) but the merge may have gone
@@ -285,62 +272,79 @@ func (g GitPipelineExecutor) mergePR(ctx context.Context, owner, repoName, branc
 	return mergeErr
 }
 
-func (g GitPipelineExecutor) waitForCI(
-	ctx context.Context,
-	owner, repoName, headSHA string,
-	hasCI bool,
-	pollInterval, waitTimeout time.Duration,
-) (adapters.CIState, error) {
+// waitForCI polls the checks of headSHA until they pass or fail. Only a check
+// that runs uses up its time; waiting for a runner has its own, longer limit,
+// and a forge that is away counts against neither. CINone: no check reported
+// in time, which a repair gives as long as a runner (vap-3eods).
+func (g GitPipelineExecutor) waitForCI(ctx context.Context, owner, repoName, headSHA string, hasCI, repair bool) (adapters.CIState, error) {
 	if headSHA == "" {
 		return adapters.CINone, nil
 	}
-	deadline := time.Now().Add(waitTimeout)
-	noneSince := time.Time{}
+	poll, runLimit, queueLimit := g.ciWaitWindow()
+	ran := map[string]time.Duration{}
+	var queued, longest time.Duration
 	var wait forgeWait
 	polled := time.Now()
 	for {
-		state, err := g.Forge.GetCIStatus(ctx, owner, repoName, headSHA)
-		if err != nil && !adapters.IsTransient(err) {
-			return adapters.CINone, fmt.Errorf("poll CI status: %w", err)
-		}
-		if err != nil {
-			// The forge is down for a while: keep waiting until the deadline,
-			// which does not run while the forge is away.
-			state = adapters.CIPending
-			noneSince = time.Time{}
-			if forgeAway(err) {
-				wait.note(ctx, err)
-				deadline = deadline.Add(time.Since(polled))
-			}
-		} else {
+		checks, err := g.Forge.CommitStatuses(ctx, owner, repoName, headSHA)
+		took := time.Since(polled)
+		polled = polled.Add(took)
+		state := adapters.ReadAnswer(checks, err, nil)
+		if state != adapters.CIAway {
 			wait.since = time.Time{}
 		}
-		polled = time.Now()
 		switch state {
 		case adapters.CISuccess, adapters.CIFailure:
-			return state, nil
-		case adapters.CINone:
-			if !hasCI {
-				return adapters.CINone, nil
-			}
-			if noneSince.IsZero() {
-				noneSince = time.Now()
-			} else if time.Since(noneSince) >= 4*pollInterval {
-				return adapters.CINone, nil
-			}
-		}
-		if time.Now().After(deadline) {
 			if err != nil {
-				return adapters.CIPending, fmt.Errorf("CI did not finish within %s; last poll: %w", waitTimeout, err)
+				return adapters.CINone, fmt.Errorf("poll CI status: %w", err)
 			}
-			return adapters.CIPending, fmt.Errorf("CI did not finish within %s", waitTimeout)
+			return state, nil
+		case adapters.CIAway:
+			wait.note(ctx, err)
+		case adapters.CINone, adapters.CINotStarted:
+			clear(ran)
+			queued += took
+			if state == adapters.CINone && (!repair && (!hasCI || queued >= runLimit) || queued >= queueLimit) {
+				return state, nil
+			}
+			if queued >= queueLimit {
+				return state, fmt.Errorf("CI did not start within %s: the runners are busy", queueLimit)
+			}
+		case adapters.CIPending:
+			if ran, longest = runningFor(ran, checks, err, took); longest < runLimit {
+				break
+			}
+			if err != nil {
+				return state, fmt.Errorf("CI did not finish within %s; last poll: %w", runLimit, err)
+			}
+			return state, fmt.Errorf("CI did not finish within %s", runLimit)
 		}
 		select {
 		case <-ctx.Done():
 			return adapters.CIPending, ctx.Err()
-		case <-time.After(pollInterval):
+		case <-time.After(poll):
 		}
 	}
+}
+
+// runningFor adds took to how long each check has run, which starts again for
+// a check that no longer runs, and returns the longest. While the forge answers
+// with errors (err), the known checks run on, and so does the forge itself, "".
+func runningFor(ran map[string]time.Duration, checks []adapters.CommitStatus, err error, took time.Duration) (now map[string]time.Duration, longest time.Duration) {
+	if err != nil {
+		checks = []adapters.CommitStatus{{}}
+		for name := range ran {
+			checks = append(checks, adapters.CommitStatus{Context: name})
+		}
+	}
+	now = map[string]time.Duration{}
+	for _, c := range checks {
+		if adapters.ReadAnswer([]adapters.CommitStatus{c}, nil, nil) == adapters.CIPending {
+			now[c.Context] = ran[c.Context] + took
+			longest = max(longest, now[c.Context])
+		}
+	}
+	return now, longest
 }
 
 // rebaseChecks is what a rebase after a merge conflict runs in the job's
@@ -357,9 +361,7 @@ func (g GitPipelineExecutor) rebaseAndReverify(
 	repoDir, askpass, branch, baseBranch, pushed string, // the head the forge has
 	checks rebaseChecks,
 ) (string, error) {
-	if err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() error {
-		return gitOp(runGit(ctx, repoDir, askpass, "fetch", "origin", baseBranch))
-	}); err != nil {
+	if err := g.fetchBase(ctx, repoDir, askpass, baseBranch); err != nil {
 		return "", fmt.Errorf("git fetch origin %s: %v", baseBranch, err)
 	}
 	before := clearForRebase(ctx, repoDir, askpass)

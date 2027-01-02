@@ -32,6 +32,7 @@ type fakeBranchForge struct {
 	statuses []map[string]any
 	repoDown bool
 	down     string // a path part that answers 500: "branches" or "commits"
+	away     bool   // the down part answers 502, as a proxy does
 	hits     int
 }
 
@@ -74,7 +75,12 @@ func (f *fakeBranchForge) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		down := f.down != "" && strings.Contains(r.URL.Path, "/"+f.down+"/")
+		away := f.away
 		f.mu.Unlock()
+		if down && away {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		if down {
 			http.Error(w, `{"message":"broken"}`, http.StatusInternalServerError)
 			return
@@ -606,5 +612,50 @@ func TestTheDefaultBranchWatchSaysWhatItLookedAt(t *testing.T) {
 	}
 	if !slices.Equal(lines, want) {
 		t.Errorf("pass lines:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Every answer the forge gives about a head's checks, through the watch: only
+// a failed required check files a bead, and only a head where all of them
+// passed is green again.
+func TestTheDefaultBranchWatchActsOnEachAnswer(t *testing.T) {
+	waiting := status("ci/b", "pending", "")
+	waiting["description"] = "Waiting to run"
+	running := status("ci/b", "pending", "")
+	running["description"] = "Has started running"
+	pass := status("ci/a", "success", "")
+	for _, c := range []struct {
+		name   string
+		checks []map[string]any
+		down   string
+		beads  int
+		green  bool
+	}{
+		{name: "passed", checks: []map[string]any{pass}, green: true},
+		{name: "failed", checks: []map[string]any{pass, status("ci/b", "failure", ""), waiting}, beads: 1},
+		{name: "not started", checks: []map[string]any{pass, waiting}},
+		{name: "no checks"},
+		{name: "still checking", checks: []map[string]any{pass, running}},
+		{name: "away", checks: []map[string]any{pass}, down: "commits"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			srv, _, _ := newTestServer(t)
+			ff := &fakeBranchForge{}
+			ts := httptest.NewServer(ff.handler())
+			t.Cleanup(ts.Close)
+			srv.forge = adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second)
+			fb := &watchBeads{}
+			srv.faultBeads = fb
+			srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
+			saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = []string{"agents/Vapula"} })
+			ff.set("aaa111", "", c.checks...)
+			ff.mu.Lock()
+			ff.down, ff.away = c.down, true
+			ff.mu.Unlock()
+			srv.checkDefaultBranches(context.Background())
+			if green := srv.defaultBranch.green["agents/Vapula"] == "aaa111"; len(fb.created) != c.beads || green != c.green {
+				t.Fatalf("beads = %d, green = %v; want %d, %v", len(fb.created), green, c.beads, c.green)
+			}
+		})
 	}
 }

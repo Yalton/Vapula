@@ -16,8 +16,8 @@ type redPRs struct {
 	ci map[string]adapters.CIState
 }
 
-func (r redPRs) GetCIStatus(_ context.Context, _, _, sha string) (adapters.CIState, error) {
-	return r.ci[sha], nil
+func (r redPRs) CommitStatuses(_ context.Context, _, _, sha string) ([]adapters.CommitStatus, error) {
+	return checksIn(r.ci[sha]), nil
 }
 
 func (r redPRs) FailedCILogs(_ context.Context, _, _, sha string) (string, string, error) {

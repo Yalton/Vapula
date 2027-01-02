@@ -108,6 +108,10 @@ func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkIt
 	if err != nil {
 		return ExecutionOutcome{FinalState: store.WorkStateNeedsOwner, Phase: "pr_open", ErrorKind: "env_error", ErrorDetail: err.Error()}
 	}
+	// The forge may still name an older head than the one just pushed.
+	if head, err := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD"); err == nil {
+		pr.HeadSHA = head
+	}
 	vs.pr = &pr
 	vs.setStage(stagePublish) // saves the PR
 	return g.afterPROpened(ctx, item, vs, repoDir, askpass, forgeOwner, repoName, branch, baseBranch, threadID, pr)
@@ -120,13 +124,6 @@ func (g GitPipelineExecutor) afterPROpened(ctx context.Context, item *store.Work
 	judged := g.judgedByCI(ctx, vs, forgeOwner, repoName, baseBranch)
 	if vs.envMissing != "" && !judged {
 		return vs.envStopped(pr)
-	}
-	if judged {
-		// The checks that count ran on the commit this job pushed, whatever
-		// the forge still says the PR's head is.
-		if sha, err := runGit(ctx, repoDir, askpass, "rev-parse", "HEAD"); err == nil {
-			pr.HeadSHA = strings.TrimSpace(sha)
-		}
 	}
 	if !judged && (vs.state == verifyFailing || vs.state == verifyIncomplete) {
 		return ExecutionOutcome{

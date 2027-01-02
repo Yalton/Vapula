@@ -98,7 +98,7 @@ func TestEveryLimitFieldIsListed(t *testing.T) {
 	}
 	if l.LeaseTTL != 77*time.Hour || l.MaxBatch != 77 || l.MaxLaunchFailures != 77 || l.MaxInfraRequeues != 77 ||
 		l.ModelRetryWindow != 77*time.Hour || l.MaxRepairs != 77 || l.IdleTimeout != 77*time.Hour ||
-		l.CIPollInterval != 77*time.Hour || l.CIWaitTimeout != 77*time.Hour || l.MaxRebases != 77 ||
+		l.CIPollInterval != 77*time.Hour || l.CIWaitTimeout != 77*time.Hour || l.CIQueueTimeout != 77*time.Hour || l.MaxRebases != 77 ||
 		l.ForgeRetryWindow != 77*time.Hour || l.PublishRetryWindow != 77*time.Hour {
 		t.Fatalf("a Limits field has no LimitFields entry: %+v", l)
 	}

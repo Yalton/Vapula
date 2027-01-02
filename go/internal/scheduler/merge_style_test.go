@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"errors"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -67,7 +66,7 @@ func TestAnApprovalStandsAfterAFastForwardRebase(t *testing.T) {
 func TestARebaseAfterAMergeConflictPushes(t *testing.T) {
 	d := &ciDriver{files: map[string]map[string]string{"": {"work.txt": "x\n"}}}
 	f, cf := newCIFixture(t, d, adapters.CISuccess)
-	f.forge.mergeErrors = []error{errors.New("409 merge conflict")}
+	f.forge.mergeErrors = []error{&adapters.StatusError{Code: 409, Body: "merge conflict"}}
 	cf.onPoll = func(string) {
 		if len(cf.polled) == 1 {
 			landOnMain(t, f)

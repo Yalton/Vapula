@@ -46,6 +46,7 @@ type GitPipelineExecutor struct {
 	MaxRepairs     int
 	CIPollInterval time.Duration
 	CIWaitTimeout  time.Duration
+	CIQueueTimeout time.Duration
 	// ForgeRetryWindow is how long a job retries a forge that is down before
 	// it is requeued (config.DefaultLimits() when zero; negative: no retry,
 	// here or when publishing).

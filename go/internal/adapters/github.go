@@ -138,15 +138,6 @@ func (g *GitHubClient) OpenOrUpdatePR(ctx context.Context, owner, repo, head, ba
 	return created.toPullRequest(), err
 }
 
-// GetCIStatus folds the commit's checks (CommitStatuses) into one state.
-func (g *GitHubClient) GetCIStatus(ctx context.Context, owner, repo, sha string) (CIState, error) {
-	checks, err := g.CommitStatuses(ctx, owner, repo, sha)
-	if err != nil {
-		return CINone, err
-	}
-	return CombinedState(checks), nil
-}
-
 // BranchHead returns the SHA of branch's head commit.
 func (g *GitHubClient) BranchHead(ctx context.Context, owner, repo, branch string) (string, error) {
 	var raw struct {
@@ -201,6 +192,8 @@ func (g *GitHubClient) checkRuns(ctx context.Context, owner, repo, sha string) (
 	for _, r := range raw.CheckRuns {
 		state := "pending"
 		switch {
+		case r.Status == "queued" || r.Status == "waiting" || r.Status == "requested" || r.Status == "pending":
+			state = CheckQueued
 		case r.Status != "completed":
 		case r.Conclusion == "success" || r.Conclusion == "neutral" || r.Conclusion == "skipped":
 			state = "success"

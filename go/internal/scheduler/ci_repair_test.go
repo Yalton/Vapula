@@ -24,20 +24,20 @@ type ciForge struct {
 	onPoll   func(sha string)
 }
 
-// GetCIStatus is red for the commits in red and green for any other, when
+// CommitStatuses is red for the commits in red and green for any other, when
 // red is set; it records the commits polled.
-func (f *ciForge) GetCIStatus(ctx context.Context, owner, repo, sha string) (adapters.CIState, error) {
+func (f *ciForge) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]adapters.CommitStatus, error) {
 	f.polled = append(f.polled, sha)
 	if f.onPoll != nil {
 		f.onPoll(sha)
 	}
 	if f.red == nil {
-		return f.fakePublishForge.GetCIStatus(ctx, owner, repo, sha)
+		return f.fakePublishForge.CommitStatuses(ctx, owner, repo, sha)
 	}
 	if f.red[sha] {
-		return adapters.CIFailure, nil
+		return checksIn(adapters.CIFailure), nil
 	}
-	return adapters.CISuccess, nil
+	return checksIn(adapters.CISuccess), nil
 }
 
 func (f *ciForge) FailedCILogs(_ context.Context, _, _, sha string) (string, string, error) {

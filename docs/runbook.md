@@ -422,14 +422,15 @@ key or a bad value, so a typo cannot silently leave a default in place. Restart
 | `max_batch` | `4` | most work items one scheduler tick (every 3 s) claims |
 | `max_launch_failures` | `3` | failed worker launches before the item goes to the owner |
 | `max_starts` | `10` | starts one job gets, across provider changes, the ladder, reviews and restarts, before it stops and goes to an agent; a wait for a provider does not count, and Retry gives the starts back |
-| `max_infra_requeues` | `3` | requeues for a model server or forge that stays down before the owner is told |
+| `max_infra_requeues` | `3` | requeues for a model server that stays down before the owner is told |
 | `model_retry_window` | `20m` | how long a turn retries a failing model server; keep it below `idle_timeout` |
 | `frontier_retry_window` | `3m` | how long a turn retries a failing frontier provider before the job moves to the next provider (vap-m8ue) |
 | `max_repairs` | `2` | repair turns for a failing verify command |
 | `idle_timeout` | `30m` | stop a worker idle this long, unless its agent sets `idle_minutes`; `0s` never stops |
 | `checkin_interval` | `30m` | how often a running job's record gets a line saying what its agent did since the last one (the job API's `checkin`); `0s` never. Only `idle_timeout` stops a job; there is no total-time cap |
 | `ci_poll_interval` | `15s` | how often a PR's CI is checked |
-| `ci_wait_timeout` | `15m` | how long to wait for a PR's CI |
+| `ci_wait_timeout` | `15m` | how long one check of a PR may run, and how long a PR waits for its first check |
+| `ci_queue_timeout` | `6h` | how long the checks of a PR may wait for a free runner; also how long a default-branch repair waits for its first check |
 | `max_rebases` | `2` | rebases of a PR after a merge conflict, or because a fast-forward-only base moved on |
 | `max_ci_repairs` | `3` | agent rounds that fix a PR whose CI failed: each gets the failing CI log lines, and its fix is pushed to the PR |
 | `max_review_repairs` | `2` | agent rounds that fix what the PR reviewer asked to change, before the PR goes to the owner |
@@ -446,7 +447,9 @@ already decided (the work is then held), and the review's comment on the pull
 request. Certificate errors and an address the client cannot use are not a
 forge that is away.
 A forge that answers and refuses (401, 403, 404, a rejected push) ends the
-step at once, and one that answers 500 or 429 is retried for the window.
+step at once, and one that answers 500 or 429 is retried for the window. A job
+requeued after the window starts again until the forge works, and after 30
+minutes of that the same fault is filed.
 
 Per-agent slots (`max_concurrent`) and `idle_minutes` stay in the agent
 settings; a repository's `.fleet.json` cannot change these limits.
@@ -1589,8 +1592,8 @@ fails, goes to the owner with the PR left open. The round count is saved in
 the job's `job.json` before the agent starts, so a restart follows the same
 round instead of starting another. A pull request left for the owner to
 merge waits for CI the same way and gets the same rounds, so the owner is
-handed it green; vapulad never merges it. If CI has not finished within
-`ci_wait_timeout`, it is handed over as it is. If the rounds run out, the
+handed it green; vapulad never merges it. If CI runs into
+`ci_wait_timeout` or `ci_queue_timeout`, it is handed over as it is. If the rounds run out, the
 job goes to the owner as `ci_failed` with the failing lines and the PR left
 open. vapulad keeps checking a handed-over PR every 5 minutes. If its CI
 turns red later, for example after a re-run once the base branch moved, the

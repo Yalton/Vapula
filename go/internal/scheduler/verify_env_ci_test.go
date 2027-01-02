@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"errors"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -28,15 +27,15 @@ func (f *shaForge) OpenOrUpdatePR(ctx context.Context, owner, repo, head, base, 
 	return pr, err
 }
 
-func (f *shaForge) GetCIStatus(ctx context.Context, owner, repo, sha string) (adapters.CIState, error) {
+func (f *shaForge) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]adapters.CommitStatus, error) {
 	f.polled = append(f.polled, sha)
 	if f.stale != "" {
 		if sha == f.stale {
-			return adapters.CISuccess, nil
+			return checksIn(adapters.CISuccess), nil
 		}
-		return adapters.CINone, nil
+		return nil, nil
 	}
-	return f.fakePublishForge.GetCIStatus(ctx, owner, repo, sha)
+	return f.fakePublishForge.CommitStatuses(ctx, owner, repo, sha)
 }
 
 // noGroovy is a verify command the worker cannot run, as in vap-v7mf.
@@ -180,7 +179,7 @@ func TestMissingToolKeepsTheWIPEnding(t *testing.T) {
 // of the new head judge it.
 func TestMissingToolSurvivesARebase(t *testing.T) {
 	forge := green()
-	forge.mergeErrors = []error{errors.New("409 merge conflict")}
+	forge.mergeErrors = []error{&adapters.StatusError{Code: 409}}
 	out, _ := runNoTool(t, noGroovy, "agent", forge)
 	if out.FinalState != store.WorkStateDone || out.Phase != "merged" || len(forge.mergeReqs) != 2 {
 		t.Fatalf("outcome = %+v merges=%d, want merged after a rebase", out, len(forge.mergeReqs))

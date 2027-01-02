@@ -229,7 +229,7 @@ func startSignals(ctx context.Context, cfg notify.Config, st *store.Store, summa
 // executorWithLimits sets the pipeline limits from config.json on g.
 func executorWithLimits(g scheduler.GitPipelineExecutor, lim config.Limits) scheduler.GitPipelineExecutor {
 	g.MaxRepairs = lim.MaxRepairs
-	g.CIPollInterval, g.CIWaitTimeout = lim.CIPollInterval, lim.CIWaitTimeout
+	g.CIPollInterval, g.CIWaitTimeout, g.CIQueueTimeout = lim.CIPollInterval, lim.CIWaitTimeout, lim.CIQueueTimeout
 	g.MaxRebases = lim.MaxRebases
 	g.MaxCIRepairs = lim.MaxCIRepairs
 	g.MaxReviewRepairs = lim.MaxReviewRepairs

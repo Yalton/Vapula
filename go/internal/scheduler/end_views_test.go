@@ -120,8 +120,6 @@ func TestEveryJobEndShowsTheSameInStoreAPIAndPage(t *testing.T) {
 			want: gaveUp},
 		"broker gave up": {out: out{FinalState: "queued", Phase: scheduler.PhaseBrokerRefused, ErrorDetail: why},
 			want: gaveUp},
-		"forge gave up": {out: out{FinalState: "queued", Phase: scheduler.PhaseForgeUnavailable, ErrorDetail: why},
-			want: gaveUp},
 		"worker never launched": {out: out{FinalState: "queued", Phase: "launch_failed", ErrorDetail: why},
 			want: gaveUp},
 	} {

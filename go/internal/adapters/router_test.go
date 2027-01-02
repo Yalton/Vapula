@@ -25,9 +25,9 @@ func (s *stubForge) OpenOrUpdatePR(_ context.Context, owner, repo, _, _, _, _ st
 	s.lastOwner, s.lastRepo = owner, repo
 	return PullRequest{Number: 1, URL: "https://" + s.name + "/" + owner + "/" + repo + "/pull/1"}, nil
 }
-func (s *stubForge) GetCIStatus(_ context.Context, owner, repo, _ string) (CIState, error) {
+func (s *stubForge) CommitStatuses(_ context.Context, owner, repo, _ string) ([]CommitStatus, error) {
 	s.lastOwner, s.lastRepo = owner, repo
-	return CISuccess, nil
+	return []CommitStatus{{Context: "ci", State: "success"}}, nil
 }
 func (s *stubForge) MergePR(_ context.Context, owner, repo string, _ MergeRequest) error {
 	s.lastOwner, s.lastRepo = owner, repo

@@ -109,8 +109,9 @@ func TestJobRequeuesWhenTheForgeIsDown(t *testing.T) {
 	}
 }
 
-// Requeues for a forge that stays down are capped like model ones.
-func TestSchedulerStopsRequeuingWhenForgeStaysDown(t *testing.T) {
+// A job the forge is down for starts again until the forge answers: the wait
+// uses up neither its requeues nor its starts, and a long one is one fault.
+func TestSchedulerKeepsRequeuingWhileTheForgeIsDown(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "s.db"))
 	if err != nil {
@@ -120,24 +121,46 @@ func TestSchedulerStopsRequeuingWhenForgeStaysDown(t *testing.T) {
 	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "b", SourceKind: "bead", ExternalID: "b", Repo: "o/r", EpicID: "ep", AgentID: "local"}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	// A later job of a repository the forge serves, for the same slot.
+	if err := st.EnqueueWorkItem(ctx, store.WorkItem{ID: "c", SourceKind: "bead", ExternalID: "c", Repo: "o/fine", EpicID: "ep", AgentID: "local"}, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	defer func(d time.Duration) { forgeAwayFaultAfter = d }(forgeAwayFaultAfter)
+	forgeAwayFaultAfter = 0
+	var faults []AgentFault
+	runs, down := 0, config.DefaultLimits().MaxStarts+3
 	sched := &Scheduler{OwnerID: "v", Store: st, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute,
-		Executor: &stubWorkExecutor{fn: func(*store.WorkItem) ExecutionOutcome {
-			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorDetail: "get repo: 502"}
+		FileAgentFault: func(_ context.Context, f AgentFault) error { faults = append(faults, f); return nil },
+		Executor: &stubWorkExecutor{fn: func(it *store.WorkItem) ExecutionOutcome {
+			if order = append(order, it.ID); it.ID == "c" {
+				return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged"}
+			}
+			if runs++; runs > down {
+				return ExecutionOutcome{FinalState: store.WorkStateDone, Phase: "merged"}
+			}
+			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorDetail: "get repo: 500"}
 		}}}
-	for i := 0; i < config.DefaultLimits().MaxInfraRequeues; i++ {
+	for i := 0; i <= down+1; i++ {
 		if n, err := sched.Tick(ctx, 1); n != 1 || err != nil {
 			t.Fatalf("tick %d = %d, %v", i, n, err)
 		}
 		sched.Wait()
 	}
 	items, _ := st.ListWorkItemsByEpic(ctx, "ep")
-	if len(items) != 1 || items[0].State != store.WorkStateNeedsOwner || items[0].Phase != "forge_unavailable_exhausted" {
-		t.Fatalf("items = %+v; want needs_owner/forge_unavailable_exhausted", items)
+	if order[1] != "c" {
+		t.Fatalf("order = %v; the waiting job holds up the other", order)
+	}
+	if len(items) != 2 || items[0].State != store.WorkStateDone || runs != down+1 {
+		t.Fatalf("items = %+v after %d runs; want done once the forge answers", items, runs)
+	}
+	if len(faults) != 1 || faults[0].Title != forgeAwayTitle {
+		t.Fatalf("faults = %+v; want one for the whole outage", faults)
 	}
 }
 
 // max_infra_requeues in config.json sets the cap: with 1, the first requeue
-// for a forge that is down already goes to the owner.
+// for a model server that is down already goes to the owner.
 func TestConfiguredInfraRequeueCapApplies(t *testing.T) {
 	ctx := context.Background()
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
@@ -159,15 +182,15 @@ func TestConfiguredInfraRequeueCapApplies(t *testing.T) {
 	sched := &Scheduler{OwnerID: "v", Store: st, AgentSlots: map[string]int{"local": 1}, LeaseTTL: time.Minute,
 		MaxInfraRequeues: limits.Limits.MaxInfraRequeues,
 		Executor: &stubWorkExecutor{fn: func(*store.WorkItem) ExecutionOutcome {
-			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: PhaseForgeUnavailable, ErrorDetail: "get repo: 502"}
+			return ExecutionOutcome{FinalState: store.WorkStateQueued, Phase: "model_unavailable", ErrorDetail: "502"}
 		}}}
 	if n, err := sched.Tick(ctx, 1); n != 1 || err != nil {
 		t.Fatalf("tick = %d, %v", n, err)
 	}
 	sched.Wait()
 	items, _ := st.ListWorkItemsByEpic(ctx, "ep")
-	if len(items) != 1 || items[0].State != store.WorkStateNeedsOwner || items[0].Phase != "forge_unavailable_exhausted" {
-		t.Fatalf("items = %+v; want needs_owner/forge_unavailable_exhausted after one requeue", items)
+	if len(items) != 1 || items[0].State != store.WorkStateNeedsOwner || items[0].Phase != "model_unavailable_exhausted" {
+		t.Fatalf("items = %+v; want needs_owner/model_unavailable_exhausted after one requeue", items)
 	}
 }
 

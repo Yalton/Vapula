@@ -133,7 +133,7 @@ func (e messagedExecutor) ExecuteWorkItem(ctx context.Context, item *store.WorkI
 // that is stored, not the one the run ended in (vap-logpj).
 func TestAMessagedJobIsNotReportedAsEnded(t *testing.T) {
 	for name, end := range map[string]ExecutionOutcome{
-		"gave up":          {FinalState: store.WorkStateNeedsOwner, Phase: "forge_unavailable_exhausted", ErrorDetail: "stopped here"},
+		"gave up":          {FinalState: store.WorkStateNeedsOwner, Phase: "model_unavailable_exhausted", ErrorDetail: "stopped here"},
 		"no change needed": {FinalState: store.WorkStateBlocked, Phase: PhaseNoChangeNeeded, ErrorDetail: "a token is missing"},
 	} {
 		t.Run(name, func(t *testing.T) { messagedEndIsQueued(t, end) })
