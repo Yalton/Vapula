@@ -1013,7 +1013,7 @@ class ClientSettingTests(unittest.TestCase):
         """vap-x0f5: repos on GitHub, Bitbucket, or custom Git servers resolve as host/owner/name."""
         self.config.write_text("VAPULA_GITEA_HOST=gitea.example.net\n")
         for label, remote_url, expected in (
-            ("custom-ssh", "ssh://git@git-ssh.other.example/tony/exampleapp.git", "git-ssh.other.example/tony/exampleapp"),
+            ("custom-ssh", "ssh://git@git-ssh.other.example/example-owner/exampleapp.git", "git-ssh.other.example/example-owner/exampleapp"),
             ("github-https", "https://github.com/octocat/hello-world.git", "github.com/octocat/hello-world"),
             ("bitbucket-scp", "git@bitbucket.org:team/service.git", "bitbucket.org/team/service"),
         ):

@@ -103,6 +103,7 @@ func (g GitPipelineExecutor) runAgentUntilHandover(ctx context.Context, item *st
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer logPanic("job usage watch") // it ends the watch, not vapulad (vap-l88us)
 		t := time.NewTicker(usageCheckEvery)
 		defer t.Stop()
 		for {

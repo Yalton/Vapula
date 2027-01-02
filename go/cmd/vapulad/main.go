@@ -92,36 +92,11 @@ func main() {
 
 	_ = st.ReconcileInterruptedThreads(ctx)
 
-	pipeline := scheduler.GitPipelineExecutor{
-		ForgeURL:          cfg.ForgeURL,
-		ForgeToken:        forgeToken,
-		GitHubToken:       ghToken,
-		WorkerImage:       cfg.WorkerImage,
-		DefaultModel:      cfg.ModelID,
-		PrivateScan:       srv.PrivateScanConfig(),
-		CoordURL:          workerCoordURL(cfg.ListenAddr),
-		BrokerURL:         cfg.BrokerListen,
-		CatalogURL:        startCatalog(ctx, cfg), // vap-y6sk
-		ResolveAgent:      srv.ResolveAgent,
-		ResolveMarked:     srv.ResolveMarkedAgent, // vap-3m4zc
-		ReviewAgent:       srv.ReviewAgent,
-		RepairListed:      srv.RepairListed,
-		ReviewModels:      srv.ReviewModels,      // vap-52rg
-		ProviderSignedOut: srv.ProviderSignedOut, // vap-tbsm
-		UsageHandover:     srv.UsageHandover,     // vap-lgmp
-		HeldReviewLabel:   srv.HeldReviewLabel,
-		FileFollowUp:      srv.FileFollowUp,
-		Driver:            driver,
-		SmokeExecutor:     smokeExec,
-		Forge:             forge,
-		Store:             st,
-		OnPublish:         srv.PublishEvent,
-		JobsDir:           filepath.Join(cfg.StateDir, "jobs"),
-		Models:            srv.Models(), // vap-m8ue
-	}
+	pipeline := newPipeline(cfg, srv, st, forge, forgeToken, ghToken)
+	pipeline.Driver, pipeline.SmokeExecutor = driver, smokeExec
+	pipeline.CatalogURL = startCatalog(ctx, cfg) // vap-y6sk
 	// The release route pushes a stopped job's held work (vap-dqju.5).
 	srv.SetThreadReleaser(pipeline)
-	go pipeline.PruneHeldDaily(ctx)
 
 	sched := &scheduler.Scheduler{
 		OwnerID: "vapulad",
@@ -150,14 +125,16 @@ func main() {
 		TellSender:        srv.TellSender,     // vap-wulp
 		Signals:           startSignals(ctx, srv.SignalsConfig(), st, srv.JobSummary),
 	}
-	go srv.CheckModels(ctx)
 	sched.MaxLaunchFailures, sched.MaxInfraRequeues = lim.MaxLaunchFailures, lim.MaxInfraRequeues
 	sched.MaxStarts = lim.MaxStarts
 	if prs, ok := forge.(adapters.PRReader); ok {
 		sched.PRs = prs
 	}
 	srv.SetOwnerAlert(sched.Signals.OwnerAlert) // the page for a fault bead that cannot be filed; set before any job ends
-	go srv.ReportConfigFault(ctx)               // vap-b9dfp
+	// Watches start after the pager: a crash's fault report reads it.
+	srv.Watch(ctx, "held work pruning", pipeline.PruneHeldDaily)
+	srv.Watch(ctx, "model check", srv.CheckModels)
+	srv.Watch(ctx, "settings file report", srv.ReportConfigFault) // vap-b9dfp
 	// Jobs the previous vapulad was running carry on; their containers are
 	// spared from orphan cleanup, everything else is requeued.
 	resumed, err := sched.ReattachInterrupted(ctx)
@@ -165,9 +142,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "vapulad: reattach interrupted jobs: %v\n", err)
 	}
 	harnesses.CleanupOrphanWorkers("docker", pipeline.JobsDir, resumed...)
-	go runIntakeLoop(ctx, srv, intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now, HandsOnLabel: srv.HandsOnLabel})
-
-	go runSchedulerLoop(ctx, sched, lim.MaxBatch)
+	watcher := intake.Watcher{Beads: adapters.CLIBeadsClient{}, Store: st, Now: time.Now, HandsOnLabel: srv.HandsOnLabel}
+	srv.Watch(ctx, "intake", func(ctx context.Context) { runIntakeLoop(ctx, srv, watcher) })
+	srv.Watch(ctx, "scheduler", func(ctx context.Context) { runSchedulerLoop(ctx, sched, lim.MaxBatch) })
 
 	startMaintenance(ctx, cfg, st, srv, forgeToken, sched.Signals)
 
@@ -188,6 +165,36 @@ func main() {
 	// the next vapulad reattaches them.
 	if n := sched.ActiveCount(); n > 0 {
 		fmt.Printf("vapulad: stopping; %d job(s) keep running and are reattached on start\n", n)
+	}
+}
+
+// newPipeline is the job pipeline as vapulad runs it, without the parts that
+// reach outside the process: the agent driver, the smoke check and the
+// workers' catalog, which main sets.
+func newPipeline(cfg config.Config, srv *server.Server, st *store.Store, forge adapters.Forge, forgeToken, ghToken string) scheduler.GitPipelineExecutor {
+	return scheduler.GitPipelineExecutor{
+		ForgeURL:          cfg.ForgeURL,
+		ForgeToken:        forgeToken,
+		GitHubToken:       ghToken,
+		WorkerImage:       cfg.WorkerImage,
+		DefaultModel:      cfg.ModelID,
+		PrivateScan:       srv.PrivateScanConfig(),
+		CoordURL:          workerCoordURL(cfg.ListenAddr),
+		BrokerURL:         cfg.BrokerListen,
+		ResolveAgent:      srv.ResolveAgent,
+		ResolveMarked:     srv.ResolveMarkedAgent, // vap-3m4zc
+		ReviewAgent:       srv.ReviewAgent,
+		RepairListed:      srv.RepairListed,
+		ReviewModels:      srv.ReviewModels,      // vap-52rg
+		ProviderSignedOut: srv.ProviderSignedOut, // vap-tbsm
+		UsageHandover:     srv.UsageHandover,     // vap-lgmp
+		HeldReviewLabel:   srv.HeldReviewLabel,
+		FileFollowUp:      srv.FileFollowUp,
+		Forge:             forge,
+		Store:             st,
+		OnPublish:         srv.PublishEvent,
+		JobsDir:           filepath.Join(cfg.StateDir, "jobs"),
+		Models:            srv.Models(), // vap-m8ue
 	}
 }
 
@@ -278,16 +285,19 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // disk watch, the bot's repository access, the canary, and the fault and
 // default-branch watches.
 func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
-	go srv.WatchFaults(ctx, signals.OwnerAlert)
-	go srv.WatchUsage(ctx, signals.OwnerAlert) // the usage guard's answer file (vap-9dhmp)
-	go srv.WatchPower(ctx)
-	go srv.WatchDefaultBranches(ctx) // a red default branch files a bead (vap-5d5n)
-	go runApprovalSweep(ctx, st)
-	go runDiskWatch(ctx, &diskWatch{dir: cfg.StateDir, st: st, fault: srv.FileAgentFault, page: signals.OwnerAlert,
-		helper: srv.SignalsConfig().Helper()})
-	go runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings)
-	go runCanary(ctx, maintenance.Canary{Cfg: srv.CanaryConfig(), Beads: adapters.CLIBeadsClient{}, Items: st, Now: time.Now})
-	go srv.WatchSignIns(ctx, signals.OwnerAlert) // a nil signals still lists the alert on the page
+	srv.Watch(ctx, "fault", func(ctx context.Context) { srv.WatchFaults(ctx, signals.OwnerAlert) })
+	srv.Watch(ctx, "usage", func(ctx context.Context) { srv.WatchUsage(ctx, signals.OwnerAlert) }) // the usage guard's answer file (vap-9dhmp)
+	srv.Watch(ctx, "power", srv.WatchPower)
+	srv.Watch(ctx, "default branch", srv.WatchDefaultBranches) // a red default branch files a bead (vap-5d5n)
+	srv.Watch(ctx, "approval sweep", func(ctx context.Context) { runApprovalSweep(ctx, st) })
+	srv.Watch(ctx, "disk", func(ctx context.Context) {
+		runDiskWatch(ctx, &diskWatch{dir: cfg.StateDir, st: st, fault: srv.FileAgentFault, page: signals.OwnerAlert,
+			helper: srv.SignalsConfig().Helper()})
+	})
+	srv.Watch(ctx, "bot access", func(ctx context.Context) { runBotAccess(ctx, cfg, forgeToken, srv.BotGrantSettings) })
+	canary := maintenance.Canary{Cfg: srv.CanaryConfig(), Beads: adapters.CLIBeadsClient{}, Items: st, Now: time.Now}
+	srv.Watch(ctx, "canary", func(ctx context.Context) { runCanary(ctx, canary) })
+	srv.Watch(ctx, "sign-in", func(ctx context.Context) { srv.WatchSignIns(ctx, signals.OwnerAlert) }) // a nil signals still lists the alert on the page
 }
 
 func runApprovalSweep(ctx context.Context, st *store.Store) {
