@@ -138,7 +138,7 @@ type verifySession struct {
 	// cannot pass in it, base branch included (verify_env.go).
 	envMissing string
 	// repoHasCI is the forge's answer whether the base branch has CI, once
-	// asked (judgedByCI); not saved.
+	// asked (judgedByCI).
 	repoHasCI *bool
 	pr        *adapters.PullRequest // the job's PR once it is open
 
@@ -171,7 +171,7 @@ func (v *verifySession) setStage(stage string) {
 func (v *verifySession) snapshot() verifySnapshot {
 	return verifySnapshot{
 		BaseCommand: v.baseCommand, BaseAuthority: &v.baseAuthority, BaseFleetJSON: &v.baseFleet, Repairs: v.repairs, State: v.state, LastOutput: v.lastOutput, LastExit: v.lastExit, Flaky: v.flaky, TriedIt: v.triedIt, NestedRepos: v.nestedRepos,
-		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, EnvMissing: v.envMissing, PR: v.pr, Pending: v.pending,
+		BaseChecked: v.baseChecked, BasePasses: v.basePasses, BaseOutput: v.baseOutput, EnvMissing: v.envMissing, RepoHasCI: v.repoHasCI, PR: v.pr, Pending: v.pending,
 	}
 }
 
@@ -181,7 +181,7 @@ func (v *verifySession) restore(s verifySnapshot) {
 	v.triedIt = s.TriedIt
 	v.nestedRepos = s.NestedRepos
 	v.baseChecked, v.basePasses, v.baseOutput = s.BaseChecked, s.BasePasses, s.BaseOutput
-	v.envMissing = s.EnvMissing
+	v.envMissing, v.repoHasCI = s.EnvMissing, s.RepoHasCI
 	v.pr = s.PR
 	v.pending = s.Pending
 	if s.BaseAuthority != nil {

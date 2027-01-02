@@ -121,7 +121,7 @@ func (v *verifySession) envStopped(pr adapters.PullRequest) ExecutionOutcome {
 // its commit: it ends as without CI, and the PR is marked WIP, so no one takes
 // it for a checked one.
 func (g GitPipelineExecutor) notJudged(ctx context.Context, vs *verifySession, repoDir, askpass, owner, repoName, branch, baseBranch string,
-	pr adapters.PullRequest) ExecutionOutcome {
+	pr adapters.PullRequest, ciErr error) ExecutionOutcome {
 	subjects, _ := runGit(ctx, repoDir, askpass, "log", "--reverse", "--format=%s", "origin/"+baseBranch+"..HEAD")
 	title, _, _ := strings.Cut(subjects, "\n")
 	err := retryWhileForgeDown(ctx, g.publishRetryWindow(), func() (e error) {
@@ -129,6 +129,9 @@ func (g GitPipelineExecutor) notJudged(ctx context.Context, vs *verifySession, r
 		return e
 	})
 	out := vs.envStopped(pr)
+	if ciErr != nil {
+		out.ErrorDetail += " The checks gave no result: " + ciErr.Error()
+	}
 	if err != nil {
 		out.ErrorDetail += " Vapula could not mark it WIP: " + err.Error()
 	}

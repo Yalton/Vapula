@@ -127,7 +127,7 @@ func (g GitPipelineExecutor) publishAndMergePR(
 	for rebaseAttempt := 0; rebaseAttempt <= maxRebases; rebaseAttempt++ {
 		ciState, ciErr := g.waitForCI(ctx, owner, repoName, headSHA, hasCI || auth.OnlyIf != nil, pollInterval, waitTimeout)
 		if vs, ok := checks.(*verifySession); ok && vs.ciJudges() && (ciErr != nil || ciState == adapters.CINone) && ctx.Err() == nil {
-			return g.notJudged(ctx, vs, repoDir, askpass, owner, repoName, branch, baseBranch, pr)
+			return g.notJudged(ctx, vs, repoDir, askpass, owner, repoName, branch, baseBranch, pr, ciErr)
 		}
 		if ciErr != nil && ownerMerges && ctx.Err() == nil {
 			// CI that has not finished is the owner's to watch; the PR is

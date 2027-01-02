@@ -124,6 +124,9 @@ func TestMissingToolWithoutACheckOfThisCommit(t *testing.T) {
 				if out.FinalState != store.WorkStateNeedsOwner || out.Phase != "verify_failed_pr_open" || len(forge.mergeReqs) != 0 {
 					t.Fatalf("outcome = %+v merges=%d, want needs_owner/verify_failed_pr_open", out, len(forge.mergeReqs))
 				}
+				if name == "checks still running" && !strings.Contains(out.ErrorDetail, "CI did not finish") {
+					t.Fatalf("detail = %q, want why there is no result", out.ErrorDetail)
+				}
 				if !strings.Contains(out.ErrorDetail, "needs the tool `vapula-test-no-groovy`") {
 					t.Fatalf("detail = %q", out.ErrorDetail)
 				}

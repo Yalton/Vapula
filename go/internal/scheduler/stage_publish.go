@@ -25,8 +25,9 @@ func (g GitPipelineExecutor) publishStage(ctx context.Context, run *jobRun) Exec
 }
 
 // publishWork squashes the job's work into one commit, pushes its branch and
-// opens the PR: through the normal CI and merge path when verify passed, or
-// as an unmergeable WIP PR for the owner when it still fails.
+// opens the PR: through the normal CI and merge path when verify passed or the
+// repository's CI judges it (judgedByCI), else as an unmergeable WIP PR for the
+// owner.
 func (g GitPipelineExecutor) publishWork(ctx context.Context, item *store.WorkItem, vs *verifySession,
 	repoDir, askpass, forgeOwner, repoName, branch, baseBranch, title, threadID string) ExecutionOutcome {
 	if stopped(ctx) {
