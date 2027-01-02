@@ -219,7 +219,7 @@ func (s *Scheduler) launch(ctx context.Context, item *store.WorkItem, leaseTTL t
 	go func() {
 		defer s.wg.Done()
 		defer s.active.Add(-1)
-		s.runAsync(context.WithoutCancel(ctx), item, leaseTTL, nowFn)
+		s.runRecovered(context.WithoutCancel(ctx), item, leaseTTL, nowFn)
 	}()
 }
 
@@ -298,7 +298,7 @@ func (s *Scheduler) Wait() {
 	s.wg.Wait()
 }
 
-func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time) {
+func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL time.Duration, nowFn func() time.Time, end *ExecutionOutcome, wrote *string) {
 	_, _ = s.Store.TransitionWorkItem(ctx, item.ID, store.WorkStateRunning, "running", "", "", nowFn())
 
 	hbCtx, hbCancel := context.WithCancel(ctx)
@@ -320,17 +320,10 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		}
 	}()
 
-	jobCtx, untrack := s.Stops.track(withForgeAwayReport(ctx, s.FileAgentFault), itemThreadID(item))
-	outcome, held := s.holdBeforeStart(ctx, item)
-	if !held {
-		outcome = s.Executor.ExecuteWorkItem(jobCtx, item)
-	}
-	untrack()
+	outcome, executorState := s.execute(ctx, item)
+	*wrote = executorState
+	defer func() { *end = outcome }() // for runRecovered, should what follows panic
 	hbCancel()
-	executorState := outcome.FinalState
-	if held {
-		executorState = "" // no executor ran, so none wrote the thread
-	}
 
 	maxLaunch := s.MaxLaunchFailures
 	if maxLaunch <= 0 {
