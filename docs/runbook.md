@@ -228,11 +228,18 @@ times. A conflict ends the job as a rebase conflict. An earlier review approval
 stands after such a rebase.
 
 Vapula's commits carry the author and committer `Vapula Bot <vapula@localhost>`
-and are not signed. For a repository that refuses that address, set
-`VAPULA_COMMIT_EMAIL` (and, if wanted, `VAPULA_COMMIT_NAME`) in
-`~/.config/agent-fleet/vapulad-go.env` on the vapulad host and restart
-vapulad. The setting is general: it applies to every repository, and to jobs
-started after the restart.
+and are not signed. A project whose commits must carry another address names it
+in the `.fleet.json` on its default branch:
+
+```json
+"commit_author": {"name": "Vapula Bot", "email": "bot@example.com"}
+```
+
+`email` is required, `name` may be left out. Only the default branch counts, read
+when the job starts, so a job cannot change its own sender. A value that is not
+an address stops the job before the agent starts. A fast-forward merge adds no
+commit. A merge commit, and a squashed or rebased one, is written by the forge
+under the account Vapula merges with.
 
 ## Security
 

@@ -45,10 +45,6 @@ type Config struct {
 	ModelAPIKey   string
 	WorkerImage   string
 	RequireAuth   bool
-	// CommitName and CommitEmail are the author and committer of the commits
-	// vapulad makes (VAPULA_COMMIT_NAME, VAPULA_COMMIT_EMAIL).
-	CommitName  string
-	CommitEmail string
 	// ModelTiersFile replaces the model tier table Vapula ships
 	// (model_tiers.yaml) when set (VAPULA_MODEL_TIERS).
 	ModelTiersFile string
@@ -73,12 +69,6 @@ type Config struct {
 	// took their default. The effective-configuration view reads it.
 	FromEnv map[string]bool
 }
-
-// The author and committer of Vapula's commits unless the install sets one.
-const (
-	DefaultCommitName  = "Vapula Bot"
-	DefaultCommitEmail = "vapula@localhost"
-)
 
 // LoadFromOS loads Config from the current process environment.
 func LoadFromOS() (Config, error) {
@@ -126,8 +116,6 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		DefaultModels:       providerModels(get("VAPULA_DEFAULT_MODELS", "")),
 		WorkerImage:         get("VAPULA_WORKER_IMAGE", "fleet-worker:latest"),
 		ModelTiersFile:      get("VAPULA_MODEL_TIERS", ""),
-		CommitName:          get("VAPULA_COMMIT_NAME", DefaultCommitName),
-		CommitEmail:         get("VAPULA_COMMIT_EMAIL", DefaultCommitEmail),
 		CatalogListen:       catalogListen(get("VAPULA_CATALOG_LISTEN", "")),
 		CatalogOwners:       listValues(get("VAPULA_CATALOG_OWNERS", get("FLEET_CATALOG_OWNERS", ""))),
 		CatalogTokenFile:    get("VAPULA_CATALOG_TOKEN_FILE", agentFleetConfigFile("catalog-token")),

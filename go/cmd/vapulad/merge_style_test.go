@@ -223,7 +223,8 @@ func runStyleJob(t *testing.T, arrange func(*styleForge)) (*styleForge, schedule
 	t.Setenv("GIT_CONFIG_GLOBAL", gitconfig)
 	root, seed := t.TempDir(), t.TempDir()
 	bare := filepath.Join(root, "org", "r.git")
-	_ = os.WriteFile(filepath.Join(seed, ".fleet.json"), []byte(`{"verify_command": "true", "git_authority": {"merge": "agent", "default_branch": "main"}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(seed, ".fleet.json"), []byte(`{"verify_command": "true", "git_authority": {"merge": "agent", "default_branch": "main"},
+		"commit_author": {"name": "`+botName+`", "email": "`+botEmail+`"}}`), 0o644)
 	for _, args := range [][]string{
 		{"init", "-q", "--bare", "-b", "main", bare},
 		{"-C", bare, "config", "http.receivepack", "true"},
@@ -248,8 +249,7 @@ func runStyleJob(t *testing.T, arrange func(*styleForge)) (*styleForge, schedule
 	t.Cleanup(server.Close)
 
 	state := t.TempDir()
-	env := map[string]string{"VAPULA_STATE_DIR": state, "VAPULA_FORGE_URL": server.URL,
-		"VAPULA_COMMIT_NAME": botName, "VAPULA_COMMIT_EMAIL": botEmail}
+	env := map[string]string{"VAPULA_STATE_DIR": state, "VAPULA_FORGE_URL": server.URL}
 	cfg, err := config.Load(func(k string) (string, bool) { v, ok := env[k]; return v, ok })
 	if err != nil {
 		t.Fatal(err)

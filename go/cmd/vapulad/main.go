@@ -178,8 +178,6 @@ func newPipeline(cfg config.Config, srv *server.Server, st *store.Store, forge a
 		WorkerImage:       cfg.WorkerImage,
 		DefaultModel:      cfg.ModelID,
 		PrivateScan:       srv.PrivateScanConfig(),
-		CommitName:        cfg.CommitName,
-		CommitEmail:       cfg.CommitEmail,
 		CoordURL:          workerCoordURL(cfg.ListenAddr),
 		BrokerURL:         cfg.BrokerListen,
 		ResolveAgent:      srv.ResolveAgent,
