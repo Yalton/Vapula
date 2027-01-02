@@ -233,9 +233,8 @@ owner's own `/mail-mcp`, `send` and `inbox` take a standing mailbox name as
 
 ## Owner approvals
 
-A session that needs the owner to decide something, or to look at a picture,
-queues a batch of questions instead of asking in chat. The owner answers them
-in the Inbox of the Vapula UI. These routes take the session token and need the
+Legacy routes for existing owner-question batches. To ask the owner a question: a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.
+These routes take the session token and need the
 `message` scope. A batch belongs to its agent (principal) and repository, so a
 later session of the same agent in that repository can read the answers; a
 session with no repository reads only batches asked with none.

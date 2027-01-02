@@ -178,20 +178,23 @@ func TestAnAgentFaultFilesOneBeadPerTitle(t *testing.T) {
 }
 
 // A reviewer who still asks for changes goes to a fresh session with the
-// open review points; every agent bead says to ask the owner in the Inbox
-// when only the owner can decide.
+// open review points; every agent bead carries the Orca/Paperclip rule.
 func TestAnAgentBeadSaysWhatToDoForItsKind(t *testing.T) {
+	const ownerRule = "a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator"
 	review := agentFaultBody(scheduler.AgentFault{Repo: "org/app", Phase: "review_changes_requested", Detail: "the export button has no test"})
 	disk := agentFaultBody(scheduler.AgentFault{Phase: "disk_full", Detail: "Disk usage at /state is 93%"})
-	for _, want := range []string{"Open review points: the export button has no test", "fresh session, on another provider", "ask_owner"} {
+	for _, want := range []string{"Open review points: the export button has no test", "fresh session, on another provider", ownerRule} {
 		if !strings.Contains(review, want) {
 			t.Fatalf("review bead lacks %q:\n%s", want, review)
 		}
 	}
-	for _, want := range []string{"outside any job", "Free space", "Delete nothing that has no backup", "ask_owner"} {
+	for _, want := range []string{"outside any job", "Free space", "Delete nothing that has no backup", ownerRule} {
 		if !strings.Contains(disk, want) {
 			t.Fatalf("disk bead lacks %q:\n%s", want, disk)
 		}
+	}
+	if strings.Contains(review+disk, "ask_owner") || strings.Contains(review+disk, "Vapula Inbox") {
+		t.Fatalf("bead still points to ask_owner/Vapula Inbox:\n%s\n---\n%s", review, disk)
 	}
 }
 

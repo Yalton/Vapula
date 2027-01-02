@@ -26,9 +26,8 @@ does not duplicate the queued input.
 
 ## Asking the owner
 
-Every interactive OpenCode session gets four tools for queueing
-questions that the owner answers in one sitting on the Vapula Inbox page:
-`ask_owner`, `check_answers`, `withdraw_questions` and `mark_acted`. They take the same arguments and
+Every interactive OpenCode session keeps four legacy tools for existing owner-question batches:
+`ask_owner`, `check_answers`, `withdraw_questions` and `mark_acted`. To ask the owner a question: a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator. They take the same arguments and
 give the same replies as the `vapula-mail` tools of the other runtimes; see
 "Asking the owner" in the
 [coordination bridge README](../coordination-bridge/README.md). The

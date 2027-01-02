@@ -384,12 +384,10 @@ checks the signature and can deliver the order as signed mail.
 
 ## Asking the owner
 
-The same `vapula-mail` server lets a session queue questions for the owner
-instead of stopping to ask in chat. The owner answers them in one sitting on
-the Inbox page of the Vapula UI, where each option is a button and every
-question takes a free-text note.
+The same `vapula-mail` server keeps the legacy owner-question tools for existing batches.
+To ask the owner a question: a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.
 
-- `ask_owner(questions, label?, client_ref?)` queues one batch. Each question
+- `ask_owner(questions, label?, client_ref?)` queues a legacy batch. Each question
   has a `title`, and optionally a `body`, `options` (`key` and `label`), the
   `recommended` option's key, `images` (absolute `path` of a PNG up to 4 MiB,
   and `alt` text) and `hands` (the owner must try something himself). The
