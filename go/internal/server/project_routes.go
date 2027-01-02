@@ -153,8 +153,8 @@ func (s *Server) registerProjectRoutes() {
 				return
 			}
 		}
-		if body.PastGate == "" {
-			body.PastGate = "inherit"
+		if !ownerOnlyFields(w, r, requestClient(r), &body.PastGate, "") {
+			return
 		}
 		if body.Epics == nil {
 			body.Epics = []string{}

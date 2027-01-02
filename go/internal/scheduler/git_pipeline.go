@@ -32,7 +32,10 @@ type GitPipelineExecutor struct {
 	// catalog; empty when the catalog is off (vap-y6sk, jobCatalogURL).
 	CatalogURL   string
 	ResolveAgent func(agentID string) harnesses.AgentEngine
-	Driver       harnesses.Driver
+	// ResolveMarked is ResolveAgent for a job marked as basic or as asked for
+	// by the owner (Server.ResolveMarkedAgent); nil: ResolveAgent.
+	ResolveMarked func(agentID, mark string) harnesses.AgentEngine
+	Driver        harnesses.Driver
 	// Containers runs the job's worker container; nil means docker.
 	Containers WorkerContainers
 	// SmokeExecutor runs the per-repo worker smoke check.

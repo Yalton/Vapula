@@ -14,10 +14,38 @@ import (
 	"unicode/utf8"
 
 	"vapula.dev/vapula/internal/adapters"
+	"vapula.dev/vapula/internal/hostconfig"
 	"vapula.dev/vapula/internal/jobs"
 	"vapula.dev/vapula/internal/scheduler"
 	"vapula.dev/vapula/internal/store"
 )
+
+// ownerAskedRefusal answers a scoped client that sends owner_asked: work a
+// bot, automation or schedule starts may not carry the owner's mark.
+const ownerAskedRefusal = "owner_asked is the owner's"
+
+// ownerOnlyFields checks the job fields only an owner token may use, and
+// makes an absent past_usage_gate "inherit". False means it has answered.
+func ownerOnlyFields(w http.ResponseWriter, r *http.Request, c *hostconfig.VapulaAPIClient, pastGate *string, ownerAsked string) bool {
+	switch *pastGate {
+	case "":
+		*pastGate = "inherit"
+	case "inherit", "off":
+	case "on":
+		if c.Scoped() {
+			writeError(w, r, http.StatusForbidden, "past_usage_gate on is the owner's", "past_usage_gate", nil)
+			return false
+		}
+	default:
+		writeError(w, r, http.StatusBadRequest, "past_usage_gate must be inherit, on or off", "past_usage_gate", nil)
+		return false
+	}
+	if ownerAsked != "" && c.Scoped() {
+		writeError(w, r, http.StatusForbidden, ownerAskedRefusal, "owner_asked", nil)
+		return false
+	}
+	return true
+}
 
 // The bearer-token job API (vap-ygek.10; docs/job-api.md), ported from the
 // retired Python controller only as far as its callers use it: Ancilla's
@@ -278,6 +306,7 @@ type apiJobRequest struct {
 	// Drill marks a test run: its end reaches only the submitter (store.DrillKey).
 	Drill         bool   `json:"drill"`
 	PastUsageGate string `json:"past_usage_gate"`
+	OwnerAsked    string `json:"owner_asked"`
 	// Large marks a large job, counted against the day's large-job budget
 	// (large_budget.go); it must name a frontier agent.
 	Large bool `json:"large"`
@@ -346,17 +375,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 			}
 			ref = order.WorkID
 		}
-		switch body.PastUsageGate {
-		case "":
-			body.PastUsageGate = "inherit"
-		case "inherit", "off":
-		case "on":
-			if c.Scoped() {
-				writeError(w, r, http.StatusForbidden, "past_usage_gate on is the owner's", "past_usage_gate", nil)
-				return
-			}
-		default:
-			writeError(w, r, http.StatusBadRequest, "past_usage_gate must be inherit, on or off", "past_usage_gate", nil)
+		if !ownerOnlyFields(w, r, c, &body.PastUsageGate, body.OwnerAsked) {
 			return
 		}
 		if body.BaseBranch != "" && (!validBranchName.MatchString(body.BaseBranch) || strings.Contains(body.BaseBranch, "..")) {
@@ -431,7 +450,7 @@ func (s *Server) handleAPIJobCreate(directSvc jobs.DirectService) http.Handler {
 		}
 		th, err := directSvc.SubmitDirectJob(r.Context(), jobs.DirectJob{
 			Contact: contact, Repo: repo, Instruction: body.Instruction, PastGate: body.PastUsageGate,
-			Client: clientName(r), ClientRef: ref, BaseBranch: body.BaseBranch, Handoff: body.Handoff, StartFrom: body.StartFrom, Drill: body.Drill,
+			Client: clientName(r), OwnerAsked: usageReason(body.OwnerAsked), Basic: s.basicClient(clientName(r)), ClientRef: ref, BaseBranch: body.BaseBranch, Handoff: body.Handoff, StartFrom: body.StartFrom, Drill: body.Drill,
 			ReplacesThread: replaces,
 		})
 		if err != nil {

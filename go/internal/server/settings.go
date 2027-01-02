@@ -47,7 +47,9 @@ type AgentSettings struct {
 
 // FleetLimits mirrors controller/vapula-ui/src/api.ts FleetLimits.
 type FleetLimits struct {
-	UsageThreshold float64 `json:"usage_threshold"`
+	// LegacyUsageThreshold is the one line from before the weekly and
+	// five-hour lines; fillUsageGuard reads it and clears it.
+	LegacyUsageThreshold *float64 `json:"usage_threshold,omitempty"`
 	// UsageGuard is the usage guard's limits and providers (usage_guard.go).
 	UsageGuard    *UsageGuardSettings `json:"usage_guard,omitempty"`
 	LocalEndpoint string              `json:"local_endpoint"`
@@ -147,11 +149,9 @@ func (ss *SettingsStore) loadLocked() (FleetSettings, error) {
 	raw, err := os.ReadFile(ss.path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return FleetSettings{
-				Version: 1,
-				Agents:  []AgentSettings{},
-				Fleet:   FleetLimits{UsageThreshold: 80, UsageGuard: defaultUsageGuard()},
-			}, nil
+			cfg := FleetSettings{Version: 1, Agents: []AgentSettings{}}
+			fillUsageGuard(&cfg.Fleet)
+			return cfg, nil
 		}
 		return FleetSettings{}, err
 	}
@@ -334,6 +334,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	if body.Settings.Fleet.UsageGuard == nil {
 		body.Settings.Fleet.UsageGuard = current.Fleet.UsageGuard
 	}
+	fillUsageGuard(&body.Settings.Fleet)
 	prepared, bad := prepareAgents(body.Settings, current)
 	if bad == nil {
 		bad = validateAgents(prepared)
@@ -628,8 +629,25 @@ func (s *Server) handleCoordBeads(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"repositories": repos})
 }
 
-// ResolveAgent looks up a configured agent's engine settings by ID or handle.
+// ResolveAgent looks up a configured agent's engine settings by ID or handle,
+// without the providers that are out.
 func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
+	return s.resolveAgent(agentID, s.usageLines())
+}
+
+// ResolveMarkedAgent is ResolveAgent for a job with mark (store.UsageMark):
+// when the lines leave no provider, those that do not hold the job are set
+// aside.
+func (s *Server) ResolveMarkedAgent(agentID, mark string) harnesses.AgentEngine {
+	lines := s.usageLines()
+	eng := s.resolveAgent(agentID, lines)
+	if len(eng.Models) == 0 && mark != "" {
+		return s.resolveAgent(agentID, lines.heldFor(mark))
+	}
+	return eng
+}
+
+func (s *Server) resolveAgent(agentID string, lines usageLines) harnesses.AgentEngine {
 	cfg, err := s.settings.Load()
 	if err != nil {
 		return harnesses.AgentEngine{AgentID: agentID}
@@ -646,7 +664,7 @@ func (s *Server) ResolveAgent(agentID string) harnesses.AgentEngine {
 				FallbackModel: a.Engine.FallbackModel,
 				Order:         fallbackOrder(cfg),
 				IdleMinutes:   a.IdleMinutes,
-			}, cfg.Fleet.UsageThreshold, len(cfg.Fleet.DrillFrontierOut) > 0)
+			}, lines, len(cfg.Fleet.DrillFrontierOut) > 0)
 		}
 	}
 	return harnesses.AgentEngine{AgentID: agentID}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ErrMergeUnauthorized is returned when a repository's git_authority forbids agent merges.
@@ -50,6 +51,7 @@ type PullRequest struct {
 	State     string
 	Merged    bool
 	Mergeable bool
+	CreatedAt time.Time // when it was opened; zero when the forge did not say
 }
 
 // CIState summarizes combined commit check/status results.
@@ -117,6 +119,7 @@ type CommitStatus struct {
 	Context   string
 	State     string
 	TargetURL string
+	At        time.Time // when it reached this state; zero when the forge did not say
 }
 
 // CombinedState is the state of a commit's checks taken together: failure

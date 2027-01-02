@@ -103,6 +103,7 @@ func main() {
 		BrokerURL:         cfg.BrokerListen,
 		CatalogURL:        startCatalog(ctx, cfg), // vap-y6sk
 		ResolveAgent:      srv.ResolveAgent,
+		ResolveMarked:     srv.ResolveMarkedAgent, // vap-3m4zc
 		ReviewAgent:       srv.ReviewAgent,
 		RepairListed:      srv.RepairListed,
 		ReviewModels:      srv.ReviewModels,      // vap-52rg
@@ -278,7 +279,7 @@ func runIntakeLoop(ctx context.Context, srv *server.Server, watcher intake.Watch
 // default-branch watches.
 func startMaintenance(ctx context.Context, cfg config.Config, st *store.Store, srv *server.Server, forgeToken string, signals *notify.Signals) {
 	go srv.WatchFaults(ctx, signals.OwnerAlert)
-	go srv.WatchUsage(ctx) // the usage guard's answer file (vap-9dhmp)
+	go srv.WatchUsage(ctx, signals.OwnerAlert) // the usage guard's answer file (vap-9dhmp)
 	go srv.WatchPower(ctx)
 	go srv.WatchDefaultBranches(ctx) // a red default branch files a bead (vap-5d5n)
 	go runApprovalSweep(ctx, st)

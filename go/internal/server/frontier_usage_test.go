@@ -24,13 +24,14 @@ func TestAFrontierAgentRunsOnAProviderWithUsageLeft(t *testing.T) {
 		want          string
 	}{
 		"both have usage left":   {map[string]any{"five_hour": 10.0, "seven_day": 56.0}, map[string]any{"seven_day": 0.0}, "claude"},
-		"claude's week is over":  {map[string]any{"five_hour": 0.0, "seven_day": 70.0}, map[string]any{"seven_day": 0.0}, "codex"},
+		"claude's week is over":  {map[string]any{"five_hour": 0.0, "seven_day": 90.0}, map[string]any{"seven_day": 0.0}, "codex"},
 		"claude's 5 h is over":   {map[string]any{"five_hour": 95.0, "seven_day": 10.0}, map[string]any{"seven_day": 0.0}, "codex"},
-		"every provider is over": {map[string]any{"seven_day": 90.0}, map[string]any{"five_hour": 80.0}, "local"},
-		"usage unknown":          {nil, nil, "claude"},
+		"every provider is over": {map[string]any{"seven_day": 90.0}, map[string]any{"five_hour": 80.0, "seven_day": 0.0}, "local"},
+		"usage unknown":          {nil, nil, "codex"},
 		"claude needs login":     {map[string]any{"state": "needs-login"}, map[string]any{"seven_day": 0.0}, "codex"},
 	} {
 		srv.usage = usageCache{}
+		srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 		srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
 			out := map[string]harnesses.BrokerProviderStatus{}
 			if tc.claude != nil {

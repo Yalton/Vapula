@@ -22,7 +22,7 @@ import (
 const providerRefusalCooldown = time.Hour
 
 // refusedState is the broker state a refused provider is given, which
-// overUsage counts as out.
+// providerOut counts as out.
 const refusedState = "usage_limit"
 
 // signedOutState is the broker state of a provider whose sign-in is
@@ -160,15 +160,12 @@ func (s *Server) WaitsForProviders(agentID string) bool {
 	if err != nil {
 		return false
 	}
-	threshold := 0.0
-	if cfg, err := s.settings.Load(); err == nil {
-		threshold = cfg.Fleet.UsageThreshold
-	}
+	lines := s.usageLines()
 	for _, p := range provs {
 		switch st := statuses[p]; st.State {
 		case refusedState, signedOutState, drillState:
 		case "ok":
-			if !overUsage(statuses, p, threshold) {
+			if !providerOut(statuses, lines, p) {
 				return false
 			}
 		default:

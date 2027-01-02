@@ -25,6 +25,10 @@ type usageReading struct {
 	ResetsAt *time.Time `json:"resets_at"`
 	// ReadAt is when the provider's own numbers were read.
 	ReadAt time.Time `json:"read_at"`
+	// FiveHour and FiveHourResetsAt are the five-hour window of the same read,
+	// where the provider has one.
+	FiveHour         *float64   `json:"five_hour_percent,omitempty"`
+	FiveHourResetsAt *time.Time `json:"five_hour_resets_at,omitempty"`
 }
 
 // anyProvider keys a failure of the whole source.
@@ -62,6 +66,12 @@ func (b brokerUsageSource) Read(now time.Time) (map[string]usageReading, map[str
 		}
 		if at := windowReset(st.Window, "seven_day"); !at.IsZero() {
 			r.ResetsAt = &at
+		}
+		if five, ok := st.Window["five_hour"].(float64); ok && !math.IsNaN(five) {
+			r.FiveHour = &five
+			if at := windowReset(st.Window, "five_hour"); !at.IsZero() {
+				r.FiveHourResetsAt = &at
+			}
 		}
 		readings[name] = r
 	}
@@ -139,15 +149,6 @@ func (g *usageGuard) readings(now time.Time) (map[string]usageReading, map[strin
 	return maps.Clone(g.last), failures
 }
 
-// brokerStatus is the broker's status op, uncached and without the marks
-// providerStatuses adds: the guard reports what was really read.
-func (s *Server) brokerStatus() (map[string]harnesses.BrokerProviderStatus, error) {
-	if s.usageStatus != nil {
-		return s.usageStatus()
-	}
-	return s.broker.Status()
-}
-
 // usageAnswerRefresh is how often vapulad reads again and rewrites the answer
 // file; well within the time a reading counts.
 const usageAnswerRefresh = 5 * time.Minute
@@ -177,14 +178,16 @@ func (s *Server) WriteUsageAnswer() error {
 	return writeFileAtomic(path, raw)
 }
 
-// WatchUsage keeps the readings and the answer file fresh until ctx ends.
-func (s *Server) WatchUsage(ctx context.Context) {
+// WatchUsage keeps the readings and the answer file fresh until ctx ends, and
+// sends alert when a reading with a weekly line goes missing.
+func (s *Server) WatchUsage(ctx context.Context, alert OwnerAlerter) {
 	tick := time.NewTicker(usageAnswerRefresh)
 	defer tick.Stop()
 	for {
 		if err := s.WriteUsageAnswer(); err != nil {
 			log.Printf("usage guard: write the answer file: %v", err)
 		}
+		s.checkUsageReadings(ctx, alert)
 		select {
 		case <-ctx.Done():
 			return

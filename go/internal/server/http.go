@@ -100,7 +100,8 @@ type Server struct {
 	configFaultSaid map[string]bool
 	// usageGuard holds the readings GET /api/v1/usage-guard answers from
 	// (usage_guard.go).
-	usageGuard *usageGuard
+	usageGuard    *usageGuard
+	readingAlerts usageReadingAlerts
 	// now is the server's clock; time.Now unless a test sets it.
 	now func() time.Time
 	// summaries are the owner's plain summaries of stopped jobs

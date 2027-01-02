@@ -236,10 +236,11 @@ func (f *ForgejoClient) BranchHead(ctx context.Context, owner, repo, branch stri
 func (f *ForgejoClient) CommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
 	var combined struct {
 		Statuses []struct {
-			Context   string `json:"context"`
-			Status    string `json:"status"`
-			State     string `json:"state"`
-			TargetURL string `json:"target_url"`
+			Context   string    `json:"context"`
+			Status    string    `json:"status"`
+			State     string    `json:"state"`
+			TargetURL string    `json:"target_url"`
+			UpdatedAt time.Time `json:"updated_at"`
 		} `json:"statuses"`
 	}
 	if _, err := f.doJSON(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/%s/commits/%s/status", owner, repo, sha), nil, &combined); err != nil {
@@ -251,7 +252,7 @@ func (f *ForgejoClient) CommitStatuses(ctx context.Context, owner, repo, sha str
 		if state == "" {
 			state = strings.ToLower(st.State)
 		}
-		out = append(out, CommitStatus{Context: st.Context, State: state, TargetURL: st.TargetURL})
+		out = append(out, CommitStatus{Context: st.Context, State: state, TargetURL: st.TargetURL, At: st.UpdatedAt})
 	}
 	return out, nil
 }
@@ -288,12 +289,13 @@ func (f *ForgejoClient) MergePR(ctx context.Context, owner, repo string, req Mer
 }
 
 type forgejoPR struct {
-	Number    int    `json:"number"`
-	Title     string `json:"title"`
-	HTMLURL   string `json:"html_url"`
-	State     string `json:"state"`
-	Merged    bool   `json:"merged"`
-	Mergeable bool   `json:"mergeable"`
+	Number    int       `json:"number"`
+	Title     string    `json:"title"`
+	HTMLURL   string    `json:"html_url"`
+	State     string    `json:"state"`
+	Merged    bool      `json:"merged"`
+	Mergeable bool      `json:"mergeable"`
+	CreatedAt time.Time `json:"created_at"`
 	Head      struct {
 		Ref string `json:"ref"`
 		SHA string `json:"sha"`
@@ -306,6 +308,7 @@ type forgejoPR struct {
 func (p forgejoPR) toPullRequest() PullRequest {
 	return PullRequest{
 		Number:    p.Number,
+		CreatedAt: p.CreatedAt,
 		Title:     p.Title,
 		URL:       p.HTMLURL,
 		HeadRef:   p.Head.Ref,
