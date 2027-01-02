@@ -16,6 +16,7 @@ import (
 	"vapula.dev/vapula/internal/config"
 	"vapula.dev/vapula/internal/harnesses"
 	"vapula.dev/vapula/internal/scheduler"
+	"vapula.dev/vapula/internal/server"
 	"vapula.dev/vapula/internal/store"
 )
 
@@ -96,6 +97,13 @@ func (h guardHost) report(state string) {
 // start builds the server as main does and serves it.
 func (h guardHost) start() (url string, write func() error) {
 	h.t.Helper()
+	srv, base := h.serve()
+	return base + "/api/v1/usage-guard", srv.WriteUsageAnswer
+}
+
+// serve is start with the server itself and its base address.
+func (h guardHost) serve() (*server.Server, string) {
+	h.t.Helper()
 	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
 		h.t.Fatal(err)
 	}
@@ -109,7 +117,7 @@ func (h guardHost) start() (url string, write func() error) {
 		harnesses.NewSessionRegistry(), scheduler.NewJobStops(), nil, "", "")
 	ts := httptest.NewServer(srv.Handler())
 	h.t.Cleanup(ts.Close)
-	return ts.URL + "/api/v1/usage-guard", srv.WriteUsageAnswer
+	return srv, ts.URL
 }
 
 type guardReply struct {

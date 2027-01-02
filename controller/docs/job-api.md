@@ -101,6 +101,7 @@ Queues a direct job and answers the job with 201.
 | `start_from` | no | An existing branch of the repository to start from, such as work saved earlier on another branch. Vapula fetches it with its own forge access (the worker has none), puts the job's branch on its head and pushes it; the job still works on its own branch and its pull request targets the base. An unknown branch is 400 with field `start_from`. `submit_job` over MCP and `POST /api/contacts/{contact}/threads` take it too, and `POST /api/threads/{id}/retry` takes `{"start_from": "<branch>"}` to run a stopped job again from that branch. |
 | `drill` | no | `true` marks a test run. Its end reaches no owner Inbox, page, feed or fault bead; the session that submitted it reads it with `job_status` or `GET /api/threads/{id}`. `submit_job` takes it too. |
 | `past_usage_gate` | no | `inherit` (default), `off`, or `on` (owner only) |
+| `owner_asked` | no | Only for a job the owner asked for: what they asked for, in a few words (up to 200 characters, logged at each start). The job passes the weekly usage line, not the five-hour line. Leave it out for work an automation, a schedule or another bot started on its own. `submit_job` and `POST /api/contacts/{contact}/threads` take it too. |
 
 Any other field is refused with 400 naming it. The `client_ref` lookup, the open-job count and the insert run under one lock, so a retried POST never makes a second job.
 
@@ -137,10 +138,13 @@ Settings are `fleet.usage_guard` in the settings (`GET`/`PUT /api/settings`); wh
 
 ```json
 {"max_age_minutes": 30, "answer_file": "~/.local/state/usage-guard/answer.json",
- "providers": [{"name": "claude", "limit_percent": 90}, {"name": "codex"}, {"name": "gemini", "source": "antigravity"}]}
+ "basic_clients": [],
+ "providers": [{"name": "claude", "limit_percent": 90, "five_hour_limit_percent": 70},
+   {"name": "codex", "five_hour_limit_percent": 70},
+   {"name": "gemini", "source": "antigravity", "five_hour_limit_percent": 70}]}
 ```
 
-`name` is what the answer calls a provider, `source` its name at the broker, and a provider without `limit_percent` has no limit. The order is the order work is offered in. This limit is separate from `fleet.usage_threshold`, which gates Vapula's own jobs.
+`name` is what the answer calls a provider, `source` its name at the broker, and a provider without `limit_percent` has no limit. The order is the order work is offered in. Vapula's own queued jobs follow the same weekly line, and also `five_hour_limit_percent` of each provider (default 70), which this address does not judge. `basic_clients` names the API clients whose jobs are basic work; the repair of a red default branch that vapulad starts itself is basic too (runbook, "Usage gating").
 
 **Answer file.** vapulad writes `answer_file` every 5 minutes on its own machine for a hook that may not use the network: `{"version": 1, "providers": {...}}`, the entries as above. `""` writes none. The reply of the address holds the same two fields, so another machine can save it as it is:
 
