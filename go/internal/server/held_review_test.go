@@ -36,13 +36,14 @@ func TestTheHeldPRReviewerIsAFrontierAgentWithUsage(t *testing.T) {
 		"the broker is unreadable": {0, 0, errors.New("down"), ""},
 	} {
 		srv.usage = usageCache{}
+		srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 		srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
 			if tc.err != nil {
 				return nil, tc.err
 			}
 			return map[string]harnesses.BrokerProviderStatus{
-				"claude": {State: "ok", Window: map[string]any{"five_hour": tc.claude}},
-				"codex":  {State: "ok", Window: map[string]any{"five_hour": tc.codex}},
+				"claude": {State: "ok", Window: map[string]any{"five_hour": tc.claude, "seven_day": 0.0}},
+				"codex":  {State: "ok", Window: map[string]any{"five_hour": tc.codex, "seven_day": 0.0}},
 			}, nil
 		}
 		if got := srv.HeldReviewAgent(); got != tc.want {
@@ -60,8 +61,8 @@ func TestTheHeldPRReviewerFollowsSettings(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
 		return map[string]harnesses.BrokerProviderStatus{
-			"claude": {State: "ok", Window: map[string]any{"five_hour": 1.0}},
-			"codex":  {State: "ok", Window: map[string]any{"five_hour": 1.0}},
+			"claude": {State: "ok", Window: map[string]any{"five_hour": 1.0, "seven_day": 0.0}},
+			"codex":  {State: "ok", Window: map[string]any{"five_hour": 1.0, "seven_day": 0.0}},
 		}, nil
 	}
 	write := func(fleet string) {
@@ -102,10 +103,11 @@ func TestAFrontierAgentWithEveryProviderOutHoldsUnsafeJobs(t *testing.T) {
 		held  bool
 	}{"codex has usage": {10, false}, "every provider is out": {95, true}} {
 		srv.usage = usageCache{}
+		srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 		srv.usageStatus = func() (map[string]harnesses.BrokerProviderStatus, error) {
 			return map[string]harnesses.BrokerProviderStatus{
-				"claude": {State: "ok", Window: map[string]any{"five_hour": 99.0}},
-				"codex":  {State: "ok", Window: map[string]any{"five_hour": tc.codex}},
+				"claude": {State: "ok", Window: map[string]any{"five_hour": 99.0, "seven_day": 0.0}},
+				"codex":  {State: "ok", Window: map[string]any{"five_hour": tc.codex, "seven_day": 0.0}},
 			}, nil
 		}
 		hold, ok := srv.UsageHolds()["nova"]
@@ -136,7 +138,7 @@ func TestAProviderThatRefusedAJobIsOutForAWhile(t *testing.T) {
 		if brokerErr != nil {
 			return nil, brokerErr
 		}
-		return map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok", Window: map[string]any{"five_hour": claude}}}, nil
+		return map[string]harnesses.BrokerProviderStatus{"claude": {State: "ok", Window: map[string]any{"five_hour": claude, "seven_day": 0.0}}}, nil
 	}
 	now := time.Now()
 	srv.now = func() time.Time { return now }
@@ -148,6 +150,7 @@ func TestAProviderThatRefusedAJobIsOutForAWhile(t *testing.T) {
 	}
 	srv.ProviderRefused("antigravity")
 	srv.usage = usageCache{}
+	srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 	if _, ok := srv.ResolveAgent("nova").Models["antigravity"]; ok {
 		t.Error("Nova still has Antigravity after it refused a job")
 	}
@@ -159,12 +162,14 @@ func TestAProviderThatRefusedAJobIsOutForAWhile(t *testing.T) {
 	}
 	brokerErr = errors.New("down")
 	srv.usage = usageCache{}
+	srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 	if _, ok := srv.ResolveAgent("nova").Models["antigravity"]; ok {
 		t.Error("with the broker down, Nova got Antigravity back")
 	}
 	brokerErr, claude = nil, 10
 	now = now.Add(providerRefusalCooldown)
 	srv.usage = usageCache{}
+	srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 	if _, ok := srv.ResolveAgent("nova").Models["antigravity"]; !ok {
 		t.Error("after the cooldown, Nova still leaves Antigravity out")
 	}
@@ -193,6 +198,7 @@ func TestAJobWaitsWhenEveryProviderIsSignedOut(t *testing.T) {
 	}
 	srv.ProviderSignedOut("codex")
 	srv.usage = usageCache{}
+	srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 	if _, ok := srv.ResolveAgent("nova").Models["codex"]; ok {
 		t.Error("Nova still has Codex after it refused a job's sign-in")
 	}
@@ -221,6 +227,7 @@ func TestAJobWaitsWhenEveryProviderIsOutOfUsageOrSignedOut(t *testing.T) {
 	}
 	srv.ProviderRefused("codex")
 	srv.usage = usageCache{}
+	srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 	if !srv.WaitsForProviders("nova") || srv.WaitsForSignIn("nova") {
 		t.Fatal("with Claude signed out and Codex out of usage, Nova should wait, though not for the sign-in alone")
 	}
@@ -230,6 +237,7 @@ func TestAJobWaitsWhenEveryProviderIsOutOfUsageOrSignedOut(t *testing.T) {
 	srv.refusals.clear("codex")
 	codex = "error"
 	srv.usage = usageCache{}
+	srv.usageGuard = newUsageGuard("", "", srv.brokerStatus)
 	if srv.WaitsForProviders("nova") {
 		t.Fatal("a provider in an unknown state counts as waiting")
 	}

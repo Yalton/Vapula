@@ -410,6 +410,60 @@ func TestTheDefaultBranchWatchReportsAnUnreadableRepository(t *testing.T) {
 	}
 }
 
+// A forge that is away for hours is one cause: one fault, not one for each
+// watched repository, and a repository that stays broken afterwards still gets
+// its own.
+func TestAForgeThatIsAwayFilesOneFault(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	ff := &fakeBranchForge{}
+	away := false
+	base := ff.handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if away {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		// Every watched name answers as the one fake repository does.
+		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/agents/")
+		if name, tail, _ := strings.Cut(rest, "/"); name != "gone" {
+			r.URL.Path = strings.TrimSuffix("/api/v1/repos/agents/Vapula/"+tail, "/")
+		}
+		base.ServeHTTP(w, r)
+	}))
+	t.Cleanup(ts.Close)
+	srv.forge = adapters.NewForgejoClient(ts.URL, "tok", 5*time.Second)
+	fb := &watchBeads{}
+	srv.faultBeads = fb
+	srv.vapulaCfg.Canary.FaultDatabase = t.TempDir()
+	var repos []string
+	for i := range 87 {
+		repos = append(repos, fmt.Sprintf("agents/repo%d", i))
+	}
+	saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = repos })
+	ff.set("aaa111", "success", status("ci/go-unit", "success", ""))
+	passes := func(n int) {
+		for range n {
+			srv.checkDefaultBranches(context.Background())
+		}
+	}
+	passes(1)
+	away = true
+	passes(36) // six hours
+	if len(fb.created) != 1 || len(fb.allNotes()) != 0 {
+		t.Fatalf("%d beads and %d notes for one forge outage, want 1 and 0", len(fb.created), len(fb.allNotes()))
+	}
+	if got := fb.created[0].Title; got != "Vapula cannot read any watched repository on the forge" {
+		t.Fatalf("title = %q", got)
+	}
+	away = false
+	passes(1)
+	saveFleet(t, srv, func(f *FleetLimits) { f.WatchDefaultBranch = append(repos, "agents/gone") })
+	passes(3)
+	if len(fb.created) != 2 || fb.created[1].Title != "In agents/gone, Vapula cannot read the default branch" {
+		t.Fatalf("beads = %d, want the broken repository's own as the second", len(fb.created))
+	}
+}
+
 // The repository reference, the not-required contexts and the bead's lines.
 func TestTheDefaultBranchWatchParsesItsConfig(t *testing.T) {
 	for _, tc := range []struct {

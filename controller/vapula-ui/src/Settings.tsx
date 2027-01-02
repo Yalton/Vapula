@@ -10,6 +10,7 @@ import { DEFAULT_ORDER, OtherConfigOverview, TechnicalDetails } from "./OtherCon
 import { CredentialSettings } from "./CredentialSettings";
 import { TrackRecordPanel } from "./TrackRecord";
 import { ReviewerSettings } from "./ReviewerSettings";
+import { UsageLines } from "./UsageLines";
 import { defaultTeam, TeamForm, useTeamLimits } from "./TeamForm";
 
 const LOCAL_PROVIDERS: string[] = ["local"];
@@ -24,7 +25,7 @@ const DEFAULT_IDLE_MINUTES = 30;
 const idleOf = (agent: AgentSettings) => agent.idle_minutes ?? DEFAULT_IDLE_MINUTES;
 const wholeIn = (value: unknown, low: number, high: number) =>
   typeof value === "number" && Number.isInteger(value) && value >= low && value <= high;
-const FLEET_FIELDS = ["fleet.usage_threshold", "fleet.local_endpoint", "fleet.review_agents",
+const FLEET_FIELDS = ["fleet.usage_guard", "fleet.local_endpoint", "fleet.review_agents",
   "fleet.watch_default_branch", "fleet.repair_contact",
   ...["claude", "antigravity", "codex"].map((p) => `fleet.review_models.${p}`)];
 const TEAM_FIELDS = ["team.lead", "team.builders", "team.piece_reviewer", "team.final_reviewer", "team.max_parallel"];
@@ -631,12 +632,7 @@ export function Settings({ contacts, onBack, onSaved, onAuthLost }:
       {hostConfig && ownerConfig && <TechnicalDetails host={hostConfig} owner={ownerConfig} />}
     </section> : <section aria-label="Fleet limits" className="max-w-xl space-y-4 p-5">
       <p className="text-sm text-slate-400">These settings take effect without a restart. Later worker launches and capacity decisions use them, in jobs already running too.</p>
-      <div>
-        <label htmlFor="fleet-threshold" className={label}>Usage threshold (%)</label>
-        <input id="fleet-threshold" type="number" min={1} max={100} className={input} value={fleet.usage_threshold}
-          onChange={(e) => setFleet({ ...fleet, usage_threshold: Number(e.target.value) })} />
-        <FieldMessage error={error} field="fleet.usage_threshold" name="usage_threshold" />
-      </div>
+      <UsageLines fleet={fleet} error={error} onChange={setFleet} />
       <div>
         <label htmlFor="fleet-endpoint" className={label}>Local endpoint</label>
         <input id="fleet-endpoint" className={input} value={fleet.local_endpoint}

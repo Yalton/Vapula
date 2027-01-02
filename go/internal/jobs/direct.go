@@ -43,6 +43,10 @@ func (d DirectService) SubmitDirect(ctx context.Context, contact, repo, instruct
 type DirectJob struct {
 	Contact, Repo, Instruction, PastGate, Client string
 	ClientRef, BaseBranch, ReplacesThread        string
+	// OwnerAsked is why the owner asked for the job; Basic marks basic work
+	// (store.UsageMark).
+	OwnerAsked string
+	Basic      bool
 	// StartFrom is a branch of Repo the job starts from (store.StartFromKey).
 	StartFrom string
 	Handoff   bool
@@ -82,6 +86,12 @@ func (d DirectService) SubmitDirectJob(ctx context.Context, j DirectJob) (store.
 	}
 	if j.StartFrom != "" {
 		body[store.StartFromKey] = j.StartFrom
+	}
+	if j.OwnerAsked != "" {
+		body[store.OwnerAskedKey] = j.OwnerAsked
+	}
+	if j.Basic {
+		body[store.BasicKey] = true
 	}
 	if j.Drill {
 		body[store.DrillKey] = true

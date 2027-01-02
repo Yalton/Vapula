@@ -31,8 +31,8 @@ func TestARunningJobHandsOverWhenTheClaimWouldNotStartIt(t *testing.T) {
 	}
 	usage := func(claude, codex float64) {
 		withUsage(srv, map[string]harnesses.BrokerProviderStatus{
-			"claude": {State: "ok", Window: map[string]any{"five_hour": claude}},
-			"codex":  {State: "ok", Window: map[string]any{"five_hour": codex}},
+			"claude": {State: "ok", Window: map[string]any{"five_hour": claude, "seven_day": 0.0}},
+			"codex":  {State: "ok", Window: map[string]any{"five_hour": codex, "seven_day": 0.0}},
 		}, nil)
 	}
 	pinned, gated, nova := job("d-p", "claude"), job("d-g", "codex"), job("d-n", "frontier")

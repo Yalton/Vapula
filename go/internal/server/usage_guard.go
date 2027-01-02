@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ const (
 
 const (
 	defaultUsageMaxAge     = 30 * time.Minute
+	defaultFiveHourLimit   = 70.0
 	defaultUsageAnswerFile = "~/.local/state/usage-guard/answer.json"
 	maxUsageReason         = 200
 	usageTimeLayout        = "Mon Jan 2 3:04 PM MST"
@@ -40,6 +42,9 @@ type UsageGuardSettings struct {
 	// AnswerFile is where vapulad saves the answer for the usage hook on its
 	// own machine; "" writes none.
 	AnswerFile *string `json:"answer_file,omitempty"`
+	// BasicClients are the API clients whose jobs are basic work (renewing
+	// sign-ins, backups, repairs of an outage): no usage line holds them.
+	BasicClients []string `json:"basic_clients,omitempty"`
 	// Providers are answered for, in the order work is offered to them.
 	Providers []UsageGuardProvider `json:"providers,omitempty"`
 }
@@ -52,6 +57,9 @@ type UsageGuardProvider struct {
 	// LimitPercent is the percent of its week at which background work stops;
 	// nil is no limit.
 	LimitPercent *float64 `json:"limit_percent,omitempty"`
+	// FiveHourLimitPercent is the percent of its five-hour window at which
+	// Vapula's own jobs stop; filled with the default when absent.
+	FiveHourLimitPercent *float64 `json:"five_hour_limit_percent,omitempty"`
 }
 
 func (p UsageGuardProvider) source() string {
@@ -82,14 +90,15 @@ func defaultUsageGuard() *UsageGuardSettings {
 	}
 }
 
-// fillUsageGuard gives f the defaults of whatever fleet.usage_guard leaves out.
+// fillUsageGuard gives f the defaults of whatever fleet.usage_guard leaves
+// out. A file from before the two lines were split has one
+// fleet.usage_threshold; it becomes the five-hour line and is not saved again.
 func fillUsageGuard(f *FleetLimits) {
 	def := defaultUsageGuard()
-	if f.UsageGuard == nil {
-		f.UsageGuard = def
-		return
+	var g UsageGuardSettings
+	if f.UsageGuard != nil {
+		g = *f.UsageGuard
 	}
-	g := *f.UsageGuard
 	if g.MaxAgeMinutes == 0 {
 		g.MaxAgeMinutes = def.MaxAgeMinutes
 	}
@@ -99,7 +108,21 @@ func fillUsageGuard(f *FleetLimits) {
 	if len(g.Providers) == 0 {
 		g.Providers = def.Providers
 	}
-	f.UsageGuard = &g
+	five := defaultFiveHourLimit
+	if t := f.LegacyUsageThreshold; t != nil {
+		// 0 switched the old gate off: only a used-up window holds.
+		if five = *t; five <= 0 {
+			five = 100
+		}
+	}
+	g.Providers = slices.Clone(g.Providers)
+	for i := range g.Providers {
+		if g.Providers[i].FiveHourLimitPercent == nil {
+			line := five
+			g.Providers[i].FiveHourLimitPercent = &line
+		}
+	}
+	f.UsageGuard, f.LegacyUsageThreshold = &g, nil
 }
 
 func validateUsageGuard(g *UsageGuardSettings) *settingsError {
@@ -120,6 +143,9 @@ func validateUsageGuard(g *UsageGuardSettings) *settingsError {
 		seen[p.Name] = true
 		if l := p.LimitPercent; l != nil && (*l < 0 || *l > 100) {
 			return bad("%s: limit_percent must be from 0 to 100", p.Name)
+		}
+		if l := p.FiveHourLimitPercent; l != nil && (*l < 0 || *l > 100) {
+			return bad("%s: five_hour_limit_percent must be from 0 to 100", p.Name)
 		}
 	}
 	return nil
@@ -237,7 +263,7 @@ func (a *usageAnswer) decide(asked string, order []UsageGuardProvider, maxAge ti
 		}
 		a.Reason = "Basic work is never held back by a usage limit."
 		if a.Kind == usageKindOwnerAsked {
-			a.Reason = "Work the owner asked for is not held back by a usage limit. The start is logged."
+			a.Reason = "Work the owner asked for is not held back by a weekly limit. The start is logged."
 		}
 		return
 	}
@@ -271,11 +297,38 @@ func (a *usageAnswer) decide(asked string, order []UsageGuardProvider, maxAge ti
 	}
 }
 
+// usageReason is the owner-asked reason as it is kept and logged: one line of
+// at most maxUsageReason characters.
+func usageReason(reason string) string {
+	reason = strings.Join(strings.Fields(reason), " ")
+	if runes := []rune(reason); len(runes) > maxUsageReason {
+		return string(runes[:maxUsageReason])
+	}
+	return reason
+}
+
+// basicClient reports whether settings name the API client's jobs basic work.
+func (s *Server) basicClient(name string) bool {
+	cfg, err := s.settings.Load()
+	return err == nil && name != "" && slices.Contains(cfg.Fleet.UsageGuard.BasicClients, name)
+}
+
 // usageProviders judges every provider of the settings at now.
 func (s *Server) usageProviders() (usageAnswerFile, UsageGuardSettings, error) {
+	file, g, _, err := s.judgeUsageProviders()
+	if err == nil {
+		// The lines of Vapula's own jobs judge these states themselves.
+		s.closeUnusable(file, g)
+	}
+	return file, g, err
+}
+
+// judgeUsageProviders is usageProviders with the readings it judged, keyed by
+// the source's provider names.
+func (s *Server) judgeUsageProviders() (usageAnswerFile, UsageGuardSettings, map[string]usageReading, error) {
 	cfg, err := s.settings.Load()
 	if err != nil {
-		return usageAnswerFile{}, UsageGuardSettings{}, err
+		return usageAnswerFile{}, UsageGuardSettings{}, nil, err
 	}
 	g := *cfg.Fleet.UsageGuard
 	now := s.clock()
@@ -292,8 +345,7 @@ func (s *Server) usageProviders() (usageAnswerFile, UsageGuardSettings, error) {
 		}
 		out.Providers[p.Name] = judgeUsage(p, r, failure, now, g.maxAge())
 	}
-	s.closeUnusable(out, g)
-	return out, g, nil
+	return out, g, readings, nil
 }
 
 // closeUnusable takes the room of a provider that cannot take work now,
@@ -336,7 +388,7 @@ func (s *Server) handleUsageGuard(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusBadRequest, "kind must be background, basic or owner-asked", "kind", nil)
 		return
 	}
-	reason := strings.Join(strings.Fields(q.Get("reason")), " ")
+	reason := usageReason(q.Get("reason"))
 	if kind == usageKindOwnerAsked && reason == "" {
 		writeError(w, r, http.StatusBadRequest, "owner-asked work needs a short reason: add reason=", "reason", nil)
 		return
@@ -361,9 +413,6 @@ func (s *Server) handleUsageGuard(w http.ResponseWriter, r *http.Request) {
 	a := usageAnswer{usageAnswerFile: file, Kind: kind}
 	a.decide(asked, g.Providers, g.maxAge())
 	if kind == usageKindOwnerAsked {
-		if runes := []rune(reason); len(runes) > maxUsageReason {
-			reason = string(runes[:maxUsageReason])
-		}
 		log.Printf("usage guard: owner-asked start: reason=%q provider=%s client=%q request_id=%s",
 			reason, a.Provider, clientName(r), adapters.RequestIDFromContext(r.Context()))
 	}

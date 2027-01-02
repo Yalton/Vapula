@@ -19,7 +19,7 @@ import (
 // The setting is empty by default, and nothing changes while it is.
 
 // drillState is the broker state a drilled provider is given, which
-// overUsage counts as out.
+// providerOut counts as out.
 const drillState = "drill"
 
 // drillDetail says why a drilled provider is out.

@@ -3,11 +3,12 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 )
 
 // UsageHold is why an agent's queued jobs wait for its provider's usage: the
 // agent is pinned to a frontier provider whose measured usage is at or over
-// the fleet's usage threshold (vap-dqju.1). The server works these out from
+// the provider's usage lines (vap-dqju.1). The server works these out from
 // the broker before each claim, because the claim runs in a transaction on
 // the store's one connection and must not call out.
 type UsageHold struct {
@@ -25,6 +26,43 @@ type UsageHold struct {
 	// providers is out of usage, runs the others on its local fallback
 	// model (vap-vvgh).
 	UnsafeOnly bool
+	// MarkedReason is why a job marked as asked for by the owner still waits
+	// while the usage is under 100%, or "" when its mark lets it pass: the
+	// mark passes only the weekly line (vap-3m4zc).
+	MarkedReason string
+}
+
+// The marks of a job that the usage lines treat differently, both set in its
+// payload when it is submitted.
+const (
+	// OwnerAskedKey holds why the owner asked for the job.
+	OwnerAskedKey = "owner_asked"
+	// BasicKey marks a job of a client the settings name as basic work; no
+	// usage line holds it.
+	BasicKey = "basic"
+)
+
+// UsageMark is a job's mark: BasicKey, OwnerAskedKey or "" for background
+// work.
+func UsageMark(payloadJSON string) string {
+	var p map[string]any
+	_ = json.Unmarshal([]byte(payloadJSON), &p)
+	if basic, _ := p[BasicKey].(bool); basic {
+		return BasicKey
+	}
+	if OwnerAskedReason(payloadJSON) != "" {
+		return OwnerAskedKey
+	}
+	return ""
+}
+
+// OwnerAskedReason is why the owner asked for the job, or "" when it carries
+// no such mark.
+func OwnerAskedReason(payloadJSON string) string {
+	var p map[string]any
+	_ = json.Unmarshal([]byte(payloadJSON), &p)
+	reason, _ := p[OwnerAskedKey].(string)
+	return reason
 }
 
 // UsageHolds are the agents that hold their jobs, by agent ID. A nil or
@@ -40,9 +78,20 @@ func (h UsageHolds) reason(item *WorkItem, gates threadGates) string {
 		if SafeForLocal(item, gates.large[thread]) {
 			return ""
 		}
-		return hold.Reason
+		return hold.markReason(UsageMark(item.PayloadJSON))
 	}
-	return h.ReasonFor(item.AgentID, gates.gate[thread])
+	return h.ReasonFor(item.AgentID, gates.gate[thread], UsageMark(item.PayloadJSON))
+}
+
+// markReason is why a job with mark waits on this hold, or "".
+func (hold UsageHold) markReason(mark string) string {
+	switch {
+	case hold.AtLimit || mark == "":
+		return hold.Reason
+	case mark == BasicKey:
+		return ""
+	}
+	return hold.MarkedReason
 }
 
 // threadGates is what a usage hold reads about the queued jobs' threads:
@@ -53,8 +102,9 @@ type threadGates struct {
 }
 
 // ReasonFor is why a job on agentID whose thread's past_gate is gate ("on",
-// "off" or "" for inherit) waits for usage, or "" when it may start.
-func (h UsageHolds) ReasonFor(agentID, gate string) string {
+// "off" or "" for inherit) and whose mark is mark (UsageMark) waits for
+// usage, or "" when it may start.
+func (h UsageHolds) ReasonFor(agentID, gate, mark string) string {
 	hold, ok := h[agentID]
 	if !ok {
 		return ""
@@ -69,7 +119,7 @@ func (h UsageHolds) ReasonFor(agentID, gate string) string {
 	if past && !hold.AtLimit {
 		return ""
 	}
-	return hold.Reason
+	return hold.markReason(mark)
 }
 
 // UsageHeld is a queued work item its agent holds for usage, with its
@@ -77,6 +127,7 @@ func (h UsageHolds) ReasonFor(agentID, gate string) string {
 type UsageHeld struct {
 	Item WorkItem
 	Gate string
+	Mark string
 }
 
 // UsageHeldWorkItems are the queued work items holds keeps waiting, so the
@@ -101,7 +152,8 @@ func (s *Store) UsageHeldWorkItems(ctx context.Context, holds UsageHolds) ([]Usa
 	var out []UsageHeld
 	for i := range items {
 		if holds.reason(&items[i], gates) != "" {
-			out = append(out, UsageHeld{Item: items[i], Gate: gates.gate[workItemThreadID(&items[i])]})
+			out = append(out, UsageHeld{Item: items[i], Gate: gates.gate[workItemThreadID(&items[i])],
+				Mark: UsageMark(items[i].PayloadJSON)})
 		}
 	}
 	return out, nil

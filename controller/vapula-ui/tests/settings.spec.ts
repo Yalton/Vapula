@@ -281,6 +281,24 @@ test("the fleet tab shows the one local endpoint and refuses a different one", a
   await expect(page.getByTestId("error-local_endpoint")).toContainText("VAPULA_MODEL_BASE_URL");
 });
 
+// The lines of Vapula's own jobs: weekly and five-hour, per provider (vap-3m4zc).
+test("the fleet tab saves each provider's usage lines", async ({ page }) => {
+  await openSettings(page);
+  await page.getByRole("tab", { name: "Fleet" }).click();
+  await expect(page.getByLabel("Claude weekly line (%)")).toHaveValue("90");
+  await expect(page.getByLabel("Codex weekly line (%)")).toHaveValue("");
+  for (const name of ["Claude", "Codex", "Gemini"]) await expect(page.getByLabel(`${name} five-hour line (%)`)).toHaveValue("70");
+  await page.getByLabel("Codex weekly line (%)").fill("60");
+  await page.getByRole("button", { name: "Save fleet settings" }).last().click();
+  await page.reload();
+  await openSettings(page);
+  await page.getByRole("tab", { name: "Fleet" }).click();
+  await expect(page.getByLabel("Codex weekly line (%)")).toHaveValue("60");
+  await page.getByLabel("Codex weekly line (%)").fill("");
+  await page.getByRole("button", { name: "Save fleet settings" }).last().click();
+  await expect(page.getByLabel("Codex weekly line (%)")).toHaveValue("");
+});
+
 test("settings explains which changes save now and which need a deploy or restart", async ({ page }) => {
   await openSettings(page);
   await expect(page.getByText("Agent, fleet and default team changes save here for later work.", { exact: false })).toBeVisible();

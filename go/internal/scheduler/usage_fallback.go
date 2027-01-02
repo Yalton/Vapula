@@ -245,10 +245,10 @@ func (s *Scheduler) moveUsageHeld(ctx context.Context, holds store.UsageHolds, n
 		next := s.NextAgent(item.AgentID, localOK)
 		// The fallback order is short (fleet.fallback_order); the bound
 		// guards a settings loop.
-		for i := 0; next != "" && holds.ReasonFor(next, h.Gate) != "" && i < 8; i++ {
+		for i := 0; next != "" && holds.ReasonFor(next, h.Gate, h.Mark) != "" && i < 8; i++ {
 			next = s.NextAgent(next, localOK)
 		}
-		if next == "" || next == item.AgentID || holds.ReasonFor(next, h.Gate) != "" {
+		if next == "" || next == item.AgentID || holds.ReasonFor(next, h.Gate, h.Mark) != "" {
 			continue
 		}
 		if err := s.Store.SetWorkItemAgent(ctx, item.ID, next, now); err != nil {
