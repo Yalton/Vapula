@@ -153,9 +153,8 @@ export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } 
       { body: { clientRef, items, ...(input.label ? { label: input.label } : {}) } })
     if (typeof reply?.id !== "string") throw new Error("unexpected reply from the coordinator")
     const text = `Queued ${items.length} question${items.length === 1 ? "" : "s"} for the owner as batch ${reply.id}. `
-      + "They wait on the owner's Vapula Inbox page; do not also ask them in chat. Carry on with work "
-      + "that does not depend on the answers. You get a message when the owner has answered them all; "
-      + `whenever you finish a piece of work, call check_answers with batch_id ${reply.id}.`
+      + "To ask the owner a question: a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator. "
+      + `Read answers with check_answers (batch_id ${reply.id}).`
     return { content: text, metadata: { batchId: reply.id, itemIds: reply.items, clientRef } }
   }
 
@@ -203,14 +202,7 @@ export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } 
   const text = (description) => ({ type: "string", description })
   return [
     { name: "ask_owner",
-      description: "Queue questions for the owner (your user) to answer in one sitting on the Vapula Inbox "
-        + "page. Use this instead of asking in chat whenever you have more than one thing to ask, "
-        + "or need the owner to look at a screenshot. Put every open question in one call. Each "
-        + "question should stand alone: the owner reads it away from your terminal, beside "
-        + "questions from other sessions. Then carry on with work that does not depend on the "
-        + "answers. You get a message once all are answered; read them with check_answers. Questions "
-        + "still unanswered a day later expire and you get a message saying so. If the owner answers "
-        + "or settles them in chat meanwhile, call withdraw_questions so they leave the Inbox.",
+      description: "Legacy tool; do not use for new questions. To ask the owner a question: a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.",
       input: { type: "object", properties: {
         questions: { type: "array", minItems: 1, maxItems: 20, items: { type: "object", properties: {
           title: text("The question in one line, up to 200 characters"),
@@ -240,9 +232,8 @@ export function approvalTools({ tokens = new SessionTokens(), fetcher = fetch } 
         additionalProperties: false },
       options: { codemode: false }, execute: checkAnswers },
     { name: "withdraw_questions",
-      description: "Take back a batch queued with ask_owner so it leaves the owner's Inbox. Call it as soon "
-        + "as the owner answers or settles those questions in chat, or they stop mattering. To "
-        + "keep some of them, ask those again with ask_owner.",
+      description: "Take back an existing batch queued with ask_owner so it leaves the owner's Inbox. Call "
+        + "it as soon as the owner answers or settles those questions, or they stop mattering.",
       input: { type: "object", properties: { batch_id: text("A batch id from ask_owner, e.g. ab-3f2a...") },
         required: ["batch_id"], additionalProperties: false },
       options: { codemode: false }, execute: withdrawQuestions },

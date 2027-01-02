@@ -248,8 +248,8 @@ func approvalNoticeBody(b ApprovalBatch, toldBefore bool) string {
 		"and mark_acted for each one once you have acted on it.", b.ID)
 	if b.ExpiredAt > 0 {
 		text := fmt.Sprintf("Your approval batch %s expired: the owner had not answered %d of its %d questions "+
-			"a day after you asked, so it was taken out of the Inbox. If you still need an answer, ask again "+
-			"with ask_owner.", b.ID, count-given-dismissed, count)
+			"a day after you asked, so it was taken out of the Inbox. To ask the owner a question: a bot puts the question on its Orca item; "+
+			"a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.", b.ID, count-given-dismissed, count)
 		if given > 0 {
 			return text + " " + read
 		}

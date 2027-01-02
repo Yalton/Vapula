@@ -64,6 +64,7 @@ test("ask_owner uploads pictures, then queues the questions as the calling sessi
       hands: true, images: ["am-01"] },
     { title: "Boss name?", body: [], options: [], hands: false, images: [] }])
   assert.match(result.content, /Queued 2 questions for the owner as batch ab-0a/)
+  assert.ok(result.content.includes("a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.") && !result.content.includes("Vapula Inbox"))
   assert.deepEqual(result.metadata, { batchId: "ab-0a", itemIds: ["ai-01", "ai-02"], clientRef: sent.clientRef })
 })
 
@@ -147,6 +148,9 @@ test("an empty recommended means none", async () => {
 
 test("strict handoff sessions get no question tools", () => {
   const names = (env) => sessionApprovalTools(env).map((tool) => tool.name)
-  assert.deepEqual(names({}), ["ask_owner", "check_answers", "withdraw_questions", "mark_acted"])
+  const loaded = sessionApprovalTools({}), byName = Object.fromEntries(loaded.map((t) => [t.name, t]))
+  const rule = "a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator."
+  assert.deepEqual(loaded.map((t) => t.name), ["ask_owner", "check_answers", "withdraw_questions", "mark_acted"])
+  assert.ok(byName.ask_owner.description.includes(rule) && !byName.ask_owner.description.includes("Vapula Inbox") && !byName.withdraw_questions.description.includes("ask those again with ask_owner"))
   assert.deepEqual(names({ VAPULA_HANDOFF_SOCKET: "/run/vapula/s", VAPULA_HANDOFF_TOKEN: "t" }), [])
 })

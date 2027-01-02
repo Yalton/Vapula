@@ -244,7 +244,7 @@ func agentFaultBody(f scheduler.AgentFault) string {
 		}
 		body.WriteString("The job is blocked: it is missing " + what + ". Find out what exactly it needs from its report, and provide it where the job's worker " +
 			"can use it, such as a token in Vapula's credentials or access on the host or repository, then rerun the job. " +
-			"If no agent can grant it, it is the owner's: ask in the Vapula Inbox as below. ")
+			"If no agent can grant it, it is the owner's: ask as below. ")
 	case mailboxUnreadPhase:
 		body.WriteString("The program that holds this mailbox stopped reading it, so do not leave this to that program or mail it there: " +
 			"another agent must take this. Find out why its scheduled check no longer runs and get it running again. " +
@@ -258,9 +258,9 @@ func agentFaultBody(f scheduler.AgentFault) string {
 	default:
 		body.WriteString("Find out why it stopped and fix the cause, in Vapula or in the job's repository. Then rerun the job, or press Review again on a review. ")
 	}
-	body.WriteString("Claim this bead before you start. If only the owner can decide something, tell whoever dispatched you, in plain words; " +
-		"only when no one did, ask the owner in the Vapula Inbox with ask_owner. Say on this bead what you asked. " +
-		"Repeats add notes here while the bead is open.")
+	body.WriteString("Claim this bead before you start. To ask the owner a question: " +
+		"a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator. " +
+		"Say on this bead what you asked. Repeats add notes here while the bead is open.")
 	return body.String()
 }
 

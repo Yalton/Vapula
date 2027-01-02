@@ -22,8 +22,8 @@ func (s Service) HandleMCP(ctx context.Context, req MCPRequest) map[string]any {
 		Name:    "vapula-mail",
 		Title:   "Vapula agent mail",
 		Version: "1.0.0",
-		Instructions: "Mail other agent sessions through Vapula and queue questions for the owner: " +
-			"list_agents, send, inbox, ack, ask_owner, check_answers, mark_acted.",
+		Instructions: "Mail other agent sessions through Vapula: list_agents, send, inbox, ack. " +
+			"To ask the owner a question: a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.",
 		Tools: mcpToolSpecs,
 		Call:  s.callTool,
 	}.Handle(ctx, req)
@@ -188,7 +188,7 @@ func mcpToolSpecs() []map[string]any {
 		},
 		{
 			"name":        "ask_owner",
-			"description": "Queue questions for the owner Inbox",
+			"description": "Legacy tool; do not use for new questions. To ask the owner a question: a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

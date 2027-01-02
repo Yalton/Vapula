@@ -3,6 +3,7 @@ package coord
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,12 +81,19 @@ func TestCoordPresenceMailAndApprovalMCPFlow(t *testing.T) {
 	}
 
 	// Regression test for vap-ea5s: every tool in tools/list MUST include an object inputSchema.
+	const ownerRule = "a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator."
+	if instr, _ := svc.HandleMCP(ctx, MCPRequest{JSONRPC: "2.0", ID: 98, Method: "initialize", Params: map[string]any{"protocolVersion": "2025-11-25"}})["result"].(map[string]any)["instructions"].(string); !strings.Contains(instr, ownerRule) || strings.Contains(instr, "ask_owner") {
+		t.Fatalf("unexpected initialize instructions: %q", instr)
+	}
 	listResp := svc.HandleMCP(ctx, MCPRequest{JSONRPC: "2.0", ID: 99, Method: "tools/list"})
 	tools := listResp["result"].(map[string]any)["tools"].([]map[string]any)
 	if len(tools) != 7 {
 		t.Fatalf("expected 7 tools, got %d", len(tools))
 	}
 	for _, tool := range tools {
+		if d, _ := tool["description"].(string); tool["name"] == "ask_owner" && (!strings.Contains(d, ownerRule) || strings.Contains(d, "owner Inbox")) {
+			t.Fatalf("unexpected ask_owner description: %q", d)
+		}
 		schema, ok := tool["inputSchema"].(map[string]any)
 		if !ok || schema["type"] != "object" {
 			t.Fatalf("tool %v missing object inputSchema: %+v", tool["name"], tool)

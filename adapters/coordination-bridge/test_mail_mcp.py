@@ -535,7 +535,8 @@ class MailTests(unittest.TestCase):
         self.assertEqual((second["body"], second["options"], second["hands"], second["images"]), ([], [], False, []))
         self.assertEqual(data["itemIds"], [first["id"], second["id"]])
         self.assertIn(f"Queued 2 questions for the owner as batch {data['batchId']}", text)
-        self.assertIn("check_answers", text)
+        self.assertIn("a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.", text)
+        self.assertIn("check_answers", text); self.assertNotIn("Vapula Inbox", text)
         again = self.call("ask_owner", client_ref=data["clientRef"], questions=[{"title": "Anything else?"}])
         self.assertEqual((again[0], again[2]["batchId"], len(self.coordinator.batches)), (False, data["batchId"], 1))
 
@@ -660,7 +661,9 @@ class MailTests(unittest.TestCase):
         self.assertEqual(init["protocolVersion"], "2025-06-18")
         self.assertEqual(init["serverInfo"]["name"], "vapula-mail")
         self.assertIn("tools", init["capabilities"])
-        self.assertEqual([t["name"] for t in replies[1]["result"]["tools"]], ["list_agents", "send", "inbox", "ack", "ask_owner", "check_answers", "withdraw_questions", "mark_acted"])
+        rule, tools = "a bot puts the question on its Orca item; a worker asks the bot that started it; a session outside Orca asks in its own chat; a background agent in Paperclip hands it to the Paperclip Orchestrator.", {t["name"]: t for t in replies[1]["result"]["tools"]}
+        self.assertEqual(list(tools), ["list_agents", "send", "inbox", "ack", "ask_owner", "check_answers", "withdraw_questions", "mark_acted"])
+        self.assertTrue(rule in init["instructions"] and "ask_owner" not in init["instructions"] and rule in tools["ask_owner"]["description"] and "Vapula Inbox" not in tools["ask_owner"]["description"] and "ask those again with ask_owner" not in tools["withdraw_questions"]["description"])
         self.assertFalse(replies[2]["result"]["isError"])
         self.assertEqual(len(replies[2]["result"]["structuredContent"]["agents"]), 5)
         self.assertEqual(replies[3]["error"]["code"], mail_mcp.INVALID_PARAMS)
