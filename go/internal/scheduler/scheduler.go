@@ -354,7 +354,7 @@ func (s *Scheduler) runAsync(ctx context.Context, item *store.WorkItem, leaseTTL
 		wait := since.(forgeWait)
 		wait.note(withForgeAwayReport(ctx, s.FileAgentFault), errors.New(outcome.ErrorDetail))
 		s.forgeOut.Store(item.Repo, wait)
-	} else if !held {
+	} else if executorState != "" {
 		s.forgeOut.Delete(item.Repo)
 	}
 
