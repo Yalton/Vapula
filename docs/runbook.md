@@ -885,6 +885,10 @@ listed in `SKILLS` at the top of the script. A change reaches workers this way:
 To send another skill to the fleet, check that it works headless, add it to
 `SKILLS`, and run the sync.
 
+To take one out, remove it from `SKILLS` and delete its directory in the fleet
+skills repository in a pull request of its own; the sync leaves a directory it no
+longer lists alone.
+
 ## The Gitea bot
 
 The fleet authenticates to Gitea as a dedicated bot account (`vapula-bot`

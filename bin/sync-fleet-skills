@@ -42,7 +42,6 @@ SKILLS = (
     "careful",
     "domain-modeling",
     "failure-recipes",
-    "improve-codebase-architecture",
     "pre-landing-review",
     "search-first",
     "shared-code-audit",
